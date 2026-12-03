@@ -116,7 +116,8 @@ nix flake check
 
 - KBS releases use signed `kbs-vX.Y.Z` tags. CLI releases use `vX.Y.Z` tags.
 - `.goreleaser.kbs.yaml` packages a KBS release. Run it inside `nix develop`. Its before hook copies the `kbs` and `kbs-image` outputs to `target/kbs`, so the release holds the same bytes as the measured image. The release assets keep the image file names (`OVMF.fd`, `bzImage`, `initrd.cpio`, `cmdline`, `SHA256SUMS` and so on). `triton-kbs-checksums.txt` covers every asset. The KBS workflow packages each build as a `kbs-v0.0.0` tag release, without publishing, and checks that it holds the same bytes as the snapshot.
-- A KBS release workflow does not exist yet. It will build twice on clean runners, compare the artifacts byte for byte, and sign `release.json`, `allowlist.json` and `revocations.json` with cosign keyless. A release receives keys only after its Rekor entry is DELAY days old.
+- The `KBS release` workflow publishes a release for each `kbs-v*` tag. It builds the image twice on clean runners with no build cache and compares the NAR hash of every path in the closures. It signs `SHA256SUMS` and `triton-kbs-checksums.txt` with cosign keyless signing, attests the SLSA build provenance of every asset and adds `VERIFY.md`. The top-level README describes how to verify a release.
+- `release.json`, `allowlist.json` and `revocations.json` do not exist yet. The release workflow will sign them with cosign keyless too. A release receives keys only after its Rekor entry is DELAY days old.
 
 ## Build plan
 
