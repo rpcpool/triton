@@ -1,0 +1,8 @@
+# The KBS-only Cargo workspace. The flake installs it as Cargo.toml with kbs/Cargo.lock.
+# Run kbs/sync-lock.sh after you change members or the root Cargo.lock.
+[workspace]
+resolver = "3"
+members = [
+    "crates/triton-attest",
+    "kbs/triton-kbs-init",
+]

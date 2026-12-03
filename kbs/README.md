@@ -1,0 +1,130 @@
+# Confidential KBS
+
+This directory holds the Triton Machines confidential key broker (KBS). The KBS runs Trustee (KBS, AS and RVPS) inside its own AMD SEV-SNP VM. Its public endpoint is `kbs.ontriton.io`. Triton operators run the VM, but they cannot read customer secrets, image keys or the plaintext of encrypted images.
+
+Nothing here is deployed. This directory holds the build plumbing, the plan and `triton-kbs-init`, the in-VM core. The attestation checks live in the shared crate `crates/triton-attest`.
+
+## Trust model
+
+- **What the KBS protects.** Customer secrets, image KEKs and the Triton Master Key (TMK) stay inside attested KBS VMs. The VM has no shell, no sshd, no console input and no reachable admin API.
+- **How a client trusts it.** The KBS serves an RA-TLS certificate. The certificate carries an SNP report whose REPORT_DATA commits to a binding doc, and the binding doc names the TLS key. The triton CLI checks the report against pinned AMD roots, a TCB minimum, the release's guest policy and a signed allowlist of MEASUREMENTs before it sends anything.
+- **How keys survive.** The VM seals TMK to the chip, the exact build and the TCB with `SNP_GET_DERIVED_KEY`. A new build gets TMK only through an attested handoff from a running instance. The handoff happens only after the release has been public for a fixed delay.
+- **What Triton can still do.** Deny service, destroy data, roll back storage on a single instance, see metadata, and publish a malicious build. A malicious build is public and delayed before it can receive keys.
+- **What remains trusted.** AMD (the PSP, the ARK/ASK/VCEK chain and KDS), Kata and guest-components for customer VMs, and Sigstore for logging and trusted time.
+
+This README and the files below describe the design.
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `crates/triton-attest` | SNP report parsing, the VCEK chain to pinned AMD ARK and ASK (Milan, Genoa, Turin), TCB minimums, guest policy, the MEASUREMENT allowlist and revocations, and the RA-TLS binding doc. The CLI and the KBS both use it. |
+| `kbs/triton-kbs-init` | The KBS VM core. tini runs it as the only child of PID 1. It mounts the VM filesystems, unseals TMK from a data disk header slot with `SNP_GET_DERIVED_KEY` (VCEK root, POLICY, MEASUREMENT and TCB_VERSION), opens the encrypted data area, derives the CA, token, registry and storage keys from TMK, serves the RA-TLS leaf and `/.well-known/triton-kbs/evidence`, forwards the KBS protocol paths to Trustee, and supervises Trustee. Genesis exists but boot never runs it. Tests use deterministic doubles for the PSP, the report source and the disk. |
+| `kbs/trustee` | The Trustee pin, its configs, the token signer placeholder and the resource policy. `default.nix` builds the static `kbs` and `grpc-as` binaries. |
+| `kbs/workspace.toml` | The KBS-only Cargo workspace. The flake installs it as the root `Cargo.toml`. |
+| `kbs/Cargo.lock` | The root `Cargo.lock`, pruned to the KBS workspace. |
+| `kbs/sync-lock.sh` | Writes `kbs/Cargo.lock`. CI runs it with `--check`. |
+| `flake.nix` | The Nix build. The `kbs` output builds and tests the KBS workspace as static musl binaries. The default dev shell has the same toolchain and GoReleaser. |
+| `kbs/toolchain.nix` | The nightly from `rust-toolchain.toml` with the musl std, from the official dist tarballs pinned by sha256. |
+| `.goreleaser.kbs.yaml`, `kbs/release-artifacts.sh` | The KBS release config. GoReleaser packages and checksums the Nix-built binaries and image. It builds nothing itself. |
+
+## Init
+
+PID 1 is a static [tini](https://github.com/krallin/tini) (MIT). It reaps orphans and forwards SIGTERM and SIGINT to `triton-kbs-init`, its only child. The kernel starts it with `rdinit=/sbin/tini -- -g /sbin/triton-kbs-init`. The kernel passes the words after the first `--` to init as arguments and stops at a second `--`, so the command line has only one.
+
+`triton-kbs-init` never exits. It mounts `/proc`, `/sys`, devtmpfs on `/dev` and a tmpfs on `/run`, waits for the data disk and reads its header slots before it opens `/dev/sev-guest`. It disables core dumps. On a fatal error, a panic, SIGTERM or SIGINT it logs the reason, syncs and powers the VM off. If the power-off fails it aborts, tini exits and the kernel panics.
+
+## Data disk
+
+The host attaches one raw block device. The host is untrusted, so the guest treats every byte on it as hostile. All dm parameters are compiled into the measured init. The init reads no on-disk metadata except the two header slots below, and only its own strict parser reads them.
+
+| Range | Content |
+|---|---|
+| Bytes 0 to 511 | Header slot A. |
+| Bytes 4096 to 4607 | Header slot B, in a different 4 KiB block from slot A. |
+| The rest of the first 1 MiB | Unused. |
+| From 1 MiB | dm-integrity in journal mode with 4 KiB blocks and 48-byte tags supplied by dm-crypt. On top, dm-crypt `capi:authenc(hmac(sha256),xts(aes))-random` with `integrity:48:aead` and `sector_size:4096`. ext4 is mounted at `/var/lib/triton-kbs`. |
+
+- **Key.** The 96-byte disk key is HKDF-SHA256 of TMK with the label `disk xts-aes-256+hmac-sha256 v1`: 64 bytes for XTS-AES-256 and 32 bytes for HMAC-SHA256. It does not depend on the CA epoch. The init hands it to dm-crypt as a `logon` key in the user keyring, so it never appears in a table, in argv or in another process. It invalidates the key after the table load and zeroizes its own copy.
+- **Tamper detection.** dm-crypt authenticates each 4 KiB block with its sector number and a random IV. A block that the host changed, moved or wrote reads as an I/O error, never as plaintext.
+- **Journal.** dm-integrity writes data and tag through its journal, so a crash or power loss leaves each block either old or new. Without it a torn write leaves a block whose tag does not match, which reads as an I/O error, and ext4 cannot recover from that. Bitmap mode cannot recompute AEAD tags. The journal doubles the write volume, which is small for the KBS.
+- **Slot format.** Magic `TKBSDISK`, version 2, a zero reserved field, a nonzero u64 generation, the blob length, the sealed TMK blob from `seal.rs` and zero padding, in one 512-byte sector. The seal header, which is the AES-GCM AAD, holds the same generation, so the host cannot change a slot's generation without breaking the seal.
+- **Boot.** The init parses both slots before it opens `/dev/sev-guest`. A slot that cannot be read counts as unusable, so the other slot is still tried, and it also blocks genesis. Two all-zero slots power off with `no sealed TMK on the data disk; a handoff or recovery is required`. It then unseals the slot with the highest generation that opens, matches its sealed generation and meets `MIN_SEAL_TCB`. It logs every non-blank slot that it skips as `data disk slot X ignored: <reason>`. If no slot qualifies, it logs each one as `unusable` and powers off with `no data disk header slot holds a usable sealed TMK; a handoff or recovery is required`. Boot writes a slot only to reseal.
+- **Reseal.** When the committed TCB moved, the init seals TMK at generation + 1 into the other slot, writes it with `pwrite` and waits for `fsync`. On a block device, `fsync` writes the page cache and flushes the device write cache. The active slot is never written in place, so a torn write leaves the old slot in use.
+- **Rollback.** The host can corrupt the newest slot to make the init fall back to the older one. This is the same rollback as replacing the whole disk with an older copy. A generation counter checked against peers is the planned fix.
+- **Genesis.** `boot::genesis` refuses any non-blank slot. It seals a new TMK, wipes the data area through dm-crypt so every tag is valid, creates ext4, writes `genesis-pending`, zeroes slot B and writes slot A at generation 1 last. Boot never calls it: no input exists yet that the host cannot forge.
+- **Tools.** Static `dmsetup` (lvm2 2.03.39, `make device-mapper`) and `mke2fs` (e2fsprogs 1.47.4, no fuse and no libarchive) from the pinned nixpkgs. They are in the initrd and in `measurements.json`.
+
+### Test boot
+
+The `insecure-test-boot` feature replaces `/dev/sev-guest` with a fixed fake PSP and runs genesis on a blank disk. Every test boot also reseals into the other slot. It then serves the TLS listener with reports signed by the test AMD chain from `triton-attest`, starts Trustee and probes it. The probes check the RCAR `auth` and `attest` answers, a resource read without a token, the evidence endpoint, every admin path (404 at the proxy, 401 from Trustee on loopback), and that the stored resource policy matches the image. Each good test boot then changes the stored policy, and the next boot checks that the init restored it. Only the `kbs-test` and `kbs-test-initrd` flake outputs enable it. The boot smoke job uses them to format, reopen and tamper with a disk. Every test boot prints `INSECURE TEST BUILD`. The image job fails if the measured init contains that string, and the feature does not compile when `TRITON_KBS_RELEASE` is set.
+
+## Trustee
+
+The image runs vanilla Trustee: `kbs` and the gRPC attestation service `grpc-as` with its built-in reference value provider (RVPS). There are no source patches. `kbs/trustee/default.nix` builds both.
+
+- **Pin.** Tag v0.23.0, commit `564a3ba51eaedd4734e88e1883a905dd780ee45b`, fetched by commit and sha256. The KBS workflow checks that the tag still names the commit. Cargo dependencies come from Trustee's own `Cargo.lock`, vendored by `fetchCargoVendor` under one hash.
+- **Build.** `pkgsStatic` (musl) with static OpenSSL. `kbs` uses `--no-default-features --features coco-as-grpc`, so it links no verifier. `grpc-as` uses `--no-default-features --features grpc-bin,snp-verifier`, so SNP is its only verifier. Trustee's built-in AS feature links every x86 verifier, and some of them need Intel DCAP and TPM libraries, so the image runs the AS as its own process.
+- **Processes.** `TRITON_KBS_CHILD` starts `grpc-as` on `127.0.0.1:50004` and `kbs` on `127.0.0.1:8080`. The supervisor restarts each one on its own, and a sixth failure in a row of either powers the VM off.
+- **Config.** `kbs.toml`, `as.json` and `no-token-signer.pem` are in the initrd under `/etc/trustee`, so the measurement covers them. Nothing comes from the host. `kbs` serves plain HTTP on loopback. `[admin]` is `DenyAll`, so every admin path answers 401 on loopback, and the proxy never forwards one. Trustee trusts one attestation token signer, `no-token-signer.pem`, whose private key was destroyed when it was made. It is a temporary placeholder: no token verifies, so every resource request fails before the policy runs, until the triton plugin brings a token key derived from TMK.
+- **Storage.** The KBS resource policy and resources are under `/var/lib/triton-kbs/trustee` on the encrypted data disk (LocalFs). RCAR sessions, the AS policies and reference values stay in memory, so each AS start loads Trustee's built-in policies.
+- **Policy.** The resource policy denies every request until the triton plugin exists. Its `platform_ok` rule holds the platform rules for later allow rules: an affirming SNP EAR, no debug, no migration agent, and a reported TCB at or above `MIN_SEAL_TCB`. A unit test keeps `min_tcb` equal to `MIN_SEAL_TCB`. Trustee keeps a stored policy and never replaces it, so before each start the init writes the image's `resource-policy.rego` over the stored copy.
+- **Start.** The init starts Trustee only after it has unsealed TMK, opened the data disk, written the policy and bound port 443. It brings up `lo` first.
+
+### One TLS listener
+
+The init terminates TLS on port 443 and forwards the KBS protocol paths to Trustee on loopback. Trustee never holds the RA-TLS key. A Trustee bug in actix, OpenSSL, regorus or a plugin therefore cannot leak the key that the binding doc names, and Trustee's own TLS stack stays off. The init alone serves the evidence path, and it keeps the connection limits and timeouts from `tls.rs`. The alternative was to give Trustee the leaf. That needs the key in a file, a second listener or SNI routing for the evidence path, and a second TLS configuration to audit.
+
+The proxy forwards only `POST /kbs/v0/auth`, `POST /kbs/v0/attest` and `GET /kbs/v0/resource/<repo>/<type>/<tag>`. A query string, any other path and any other method get 404 from the init. It forwards the `Accept`, `Authorization`, `Content-Type` and `Cookie` request headers and returns `Content-Type`, `Set-Cookie` and `WWW-Authenticate`. Bodies are capped at 256 KiB in and 1 MiB out, 64 requests may be in flight, and Trustee has 2 s to accept and 30 s to answer. Otherwise the client gets 413, 502, 503 or 504.
+
+### SNP verifier
+
+Trustee v0.23.0 checks the report signature over a re-encoding of the parsed struct, not over the raw report. Struct values that the encoder drops are unsigned: `fmc` before Turin, the mitigation vectors before report version 5, and the reserved TCB bytes. Trustee's SNP claims come from signed fields only. An upstream advisory is pending.
+
+Rule: no shipped policy may read `fmc`, `launch_mit_vector`, `current_mit_vector` or reserved fields. A unit test checks `resource-policy.rego`, and the KBS workflow checks Trustee's default AS policies at the pinned commit. The triton CLI verifies the raw report itself.
+
+## Build-time variables
+
+These build-time variables go into the measured binary:
+
+| Variable | Meaning |
+|---|---|
+| `TRITON_KBS_RELEASE` | The release tag in the binding doc. |
+| `TRITON_KBS_DATA_DEVICE` | The data disk device. The image build sets `/dev/vda`. Unset makes every boot power off. |
+| `TRITON_KBS_DATA_FSTYPE` | The filesystem on the encrypted data area. The default is `ext4`. |
+| `TRITON_KBS_CHILD` | The supervised services, separated by `;`. Each is a whitespace-separated argv with an absolute path. Unset runs none. The flake sets `grpc-as` and `kbs`. Each service restarts with backoff from 1 s to 30 s; the sixth failure in a row powers the VM off. |
+
+## Build inputs
+
+The flake's `kbs` source holds `kbs/`, the shared crates in `kbs/workspace.toml` and `flake.lock`. It does not hold the root `Cargo.toml`, the root `Cargo.lock` or any CLI crate. A CLI-only commit therefore leaves every KBS store path, and later the launch measurement, unchanged.
+
+The KBS lock is a pruned copy of the root lock, so the CLI and the KBS resolve shared crates to the same versions. When the root `Cargo.lock` changes, run:
+
+```bash
+kbs/sync-lock.sh
+```
+
+CI fails when `kbs/Cargo.lock` is stale. A root lock change that touches only CLI crates leaves `kbs/Cargo.lock` unchanged.
+
+```bash
+nix build .#kbs        # build and test the KBS workspace (static musl)
+nix build .#kbs-src    # show the filtered source
+nix flake check
+```
+
+## Releases
+
+- KBS releases use signed `kbs-vX.Y.Z` tags. CLI releases use `vX.Y.Z` tags.
+- `.goreleaser.kbs.yaml` packages a KBS release. Run it inside `nix develop`. Its before hook copies the `kbs` and `kbs-image` outputs to `target/kbs`, so the release holds the same bytes as the measured image. The release assets keep the image file names (`OVMF.fd`, `bzImage`, `initrd.cpio`, `cmdline`, `SHA256SUMS` and so on). `triton-kbs-checksums.txt` covers every asset. The KBS workflow packages each build as a `kbs-v0.0.0` tag release, without publishing, and checks that it holds the same bytes as the snapshot.
+- A KBS release workflow does not exist yet. It will build twice on clean runners, compare the artifacts byte for byte, and sign `release.json`, `allowlist.json` and `revocations.json` with cosign keyless. A release receives keys only after its Rekor entry is DELAY days old.
+
+## Build plan
+
+1. **Shared crate and plumbing.** `triton-attest`, this directory, the flake skeleton, path-filtered CI and the tag split.
+2. **Image.** The flake builds OVMF (AmdSev, pinned edk2), a pinned LTS kernel and an initrd with a static `triton-kbs-init` and static Trustee `kbs` and `grpc-as`. CI computes the launch measurement with pinned `sev-snp-measure` and with Rust code, and the two must agree. A second runner rebuilds, and the artifacts must be byte-identical.
+3. **RA-TLS.** The leaf certificate with the CMW extension, the KBS CA derived from TMK, and `/.well-known/triton-kbs/evidence`.
+4. **Sealing and genesis.** `triton-kbs-init` derives the sealing key and unseals TMK from the data disk header slots. Genesis exists, but an authenticated way to request it is still open.
+5. **Trustee.** Vanilla Trustee pinned in the flake, with `DenyAll` admin, the proxy allowlist and the config in the initrd. The triton plugin is still open.
+6. **Handoff and revocations.** Attested peer handoff with DELAY enforced from a TSA token, and `min_release`.
+7. **Release workflow.** `kbs-v*` tags, double build, cosign signing, and the OSS verification guide.
+8. **CLI.** `triton kbs verify` and `triton kbs info` on top of `triton-attest`.

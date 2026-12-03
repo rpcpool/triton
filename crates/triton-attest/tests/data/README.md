@@ -1,0 +1,5 @@
+# Test vectors
+
+`report_milan.hex`, `vcek_milan.der` and `vcek_turin.der` come from the virtee `sev` crate 9.0.0, file `tests/certs_data/` (https://github.com/virtee/sev). That project licenses them under Apache-2.0. `LICENSE-Apache-2.0` in this folder holds the licence text. They are public AMD sample data and hold no customer data. The Milan report is signed by the Milan VCEK.
+
+`test-ark.pem`, `test-ask.pem` and `test-vcek.der` are a fake AMD chain for tests only. `gen-test-chain.py` writes them. The ARK and ASK keys were random and are discarded. The VCEK key is SHA-384 of a fixed label, so `src/testing.rs` can sign reports. The pinned AMD roots reject this chain.

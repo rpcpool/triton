@@ -1,0 +1,50 @@
+name: Test
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Lint and Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      # rustup installs the pinned nightly from rust-toolchain.toml.
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ./target
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'scripts/install-ebpf-toolchain.sh') }}-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --exclude triton-shreds --exclude triton-shreds-common --exclude triton-shreds-ebpf --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --workspace --exclude triton-shreds --exclude triton-shreds-common --exclude triton-shreds-ebpf
+
+      - name: Build release binary
+        run: cargo build --locked --release -p triton
+
+      # The optional `shreds` feature builds the XDP program, so only this step needs bpf-linker.
+      - name: Check the shreds feature
+        run: |
+          scripts/install-ebpf-toolchain.sh
+          cargo clippy --locked -p triton -p triton-shreds -p triton-shreds-common --features triton/shreds --all-targets -- -D warnings
+          cargo clippy --locked -p triton-shreds-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
+          cargo test --locked -p triton-shreds -p triton-shreds-common

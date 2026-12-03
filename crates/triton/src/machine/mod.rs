@@ -1,0 +1,272 @@
+//! `triton machine`: create and manage Triton machines through the Triton Machines scheduler API.
+
+use std::io::{BufRead as _, Write as _};
+
+use anyhow::bail;
+use serde_json::json;
+
+pub mod api;
+mod attest;
+pub mod config;
+mod create;
+mod genpolicy;
+pub mod initdata;
+mod kbs;
+mod policy;
+mod push;
+mod registry;
+mod render;
+pub mod store;
+mod template;
+mod verify;
+
+use api::{Client, Machine};
+
+#[derive(clap::Args)]
+pub struct Args {
+    #[command(flatten)]
+    pub opts: Opts,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(clap::Args)]
+pub struct Opts {
+    /// Triton Machines API base URL. The config file may also set `api`.
+    #[arg(long, env = "TRITON_API", global = true)]
+    pub api: Option<String>,
+    /// Owner account ID for internal callers on the tailnet. Makes the token optional.
+    #[arg(long, env = "TRITON_OWNER", global = true)]
+    pub owner: Option<String>,
+    /// Print JSON instead of a table.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// Create a machine: pin the image, run genpolicy locally, and start it.
+    Create(create::Args),
+    /// List your machines.
+    List,
+    /// Show one machine.
+    Get(Id),
+    /// Start a stopped machine again from its record.
+    Start(Id),
+    /// Stop a machine and keep its record.
+    Stop(Id),
+    /// Delete a machine and its record.
+    Delete(DeleteArgs),
+    /// Diff the init-data a machine runs with against a fresh local genpolicy run.
+    Policy(policy::Args),
+    /// Check a machine's Trustee attestation token against the local init-data.
+    Verify(verify::Args),
+    /// Manage images in the machine registry.
+    #[command(subcommand)]
+    Image(ImageCommand),
+}
+
+#[derive(clap::Subcommand)]
+pub enum ImageCommand {
+    /// Push a local image to your repository in the machine registry and print it by digest.
+    Push(push::Args),
+}
+
+#[derive(clap::Args)]
+pub struct Id {
+    /// Machine ID, 16 lowercase hex characters.
+    id: String,
+}
+
+#[derive(clap::Args)]
+pub struct DeleteArgs {
+    #[command(flatten)]
+    id: Id,
+    /// Do not ask for confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// Builds the API client from the flags, `TRITON_TOKEN` and the config file.
+pub fn client(opts: &Opts) -> anyhow::Result<Client> {
+    let path = config::path()?;
+    let file = config::load(&path)?;
+    let owner = opts.owner.clone().filter(|o| !o.is_empty());
+    let token = config::token(
+        std::env::var("TRITON_TOKEN").ok(),
+        &file,
+        &path,
+        owner.is_some(),
+    )?;
+    Client::new(&config::api(opts.api.clone(), &file), token, owner)
+}
+
+pub async fn run(args: Args) -> anyhow::Result<()> {
+    let client = client(&args.opts)?;
+    let json = args.opts.json;
+    match args.command {
+        Command::Create(a) => {
+            let c = create::run(&client, a).await?;
+            if json {
+                print_json(&json!({
+                    "machine": c.machine,
+                    "host_data": c.host_data,
+                    "local_dir": c.dir,
+                }))?;
+            } else {
+                print!("{}", table(std::slice::from_ref(&c.machine)));
+                println!("host-data  {}", c.host_data);
+                println!("files      {}", c.dir.display());
+            }
+        }
+        Command::List => {
+            let ms = client.list().await?;
+            if json {
+                print_json(&ms)?;
+            } else if ms.is_empty() {
+                println!("no machines");
+            } else {
+                print!("{}", table(&ms));
+            }
+        }
+        Command::Get(Id { id }) => show(json, &client.get(&id).await?)?,
+        Command::Start(Id { id }) => show(json, &client.start(&id).await?)?,
+        Command::Stop(Id { id }) => show(json, &client.stop(&id).await?)?,
+        Command::Image(ImageCommand::Push(a)) => {
+            let p = push::run(a, client.owner(), client.token()).await?;
+            if json {
+                print_json(&p)?;
+            } else {
+                println!("{}", p.image);
+            }
+        }
+        Command::Delete(DeleteArgs { id: Id { id }, yes }) => {
+            if !api::valid_id(&id) {
+                bail!("machine ID must be 16 lowercase hex characters");
+            }
+            if !yes && !confirm(&format!("delete machine {id} and its record?"))? {
+                bail!("not deleted");
+            }
+            client.delete(&id).await?;
+            if json {
+                print_json(&json!({ "id": id, "deleted": true }))?;
+            } else {
+                println!("deleted {id}");
+            }
+        }
+        Command::Policy(a) => {
+            let r = policy::run(&client, a).await?;
+            if json {
+                print_json(&r)?;
+            } else {
+                print!("{}", policy::render(&r));
+            }
+            if !r.matches() {
+                bail!("the init-data of machine {} differs", r.id);
+            }
+        }
+        Command::Verify(a) => {
+            let v = verify::run(&client, a).await?;
+            if json {
+                print_json(&v)?;
+            } else {
+                print!("{}", verify::render(&v));
+            }
+            if !v.passed {
+                bail!("machine {} failed verification", v.id);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn show(json: bool, m: &Machine) -> anyhow::Result<()> {
+    if json {
+        print_json(m)
+    } else {
+        print!("{}", table(std::slice::from_ref(m)));
+        Ok(())
+    }
+}
+
+fn print_json(v: &impl serde::Serialize) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
+/// A plain table: one row per machine, columns padded to the widest cell.
+fn table(ms: &[Machine]) -> String {
+    let mut rows = vec![[
+        "ID".to_owned(),
+        "STATUS".to_owned(),
+        "VCPUS".to_owned(),
+        "MEMORY".to_owned(),
+        "CREATED".to_owned(),
+        "IMAGE".to_owned(),
+    ]];
+    for m in ms {
+        let status = match &m.reason {
+            Some(r) => format!("{} ({r})", m.status),
+            None => m.status.clone(),
+        };
+        rows.push([
+            m.id.clone(),
+            status,
+            m.spec.vcpus.to_string(),
+            format!("{}Mi", m.spec.memory_mb),
+            m.created_at.clone(),
+            m.spec.image.clone(),
+        ]);
+    }
+    let widths: Vec<usize> = (0..6)
+        .map(|c| rows.iter().map(|r| r[c].len()).max().unwrap_or(0))
+        .collect();
+    let mut out = String::new();
+    for r in rows {
+        let cells: Vec<String> = r
+            .iter()
+            .zip(&widths)
+            .map(|(cell, w)| format!("{cell:<w$}"))
+            .collect();
+        out.push_str(cells.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_aligns_columns() {
+        let m = Machine {
+            id: "0123456789abcdef".into(),
+            owner: "acct-1".into(),
+            spec: api::Spec {
+                image: "ghcr.io/a/b@sha256:00".into(),
+                vcpus: 2,
+                memory_mb: 2048,
+            },
+            status: "pending".into(),
+            reason: Some("ErrImagePull".into()),
+            created_at: "2026-10-30T12:00:00Z".into(),
+            init_data_sha256: String::new(),
+            init_data: None,
+        };
+        let t = table(&[m]);
+        let lines: Vec<_> = t.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("ID                STATUS"));
+        assert!(lines[1].contains("pending (ErrImagePull)"));
+        assert_eq!(lines[0].find("VCPUS"), lines[1].find("2 "));
+    }
+}

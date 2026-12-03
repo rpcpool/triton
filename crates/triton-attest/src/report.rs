@@ -1,0 +1,177 @@
+//! The SNP attestation report. The `sev` crate parses it; this type keeps the raw bytes too.
+
+use p384::ecdsa::signature::DigestVerifier as _;
+use sev::firmware::guest::AttestationReport;
+use sev::firmware::host::TcbVersion;
+use sev::parser::ByteParser as _;
+use sha2::{Digest as _, Sha384};
+
+use crate::policy::GuestPolicy;
+use crate::roots::Product;
+use crate::tcb::Tcb;
+use crate::vcek::Vcek;
+use crate::{Error, Result};
+
+/// Length of an ATTESTATION_REPORT structure.
+pub const REPORT_LEN: usize = 0x4a0;
+/// Length of the signed prefix of the report.
+pub const SIGNED_LEN: usize = 0x2a0;
+/// Offset of COMMITTED_TCB.
+const COMMITTED_TCB: usize = 0x1e0;
+/// SIGNATURE_ALGO value for ECDSA P-384 with SHA-384.
+const SIG_ALGO_ECDSA_P384_SHA384: u32 = 1;
+
+/// A parsed report. Its fields are trusted only after [`Report::verify_signature`] succeeds.
+#[derive(Debug, Clone)]
+pub struct Report {
+    raw: Vec<u8>,
+    parsed: AttestationReport,
+}
+
+impl Report {
+    pub fn from_bytes(raw: &[u8]) -> Result<Self> {
+        if raw.len() != REPORT_LEN {
+            return Err(Error::Report(format!(
+                "length {} is not {REPORT_LEN}",
+                raw.len()
+            )));
+        }
+        let parsed =
+            AttestationReport::from_bytes(raw).map_err(|e| Error::Report(e.to_string()))?;
+        if parsed.version < 2 {
+            return Err(Error::Report(format!(
+                "version {} is below 2",
+                parsed.version
+            )));
+        }
+        // `sev` drops reserved bytes inside the TCB fields and the signature, so a report must
+        // re-encode to its own bytes: every reserved byte and unused field is zero.
+        let reencoded = parsed
+            .to_bytes()
+            .map_err(|e| Error::Report(e.to_string()))?;
+        if let Some(offset) = raw.iter().zip(reencoded.iter()).position(|(a, b)| a != b) {
+            return Err(Error::Report(format!(
+                "nonzero reserved byte at offset {offset:#x}"
+            )));
+        }
+        // R and S are 48-byte values zero-extended to 72 bytes; `sev` keeps the padding unchecked.
+        for start in [SIGNED_LEN + 48, SIGNED_LEN + 72 + 48] {
+            if let Some(i) = raw[start..start + 24].iter().position(|&b| b != 0) {
+                return Err(Error::Report(format!(
+                    "nonzero reserved byte at offset {:#x}",
+                    start + i
+                )));
+            }
+        }
+        if parsed.sig_algo != SIG_ALGO_ECDSA_P384_SHA384 {
+            return Err(Error::Report(format!(
+                "signature algorithm {} is not ECDSA P-384",
+                parsed.sig_algo
+            )));
+        }
+        Ok(Self {
+            raw: raw.to_vec(),
+            parsed,
+        })
+    }
+
+    pub fn raw(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub fn version(&self) -> u32 {
+        self.parsed.version
+    }
+
+    /// The policy as the raw 64-bit field at offset 0x08.
+    pub fn policy(&self) -> GuestPolicy {
+        let bytes: [u8; 8] = self.raw[0x08..0x10].try_into().expect("8-byte slice");
+        GuestPolicy(u64::from_le_bytes(bytes))
+    }
+
+    pub fn vmpl(&self) -> u32 {
+        self.parsed.vmpl
+    }
+
+    pub fn measurement(&self) -> &[u8; 48] {
+        &self.parsed.measurement
+    }
+
+    pub fn report_data(&self) -> &[u8; 64] {
+        &self.parsed.report_data
+    }
+
+    pub fn host_data(&self) -> &[u8; 32] {
+        &self.parsed.host_data
+    }
+
+    pub fn chip_id(&self) -> &[u8; 64] {
+        &self.parsed.chip_id
+    }
+
+    /// Whether the TCB fields use the Turin layout, with an FMC SVN.
+    pub fn turin_tcb_layout(&self) -> bool {
+        self.parsed.reported_tcb.fmc.is_some()
+    }
+
+    /// COMMITTED_TCB as its raw 8 bytes at offset 0x1e0, the value a key request may name.
+    pub fn committed_tcb_raw(&self) -> [u8; 8] {
+        self.raw[COMMITTED_TCB..COMMITTED_TCB + 8]
+            .try_into()
+            .expect("8-byte slice")
+    }
+
+    /// COMMITTED_TCB, parsed.
+    pub fn committed_tcb(&self) -> Result<Tcb> {
+        tcb_of(&self.parsed.committed_tcb, "COMMITTED_TCB")
+    }
+
+    /// REPORTED_TCB, the TCB that the VCEK is issued for.
+    pub fn reported_tcb(&self) -> Result<Tcb> {
+        tcb_of(&self.parsed.reported_tcb, "REPORTED_TCB")
+    }
+
+    /// Checks the ECDSA P-384 signature over the raw bytes 0x0..0x2a0 with the VCEK's key.
+    /// It hashes the input bytes, not a re-encoding, so no signed byte escapes the check.
+    pub fn verify_signature(&self, vcek: &Vcek) -> Result<()> {
+        let sig = p384::ecdsa::Signature::try_from(&self.parsed.signature)
+            .map_err(|_| Error::BadSignature)?;
+        let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(vcek.certificate().public_key_sec1())
+            .map_err(|_| Error::BadSignature)?;
+        key.verify_digest(Sha384::new_with_prefix(&self.raw[..SIGNED_LEN]), &sig)
+            .map_err(|_| Error::BadSignature)
+    }
+
+    /// Checks that the report's TCB and chip ID are the ones the VCEK was issued for.
+    pub fn check_matches_vcek(&self, vcek: &Vcek, product: Product) -> Result<()> {
+        let tcb = self.reported_tcb()?;
+        if tcb.fmc.is_some() != product.has_fmc() {
+            return Err(Error::Report(format!(
+                "TCB layout does not match {product} (report version {})",
+                self.version()
+            )));
+        }
+        if tcb != vcek.tcb() {
+            return Err(Error::VcekMismatch {
+                field: "REPORTED_TCB",
+                report: tcb.to_string(),
+                vcek: vcek.tcb().to_string(),
+            });
+        }
+        let hw_id = vcek.hw_id();
+        let chip_id = self.chip_id();
+        if hw_id.is_empty() || hw_id.len() > chip_id.len() || chip_id[..hw_id.len()] != *hw_id {
+            return Err(Error::VcekMismatch {
+                field: "CHIP_ID",
+                report: hex::encode(chip_id),
+                vcek: hex::encode(hw_id),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn tcb_of(tcb: &TcbVersion, name: &str) -> Result<Tcb> {
+    Tcb::from_sev(tcb)
+        .ok_or_else(|| Error::Report(format!("{name} lacks bootloader or microcode SVN")))
+}

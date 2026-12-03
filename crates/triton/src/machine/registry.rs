@@ -1,0 +1,566 @@
+//! Resolves an image reference to a sha256 manifest digest with the registry v2 API.
+//! It authenticates anonymously or with credentials from the Docker config.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Stdio;
+
+use anyhow::{Context as _, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use reqwest::StatusCode;
+use reqwest::header::{ACCEPT, WWW_AUTHENTICATE};
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt as _;
+use triton_machine_image::Digest;
+
+const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
+application/vnd.docker.distribution.manifest.list.v2+json, \
+application/vnd.oci.image.manifest.v1+json, \
+application/vnd.docker.distribution.manifest.v2+json";
+
+/// Manifests are small. This bounds what a hostile registry can make us read.
+pub(super) const MAX_MANIFEST: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    /// The registry host as written, with `docker.io` for Docker Hub.
+    pub registry: String,
+    pub repository: String,
+    pub tag: Option<String>,
+    pub digest: Option<Digest>,
+}
+
+impl Reference {
+    pub fn parse(s: &str) -> anyhow::Result<Self> {
+        if s.is_empty() || s.bytes().any(|b| !b.is_ascii_graphic()) {
+            bail!("image reference {s:?} is empty or has spaces");
+        }
+        let (rest, digest) = match s.split_once('@') {
+            Some((r, d)) => (
+                r,
+                Some(
+                    d.parse::<Digest>()
+                        .with_context(|| format!("image reference {s:?}"))?,
+                ),
+            ),
+            None => (s, None),
+        };
+        let (name, tag) = match rest.rsplit_once(':') {
+            Some((n, t)) if !t.contains('/') => (n, Some(t.to_owned())),
+            _ => (rest, None),
+        };
+        let (registry, repository) = match name.split_once('/') {
+            Some((host, path))
+                if host.contains('.') || host.contains(':') || host == "localhost" =>
+            {
+                (host.to_owned(), path.to_owned())
+            }
+            Some(_) => ("docker.io".to_owned(), name.to_owned()),
+            None => ("docker.io".to_owned(), format!("library/{name}")),
+        };
+        let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-/".contains(&c);
+        if repository.is_empty() || !repository.bytes().all(valid) {
+            bail!("image repository {repository:?} is not a valid name");
+        }
+        Ok(Self {
+            registry,
+            repository,
+            tag,
+            digest,
+        })
+    }
+
+    /// `registry/repository@sha256:...`, the form the scheduler accepts.
+    pub fn pinned(&self, digest: &Digest) -> String {
+        format!("{}/{}@{digest}", self.registry, self.repository)
+    }
+
+    fn api_host(&self) -> &str {
+        match self.registry.as_str() {
+            "docker.io" | "index.docker.io" => "registry-1.docker.io",
+            h => h,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        self.url(false)
+    }
+
+    /// The registry API base. Loopback hosts and `plain_http` use HTTP, all others HTTPS.
+    pub(super) fn url(&self, plain_http: bool) -> String {
+        let host = self.api_host();
+        let local = host.starts_with("localhost") || host.starts_with("127.0.0.1");
+        let scheme = if local || plain_http { "http" } else { "https" };
+        format!("{scheme}://{host}")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Creds {
+    pub username: String,
+    pub secret: String,
+}
+
+impl std::fmt::Debug for Creds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Creds({}, <redacted>)", self.username)
+    }
+}
+
+type CredsFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Creds>>> + Send>>;
+
+/// Finds registry credentials. The default reads the Docker config and its credential helpers.
+pub type CredsLookup = Box<dyn Fn(&str) -> CredsFuture + Send + Sync>;
+
+pub struct Resolver {
+    pub(super) http: reqwest::Client,
+    pub(super) creds: CredsLookup,
+}
+
+impl Resolver {
+    pub fn new() -> anyhow::Result<Self> {
+        Self::with_creds(Box::new(|host: &str| {
+            let host = host.to_owned();
+            Box::pin(async move { docker_creds(&host).await })
+        }))
+    }
+
+    pub fn with_creds(creds: CredsLookup) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?;
+        Ok(Self { http, creds })
+    }
+
+    /// Returns the image pinned by digest. A reference that already has a digest is kept.
+    pub async fn resolve(&self, image: &str) -> anyhow::Result<(String, Digest)> {
+        let r = Reference::parse(image)?;
+        if let Some(d) = r.digest {
+            return Ok((r.pinned(&d), d));
+        }
+        let tag = r.tag.as_deref().unwrap_or("latest");
+        let url = format!("{}/v2/{}/manifests/{tag}", r.base_url(), r.repository);
+        let mut resp = self.get(&url, None).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            let challenge = resp
+                .headers()
+                .get(WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let creds = (self.creds)(&r.registry).await?;
+            let auth = self.authorize(&r, &challenge, creds.as_ref(), None).await?;
+            resp = self.get(&url, Some(&auth)).await?;
+        }
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("{image}: registry answered {status} for the manifest");
+        }
+        let header = resp
+            .headers()
+            .get("docker-content-digest")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let body = read_capped(resp).await?;
+        // The digest is the hash of the bytes we got; the header must agree.
+        let digest = Digest::of(&body);
+        if let Some(h) = header
+            && h.parse::<Digest>().ok() != Some(digest)
+        {
+            bail!("{image}: registry digest header {h} does not match the manifest");
+        }
+        Ok((r.pinned(&digest), digest))
+    }
+
+    async fn get(&self, url: &str, auth: Option<&str>) -> anyhow::Result<reqwest::Response> {
+        let mut req = self.http.get(url).header(ACCEPT, MANIFEST_TYPES);
+        if let Some(a) = auth {
+            req = req.header(reqwest::header::AUTHORIZATION, a);
+        }
+        req.send().await.with_context(|| format!("GET {url}"))
+    }
+
+    /// Answers a 401 challenge and returns the Authorization header value.
+    /// `scope` replaces the challenge's token scope, for example to ask for push access.
+    pub(super) async fn authorize(
+        &self,
+        r: &Reference,
+        challenge: &str,
+        creds: Option<&Creds>,
+        scope: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let basic = creds.map(|c| STANDARD.encode(format!("{}:{}", c.username, c.secret)));
+        let (scheme, params) = parse_challenge(challenge);
+        if scheme.eq_ignore_ascii_case("basic") {
+            return basic
+                .map(|b| format!("Basic {b}"))
+                .with_context(|| format!("{} needs credentials; run docker login", r.registry));
+        }
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            bail!("{}: unsupported registry auth {challenge:?}", r.registry);
+        }
+        let realm = params
+            .get("realm")
+            .context("bearer challenge has no realm")?;
+        let scope = match scope {
+            Some(s) => s.to_owned(),
+            None => params
+                .get("scope")
+                .cloned()
+                .unwrap_or_else(|| format!("repository:{}:pull", r.repository)),
+        };
+        let mut query = vec![("scope", scope)];
+        if let Some(s) = params.get("service") {
+            query.push(("service", s.clone()));
+        }
+        let mut req = self.http.get(realm).query(&query);
+        if let Some(b) = &basic {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Basic {b}"));
+        }
+        let resp = req.send().await.with_context(|| format!("GET {realm}"))?;
+        if !resp.status().is_success() {
+            bail!(
+                "{}: token request answered {}; check docker login",
+                r.registry,
+                resp.status()
+            );
+        }
+        #[derive(Deserialize)]
+        struct T {
+            token: Option<String>,
+            access_token: Option<String>,
+        }
+        let t: T = resp.json().await.context("decode registry token")?;
+        let token = t
+            .token
+            .or(t.access_token)
+            .context("registry sent no token")?;
+        Ok(format!("Bearer {token}"))
+    }
+}
+
+pub(super) async fn read_capped(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.context("read manifest")? {
+        body.extend_from_slice(&chunk);
+        if body.len() > MAX_MANIFEST {
+            bail!("manifest is larger than {MAX_MANIFEST} bytes");
+        }
+    }
+    Ok(body)
+}
+
+/// Splits `Bearer realm="...",service="..."` into the scheme and its parameters.
+fn parse_challenge(h: &str) -> (String, BTreeMap<String, String>) {
+    let (scheme, rest) = h.trim().split_once(' ').unwrap_or((h.trim(), ""));
+    let mut params = BTreeMap::new();
+    let mut rest = rest.trim();
+    while let Some((k, v)) = rest.split_once('=') {
+        let k = k.trim().trim_start_matches(',').trim().to_ascii_lowercase();
+        let v = v.trim_start();
+        let (val, tail) = if let Some(q) = v.strip_prefix('"') {
+            match q.find('"') {
+                Some(end) => (&q[..end], &q[end + 1..]),
+                None => (q, ""),
+            }
+        } else {
+            match v.find(',') {
+                Some(end) => (&v[..end], &v[end..]),
+                None => (v, ""),
+            }
+        };
+        params.insert(k, val.to_owned());
+        rest = tail.trim_start_matches([',', ' ']);
+    }
+    (scheme.to_owned(), params)
+}
+
+#[derive(Default, Deserialize)]
+struct DockerConfig {
+    #[serde(default)]
+    auths: BTreeMap<String, DockerAuth>,
+    #[serde(default, rename = "credHelpers")]
+    cred_helpers: BTreeMap<String, String>,
+    #[serde(default, rename = "credsStore")]
+    creds_store: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct DockerAuth {
+    auth: Option<String>,
+}
+
+fn docker_config_path() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("DOCKER_CONFIG").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d).join("config.json"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".docker").join("config.json"))
+}
+
+/// Keys the Docker config may use for a registry host.
+fn config_keys(host: &str) -> Vec<String> {
+    if matches!(
+        host,
+        "docker.io" | "index.docker.io" | "registry-1.docker.io"
+    ) {
+        return vec![
+            "https://index.docker.io/v1/".into(),
+            "index.docker.io".into(),
+            "docker.io".into(),
+        ];
+    }
+    vec![
+        host.to_owned(),
+        format!("https://{host}"),
+        format!("http://{host}"),
+    ]
+}
+
+/// Reads credentials for `host` from the Docker config: a credential helper or a stored auth.
+async fn docker_creds(host: &str) -> anyhow::Result<Option<Creds>> {
+    let Some(path) = docker_config_path() else {
+        return Ok(None);
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let cfg: DockerConfig = serde_json::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("{} is not valid JSON", path.display()))?;
+    creds_from_config(&cfg, host).await
+}
+
+async fn creds_from_config(cfg: &DockerConfig, host: &str) -> anyhow::Result<Option<Creds>> {
+    let keys = config_keys(host);
+    if let Some(helper) = keys.iter().find_map(|k| cfg.cred_helpers.get(k)) {
+        return helper_creds(helper, &keys[0]).await;
+    }
+    for k in &keys {
+        if let Some(a) = cfg.auths.get(k).and_then(|a| a.auth.as_deref()) {
+            let raw = STANDARD
+                .decode(a)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .with_context(|| format!("docker config auth for {k} is not base64"))?;
+            let (u, p) = raw
+                .split_once(':')
+                .with_context(|| format!("docker config auth for {k} is not user:password"))?;
+            return Ok(Some(Creds {
+                username: u.to_owned(),
+                secret: p.to_owned(),
+            }));
+        }
+    }
+    match &cfg.creds_store {
+        Some(store) if keys.iter().any(|k| cfg.auths.contains_key(k)) => {
+            helper_creds(store, &keys[0]).await
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Runs `docker-credential-<helper> get`. A helper with no entry for the host means anonymous.
+async fn helper_creds(helper: &str, server: &str) -> anyhow::Result<Option<Creds>> {
+    if !helper
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("docker credential helper name {helper:?} is not valid");
+    }
+    let bin = format!("docker-credential-{helper}");
+    let mut child = tokio::process::Command::new(&bin)
+        .arg("get")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("run {bin}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(server.as_bytes()).await?;
+    }
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct H {
+        #[serde(rename = "Username")]
+        username: String,
+        #[serde(rename = "Secret")]
+        secret: String,
+    }
+    let h: H = serde_json::from_slice(&out.stdout)
+        .map_err(|_| anyhow::anyhow!("{bin} returned malformed output"))?;
+    Ok(Some(Creds {
+        username: h.username,
+        secret: h.secret,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode as S};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+
+    const D: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn parses_references() {
+        let r = Reference::parse("nginx").unwrap();
+        assert_eq!(
+            (r.registry.as_str(), r.repository.as_str(), r.tag),
+            ("docker.io", "library/nginx", None)
+        );
+        let r = Reference::parse("ghcr.io/rpcpool/guest:v1").unwrap();
+        assert_eq!(
+            r.pinned(&D.parse().unwrap()),
+            format!("ghcr.io/rpcpool/guest@{D}")
+        );
+        assert_eq!(r.tag.as_deref(), Some("v1"));
+        let r = Reference::parse("localhost:5000/a/b").unwrap();
+        assert_eq!((r.registry.as_str(), r.tag), ("localhost:5000", None));
+        let r = Reference::parse("user/app:1").unwrap();
+        assert_eq!(r.repository, "user/app");
+        let r = Reference::parse(&format!("10.43.0.50:5000/acct/app:x@{D}")).unwrap();
+        assert_eq!(
+            r.pinned(&r.digest.unwrap()),
+            format!("10.43.0.50:5000/acct/app@{D}")
+        );
+        for bad in ["", "a b", "Upper/x", "x@sha256:12", "x@md5:00"] {
+            assert!(Reference::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_challenges() {
+        let (s, p) = parse_challenge(
+            r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:a/b:pull""#,
+        );
+        assert_eq!(s, "Bearer");
+        assert_eq!(p["realm"], "https://ghcr.io/token");
+        assert_eq!(p["service"], "ghcr.io");
+        assert_eq!(p["scope"], "repository:a/b:pull");
+        let (s, p) = parse_challenge(r#"Basic realm="x""#);
+        assert_eq!((s.as_str(), p["realm"].as_str()), ("Basic", "x"));
+    }
+
+    const MANIFEST: &[u8] = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]}"#;
+
+    /// A registry that needs a bearer token from its own realm, and checks basic creds there.
+    async fn registry(digest_header: Option<String>) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let realm = format!("http://{addr}/token");
+        let app = axum::Router::new()
+            .route(
+                "/v2/acct/app/manifests/{tag}",
+                get(move |h: HeaderMap| {
+                    let realm = realm.clone();
+                    let digest_header = digest_header.clone();
+                    async move {
+                        if h.get("authorization").map(|v| v.as_bytes()) != Some(b"Bearer t0k") {
+                            let c = format!(r#"Bearer realm="{realm}",service="reg""#);
+                            let mut resp = S::UNAUTHORIZED.into_response();
+                            resp.headers_mut()
+                                .insert("www-authenticate", HeaderValue::from_str(&c).unwrap());
+                            return resp;
+                        }
+                        let mut resp = MANIFEST.into_response();
+                        if let Some(d) = digest_header {
+                            resp.headers_mut().insert(
+                                "docker-content-digest",
+                                HeaderValue::from_str(&d).unwrap(),
+                            );
+                        }
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                get(|h: HeaderMap, q: axum::extract::RawQuery| async move {
+                    let q = q.0.unwrap_or_default();
+                    assert!(q.contains("scope=repository%3Aacct%2Fapp%3Apull"), "{q}");
+                    let want = format!("Basic {}", STANDARD.encode("u:p"));
+                    if h.get("authorization").and_then(|v| v.to_str().ok()) != Some(&want) {
+                        return S::UNAUTHORIZED.into_response();
+                    }
+                    axum::Json(serde_json::json!({"token": "t0k"})).into_response()
+                }),
+            );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("127.0.0.1:{}", addr.port())
+    }
+
+    fn resolver(creds: Option<Creds>) -> Resolver {
+        Resolver::with_creds(Box::new(move |_| {
+            let c = creds.clone();
+            Box::pin(async move { Ok(c) })
+        }))
+        .unwrap()
+    }
+
+    fn up() -> Option<Creds> {
+        Some(Creds {
+            username: "u".into(),
+            secret: "p".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn resolves_a_tag_through_bearer_auth() {
+        let want = Digest::of(MANIFEST);
+        let host = registry(Some(want.to_string())).await;
+        let (pinned, d) = resolver(up())
+            .resolve(&format!("{host}/acct/app:v1"))
+            .await
+            .unwrap();
+        assert_eq!(d, want);
+        assert_eq!(pinned, format!("{host}/acct/app@{want}"));
+    }
+
+    #[tokio::test]
+    async fn rejects_a_lying_digest_header() {
+        let host = registry(Some(D.into())).await;
+        let err = resolver(up())
+            .resolve(&format!("{host}/acct/app:v1"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn fails_without_credentials() {
+        let host = registry(None).await;
+        let err = resolver(None)
+            .resolve(&format!("{host}/acct/app"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("docker login"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn pinned_reference_needs_no_registry() {
+        let (pinned, _) = resolver(None)
+            .resolve(&format!("127.0.0.1:1/acct/app@{D}"))
+            .await
+            .unwrap();
+        assert_eq!(pinned, format!("127.0.0.1:1/acct/app@{D}"));
+    }
+
+    #[tokio::test]
+    async fn reads_docker_config_auths() {
+        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({
+            "auths": {"ghcr.io": {"auth": STANDARD.encode("u:p")}}
+        }))
+        .unwrap();
+        assert_eq!(creds_from_config(&cfg, "ghcr.io").await.unwrap(), up());
+        assert_eq!(creds_from_config(&cfg, "quay.io").await.unwrap(), None);
+    }
+}

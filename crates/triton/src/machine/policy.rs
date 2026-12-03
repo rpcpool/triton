@@ -1,0 +1,284 @@
+//! `triton machine policy`: shows the init-data the scheduler runs a machine with, and diffs it
+//! key by key against the init-data genpolicy makes locally for the same spec.
+
+use anyhow::{Context as _, bail};
+use serde::Serialize;
+use toml::{Table, Value};
+
+use super::api::Client;
+use super::initdata::{self, InitData};
+use super::{kbs, render, store, template};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// Machine ID, 16 lowercase hex characters.
+    id: String,
+    #[command(flatten)]
+    tools: render::ToolsArgs,
+    #[command(flatten)]
+    kbs: kbs::KbsArgs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Status {
+    Same,
+    Changed,
+    OnlyRunning,
+    OnlyLocal,
+}
+
+/// One init-data key. Keys under `[data]` carry a `data.` prefix.
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyDiff {
+    pub key: String,
+    pub status: Status,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub diff: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub id: String,
+    pub running_host_data: String,
+    pub local_host_data: String,
+    /// HOST_DATA that `create` stored on this computer, if any.
+    pub stored_host_data: Option<String>,
+    pub keys: Vec<KeyDiff>,
+    pub running_init_data: String,
+}
+
+impl Report {
+    pub fn matches(&self) -> bool {
+        self.keys.iter().all(|k| k.status == Status::Same)
+            && self.running_host_data == self.local_host_data
+            && self
+                .stored_host_data
+                .as_ref()
+                .is_none_or(|s| *s == self.running_host_data)
+    }
+}
+
+pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
+    if !super::api::valid_id(&args.id) {
+        bail!("machine ID must be 16 lowercase hex characters");
+    }
+    let kbs = args.kbs.resolve()?;
+    let m = client.get(&args.id).await?;
+    let encoded = m
+        .init_data
+        .as_deref()
+        .context("the scheduler returned no init-data for this machine")?;
+    let running = initdata::check(encoded).context("the machine's init-data")?;
+    if running.host_data_hex() != m.init_data_sha256 {
+        bail!(
+            "the scheduler reports init-data sha256 {}, but its init-data hashes to {}",
+            m.init_data_sha256,
+            running.host_data_hex()
+        );
+    }
+    // The owner claim names the caller. Token callers learn it from the scheduler record.
+    let owner = client
+        .owner()
+        .or((kbs.is_some() && !m.owner.is_empty()).then_some(m.owner.as_str()));
+    let base = kbs::initdata_toml(&m.id, owner, kbs.as_ref())?;
+    let tpl = client
+        .pod_template()
+        .await
+        .context("get the pod template")?;
+    let tools = args.tools.tools().await?;
+    let local = render::init_data(
+        &tools,
+        &tpl.template,
+        &template::Values {
+            id: &m.id,
+            owner: template::OWNER_STAND_IN,
+            image: &m.spec.image,
+            vcpus: m.spec.vcpus,
+            memory_mb: m.spec.memory_mb,
+        },
+        &base,
+    )
+    .await?
+    .init;
+    let stored = std::fs::read_to_string(store::root()?.join(&m.id).join(store::HOST_DATA))
+        .ok()
+        .map(|s| s.trim().to_owned());
+    Ok(report(&m.id, &running, &local, stored))
+}
+
+pub fn report(id: &str, running: &InitData, local: &InitData, stored: Option<String>) -> Report {
+    Report {
+        id: id.to_owned(),
+        running_host_data: running.host_data_hex(),
+        local_host_data: local.host_data_hex(),
+        stored_host_data: stored,
+        keys: compare(&running.toml, &local.toml),
+        running_init_data: running.toml.clone(),
+    }
+}
+
+/// Compares two init-data documents. genpolicy writes `[data]` in hash order, so this
+/// compares parsed keys, not text.
+pub fn compare(running: &str, local: &str) -> Vec<KeyDiff> {
+    let (a, b) = (flatten(running), flatten(local));
+    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .map(|k| {
+            let (status, diff) = match (a.get(k), b.get(k)) {
+                (Some(x), Some(y)) if x == y => (Status::Same, String::new()),
+                (Some(x), Some(y)) => (Status::Changed, line_diff(&text(x), &text(y))),
+                (Some(_), None) => (Status::OnlyRunning, String::new()),
+                _ => (Status::OnlyLocal, String::new()),
+            };
+            KeyDiff {
+                key: k.clone(),
+                status,
+                diff,
+            }
+        })
+        .collect()
+}
+
+fn flatten(doc: &str) -> std::collections::BTreeMap<String, Value> {
+    let mut t: Table = doc.parse().unwrap_or_default();
+    let data = match t.remove("data") {
+        Some(Value::Table(d)) => d,
+        _ => Table::new(),
+    };
+    t.into_iter()
+        .chain(data.into_iter().map(|(k, v)| (format!("data.{k}"), v)))
+        .collect()
+}
+
+fn text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+
+/// A line diff from the longest common subsequence: `-` running only, `+` local only.
+pub fn line_diff(running: &str, local: &str) -> String {
+    let (a, b): (Vec<&str>, Vec<&str>) = (running.lines().collect(), local.lines().collect());
+    let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, String::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            (i, j) = (i + 1, j + 1);
+        } else if j == b.len() || (i < a.len() && lcs[i + 1][j] >= lcs[i][j + 1]) {
+            out.push_str(&format!("-{}\n", a[i]));
+            i += 1;
+        } else {
+            out.push_str(&format!("+{}\n", b[j]));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// The text form: running init-data first, then one line per key, then the diffs.
+pub fn render(r: &Report) -> String {
+    let mut out = format!("# init-data of machine {} as the scheduler runs it\n", r.id);
+    out.push_str(&r.running_init_data);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(&format!("running host-data  {}\n", r.running_host_data));
+    out.push_str(&format!("local host-data    {}\n", r.local_host_data));
+    match &r.stored_host_data {
+        Some(s) => out.push_str(&format!("stored host-data   {s}\n")),
+        None => out.push_str("stored host-data   none: this computer did not create the machine\n"),
+    }
+    for k in &r.keys {
+        let s = match k.status {
+            Status::Same => "same",
+            Status::Changed => "CHANGED",
+            Status::OnlyRunning => "ONLY RUNNING",
+            Status::OnlyLocal => "ONLY LOCAL",
+        };
+        out.push_str(&format!("{s:<13} {}\n", k.key));
+    }
+    for k in r.keys.iter().filter(|k| !k.diff.is_empty()) {
+        out.push_str(&format!(
+            "\n--- {} (running)\n+++ {} (local)\n{}",
+            k.key, k.key, k.diff
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::initdata::{check, tests::encode};
+
+    const RUNNING: &str = "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\n\"triton.owner\" = \"acct-1\"\n\"policy.rego\" = '''\npackage agent_policy\ndefault ExecProcessRequest := false\n'''\n";
+
+    #[test]
+    fn same_init_data_in_another_key_order_matches() {
+        let reordered = "algorithm = \"sha256\"\nversion = \"0.1.0\"\n\n[data]\n\"policy.rego\" = '''\npackage agent_policy\ndefault ExecProcessRequest := false\n'''\n\"triton.owner\" = \"acct-1\"\n";
+        assert!(
+            compare(RUNNING, reordered)
+                .iter()
+                .all(|k| k.status == Status::Same)
+        );
+    }
+
+    #[test]
+    fn changed_policy_shows_a_line_diff() {
+        let local = RUNNING
+            .replace("ExecProcessRequest := false", "ExecProcessRequest := true")
+            .replace(
+                "\"triton.owner\" = \"acct-1\"\n",
+                "\"triton.machine\" = \"0123456789abcdef\"\n",
+            );
+        let keys = compare(RUNNING, &local);
+        let by = |k: &str| keys.iter().find(|d| d.key == k).unwrap().clone();
+        let p = by("data.policy.rego");
+        assert_eq!(p.status, Status::Changed);
+        assert_eq!(
+            p.diff,
+            "-default ExecProcessRequest := false\n+default ExecProcessRequest := true\n"
+        );
+        assert_eq!(by("data.triton.owner").status, Status::OnlyRunning);
+        assert_eq!(by("data.triton.machine").status, Status::OnlyLocal);
+        assert_eq!(by("version").status, Status::Same);
+    }
+
+    #[test]
+    fn report_needs_equal_host_data_and_stored_copy() {
+        let running = check(&encode(RUNNING.as_bytes())).unwrap();
+        let r = report("0123456789abcdef", &running, &running, None);
+        assert!(r.matches());
+        let stored = Some(running.host_data_hex());
+        assert!(report("0123456789abcdef", &running, &running, stored).matches());
+        let r = report("0123456789abcdef", &running, &running, Some("00".into()));
+        assert!(!r.matches());
+        let other = check(&encode(RUNNING.replace("acct-1", "acct-2").as_bytes())).unwrap();
+        let r = report("0123456789abcdef", &running, &other, None);
+        assert!(!r.matches());
+        let text = render(&r);
+        assert!(text.contains("CHANGED       data.triton.owner"), "{text}");
+        assert!(text.contains("-acct-1\n+acct-2\n"), "{text}");
+    }
+
+    #[test]
+    fn line_diff_keeps_common_lines_out() {
+        assert_eq!(line_diff("a\nb\nc\n", "a\nc\nd\n"), "-b\n+d\n");
+        assert_eq!(line_diff("", "x"), "+x\n");
+        assert_eq!(line_diff("x\ny", "x\ny"), "");
+    }
+}

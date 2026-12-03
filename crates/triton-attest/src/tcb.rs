@@ -1,0 +1,193 @@
+//! TCB_VERSION components and the minimum check.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// The SVNs in a TCB_VERSION. `fmc` exists on Turin only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Tcb {
+    pub bootloader: u8,
+    pub tee: u8,
+    pub snp: u8,
+    pub microcode: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmc: Option<u8>,
+}
+
+impl Tcb {
+    /// True when every component is at least the minimum's. A minimum `fmc` needs an `fmc`.
+    pub fn meets(&self, minimum: &Tcb) -> bool {
+        let fmc_ok = match (self.fmc, minimum.fmc) {
+            (_, None) => true,
+            (Some(have), Some(need)) => have >= need,
+            (None, Some(_)) => false,
+        };
+        fmc_ok
+            && self.bootloader >= minimum.bootloader
+            && self.tee >= minimum.tee
+            && self.snp >= minimum.snp
+            && self.microcode >= minimum.microcode
+    }
+
+    /// Parses a raw 8-byte TCB_VERSION. It rejects nonzero reserved bytes.
+    /// Pre-Turin: 0 bootloader, 1 tee, 2..6 reserved, 6 snp, 7 microcode.
+    /// Turin: 0 fmc, 1 bootloader, 2 tee, 3 snp, 4..7 reserved, 7 microcode.
+    pub fn from_raw(raw: [u8; 8], turin: bool) -> crate::Result<Self> {
+        let (tcb, reserved) = if turin {
+            let tcb = Self {
+                fmc: Some(raw[0]),
+                bootloader: raw[1],
+                tee: raw[2],
+                snp: raw[3],
+                microcode: raw[7],
+            };
+            (tcb, &raw[4..7])
+        } else {
+            let tcb = Self {
+                fmc: None,
+                bootloader: raw[0],
+                tee: raw[1],
+                snp: raw[6],
+                microcode: raw[7],
+            };
+            (tcb, &raw[2..6])
+        };
+        if reserved.iter().any(|&b| b != 0) {
+            return Err(crate::Error::Report(format!(
+                "TCB_VERSION {} has nonzero reserved bytes",
+                hex::encode(raw)
+            )));
+        }
+        Ok(tcb)
+    }
+
+    /// The raw 8-byte TCB_VERSION. `fmc` selects the Turin layout.
+    pub fn to_raw(&self) -> [u8; 8] {
+        match self.fmc {
+            Some(fmc) => [
+                fmc,
+                self.bootloader,
+                self.tee,
+                self.snp,
+                0,
+                0,
+                0,
+                self.microcode,
+            ],
+            None => [
+                self.bootloader,
+                self.tee,
+                0,
+                0,
+                0,
+                0,
+                self.snp,
+                self.microcode,
+            ],
+        }
+    }
+
+    pub(crate) fn from_sev(tcb: &sev::firmware::host::TcbVersion) -> Option<Self> {
+        Some(Self {
+            bootloader: tcb.bootloader?,
+            tee: tcb.tee,
+            snp: tcb.snp,
+            microcode: tcb.microcode?,
+            fmc: tcb.fmc,
+        })
+    }
+}
+
+impl fmt::Display for Tcb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "bl={} tee={} snp={} ucode={}",
+            self.bootloader, self.tee, self.snp, self.microcode
+        )?;
+        if let Some(fmc) = self.fmc {
+            write!(f, " fmc={fmc}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: Tcb = Tcb {
+        bootloader: 3,
+        tee: 0,
+        snp: 8,
+        microcode: 115,
+        fmc: None,
+    };
+
+    #[test]
+    fn meets_is_per_component() {
+        assert!(BASE.meets(&BASE));
+        let higher_snp = Tcb { snp: 9, ..BASE };
+        assert!(!BASE.meets(&higher_snp));
+        // A higher microcode does not make up for a lower SNP SVN.
+        let mixed = Tcb {
+            snp: 7,
+            microcode: 200,
+            ..BASE
+        };
+        assert!(!mixed.meets(&BASE));
+    }
+
+    #[test]
+    fn raw_round_trips_and_rejects_reserved() {
+        let raw = BASE.to_raw();
+        assert_eq!(raw, [3, 0, 0, 0, 0, 0, 8, 115]);
+        assert_eq!(Tcb::from_raw(raw, false).unwrap(), BASE);
+        let turin = Tcb {
+            fmc: Some(1),
+            ..BASE
+        };
+        assert_eq!(Tcb::from_raw(turin.to_raw(), true).unwrap(), turin);
+        for i in 2..6 {
+            let mut bad = raw;
+            bad[i] = 1;
+            assert!(Tcb::from_raw(bad, false).is_err(), "byte {i}");
+        }
+        for i in 4..7 {
+            let mut bad = turin.to_raw();
+            bad[i] = 1;
+            assert!(Tcb::from_raw(bad, true).is_err(), "byte {i}");
+        }
+    }
+
+    #[test]
+    fn fmc_minimum_needs_fmc() {
+        let min = Tcb {
+            fmc: Some(1),
+            ..BASE
+        };
+        assert!(!BASE.meets(&min));
+        assert!(
+            Tcb {
+                fmc: Some(1),
+                ..BASE
+            }
+            .meets(&min)
+        );
+        assert!(
+            !Tcb {
+                fmc: Some(0),
+                ..BASE
+            }
+            .meets(&min)
+        );
+        assert!(
+            Tcb {
+                fmc: Some(0),
+                ..BASE
+            }
+            .meets(&BASE)
+        );
+    }
+}
