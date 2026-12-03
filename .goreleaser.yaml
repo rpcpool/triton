@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# Builds the triton binary for x86_64 Linux and archives it as a single file.
+version: 2
+
+builds:
+  - id: triton
+    builder: rust
+    # Native Linux build on the Ubuntu runner, with default features only.
+    command: build
+    binary: triton
+    targets:
+      - x86_64-unknown-linux-gnu
+    flags:
+      - --release
+      - --locked
+      - --package=triton
+      - --bin=triton
+
+archives:
+  - id: triton
+    ids: [triton]
+    formats: [binary]
+    name_template: "triton-linux-amd64"
+
+changelog:
+  sort: asc
+  use: github

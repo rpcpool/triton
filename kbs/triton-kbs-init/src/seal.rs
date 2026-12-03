@@ -1,0 +1,264 @@
+//! The sealed TMK blob: `header | AES-256-GCM(SK, state)`, with the header as AAD.
+//! Header: magic, version, root key select, field mask, VMPL, TCB used, policy, measurement,
+//! disk slot generation, nonce.
+//! State: TMK, state_version, min_release and ca_epoch. SK is the SNP derived key for the TCB used.
+
+use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use rand_core::{OsRng, RngCore as _};
+use triton_attest::{Report, Tcb};
+use zeroize::Zeroizing;
+
+use crate::snp::{DerivedKeySource, KeyRequest, ROOT_KEY_VCEK, SEAL_FIELDS};
+use crate::{Error, Result};
+
+const MAGIC: &[u8; 8] = b"TKBSSEAL";
+const VERSION: u16 = 2;
+const HEADER_LEN: usize = 8 + 2 + 4 + 8 + 4 + 8 + 8 + 48 + 8 + 12;
+const NONCE_LEN: usize = 12;
+
+/// The secret state that the seal protects and a handoff moves.
+#[derive(Clone, PartialEq, Eq)]
+pub struct State {
+    pub tmk: Zeroizing<[u8; 32]>,
+    pub state_version: u64,
+    /// The lowest release that may receive TMK. It travels with TMK and only rises.
+    pub min_release: String,
+    pub ca_epoch: u32,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State")
+            .field("tmk", &"<redacted>")
+            .field("state_version", &self.state_version)
+            .field("min_release", &self.min_release)
+            .field("ca_epoch", &self.ca_epoch)
+            .finish()
+    }
+}
+
+impl State {
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        triton_attest::allowlist::check_release_tag(&self.min_release)?;
+        let tag = self.min_release.as_bytes();
+        let len =
+            u8::try_from(tag.len()).map_err(|_| Error::Seal("min_release too long".into()))?;
+        let mut out = Zeroizing::new(Vec::with_capacity(32 + 8 + 1 + tag.len() + 4));
+        out.extend_from_slice(self.tmk.as_ref());
+        out.extend_from_slice(&self.state_version.to_le_bytes());
+        out.push(len);
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&self.ca_epoch.to_le_bytes());
+        Ok(out)
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self> {
+        let bad = || Error::Seal("malformed sealed state".into());
+        if raw.len() < 32 + 8 + 1 + 4 {
+            return Err(bad());
+        }
+        let len = raw[40] as usize;
+        if raw.len() != 32 + 8 + 1 + len + 4 {
+            return Err(bad());
+        }
+        let mut tmk = Zeroizing::new([0u8; 32]);
+        tmk.copy_from_slice(&raw[..32]);
+        let min_release = std::str::from_utf8(&raw[41..41 + len])
+            .map_err(|_| bad())?
+            .to_owned();
+        triton_attest::allowlist::check_release_tag(&min_release)?;
+        Ok(Self {
+            tmk,
+            state_version: u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes")),
+            min_release,
+            ca_epoch: u32::from_le_bytes(raw[41 + len..].try_into().expect("4 bytes")),
+        })
+    }
+}
+
+/// What this VM is, from a fresh report: the values a seal binds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub policy: u64,
+    pub measurement: [u8; 48],
+    pub committed_tcb: [u8; 8],
+    /// Whether TCB values use the Turin layout.
+    pub turin: bool,
+}
+
+impl Identity {
+    /// Reads the identity from this VM's own raw report. It refuses debug or migratable VMs.
+    pub fn from_report(raw: &[u8]) -> Result<Self> {
+        let report = Report::from_bytes(raw)?;
+        report.policy().check_confidential()?;
+        if report.vmpl() != 0 {
+            return Err(Error::Seal(format!("running at VMPL {}", report.vmpl())));
+        }
+        report.committed_tcb()?;
+        Ok(Self {
+            policy: report.policy().0,
+            measurement: *report.measurement(),
+            committed_tcb: report.committed_tcb_raw(),
+            turin: report.turin_tcb_layout(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Header {
+    root_key_select: u32,
+    field_select: u64,
+    vmpl: u32,
+    tcb: [u8; 8],
+    policy: u64,
+    measurement: [u8; 48],
+    generation: u64,
+    nonce: [u8; NONCE_LEN],
+}
+
+impl Header {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_LEN);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&self.root_key_select.to_le_bytes());
+        out.extend_from_slice(&self.field_select.to_le_bytes());
+        out.extend_from_slice(&self.vmpl.to_le_bytes());
+        out.extend_from_slice(&self.tcb);
+        out.extend_from_slice(&self.policy.to_le_bytes());
+        out.extend_from_slice(&self.measurement);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.nonce);
+        debug_assert_eq!(out.len(), HEADER_LEN);
+        out
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.len() < HEADER_LEN || &raw[..8] != MAGIC {
+            return Err(Error::Seal("not a sealed TMK blob".into()));
+        }
+        let mut at = 8;
+        let mut take = |n: usize| {
+            let s = &raw[at..at + n];
+            at += n;
+            s
+        };
+        let version = u16::from_le_bytes(take(2).try_into().expect("2"));
+        if version != VERSION {
+            return Err(Error::Seal(format!("unknown seal version {version}")));
+        }
+        Ok(Self {
+            root_key_select: u32::from_le_bytes(take(4).try_into().expect("4")),
+            field_select: u64::from_le_bytes(take(8).try_into().expect("8")),
+            vmpl: u32::from_le_bytes(take(4).try_into().expect("4")),
+            tcb: take(8).try_into().expect("8"),
+            policy: u64::from_le_bytes(take(8).try_into().expect("8")),
+            measurement: take(48).try_into().expect("48"),
+            generation: u64::from_le_bytes(take(8).try_into().expect("8")),
+            nonce: take(NONCE_LEN).try_into().expect("12"),
+        })
+    }
+}
+
+/// Seals `state` under the committed TCB of `me`. The AAD binds the disk slot `generation`.
+pub fn seal(
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    state: &State,
+    generation: u64,
+) -> Result<Vec<u8>> {
+    let mut nonce = [0u8; NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+    let header = Header {
+        root_key_select: ROOT_KEY_VCEK,
+        field_select: SEAL_FIELDS,
+        vmpl: 0,
+        tcb: me.committed_tcb,
+        policy: me.policy,
+        measurement: me.measurement,
+        generation,
+        nonce,
+    };
+    let key = psp.derived_key(&KeyRequest::seal(header.tcb))?;
+    let aad = header.encode();
+    let plaintext = state.encode()?;
+    let ciphertext = Aes256Gcm::new(key.as_ref().into())
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::Seal("AES-GCM seal failed".into()))?;
+    let mut blob = aad;
+    blob.extend_from_slice(&ciphertext);
+    Ok(blob)
+}
+
+/// The result of [`unseal`]. `tcb_moved` is true when the committed TCB differs from the seal's.
+#[derive(Debug)]
+pub struct Unsealed {
+    pub state: State,
+    /// The disk slot generation from the authenticated header.
+    pub generation: u64,
+    pub tcb_moved: bool,
+}
+
+/// Opens a blob sealed by this build under a TCB that meets `min_tcb`. Older firmware fails.
+/// The caller re-seals the state under the committed TCB when `tcb_moved` is set.
+pub fn unseal(
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+    blob: &[u8],
+) -> Result<Unsealed> {
+    let header = Header::decode(blob)?;
+    if header.root_key_select != ROOT_KEY_VCEK
+        || header.field_select != SEAL_FIELDS
+        || header.vmpl != 0
+    {
+        return Err(Error::Seal(format!(
+            "unexpected key selection: root {:#x}, fields {:#x}, VMPL {}",
+            header.root_key_select, header.field_select, header.vmpl
+        )));
+    }
+    if header.policy != me.policy {
+        return Err(Error::OtherBuild(format!(
+            "seal policy {:#x}, this VM {:#x}",
+            header.policy, me.policy
+        )));
+    }
+    if header.measurement != me.measurement {
+        return Err(Error::OtherBuild(format!(
+            "seal measurement {}",
+            hex::encode(header.measurement)
+        )));
+    }
+    let seal_tcb = Tcb::from_raw(header.tcb, me.turin)?;
+    if !seal_tcb.meets(min_tcb) {
+        return Err(Error::Seal(format!(
+            "seal TCB {seal_tcb} is below the minimum {min_tcb}"
+        )));
+    }
+    let key = psp
+        .derived_key(&KeyRequest::seal(header.tcb))
+        .map_err(|_| Error::Unseal)?;
+    let plaintext = Zeroizing::new(
+        Aes256Gcm::new(key.as_ref().into())
+            .decrypt(
+                Nonce::from_slice(&header.nonce),
+                Payload {
+                    msg: &blob[HEADER_LEN..],
+                    aad: &blob[..HEADER_LEN],
+                },
+            )
+            .map_err(|_| Error::Unseal)?,
+    );
+    Ok(Unsealed {
+        state: State::decode(&plaintext)?,
+        generation: header.generation,
+        tcb_moved: header.tcb != me.committed_tcb,
+    })
+}

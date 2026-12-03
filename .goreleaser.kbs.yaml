@@ -1,0 +1,52 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+# KBS releases (kbs-v* tags). Run inside `nix develop`. Nix builds the static binaries and the image.
+# GoReleaser only packages and checksums them, so the release holds the bytes the image measures.
+version: 2
+project_name: triton-kbs
+
+# kbs-v* tags are not semver; GoReleaser warns and goes on. Ignore CLI v* tags for the previous tag.
+git:
+  ignore_tags:
+    - "v*"
+
+before:
+  hooks:
+    - kbs/release-artifacts.sh
+
+builds:
+  - builder: rust
+    skip: true
+
+archives:
+  - formats: [binary]
+
+checksum:
+  name_template: "triton-kbs-checksums.txt"
+  extra_files:
+    - glob: target/kbs/bin/triton-kbs-init
+      name_template: triton-kbs-init
+    - glob: target/kbs/image/OVMF.fd
+    - glob: target/kbs/image/bzImage
+    - glob: target/kbs/image/initrd.cpio
+    - glob: target/kbs/image/cmdline
+    - glob: target/kbs/image/kernel.config
+    - glob: target/kbs/image/launch.json
+    - glob: target/kbs/image/measurements.json
+    - glob: target/kbs/image/SHA256SUMS
+
+release:
+  extra_files:
+    - glob: target/kbs/bin/triton-kbs-init
+      name_template: triton-kbs-init
+    - glob: target/kbs/image/OVMF.fd
+    - glob: target/kbs/image/bzImage
+    - glob: target/kbs/image/initrd.cpio
+    - glob: target/kbs/image/cmdline
+    - glob: target/kbs/image/kernel.config
+    - glob: target/kbs/image/launch.json
+    - glob: target/kbs/image/measurements.json
+    - glob: target/kbs/image/SHA256SUMS
+
+changelog:
+  sort: asc
+  use: git

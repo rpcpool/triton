@@ -1,0 +1,144 @@
+//! `triton-kbs-init`: mounts the VM filesystems, unseals TMK from the data disk header, opens
+//! the encrypted data area, derives the KBS keys, serves the RA-TLS evidence and supervises the
+//! optional service. It never exits: every fatal error powers the VM off. Logs hold no keys.
+
+#[cfg(target_os = "linux")]
+fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::convert::Infallible> {
+    use triton_kbs_init::{Error, config, disk, fatal, mounts, supervise};
+
+    fatal::harden()?;
+    // The watcher runs on a worker thread, so a signal powers off even if boot below stalls.
+    let signals = {
+        let _context = runtime.enter();
+        fatal::Signals::install()?
+    };
+    fatal::watch(runtime.handle(), signals, |name| {
+        fatal::power_off(&Error::Shutdown(name))
+    });
+    if cfg!(feature = "snp-diag") {
+        // The diagnostic needs only /dev/sev-guest; it never touches the data disk.
+        mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
+        return diag();
+    }
+    let device = mounts::data_device(config::DATA_DEVICE)?;
+    let disk = disk::Dm::new(device, config::DATA_FSTYPE, config::STATE_DIR)?;
+    mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
+    mounts::wait_for(device, &mounts::System)?;
+    let services = supervise::parse_commands(config::CHILD_COMMAND)?;
+
+    if cfg!(feature = "insecure-test-boot") {
+        return test_boot(runtime, &disk, services);
+    }
+    serve(runtime, &disk, services)
+}
+
+#[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
+fn test_boot(
+    runtime: &tokio::runtime::Runtime,
+    disk: &dyn triton_kbs_init::disk::Storage,
+    services: Vec<Vec<String>>,
+) -> triton_kbs_init::Result<std::convert::Infallible> {
+    Err(triton_kbs_init::test_boot::run(runtime, disk, services))
+}
+
+#[cfg(all(target_os = "linux", not(feature = "insecure-test-boot")))]
+fn test_boot(
+    _: &tokio::runtime::Runtime,
+    _: &dyn triton_kbs_init::disk::Storage,
+    _: Vec<Vec<String>>,
+) -> triton_kbs_init::Result<std::convert::Infallible> {
+    Err(triton_kbs_init::Error::Config("not a test build".into()))
+}
+
+#[cfg(all(target_os = "linux", feature = "snp-diag"))]
+fn diag() -> triton_kbs_init::Result<std::convert::Infallible> {
+    Err(triton_kbs_init::diag::run())
+}
+
+#[cfg(all(target_os = "linux", not(feature = "snp-diag")))]
+fn diag() -> triton_kbs_init::Result<std::convert::Infallible> {
+    Err(triton_kbs_init::Error::Config(
+        "not a diagnostic build".into(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn serve(
+    runtime: &tokio::runtime::Runtime,
+    disk: &dyn triton_kbs_init::disk::Storage,
+    services: Vec<Vec<String>>,
+) -> triton_kbs_init::Result<std::convert::Infallible> {
+    use std::sync::Arc;
+
+    use triton_kbs_init::boot::{self, Origin};
+    use triton_kbs_init::sev_guest::SevGuest;
+    use triton_kbs_init::{
+        Error, config, evidence, keys, net, proxy, ratls, supervise, tls, trustee,
+    };
+
+    // Blank or unparseable header slots power off here, before the firmware is touched.
+    let slots = boot::read_slots(disk)?;
+    let guest = Arc::new(SevGuest::open()?);
+    let me = boot::identity(guest.as_ref())?;
+    let boot::Booted { state, origin, .. } =
+        boot::boot(disk, &slots, guest.as_ref(), &me, &config::MIN_SEAL_TCB)?;
+    eprintln!("triton-kbs-init: {} TMK: {origin:?}", config::RELEASE);
+
+    let dir = disk.state_dir();
+    let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
+    let roots = triton_attest::Roots::pinned()?;
+    let instance = ratls::Instance::new(
+        &keys,
+        config::RELEASE,
+        &config::server_names(),
+        guest.as_ref(),
+        &roots,
+    )?;
+    if origin == Origin::Genesis {
+        let path = boot::write_genesis_record(dir, config::RELEASE, &instance)?;
+        eprintln!("triton-kbs-init: wrote {}", path.display());
+    }
+    eprintln!(
+        "triton-kbs-init: binding {}",
+        String::from_utf8_lossy(&instance.binding_json)
+    );
+
+    let router = evidence::router(
+        guest.clone(),
+        &instance.binding_json,
+        config::MAX_REPORT_JOBS,
+    )?
+    .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
+    let config = tls::server_config(&instance)?;
+    net::loopback_up()?;
+    trustee::prepare(dir)?;
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(config::LISTEN)
+            .await
+            .map_err(|e| Error::Io(config::LISTEN.into(), e))?;
+        Err(supervise::serve(listener, config, router, services).await)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    use triton_kbs_init::{Error, fatal};
+
+    fatal::install_panic_hook();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => fatal::power_off(&Error::Io("runtime".into(), e)),
+    };
+    // Power off while the runtime lives: dropping it would wait on stalled firmware requests.
+    let err = match run(&runtime) {
+        Ok(never) => match never {},
+        Err(e) => e,
+    };
+    fatal::power_off(&err)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("triton-kbs-init: SEV-SNP guests run Linux only");
+    std::process::exit(1);
+}

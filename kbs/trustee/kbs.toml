@@ -1,0 +1,34 @@
+# Trustee KBS config, baked into the measured initrd as /etc/trustee/kbs.toml.
+# Trustee listens on loopback only. triton-kbs-init terminates TLS on port 443 and forwards to it.
+session_storage_type = "Memory"
+
+[http_server]
+sockets = ["127.0.0.1:8080"]
+insecure_http = true
+payload_request_size = 1
+worker_count = 2
+
+[admin]
+authorization_mode = "DenyAll"
+
+# The only trusted token signer is a certificate whose key was destroyed, so no token verifies.
+[attestation_token]
+insecure_header_jwk = false
+trusted_certs_paths = ["/etc/trustee/no-token-signer.pem"]
+
+[attestation_service]
+type = "coco_as_grpc"
+as_addr = "http://127.0.0.1:50004"
+pool_size = 8
+timeout = 5
+
+# The resource policy and resources live on the encrypted data disk.
+[storage_backend]
+storage_type = "LocalFs"
+
+[storage_backend.backends.local_fs]
+dir_path = "/var/lib/triton-kbs/trustee"
+
+[[plugins]]
+name = "resource"
+storage_backend_type = "kvstorage"

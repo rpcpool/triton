@@ -1,0 +1,10 @@
+{
+  "cmdline": "console=ttyS0 panic=-1 lockdown=confidentiality rdinit=/sbin/tini -- -g /sbin/triton-kbs-init",
+  "guest_features": "0x1",
+  "host_data": "0000000000000000000000000000000000000000000000000000000000000000",
+  "mode": "snp",
+  "policy": "0x30000",
+  "vcpu_types": ["EPYC-Milan", "EPYC-Genoa", "EPYC-Turin"],
+  "vcpus": 4,
+  "vmm_type": "QEMU"
+}

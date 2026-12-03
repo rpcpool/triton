@@ -1,0 +1,5 @@
+# One pinned nightly for the whole workspace: aya-build needs rust-src to build the XDP program.
+[toolchain]
+channel = "nightly-2026-09-30"
+components = ["clippy", "rust-src", "rustfmt"]
+profile = "minimal"

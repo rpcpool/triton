@@ -1,0 +1,67 @@
+//! The Triton customer CLI.
+
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+
+mod machine;
+#[cfg(all(feature = "shreds", target_os = "linux"))]
+mod receive;
+#[cfg(feature = "shreds")]
+mod status;
+
+#[derive(Parser)]
+#[command(name = "triton", version, about = "Triton customer CLI")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Receive and check Triton shred delivery.
+    #[cfg(feature = "shreds")]
+    #[command(subcommand)]
+    Shreds(Shreds),
+    /// Create and manage Triton machines.
+    Machine(machine::Args),
+}
+
+#[cfg(feature = "shreds")]
+#[derive(Subcommand)]
+enum Shreds {
+    /// Register with Aegis and watch shreds arrive, in the foreground.
+    #[cfg(target_os = "linux")]
+    Receive(receive::Args),
+    /// Show the status of a running `triton shreds receive`.
+    Status(status::Args),
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let result = match Cli::parse().command {
+        #[cfg(all(feature = "shreds", target_os = "linux"))]
+        Command::Shreds(Shreds::Receive(args)) => receive::run(args).await,
+        #[cfg(feature = "shreds")]
+        Command::Shreds(Shreds::Status(args)) => status::run(args).await,
+        Command::Machine(args) => machine::run(args).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("triton: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+}

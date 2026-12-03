@@ -1,0 +1,337 @@
+# The KBS VM image: OVMF (AmdSev), kernel, initrd, command line and the expected SNP measurement.
+# `init` is the static triton-kbs-init from the flake's `kbs` output and becomes /sbin/triton-kbs-init.
+# `tini` is the static tini package (PID 1). `dmsetup` and `mke2fs` are static binaries for the data disk.
+# `trustee` holds Trustee's static `kbs` and `grpc-as`; the init runs them with `trusteeConfig`
+# and `trusteeAsConfig`. `trusteeSigner` is the token signer certificate that config trusts.
+# `testInit` is the INSECURE test init; only `testInitrd` uses it, never the measured image.
+# `diagInit` is the SNP diagnostic init; only `diagImage` and `diagMatrix` use it, never the release image.
+# `kata` holds the Kata reference parts (kata.nix); only `diagMatrix` uses them.
+{
+  pkgs,
+  init,
+  testInit,
+  diagInit,
+  kata,
+  tini,
+  dmsetup,
+  mke2fs,
+  trustee,
+  trusteeConfig,
+  trusteeAsConfig,
+  trusteeSigner,
+}:
+assert tini.version == "0.19.0";
+assert builtins.hashFile "sha256" ./kernel-kata-4.2.0.config == kata.kernelConfigSha256;
+let
+  inherit (pkgs) lib;
+
+  launch = lib.importJSON ./launch.json;
+  linux = pkgs.linux_6_18;
+
+  # measurements.json records this label for the init.
+  initLabel = "triton-kbs-init";
+
+  kbs = "${trustee.kbs}/bin/kbs";
+  grpcAs = "${trustee.as}/bin/grpc-as";
+
+  # The measured initrd files other than the init, as /path=file pairs for measure.py.
+  sharedFiles = lib.concatStringsSep " " [
+    "/sbin/tini=${tini}/bin/tini"
+    "/sbin/dmsetup=${dmsetup}"
+    "/sbin/mke2fs=${mke2fs}"
+    "/sbin/kbs=${kbs}"
+    "/sbin/grpc-as=${grpcAs}"
+    "/etc/trustee/kbs.toml=${trusteeConfig}"
+    "/etc/trustee/as.json=${trusteeAsConfig}"
+    "/etc/trustee/no-token-signer.pem=${trusteeSigner}"
+  ];
+
+  sev-snp-measure = pkgs.python3Packages.buildPythonApplication rec {
+    pname = "sev-snp-measure";
+    version = "0.0.13";
+    format = "wheel";
+    src = pkgs.fetchurl {
+      url = "https://files.pythonhosted.org/packages/12/96/5b673738d1f973700369d9e80c1c32937d230acef721141e532891441213/sev_snp_measure-${version}-py3-none-any.whl";
+      hash = "sha256-/toa6+ady/OOnGNu0dCCu33HQfxpafGX05+t23Kydi0=";
+    };
+    dependencies = [ pkgs.python3Packages.cryptography ];
+    meta.mainProgram = "sev-snp-measure";
+  };
+
+  # OVMF for SEV-SNP direct boot. The empty grub.efi leaves out the encrypted-disk boot path.
+  # The fixed random seed makes the LTO output the same on every build.
+  ovmf = pkgs.edk2.mkDerivation "OvmfPkg/AmdSev/AmdSevX64.dsc" {
+    pname = "triton-kbs-ovmf";
+    version = pkgs.edk2.version;
+    nativeBuildInputs = [
+      pkgs.util-linux
+      pkgs.nasm
+      pkgs.acpica-tools
+    ];
+    hardeningDisable = [
+      "format"
+      "stackprotector"
+      "pic"
+      "fortify"
+    ];
+    env.PYTHON_COMMAND = "python3";
+    postPatch = ''
+      touch OvmfPkg/AmdSev/Grub/grub.efi
+      export NIX_CFLAGS_COMPILE="$NIX_CFLAGS_COMPILE -frandom-seed=triton-kbs-ovmf"
+    '';
+    installPhase = ''
+      runHook preInstall
+      install -Dm444 Build/AmdSev/RELEASE_GCC5/FV/OVMF.fd $out/OVMF.fd
+      runHook postInstall
+    '';
+  };
+
+  # Kata 4.2.0's confidential guest config, the base that every KBS kernel starts from.
+  kernelBase = ./kernel-kata-4.2.0.config;
+  # `config` is the fragment on top of kernelBase. The release uses kernel.config alone.
+  mkKernel =
+    { pname, config }:
+    pkgs.stdenv.mkDerivation {
+      inherit pname;
+      inherit (linux) version src;
+      nativeBuildInputs = with pkgs; [
+        bc
+        bison
+        flex
+        perl
+        python3
+        elfutils
+        openssl
+      ];
+      buildInputs = with pkgs; [
+        elfutils
+        openssl
+      ];
+      hardeningDisable = [ "all" ];
+      enableParallelBuilding = true;
+      env = {
+        KBUILD_BUILD_TIMESTAMP = "1970-01-01";
+        KBUILD_BUILD_USER = "triton";
+        KBUILD_BUILD_HOST = "kbs";
+        KBUILD_BUILD_VERSION = "1";
+      };
+      postPatch = "patchShebangs scripts";
+      # Kconfig keeps the last line for a symbol, so the fragment overrides the base.
+      configurePhase = ''
+        runHook preConfigure
+        cat ${kernelBase} ${config} > .config
+        make ARCH=x86_64 olddefconfig
+        python3 scripts/diffconfig ${kernelBase} .config || true
+        # The last fragment line for each symbol must hold in the final .config.
+        grep -E '^(CONFIG_[A-Za-z0-9_]+=|# CONFIG_[A-Za-z0-9_]+ is not set$)' ${config} | tac |
+          awk '{ s = ($1 == "#") ? $2 : $1; sub(/=.*/, "", s); if (!seen[s]++) print }' > wanted
+        bad=0
+        while IFS= read -r line; do
+          case "$line" in
+            CONFIG_*)
+              grep -qxF "$line" .config || { echo "kernel config: missing $line"; bad=1; } ;;
+            "# CONFIG_"*" is not set")
+              sym=''${line#\# }; sym=''${sym%% *}
+              if grep -q "^$sym=" .config; then echo "kernel config: $sym is set"; bad=1; fi ;;
+          esac
+        done < wanted
+        [ "$bad" = 0 ]
+        runHook postConfigure
+      '';
+      buildPhase = ''
+        runHook preBuild
+        make ARCH=x86_64 -j$NIX_BUILD_CORES bzImage
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm444 arch/x86/boot/bzImage $out/bzImage
+        install -Dm444 .config $out/config
+        runHook postInstall
+      '';
+      dontFixup = true;
+    };
+
+  kernel = mkKernel {
+    pname = "triton-kbs-kernel";
+    config = ./kernel.config;
+  };
+  # Diagnostic only: adds EARLY_PRINTK for decompressor and early kernel output on the serial port.
+  kernelEarlycon = mkKernel {
+    pname = "triton-kbs-kernel-earlycon";
+    config = pkgs.writeText "kernel-earlycon.config" (
+      builtins.readFile ./kernel.config + builtins.readFile ./kernel-earlycon.config
+    );
+  };
+
+  gen-init-cpio = pkgs.stdenv.mkDerivation {
+    pname = "gen-init-cpio";
+    inherit (linux) version src;
+    dontConfigure = true;
+    buildPhase = "$CC -O2 -o gen_init_cpio usr/gen_init_cpio.c";
+    installPhase = "install -Dm755 gen_init_cpio $out/bin/gen_init_cpio";
+  };
+
+  # gen_init_cpio writes fixed owners, inode numbers and mtimes, so the archive is deterministic.
+  mkInitrd =
+    name: init:
+    pkgs.runCommand name
+      {
+        nativeBuildInputs = [
+          gen-init-cpio
+          pkgs.binutils
+        ];
+      }
+      ''
+        # The initrd has no dynamic loader, so every binary must be static.
+        for f in ${tini}/bin/tini ${init} ${dmsetup} ${mke2fs} ${kbs} ${grpcAs}; do
+          readelf -h "$f" > /dev/null
+          if readelf -lW "$f" | grep -q 'Requesting program interpreter'; then echo "$f is dynamic"; exit 1; fi
+        done
+        substitute ${./initramfs.list} list --replace-fail @init@ ${init} --replace-fail @tini@ ${tini}/bin/tini \
+          --replace-fail @dmsetup@ ${dmsetup} --replace-fail @mke2fs@ ${mke2fs} \
+          --replace-fail @kbs@ ${kbs} --replace-fail @kbsconfig@ ${trusteeConfig} \
+          --replace-fail @kbssigner@ ${trusteeSigner} --replace-fail @grpcas@ ${grpcAs} \
+          --replace-fail @asconfig@ ${trusteeAsConfig}
+        mkdir $out
+        gen_init_cpio -t 1 list > $out/initrd.cpio
+      '';
+
+  initrd = mkInitrd "triton-kbs-initrd" init;
+  testInitrd = mkInitrd "triton-kbs-test-initrd" testInit;
+  diagInitrd = mkInitrd "triton-kbs-diag-initrd" diagInit;
+
+  measurements =
+    pkgs.runCommand "triton-kbs-measurements"
+      {
+        nativeBuildInputs = [
+          sev-snp-measure
+          pkgs.python3
+        ];
+      }
+      ''
+        mkdir $out
+        python3 ${./measure.py} ${./launch.json} ${ovmf}/OVMF.fd ${kernel}/bzImage \
+          ${initrd}/initrd.cpio ${initLabel} v${trustee.version} ${trustee.rev} \
+          /sbin/triton-kbs-init=${init} ${sharedFiles} > $out/measurements.json
+      '';
+
+  # The diagnostic image: the release OVMF and kernel with the diagnostic initrd. Variant `a` uses
+  # the release command line; `b` adds one ignored parameter, so only its MEASUREMENT differs.
+  diagLaunch = {
+    a = launch // {
+      vcpu_types = [
+        "EPYC-Turin"
+        "EPYC-v4"
+      ];
+    };
+    b = diagLaunch.a // {
+      cmdline = builtins.replaceStrings [ " rdinit=" ] [ " triton.diag=b rdinit=" ] launch.cmdline;
+    };
+  };
+  diagMeasurements = lib.mapAttrs (
+    v: l:
+    pkgs.runCommand "triton-kbs-diag-measurements-${v}"
+      {
+        nativeBuildInputs = [
+          sev-snp-measure
+          pkgs.python3
+        ];
+        launch = builtins.toJSON l;
+        passAsFile = [ "launch" ];
+      }
+      ''
+        mkdir $out
+        python3 ${./measure.py} $launchPath ${ovmf}/OVMF.fd ${kernel}/bzImage \
+          ${diagInitrd}/initrd.cpio triton-kbs-diag v${trustee.version} ${trustee.rev} \
+          /sbin/triton-kbs-init=${diagInit} ${sharedFiles} > $out/measurements.json
+      ''
+  ) diagLaunch;
+
+  diagImage = pkgs.runCommand "triton-kbs-diag-image" { } ''
+    mkdir $out
+    cp ${ovmf}/OVMF.fd ${kernel}/bzImage ${diagInitrd}/initrd.cpio $out/
+    ${lib.concatMapStrings (v: ''
+      printf '%s' ${lib.escapeShellArg diagLaunch.${v}.cmdline} > $out/cmdline-${v}
+      cp ${diagMeasurements.${v}}/measurements.json $out/measurements-${v}.json
+    '') (lib.attrNames diagLaunch)}
+    cd $out
+    sha256sum OVMF.fd bzImage initrd.cpio cmdline-* measurements-*.json > SHA256SUMS
+  '';
+
+  # The SNP hardware check matrix: firmware, kernels and command lines to find the layer where a boot stops.
+  # `e` adds early serial output to the release command line; `b` and `f` add `triton.diag=b`.
+  # measurements.json predicts EPYC-Turin for every firmware/kernel/cmdline with the diagnostic initrd.
+  matrixCmdlines =
+    let
+      early = builtins.replaceStrings [ " rdinit=" ] [
+        " earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 ignore_loglevel rdinit="
+      ] launch.cmdline;
+      withB = builtins.replaceStrings [ " rdinit=" ] [ " triton.diag=b rdinit=" ];
+    in
+    {
+      a = launch.cmdline;
+      b = withB launch.cmdline;
+      e = early;
+      f = withB early;
+    };
+  diagMatrix =
+    pkgs.runCommand "triton-kbs-diag-matrix"
+      {
+        nativeBuildInputs = [
+          sev-snp-measure
+          pkgs.jq
+        ];
+      }
+      ''
+        mkdir $out
+        cd $out
+        cp ${ovmf}/OVMF.fd OVMF-ours.fd
+        cp ${kata}/share/ovmf/AMDSEV.fd OVMF-kata.fd
+        cp ${kernel}/bzImage bzImage-ours
+        cp ${kernelEarlycon}/bzImage bzImage-earlycon
+        cp ${kernelEarlycon}/config kernel-earlycon.config
+        cp ${kata}/share/kata-containers/vmlinuz-${kata.kernelVersion} bzImage-kata
+        cp ${diagInitrd}/initrd.cpio initrd.cpio
+        ${lib.concatStrings (
+          lib.mapAttrsToList (c: v: "printf '%s' ${lib.escapeShellArg v} > cmdline-${c}\n") matrixCmdlines
+        )}
+        for o in ours kata; do
+          for k in ours earlycon kata; do
+            for c in ${lib.concatStringsSep " " (lib.attrNames matrixCmdlines)}; do
+              m=$(sev-snp-measure --mode ${launch.mode} --vcpus ${toString launch.vcpus} --vcpu-type EPYC-Turin \
+                --vmm-type ${launch.vmm_type} --guest-features ${launch.guest_features} --ovmf OVMF-$o.fd \
+                --kernel bzImage-$k --initrd initrd.cpio --append "$(cat cmdline-$c)" --output-format hex | tail -n 1)
+              [ "''${#m}" = 96 ]
+              printf '%s %s\n' "$o/$k/$c" "$m"
+            done
+          done
+        done | jq -Rn '[inputs | split(" ") | {(.[0]): .[1]}] | add' > measurements.json
+        sha256sum OVMF-*.fd bzImage-* kernel-earlycon.config initrd.cpio cmdline-* measurements.json > SHA256SUMS
+      '';
+
+  image = pkgs.runCommand "triton-kbs-image" { } ''
+    mkdir $out
+    cp ${ovmf}/OVMF.fd ${kernel}/bzImage ${initrd}/initrd.cpio ${measurements}/measurements.json $out/
+    cp ${kernel}/config $out/kernel.config
+    cp ${./launch.json} $out/launch.json
+    printf '%s' ${lib.escapeShellArg launch.cmdline} > $out/cmdline
+    cd $out
+    sha256sum OVMF.fd bzImage cmdline initrd.cpio kernel.config launch.json measurements.json > SHA256SUMS
+  '';
+in
+{
+  inherit
+    ovmf
+    kernel
+    initrd
+    testInitrd
+    diagInitrd
+    diagImage
+    diagMatrix
+    kernelEarlycon
+    measurements
+    image
+    sev-snp-measure
+    ;
+}

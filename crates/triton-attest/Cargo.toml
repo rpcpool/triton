@@ -1,0 +1,25 @@
+[package]
+name = "triton-attest"
+description = "AMD SEV-SNP attestation checks shared by the triton CLI and the confidential KBS"
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[features]
+# A fake AMD chain and report signer for tests. Never enable it in a release build.
+testing = []
+
+[dependencies]
+base64 = "0.22"
+hex = "0.4"
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sev = { version = "9", default-features = false, features = ["snp", "crypto_nossl"] }
+sha2 = "0.10"
+thiserror = "2"
+x509-cert = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+triton-attest = { path = ".", features = ["testing"] }

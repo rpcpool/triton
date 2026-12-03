@@ -1,0 +1,52 @@
+Triton KBS Verification License 1.0
+SPDX-License-Identifier: LicenseRef-Triton-KBS-Verify-1.0
+
+Copyright (c) 2026 Triton One. All rights reserved.
+
+1. Scope
+
+This license covers every file under the kbs/ directory of this repository (the "Software"), unless a file states another license. It does not cover files outside kbs/.
+
+2. Permission to verify
+
+You may read the source code of the Software. You may build it. You may run the result. You may do these things only to verify that a published Triton KBS release, image or measurement was built from this source. Verification includes reproducing a build, comparing the result with a published release, and inspecting the result.
+
+You may make temporary changes to the Software only as needed to run the verification or diagnose differences between your build and a published release. You must not keep, use or share the changed version after the verification ends, except that you may share minimal diffs or logs with Triton One to report a build reproducibility issue.
+
+You may fork this repository on the hosting platform where Triton One publishes it solely to run automated verification workflows, provided you do not push or publish modified versions of the Software to a public fork or distribute build artifacts from it.
+
+You may engage a third-party auditor or consultant to perform verification on your behalf, provided they comply with this license and delete every copy and every build of the Software when the engagement ends. They may share verification findings and reports with you, but not the Software or any modified version of it.
+
+3. What you must not do
+
+You have no other rights in the Software. In particular, you must not:
+
+- run the Software or a build of it in production;
+- host the Software, or offer it or a build of it as a service to anyone;
+- use the Software or a build of it for any internal business purpose other than verification;
+- distribute, publish, sell or sublicense the Software or a build of it, except as section 2 allows;
+- make or use a modified version of the Software, except as section 2 allows.
+
+4. Trademarks
+
+This license gives no right to use the names, logos or trademarks of Triton One.
+
+5. Third-party components
+
+Third-party components keep their own licenses. The patches to Trustee under kbs/trustee/ are licensed under the Apache License 2.0. The dependencies that the Software builds with are licensed under their own terms, as their packages state. This license does not change those terms.
+
+6. No warranty
+
+The Software is provided "as is", without warranty of any kind, express or implied. This includes the warranties of merchantability, fitness for a particular purpose and non-infringement.
+
+7. No liability
+
+To the extent the law permits, Triton One is not liable for any claim, damage or other liability that comes from the Software or from its use, in contract, tort or otherwise.
+
+8. Termination
+
+If you break any term of this license, your permission ends at once. You must then stop using the Software and delete every copy and every build of it that you have.
+
+9. Other terms
+
+Triton One may grant other rights in a separate written agreement. Any right that this license does not expressly grant stays with Triton One.

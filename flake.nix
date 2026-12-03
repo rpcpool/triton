@@ -1,0 +1,205 @@
+{
+  # The confidential KBS build. Its source holds kbs/ and the shared crates only, so a
+  # CLI-only commit leaves every KBS store path unchanged. See kbs/README.md.
+  description = "Triton confidential KBS";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/0dc498bfe49baeb18b0f9891e800b53bb2603193"; # nixos-26.05
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+      inherit (pkgs) lib;
+
+      # Keep in sync with the members in kbs/workspace.toml.
+      members = [ ./crates/triton-attest ];
+
+      filtered = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions (
+          [
+            ./kbs
+            (lib.fileset.maybeMissing ./flake.lock)
+          ]
+          ++ members
+        );
+      };
+
+      # The KBS workspace root: kbs/workspace.toml and kbs/Cargo.lock become the root manifest and lock.
+      src = pkgs.runCommand "triton-kbs-src" { } ''
+        cp -r ${filtered} $out
+        chmod -R u+w $out
+        cp $out/kbs/workspace.toml $out/Cargo.toml
+        cp $out/kbs/Cargo.lock $out/Cargo.lock
+      '';
+
+      # PID 1. The initrd holds these exact bytes as /sbin/tini.
+      tini = pkgs.pkgsStatic.tini;
+
+      # The data disk tools. Static builds from the pinned nixpkgs; the initrd holds these bytes.
+      dmsetup = pkgs.pkgsStatic.lvm2.overrideAttrs {
+        pname = "triton-kbs-dmsetup";
+        makeFlags = [ "device-mapper" ];
+        installPhase = ''
+          runHook preInstall
+          make install_device-mapper
+          runHook postInstall
+        '';
+        postInstall = ''
+          for f in $out/sbin/dmsetup.static $out/sbin/dmsetup $out/bin/dmsetup.static $out/bin/dmsetup; do
+            if [ -f "$f" ]; then install -Dm555 "$f" $out/libexec/dmsetup; break; fi
+          done
+          test -f $out/libexec/dmsetup
+        '';
+      };
+      mke2fs = (pkgs.pkgsStatic.e2fsprogs.override { withFuse = false; }).overrideAttrs (old: {
+        pname = "triton-kbs-e2fsprogs";
+        configureFlags = map (
+          f: if f == "--with-libarchive=direct" then "--without-libarchive" else f
+        ) old.configureFlags;
+        buildInputs = lib.filter (p: (p.pname or "") != "libarchive") old.buildInputs;
+      });
+
+      # Vanilla Trustee v0.23.0. The initrd holds its `kbs` and `grpc-as` binaries.
+      trustee = import ./kbs/trustee { inherit pkgs; };
+
+      # Kata Containers reference parts for the SNP hardware check. The release never uses them.
+      # The kernel build checks its pinned copy of Kata's kernel config against kernelConfigSha256.
+      kata = import ./kbs/image/kata.nix { inherit pkgs; };
+
+      image = import ./kbs/image {
+        inherit pkgs tini trustee kata;
+        trusteeConfig = ./kbs/trustee/kbs.toml;
+        trusteeAsConfig = ./kbs/trustee/as.json;
+        trusteeSigner = ./kbs/trustee/no-token-signer.pem;
+        init = "${kbs}/bin/triton-kbs-init";
+        testInit = "${kbs-test}/bin/triton-kbs-init";
+        diagInit = "${kbs-diag}/bin/triton-kbs-init";
+        dmsetup = "${dmsetup}/libexec/dmsetup";
+        mke2fs = "${mke2fs.bin}/bin/mke2fs";
+      };
+
+      # The SNP hardware check image. It boots the diagnostic and release images; it is never released.
+      snpCheck = import ./kbs/image/snp-check.nix {
+        inherit pkgs kata;
+        inherit (image) image diagImage diagMatrix;
+      };
+
+      toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
+      target = "x86_64-unknown-linux-musl";
+
+      # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
+      # `features` is only for the test and diagnostic inits; the release `kbs` output never sets it.
+      mkKbs =
+        {
+          pname,
+          features ? [ ],
+        }:
+        pkgs.stdenv.mkDerivation {
+        inherit pname;
+        version = "0.0.0";
+        inherit src;
+        nativeBuildInputs = [ toolchain ];
+        hardeningDisable = [ "all" ];
+        dontFixup = true;
+        env = {
+          CARGO_BUILD_TARGET = target;
+          # ring's build script compiles C; the default cc builds freestanding code for musl.
+          CC_x86_64_unknown_linux_musl = "cc";
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
+          CARGO_PROFILE_RELEASE_STRIP = "symbols";
+          SOURCE_DATE_EPOCH = "1";
+          # Compiled into the measured init. The host attaches the data disk as the only virtio-blk device.
+          TRITON_KBS_DATA_DEVICE = "/dev/vda";
+          TRITON_KBS_DATA_FSTYPE = "ext4";
+          # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
+          TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml";
+        };
+        configurePhase = ''
+          runHook preConfigure
+          export CARGO_HOME=$NIX_BUILD_TOP/cargo-home
+          mkdir -p $CARGO_HOME
+          cat > $CARGO_HOME/config.toml <<EOF
+          [source.crates-io]
+          replace-with = "vendored-sources"
+          [source.vendored-sources]
+          directory = "${pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; }}"
+          EOF
+          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo"
+          runHook postConfigure
+        '';
+        buildPhase = ''
+          runHook preBuild
+          cargo build --release --locked --offline --workspace ${
+            lib.optionalString (features != [ ]) "--features ${lib.concatStringsSep "," features}"
+          }
+          runHook postBuild
+        '';
+        doCheck = features == [ ];
+        checkPhase = ''
+          runHook preCheck
+          cargo test --release --locked --offline --workspace
+          runHook postCheck
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p $out/bin
+          find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +
+          runHook postInstall
+        '';
+      };
+
+      kbs = mkKbs { pname = "triton-kbs"; };
+      # The INSECURE test init for the boot smoke only. It is never released or measured.
+      kbs-test = mkKbs {
+        pname = "triton-kbs-test";
+        features = [ "triton-kbs-init/insecure-test-boot" ];
+      };
+      # The SNP diagnostic init for the SNP hardware check only. It is never released or part of kbs-image.
+      kbs-diag = mkKbs {
+        pname = "triton-kbs-diag";
+        features = [ "triton-kbs-init/snp-diag" ];
+      };
+    in
+    {
+      packages.${system} = {
+        inherit kbs;
+        kbs-src = src;
+        kbs-tini = tini;
+        kbs-image = image.image;
+        kbs-ovmf = image.ovmf;
+        kbs-kernel = image.kernel;
+        kbs-initrd = image.initrd;
+        kbs-measurements = image.measurements;
+        kbs-dmsetup = dmsetup;
+        kbs-mke2fs = mke2fs.bin;
+        kbs-trustee = trustee;
+        inherit kbs-test;
+        kbs-test-initrd = image.testInitrd;
+        inherit kbs-diag;
+        kbs-diag-initrd = image.diagInitrd;
+        kbs-diag-image = image.diagImage;
+        kbs-diag-matrix = image.diagMatrix;
+        kbs-kernel-earlycon = image.kernelEarlycon;
+        kbs-kata = kata;
+        kbs-snp-check-runner = snpCheck.runner;
+        kbs-snp-check-oci = snpCheck.oci;
+        inherit (image) sev-snp-measure;
+        default = kbs;
+      };
+      devShells.${system}.default = pkgs.mkShell {
+        packages = [
+          toolchain
+          pkgs.goreleaser
+        ];
+        hardeningDisable = [ "all" ];
+        CARGO_BUILD_TARGET = target;
+        SOURCE_DATE_EPOCH = "1";
+      };
+      checks.${system} = {
+        inherit kbs;
+        kbs-image = image.image;
+      };
+    };
+}

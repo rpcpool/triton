@@ -1,0 +1,472 @@
+//! A client for the Triton Machines scheduler API.
+
+use anyhow::{Context as _, bail};
+use reqwest::{Method, StatusCode};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use super::config::Token;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spec {
+    pub image: String,
+    pub vcpus: u32,
+    pub memory_mb: u32,
+}
+
+/// A machine as the API returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    pub id: String,
+    #[serde(default)]
+    pub owner: String,
+    pub spec: Spec,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub init_data_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_data: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateRequest<'a> {
+    pub id: &'a str,
+    #[serde(flatten)]
+    pub spec: &'a Spec,
+    pub init_data: &'a str,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PodTemplate {
+    pub template: String,
+}
+
+/// The internal-caller header for direct tailnet calls. It applies only without a token.
+const OWNER_HEADER: &str = "x-triton-machine-owner";
+
+/// The header the API gateway authenticates. It also sets the owner from the token.
+const TOKEN_HEADER: &str = "x-token";
+
+pub struct Client {
+    base: String,
+    token: Option<Token>,
+    owner: Option<String>,
+    http: reqwest::Client,
+}
+
+impl Client {
+    pub fn new(base: &str, token: Option<Token>, owner: Option<String>) -> anyhow::Result<Self> {
+        if let Some(o) = &owner
+            && !valid_owner(o)
+        {
+            bail!("owner {o:?} must be a label value: [a-z0-9]([-a-z0-9]*[a-z0-9])?, at most 63");
+        }
+        if token.is_none() && owner.is_none() {
+            bail!("no credentials: set a token, or --owner for direct tailnet calls");
+        }
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(60))
+            .build()?;
+        Ok(Self {
+            base: base.trim_end_matches('/').to_owned(),
+            token,
+            owner,
+            http,
+        })
+    }
+
+    /// The API token, if any. The registry push uses it as the Basic auth password.
+    pub fn token(&self) -> Option<&Token> {
+        self.token.as_ref()
+    }
+
+    /// The owner named with `--owner`, if any.
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> anyhow::Result<Option<T>> {
+        let url = format!("{}{path}", self.base);
+        let mut req = self.http.request(method.clone(), &url);
+        if let Some(t) = &self.token {
+            let mut v = reqwest::header::HeaderValue::from_str(t.expose())
+                .context("token is not a valid header value")?;
+            v.set_sensitive(true);
+            req = req.header(TOKEN_HEADER, v);
+        } else if let Some(o) = &self.owner {
+            req = req.header(OWNER_HEADER, o);
+        }
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("{method} {url}"))?;
+        let status = resp.status();
+        if status == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let bytes = resp.bytes().await.context("read response")?;
+        if !status.is_success() {
+            bail!("{method} {path}: {}", api_error(status, &bytes));
+        }
+        let v = serde_json::from_slice(&bytes)
+            .with_context(|| format!("{method} {path}: decode response"))?;
+        Ok(Some(v))
+    }
+
+    async fn must<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> anyhow::Result<T> {
+        self.call(method.clone(), path, body)
+            .await?
+            .with_context(|| format!("{method} {path}: empty response"))
+    }
+
+    pub async fn pod_template(&self) -> anyhow::Result<PodTemplate> {
+        self.must(Method::GET, "/v1/pod-template", None::<&()>)
+            .await
+    }
+
+    pub async fn create(&self, req: &CreateRequest<'_>) -> anyhow::Result<Machine> {
+        self.must(Method::POST, "/v1/machines", Some(req)).await
+    }
+
+    pub async fn list(&self) -> anyhow::Result<Vec<Machine>> {
+        self.must(Method::GET, "/v1/machines", None::<&()>).await
+    }
+
+    pub async fn get(&self, id: &str) -> anyhow::Result<Machine> {
+        self.must(Method::GET, &machine_path(id)?, None::<&()>)
+            .await
+    }
+
+    pub async fn start(&self, id: &str) -> anyhow::Result<Machine> {
+        let path = format!("{}/start", machine_path(id)?);
+        self.must(Method::POST, &path, None::<&()>).await
+    }
+
+    pub async fn stop(&self, id: &str) -> anyhow::Result<Machine> {
+        let path = format!("{}/stop", machine_path(id)?);
+        self.must(Method::POST, &path, None::<&()>).await
+    }
+
+    pub async fn delete(&self, id: &str) -> anyhow::Result<()> {
+        self.call::<serde_json::Value>(Method::DELETE, &machine_path(id)?, None::<&()>)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Machine IDs are 16 lowercase hex characters, as the scheduler requires.
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Owner IDs for the internal header: lowercase label values of at most 63 characters.
+pub fn valid_owner(o: &str) -> bool {
+    let b = o.as_bytes();
+    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (1..=63).contains(&b.len())
+        && b.iter().all(|c| inner(c) || *c == b'-')
+        && inner(&b[0])
+        && inner(&b[b.len() - 1])
+}
+
+fn machine_path(id: &str) -> anyhow::Result<String> {
+    if !valid_id(id) {
+        bail!("machine ID must be 16 lowercase hex characters");
+    }
+    Ok(format!("/v1/machines/{id}"))
+}
+
+/// Formats an error answer. The API sends `{"error": "..."}`.
+/// Other bodies, such as gateway deny pages, show the status and a short text snippet.
+fn api_error(status: StatusCode, body: &[u8]) -> String {
+    #[derive(Deserialize)]
+    struct E {
+        error: String,
+    }
+    match serde_json::from_slice::<E>(body) {
+        Ok(e) => format!("{status}: {}", e.error),
+        Err(_) => match snippet(body) {
+            s if s.is_empty() => status.to_string(),
+            s => format!("{status}: {s}"),
+        },
+    }
+}
+
+/// Strips HTML tags, collapses whitespace and cuts the text to 200 characters.
+fn snippet(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let mut plain = String::new();
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                plain.push(' ');
+            }
+            _ if !in_tag => plain.push(c),
+            _ => {}
+        }
+    }
+    let words = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    match words.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &words[..i]),
+        None => words,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Json;
+    use axum::extract::Path;
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    const ID: &str = "0123456789abcdef";
+
+    fn machine(status: &str) -> Value {
+        json!({
+            "id": ID, "owner": "acct-1",
+            "spec": {"image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048},
+            "status": status, "created_at": "2026-10-30T12:00:00Z", "init_data_sha256": "ab"
+        })
+    }
+
+    /// What the mock saw: call name, `x-token`, `authorization`, owner header, body.
+    type Seen = Arc<
+        Mutex<
+            Vec<(
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Value,
+            )>,
+        >,
+    >;
+
+    /// A mock scheduler that records the path, the auth header and the body of each call.
+    async fn serve() -> (String, Seen) {
+        let seen: Seen = Arc::default();
+        let rec = |seen: Seen, what: &'static str| {
+            move |h: HeaderMap, body: Option<Json<Value>>| {
+                let seen = seen.clone();
+                async move {
+                    let get = |n: &str| h.get(n).map(|v| v.to_str().unwrap().to_owned());
+                    let (tok, auth, owner) = (
+                        get("x-token"),
+                        get("authorization"),
+                        get("x-triton-machine-owner"),
+                    );
+                    let b = body.map(|Json(b)| b).unwrap_or(Value::Null);
+                    seen.lock()
+                        .unwrap()
+                        .push((what.into(), tok, auth, owner, b));
+                }
+            }
+        };
+        let s = seen.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/machines",
+                post({
+                    let r = rec(s.clone(), "create");
+                    move |h: HeaderMap, b: Json<Value>| async move {
+                        r(h, Some(b)).await;
+                        (axum::http::StatusCode::CREATED, Json(machine("pending")))
+                    }
+                })
+                .get(|| async { Json(json!([machine("running")])) }),
+            )
+            .route(
+                "/v1/machines/{id}",
+                get(|Path(id): Path<String>| async move {
+                    if id == ID {
+                        Ok(Json(machine("running")))
+                    } else {
+                        Err((
+                            axum::http::StatusCode::NOT_FOUND,
+                            Json(json!({"error": "machine not found"})),
+                        ))
+                    }
+                })
+                .delete({
+                    let r = rec(s.clone(), "delete");
+                    move |h: HeaderMap| async move {
+                        r(h, None).await;
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/v1/machines/{id}/stop",
+                post(|| async { Json(machine("stopped")) }),
+            )
+            .route(
+                "/v1/machines/{id}/start",
+                post(|| async { Json(machine("pending")) }),
+            )
+            .route(
+                "/v1/pod-template",
+                get(|| async { Json(json!({"template": "{}", "placeholders": {"${ID}": "id"}})) }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (format!("http://{addr}/"), seen)
+    }
+
+    fn client(base: &str) -> Client {
+        Client::new(base, Some(Token::new("tok-1").unwrap()), None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lifecycle_against_mock_server() {
+        let (base, seen) = serve().await;
+        let c = client(&base);
+        let spec = Spec {
+            image: "ghcr.io/a/b@sha256:00".into(),
+            vcpus: 2,
+            memory_mb: 2048,
+        };
+        let m = c
+            .create(&CreateRequest {
+                id: ID,
+                spec: &spec,
+                init_data: "H4sI",
+            })
+            .await
+            .unwrap();
+        assert_eq!((m.id.as_str(), m.status.as_str()), (ID, "pending"));
+        assert_eq!(c.list().await.unwrap().len(), 1);
+        assert_eq!(c.get(ID).await.unwrap().status, "running");
+        assert_eq!(c.stop(ID).await.unwrap().status, "stopped");
+        assert_eq!(c.start(ID).await.unwrap().status, "pending");
+        c.delete(ID).await.unwrap();
+        assert_eq!(c.pod_template().await.unwrap().template, "{}");
+
+        let seen = seen.lock().unwrap();
+        let (what, tok, auth, owner, body) = &seen[0];
+        assert_eq!(what, "create");
+        assert_eq!(tok.as_deref(), Some("tok-1"));
+        assert_eq!((auth, owner), (&None, &None));
+        assert_eq!(
+            body,
+            &json!({"id": ID, "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI"})
+        );
+        assert_eq!(seen[1].0, "delete");
+    }
+
+    #[tokio::test]
+    async fn owner_header_only_without_token() {
+        let (base, seen) = serve().await;
+        let c = Client::new(&base, None, Some("acct-7".into())).unwrap();
+        c.delete(ID).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!((&seen[0].1, &seen[0].2), (&None, &None));
+        assert_eq!(seen[0].3.as_deref(), Some("acct-7"));
+    }
+
+    #[test]
+    fn needs_a_token_or_an_owner() {
+        let err = Client::new("http://127.0.0.1:1", None, None).err().unwrap();
+        assert!(err.to_string().contains("no credentials"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn owner_is_not_sent_with_a_token() {
+        let (base, seen) = serve().await;
+        let tok = Some(Token::new("tok-1").unwrap());
+        let c = Client::new(&base, tok, Some("acct-7".into())).unwrap();
+        c.delete(ID).await.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].1.as_deref(), Some("tok-1"));
+        assert_eq!((&seen[0].2, &seen[0].3), (&None, &None));
+    }
+
+    #[test]
+    fn owner_must_be_a_label_value() {
+        assert!(valid_owner("acct-1") && valid_owner(&"a".repeat(63)));
+        for bad in ["", "-a", "a-", "Acct", "a_b", "a.b", "a b", &"a".repeat(64)] {
+            assert!(!valid_owner(bad), "{bad}");
+            assert!(
+                Client::new("http://x", None, Some(bad.into())).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn api_errors_show_the_message() {
+        let (base, _) = serve().await;
+        let err = client(&base)
+            .get("fedcba9876543210")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("404") && err.contains("machine not found"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn non_json_errors_show_status_and_snippet() {
+        let html = b"<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>";
+        let e = api_error(StatusCode::FORBIDDEN, html);
+        assert_eq!(
+            e,
+            "403 Forbidden: 403 Forbidden Request forbidden by administrative rules."
+        );
+        let e = api_error(StatusCode::NOT_IMPLEMENTED, b"not implemented\n");
+        assert_eq!(e, "501 Not Implemented: not implemented");
+        assert_eq!(api_error(StatusCode::NOT_FOUND, b""), "404 Not Found");
+        assert!(api_error(StatusCode::PAYLOAD_TOO_LARGE, &b"x".repeat(5000)).len() < 260);
+    }
+
+    #[tokio::test]
+    async fn html_error_page_is_not_a_parse_error() {
+        let app = axum::Router::new().fallback(|| async {
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                "<html><body><h1>403 Forbidden</h1></body></html>",
+            )
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let err = client(&base).list().await.unwrap_err().to_string();
+        assert!(err.contains("403") && err.contains("Forbidden"), "{err}");
+        assert!(!err.contains("expected") && !err.contains('<'), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bad_ids_never_reach_the_server() {
+        let c = client("http://127.0.0.1:1");
+        for bad in ["../pod-template", "0123456789ABCDEF", ""] {
+            let err = c.get(bad).await.unwrap_err().to_string();
+            assert!(err.contains("16 lowercase hex"), "{err}");
+        }
+    }
+}

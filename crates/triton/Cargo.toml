@@ -1,0 +1,58 @@
+[package]
+name = "triton"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+version.workspace = true
+
+[features]
+# Builds `triton shreds`, which needs bpf-linker for the XDP program. Off by default.
+shreds = [
+    "dep:axum",
+    "dep:chrono",
+    "dep:tokio-util",
+    "dep:tracing",
+    "dep:tracing-journald",
+    "dep:tracing-subscriber",
+    "dep:triton-shreds",
+]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+# Trustee v0.22.0 signs EAR tokens with ear 0.5.0; 0.6 renamed the claims.
+ear = "=0.5.0"
+flate2 = "1"
+getrandom = "0.3"
+hex = "0.4"
+humantime = "2"
+jsonwebtoken = { version = "10", default-features = false }
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread"] }
+toml = "0.9"
+triton-attest = { path = "../triton-attest" }
+triton-machine-image.workspace = true
+triton-shreds = { workspace = true, optional = true }
+x509-cert = { version = "0.3.0", features = ["pem"] }
+zstd = "0.13"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+axum = { version = "0.8", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio-util = { version = "0.7", optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-journald = { version = "0.3", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
+
+[dev-dependencies]
+axum = "0.8"
+cmw = "0.1.2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

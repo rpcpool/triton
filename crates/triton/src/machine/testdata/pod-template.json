@@ -1,0 +1,42 @@
+{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "annotations": {
+      "io.katacontainers.config.hypervisor.cc_init_data": "${INIT_DATA}"
+    },
+    "labels": {
+      "triton.one/machine": "${ID}",
+      "triton.one/owner": "${OWNER}"
+    },
+    "name": "m-${ID}",
+    "namespace": "machines"
+  },
+  "spec": {
+    "containers": [
+      {
+        "image": "${IMAGE}",
+        "name": "machine",
+        "resources": {
+          "limits": {
+            "cpu": "${VCPUS}",
+            "memory": "${MEMORY_MB}Mi"
+          },
+          "requests": {
+            "cpu": "${VCPUS}",
+            "memory": "${MEMORY_MB}Mi"
+          }
+        }
+      }
+    ],
+    "restartPolicy": "Never",
+    "runtimeClassName": "kata-qemu-snp",
+    "securityContext": {
+      "runAsGroup": 0,
+      "runAsUser": 0,
+      "supplementalGroups": [
+        10
+      ]
+    }
+  }
+}
