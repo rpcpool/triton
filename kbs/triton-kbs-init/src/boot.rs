@@ -1,24 +1,23 @@
 //! Boot: unseal TMK from the newest usable header slot and open the data area. A reseal
-//! writes the other slot. No usable slot is fatal. Genesis needs an explicit caller; boot never runs it.
+//! writes the other slot. Two blank slots run genesis. Any other header with no usable slot
+//! is fatal.
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Serialize;
-use triton_attest::Tcb;
+use triton_attest::genesis::MAX_RECORD_LEN;
+use triton_attest::{GenesisDoc, GenesisRecord, Report, Roots, Tcb, Vcek};
 
 use crate::disk::Storage;
 use crate::header::{self, Slot};
-use crate::keys::{disk_key, generate_tmk};
-use crate::ratls::Instance;
+use crate::keys::{DerivedKeys, disk_key, generate_tmk, genesis_id};
+use crate::ratls::spki_b64;
 use crate::seal::{self, Identity, State};
 use crate::snp::{DerivedKeySource, ReportSource};
 use crate::{Error, Result};
 
-/// The genesis record for the transparency log.
+/// The genesis record on the encrypted data area. The genesis endpoint serves it.
 pub const GENESIS_RECORD_FILE: &str = "genesis.json";
 /// Written before the genesis slot and removed once `genesis.json` is durable.
 pub const GENESIS_PENDING_FILE: &str = "genesis-pending";
@@ -44,9 +43,17 @@ struct ParsedSlot {
     parsed: std::result::Result<Option<(u64, Vec<u8>)>, String>,
 }
 
-/// Both header slots. [`read_slots`] returns them only if at least one holds a sealed blob.
+/// Both header slots, with at least one parseable sealed blob.
 #[derive(Debug, Clone)]
 pub struct Slots(Vec<ParsedSlot>);
+
+/// What the data disk header holds.
+#[derive(Debug, Clone)]
+pub enum Header {
+    /// Both slots read back as all zeros: the disk is new, and boot runs genesis.
+    Blank,
+    Sealed(Slots),
+}
 
 /// A slot that cannot be read counts as unusable, so the other slot can still be tried.
 fn parse_slots(disk: &dyn Storage) -> Vec<ParsedSlot> {
@@ -64,12 +71,12 @@ fn parse_slots(disk: &dyn Storage) -> Vec<ParsedSlot> {
         .collect()
 }
 
-/// Reads both slots. Two blank slots are [`Error::NoSealedTmk`]; no parseable sealed slot is
-/// [`Error::NoUsableSlot`].
-pub fn read_slots(disk: &dyn Storage) -> Result<Slots> {
+/// Reads both slots. Only two slots that read back as all zeros are [`Header::Blank`]. An
+/// unreadable or malformed slot with no parseable sealed slot beside it is [`Error::NoUsableSlot`].
+pub fn read_header(disk: &dyn Storage) -> Result<Header> {
     let slots = parse_slots(disk);
     if slots.iter().all(|s| matches!(s.parsed, Ok(None))) {
-        return Err(Error::NoSealedTmk);
+        return Ok(Header::Blank);
     }
     if !slots.iter().any(|s| matches!(s.parsed, Ok(Some(_)))) {
         for s in &slots {
@@ -79,7 +86,32 @@ pub fn read_slots(disk: &dyn Storage) -> Result<Slots> {
         }
         return Err(Error::NoUsableSlot);
     }
-    Ok(Slots(slots))
+    Ok(Header::Sealed(Slots(slots)))
+}
+
+/// Gets TMK from `header`: genesis on a blank header, otherwise [`boot`].
+pub fn start(
+    disk: &dyn Storage,
+    header: &Header,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    release: &str,
+    min_tcb: &Tcb,
+) -> Result<Booted> {
+    match header {
+        Header::Blank => {
+            eprintln!("triton-kbs-init: data disk header is blank: genesis");
+            let state = genesis(disk, psp, me, release, min_tcb)?;
+            Ok(Booted {
+                state,
+                origin: Origin::Genesis,
+                slot: Slot::A,
+                generation: 1,
+                ignored: Vec::new(),
+            })
+        }
+        Header::Sealed(slots) => boot(disk, slots, psp, me, min_tcb),
+    }
 }
 
 /// The result of [`boot`].
@@ -192,7 +224,8 @@ pub fn commit(
 }
 
 /// Creates TMK on a disk whose slots are both blank: formats the data area, clears slot B and
-/// writes slot A at generation 1. Only an authenticated genesis request may call this.
+/// writes slot A at generation 1. The slot write comes last, so a failure before it leaves a
+/// blank header. It refuses a disk with any slot that is not blank.
 pub fn genesis(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
@@ -211,7 +244,7 @@ pub fn genesis(
         )));
     }
     let state = State {
-        tmk: generate_tmk(),
+        tmk: generate_tmk()?,
         state_version: 0,
         min_release: release.to_owned(),
         ca_epoch: 0,
@@ -229,25 +262,52 @@ fn exists(path: &Path) -> Result<bool> {
         .map_err(|e| Error::Io(path.display().to_string(), e))
 }
 
-/// `genesis.json`: the CA, the first release and the evidence that binds them.
-#[derive(Debug, Serialize)]
-pub struct GenesisRecord<'a> {
-    pub v: u32,
-    pub release: &'a str,
-    /// Unpadded base64url of the DER CA certificate.
-    pub ca_cert: String,
-    /// The canonical binding doc. REPORT_DATA is its hash.
-    pub binding: &'a str,
-    pub report: String,
-    pub vcek: String,
+/// The genesis doc for TMK: the genesis ID and the epoch 0 CA, token and registry keys.
+pub fn genesis_doc(tmk: &[u8; 32], release: &str) -> Result<GenesisDoc> {
+    let keys = DerivedKeys::derive(tmk, 0);
+    let doc = GenesisDoc {
+        v: triton_attest::genesis::VERSION,
+        genesis_id: genesis_id(tmk),
+        release: release.to_owned(),
+        ca_epoch: 0,
+        ca_pub: spki_b64(&keys.ca)?,
+        token_pub: spki_b64(&keys.token)?,
+        reg_pub: spki_b64(&keys.registry)?,
+    };
+    doc.validate()?;
+    Ok(doc)
 }
 
-/// Writes `genesis.json` for an instance whose origin is genesis, then clears the pending
-/// marker. It keeps a record that an interrupted boot already wrote.
-pub fn write_genesis_record(dir: &Path, release: &str, instance: &Instance) -> Result<PathBuf> {
+/// Writes `genesis.json` for a boot whose origin is genesis, then clears the pending marker.
+/// The report binds the doc hash. It keeps a record that an interrupted boot already wrote.
+pub fn write_genesis_record(
+    dir: &Path,
+    tmk: &[u8; 32],
+    release: &str,
+    reports: &dyn ReportSource,
+    roots: &Roots,
+) -> Result<PathBuf> {
     let path = dir.join(GENESIS_RECORD_FILE);
     if !exists(&path)? {
-        write_atomic(&path, &genesis_record_json(release, instance)?, false)?;
+        let doc = genesis_doc(tmk, release)?;
+        let hash = doc.hash()?;
+        let evidence = reports.report(&hash)?;
+        // Check our own evidence before it is stored: VCEK chain, signature and REPORT_DATA.
+        let report = Report::from_bytes(&evidence.report)?;
+        let vcek = Vcek::from_der(&evidence.vcek)?;
+        vcek.chain_to(roots)?;
+        report.verify_signature(&vcek)?;
+        if report.report_data() != &hash {
+            return Err(Error::Record(
+                "the report does not bind the genesis doc".into(),
+            ));
+        }
+        let record = GenesisRecord {
+            doc,
+            report: evidence.report,
+            vcek: evidence.vcek,
+        };
+        write_atomic(&path, &record.to_json()?, false)?;
     }
     let pending = dir.join(GENESIS_PENDING_FILE);
     let io = |e| Error::Io(pending.display().to_string(), e);
@@ -259,18 +319,19 @@ pub fn write_genesis_record(dir: &Path, release: &str, instance: &Instance) -> R
     Ok(path)
 }
 
-fn genesis_record_json(release: &str, instance: &Instance) -> Result<Vec<u8>> {
-    let binding = std::str::from_utf8(&instance.binding_json)
-        .map_err(|e| Error::Seal(format!("binding doc: {e}")))?;
-    let record = GenesisRecord {
-        v: 1,
-        release,
-        ca_cert: URL_SAFE_NO_PAD.encode(&instance.ca_der),
-        binding,
-        report: URL_SAFE_NO_PAD.encode(&instance.report),
-        vcek: URL_SAFE_NO_PAD.encode(&instance.vcek),
-    };
-    serde_json::to_vec(&record).map_err(|e| Error::Seal(e.to_string()))
+/// Reads `genesis.json` and checks that it names the keys of this TMK.
+pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> {
+    let path = dir.join(GENESIS_RECORD_FILE);
+    let io = |e| Error::Io(path.display().to_string(), e);
+    let mut raw = Vec::new();
+    fs::File::open(&path)
+        .and_then(|f| f.take(MAX_RECORD_LEN as u64 + 1).read_to_end(&mut raw))
+        .map_err(io)?;
+    let record = GenesisRecord::from_json(&raw)?;
+    if record.doc != genesis_doc(tmk, &record.doc.release)? {
+        return Err(Error::Record("the stored record names other keys".into()));
+    }
+    Ok(record)
 }
 
 fn tmp_name(name: &str) -> String {

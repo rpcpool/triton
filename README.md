@@ -152,6 +152,29 @@ The broker verifies the AMD certificate chain from the ARK to the VCEK. `verify`
 
 `--init-data` names the init-data file when another computer created the machine. `--vcpus` skips the scheduler lookup. `crates/triton/src/machine/snp-measurements-kata-4.2.0.json` holds the launch measurements that the scheduler also uses.
 
+## KBS verification
+
+```bash
+triton kbs verify --measurements allowlist.json --genesis <hash>
+```
+
+The confidential KBS creates its identity once, at genesis. It publishes that identity as a genesis record at `/.well-known/triton-kbs/genesis`. `triton kbs verify` fetches the record over TLS and checks it, then checks the live RA-TLS certificate of the same connection against it. All checks come from `crates/triton-attest`.
+
+| Check | Passes when |
+|---|---|
+| VCEK chain | The VCEK in the record chains to the pinned AMD ARK and ASK. |
+| signature | The VCEK signs the raw report bytes, and every reserved report byte is zero. |
+| report data | REPORT_DATA equals SHA-512 of the canonical genesis doc. |
+| measurement | MEASUREMENT is in `--measurements` and its release is not in `--revocations`. The doc names the same release. |
+| policy | The guest policy forbids debug and migration agents and equals the release's policy. VMPL is 0 and HOST_DATA is zero. |
+| minimum tcb | The reported TCB meets `--min-tcb` (default `bl=3,tee=2,snp=6,ucode=98`). |
+| live endpoint | The genesis CA key signs the TLS leaf. The leaf passes the same report checks, and its binding doc names the genesis CA, token and registry keys. |
+| pin | The genesis hash equals `--genesis`, `TRITON_KBS_GENESIS` or `kbs_genesis` in the config file. |
+
+The genesis hash is SHA-512 of the canonical genesis doc, as 128 hex characters. The command prints it. Check it once against a value that Triton publishes, then pin it. Every later run then rejects a KBS with another identity, even if that KBS runs an allowed build. With no pin the command fails and prints the hash. `--tofu` trusts the first hash it sees and appends `kbs_genesis = "<hash>"` to `~/.config/triton/config.toml`.
+
+`--measurements` takes an `allowlist.json` (`{"version":1,"releases":[{"release","measurement","policy"}]}`) or the `measurements.json` of a KBS release together with `--release <kbs-v tag>`. `--url` (or `TRITON_KBS_URL`) sets the KBS address. The default is `https://kbs.ontriton.io`. `--json` prints the result as JSON.
+
 ## The XDP health check
 
 The XDP program counts UDP packets to the shreds port. It passes every packet untouched, so the validator still receives all shreds. The only exception is the verify round:
@@ -202,7 +225,8 @@ WantedBy=multi-user.target
 
 | Crate | Purpose |
 |---|---|
-| `crates/triton` | The binary, including the `triton machine` commands in `src/machine/` |
+| `crates/triton` | The binary, including the `triton machine` commands in `src/machine/` and `triton kbs` in `src/kbs/` |
+| `crates/triton-attest` | SNP report, VCEK chain, allowlist, RA-TLS and genesis record checks, shared with the KBS |
 | `crates/triton-shreds` | The receive loop, the Aegis client, the heartbeat, and the aya loader |
 | `crates/triton-shreds-ebpf` | The XDP program, written with aya-ebpf |
 | `crates/triton-shreds-common` | `no_std` map types and the packet classifier that the XDP program and the host tests share |

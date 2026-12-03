@@ -6,7 +6,7 @@ use anyhow::bail;
 use serde_json::json;
 
 pub mod api;
-mod attest;
+pub(crate) mod attest;
 pub mod config;
 mod create;
 mod genpolicy;

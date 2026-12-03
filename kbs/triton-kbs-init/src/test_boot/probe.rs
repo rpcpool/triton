@@ -10,14 +10,17 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
-use triton_attest::testing;
+use triton_attest::{
+    Allowlist, Expectations, GenesisRecord, Revocations, testing, verify_leaf_for_genesis,
+};
 
+use super::{RELEASE, TestReports};
 use crate::evidence::{self, EvidenceResponse};
 use crate::keys::DerivedKeys;
 use crate::ratls::Instance;
 use crate::seal::State;
-use crate::snp::{Evidence, ReportSource};
-use crate::{Error, Result, config, net, proxy, supervise, tls, trustee};
+use crate::snp::ReportSource;
+use crate::{Error, Result, config, genesis, net, proxy, supervise, tls, trustee};
 
 /// Trustee may take this long to answer its first request under TCG.
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
@@ -37,27 +40,12 @@ const ADMIN: [(&str, &str); 7] = [
     ("DELETE", "/kbs/v0/resource/default/key/1"),
 ];
 
-/// Test-signed reports from the fake AMD chain in `triton_attest::testing`.
-struct TestReports;
-
-impl ReportSource for TestReports {
-    fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
-        let fields = testing::ReportFields {
-            report_data: *report_data,
-            ..testing::ReportFields::default()
-        };
-        Ok(Evidence {
-            report: testing::signed_report(&fields),
-            vcek: testing::VCEK_DER.to_vec(),
-        })
-    }
-}
-
 /// Serves as the release init does, starts `argv` and probes until done.
 pub fn serve_and_probe(
     runtime: &tokio::runtime::Runtime,
     state_dir: &Path,
     state: &State,
+    record: &GenesisRecord,
     services: Vec<Vec<String>>,
 ) -> Result<()> {
     net::loopback_up()?;
@@ -66,15 +54,17 @@ pub fn serve_and_probe(
     let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
     let instance = Instance::new(
         &keys,
-        "kbs-v0.0.0-test",
+        RELEASE,
         &config::server_names(),
         reports.as_ref(),
         &testing::roots(),
     )?;
     let router = evidence::router(reports, &instance.binding_json, config::MAX_REPORT_JOBS)?
+        .merge(genesis::router(record)?)
         .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
     let server = tls::server_config(&instance)?;
     let ca = instance.ca_der.clone();
+    let leaf = instance.leaf_der.clone();
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(config::LISTEN)
             .await
@@ -85,7 +75,7 @@ pub fn serve_and_probe(
             .port();
         tokio::select! {
             stopped = supervise::serve(listener, server, router, services) => Err(stopped),
-            probed = probe(port, &ca, state_dir) => probed,
+            probed = probe(port, &ca, &leaf, state_dir) => probed,
         }
     })
 }
@@ -94,7 +84,7 @@ fn failed(what: &str, response: &Response) -> Error {
     Error::Supervise(format!("test probe {what}: status {}", response.status))
 }
 
-async fn probe(port: u16, ca: &[u8], state_dir: &Path) -> Result<()> {
+async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()> {
     let client = Client::new(port, ca)?;
     let started = Instant::now();
     let auth = loop {
@@ -154,6 +144,16 @@ async fn probe(port: u16, ca: &[u8], state_dir: &Path) -> Result<()> {
     }
     eprintln!("triton-kbs-init: test: evidence {}", answer.status);
 
+    let answer = client.tls("GET", genesis::PATH, &[], "").await?;
+    if answer.status != 200 {
+        return Err(failed("genesis", &answer));
+    }
+    check_genesis(answer.body.as_bytes(), leaf)?;
+    eprintln!(
+        "triton-kbs-init: test: genesis {}, record and live leaf verified",
+        answer.status
+    );
+
     for (method, path) in ADMIN {
         let public = client.tls(method, path, &[], "{}").await?;
         let direct = client.trustee(method, path, "{}").await?;
@@ -198,6 +198,32 @@ async fn probe(port: u16, ca: &[u8], state_dir: &Path) -> Result<()> {
     std::fs::write(&policy, "package policy\ndefault allow := true\n").map_err(io)?;
     eprintln!("triton-kbs-init: test: tampered with the stored resource policy");
     eprintln!("triton-kbs-init: test: kbs probes passed");
+    Ok(())
+}
+
+/// Verifies a served genesis record and the live leaf as the CLI does, with the test chain.
+fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
+    let fields = testing::ReportFields::default();
+    let allow = Allowlist::from_json(
+        format!(
+            r#"{{"version":1,"releases":[{{"release":"{RELEASE}","measurement":"{}","policy":"{:#x}"}}]}}"#,
+            hex::encode(fields.measurement),
+            fields.policy
+        )
+        .as_bytes(),
+    )?;
+    let none = Revocations::default();
+    let expect = Expectations {
+        min_tcb: testing::TCB,
+        allowlist: &allow,
+        revocations: &none,
+        report_data: [0; 64],
+        host_data: [0; 32],
+        vmpl: 0,
+    };
+    let record = GenesisRecord::from_json(body)?;
+    record.verify(&expect, &testing::roots())?;
+    verify_leaf_for_genesis(leaf, &record.doc, &expect, &testing::roots())?;
     Ok(())
 }
 

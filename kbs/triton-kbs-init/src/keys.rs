@@ -1,20 +1,57 @@
-//! TMK generation and the keys HKDF derives from it. Labels are domain-separated and carry the
-//! epoch, so a TMK and epoch always give the same CA, token, registry and storage keys.
+//! TMK generation, the genesis ID and the keys HKDF derives from TMK. Labels are domain-separated
+//! and carry the epoch, so a TMK and epoch always give the same CA, token, registry and storage keys.
 
 use hkdf::Hkdf;
 use p256::SecretKey;
+#[cfg(not(target_os = "linux"))]
 use rand_core::{OsRng, RngCore as _};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use crate::{Error, Result};
+
 /// The HKDF salt for every key derived from TMK.
 const SALT: &[u8] = b"triton-kbs/v1 tmk";
 
-/// A fresh random 256-bit TMK.
-pub fn generate_tmk() -> Zeroizing<[u8; 32]> {
+/// A fresh random 256-bit TMK from the kernel RNG. It fails, and never waits, if the RNG is
+/// not seeded yet.
+pub fn generate_tmk() -> Result<Zeroizing<[u8; 32]>> {
     let mut tmk = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(tmk.as_mut());
-    tmk
+    fill_seeded(tmk.as_mut())?;
+    Ok(tmk)
+}
+
+#[cfg(target_os = "linux")]
+fn fill_seeded(buf: &mut [u8]) -> Result<()> {
+    use rustix::rand::{GetRandomFlags, getrandom};
+    let mut filled = 0;
+    while filled < buf.len() {
+        match getrandom(&mut buf[filled..], GetRandomFlags::NONBLOCK) {
+            Ok(n) => filled += n,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::AGAIN) => {
+                return Err(Error::Genesis("the kernel RNG is not seeded".into()));
+            }
+            Err(e) => return Err(Error::Io("getrandom".into(), e.into())),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_seeded(buf: &mut [u8]) -> Result<()> {
+    OsRng
+        .try_fill_bytes(buf)
+        .map_err(|e| Error::Genesis(format!("random TMK: {e}")))
+}
+
+/// The genesis ID: 16 bytes from HKDF over TMK, as lowercase hex. A TMK always gives the same ID.
+pub fn genesis_id(tmk: &[u8; 32]) -> String {
+    let mut id = [0u8; 16];
+    Hkdf::<Sha256>::new(Some(SALT), tmk)
+        .expand(b"genesis id v1", &mut id)
+        .expect("16 bytes is a valid HKDF length");
+    hex::encode(id)
 }
 
 /// The data disk key length: 64 bytes for AES-256-XTS, then 32 bytes for HMAC-SHA256.
@@ -122,6 +159,16 @@ mod tests {
 
     #[test]
     fn fresh_tmks_differ() {
-        assert_ne!(*generate_tmk(), *generate_tmk());
+        assert_ne!(*generate_tmk().unwrap(), *generate_tmk().unwrap());
+    }
+
+    #[test]
+    fn genesis_id_is_deterministic_and_separated() {
+        let id = genesis_id(&[7u8; 32]);
+        assert_eq!(id.len(), 32);
+        assert_eq!(id, genesis_id(&[7u8; 32]));
+        assert_ne!(id, genesis_id(&[8u8; 32]));
+        let keys = DerivedKeys::derive(&[7u8; 32], 0);
+        assert!(!hex::encode(*keys.storage).contains(&id));
     }
 }

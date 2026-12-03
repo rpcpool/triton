@@ -1,0 +1,370 @@
+//! The genesis record: the KBS identity that genesis created, bound to an SNP report.
+//! The genesis doc names the TMK-derived public keys. REPORT_DATA is SHA-512 of its canonical
+//! JSON, and that hash is the value clients pin. The record adds the raw report and the VCEK.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p256::ecdsa::signature::Verifier as _;
+use p256::ecdsa::{DerSignature, VerifyingKey};
+use p256::pkcs8::DecodePublicKey as _;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha512};
+use x509_cert::der::asn1::ObjectIdentifier;
+use x509_cert::der::{Decode as _, Encode as _};
+
+use crate::allowlist::check_release_tag;
+use crate::binding::BindingDoc;
+use crate::ratls::verify_leaf;
+use crate::report::REPORT_LEN;
+use crate::roots::Roots;
+use crate::verify::{Expectations, Verified, verify_with_roots};
+use crate::{Error, Result};
+
+/// The format version of the doc and of the record.
+pub const VERSION: u32 = 1;
+/// The largest record a parser accepts.
+pub const MAX_RECORD_LEN: usize = 16 * 1024;
+/// The largest DER VCEK a record may carry.
+pub const MAX_VCEK_LEN: usize = 4 * 1024;
+/// The largest canonical doc.
+pub const MAX_DOC_LEN: usize = 2 * 1024;
+/// The largest base64url public key in the doc.
+const MAX_KEY_LEN: usize = 256;
+/// `ecdsa-with-SHA256`, the only signature the KBS CA makes.
+const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+
+/// `{v:1, genesis_id, release, ca_epoch:0, ca_pub, token_pub, reg_pub}`. Public keys are
+/// unpadded base64url of DER SubjectPublicKeyInfo. The doc holds no time: the VM has no
+/// trusted clock. The MEASUREMENT and TCB come from the report, not from the doc.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisDoc {
+    pub v: u32,
+    /// 32 lowercase hex characters, derived from TMK.
+    pub genesis_id: String,
+    /// The release that ran genesis.
+    pub release: String,
+    pub ca_epoch: u32,
+    pub ca_pub: String,
+    pub token_pub: String,
+    pub reg_pub: String,
+}
+
+impl GenesisDoc {
+    /// Checks every field against the format. Values that pass need no JSON escaping.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |m: String| Err(Error::Genesis(m));
+        if self.v != VERSION {
+            return bad(format!("unknown version {}", self.v));
+        }
+        if self.ca_epoch != 0 {
+            return bad("ca_epoch must be 0".into());
+        }
+        if self.genesis_id.len() != 32 || !is_lower_hex(&self.genesis_id) {
+            return bad("genesis_id must be 32 lowercase hex characters".into());
+        }
+        for (name, value) in [
+            ("ca_pub", &self.ca_pub),
+            ("token_pub", &self.token_pub),
+            ("reg_pub", &self.reg_pub),
+        ] {
+            let ok = !value.is_empty()
+                && value.len() <= MAX_KEY_LEN
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !ok {
+                return bad(format!("{name} must be unpadded base64url"));
+            }
+        }
+        check_release_tag(&self.release).map_err(|e| Error::Genesis(e.to_string()))
+    }
+
+    /// The RFC 8785 canonical JSON bytes: sorted keys, no whitespace.
+    pub fn canonical_json(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let json = format!(
+            r#"{{"ca_epoch":{},"ca_pub":"{}","genesis_id":"{}","reg_pub":"{}","release":"{}","token_pub":"{}","v":{}}}"#,
+            self.ca_epoch,
+            self.ca_pub,
+            self.genesis_id,
+            self.reg_pub,
+            self.release,
+            self.token_pub,
+            self.v,
+        );
+        Ok(json.into_bytes())
+    }
+
+    /// Parses a doc and requires the input to be exactly its canonical form.
+    pub fn from_canonical_json(json: &[u8]) -> Result<Self> {
+        if json.len() > MAX_DOC_LEN {
+            return Err(Error::Genesis("the doc is too long".into()));
+        }
+        let doc: Self = serde_json::from_slice(json).map_err(|e| Error::Genesis(e.to_string()))?;
+        if doc.canonical_json()? != json {
+            return Err(Error::Genesis("the doc is not in canonical form".into()));
+        }
+        Ok(doc)
+    }
+
+    /// `SHA-512(canonical JSON)`: the REPORT_DATA of the genesis report and the pinned value.
+    pub fn hash(&self) -> Result<[u8; 64]> {
+        Ok(Sha512::digest(self.canonical_json()?).into())
+    }
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses a pinned genesis hash: 128 lowercase hex characters.
+pub fn parse_pin(pin: &str) -> Result<[u8; 64]> {
+    let mut out = [0u8; 64];
+    if pin.len() != 128 || !is_lower_hex(pin) {
+        return Err(Error::Genesis(
+            "a genesis hash is 128 lowercase hex characters".into(),
+        ));
+    }
+    hex::decode_to_slice(pin, &mut out).map_err(|e| Error::Genesis(e.to_string()))?;
+    Ok(out)
+}
+
+/// The JSON form of a record: `{doc, report, v, vcek}`. `report` and `vcek` are unpadded base64url.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordJson {
+    doc: String,
+    report: String,
+    v: u32,
+    vcek: String,
+}
+
+/// The genesis doc with the raw report whose REPORT_DATA is the doc hash, and the DER VCEK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisRecord {
+    pub doc: GenesisDoc,
+    pub report: Vec<u8>,
+    pub vcek: Vec<u8>,
+}
+
+impl GenesisRecord {
+    /// The record JSON, with sorted keys and no whitespace.
+    pub fn to_json(&self) -> Result<Vec<u8>> {
+        let doc = String::from_utf8(self.doc.canonical_json()?)
+            .map_err(|e| Error::Genesis(e.to_string()))?;
+        let out = serde_json::to_vec(&RecordJson {
+            doc,
+            report: URL_SAFE_NO_PAD.encode(&self.report),
+            v: VERSION,
+            vcek: URL_SAFE_NO_PAD.encode(&self.vcek),
+        })
+        .map_err(|e| Error::Genesis(e.to_string()))?;
+        Ok(out)
+    }
+
+    /// Parses a record strictly: bounded size, no unknown or repeated fields, a canonical doc,
+    /// a report of the SNP length and a bounded VCEK.
+    pub fn from_json(json: &[u8]) -> Result<Self> {
+        let bad = |m: &str| Error::Genesis(m.into());
+        if json.len() > MAX_RECORD_LEN {
+            return Err(bad("the record is too long"));
+        }
+        let raw: RecordJson =
+            serde_json::from_slice(json).map_err(|e| Error::Genesis(e.to_string()))?;
+        if raw.v != VERSION {
+            return Err(Error::Genesis(format!("unknown record version {}", raw.v)));
+        }
+        let doc = GenesisDoc::from_canonical_json(raw.doc.as_bytes())?;
+        let report = URL_SAFE_NO_PAD
+            .decode(&raw.report)
+            .map_err(|_| bad("report is not unpadded base64url"))?;
+        if report.len() != REPORT_LEN {
+            return Err(bad("report has the wrong length"));
+        }
+        let vcek = URL_SAFE_NO_PAD
+            .decode(&raw.vcek)
+            .map_err(|_| bad("vcek is not unpadded base64url"))?;
+        if vcek.is_empty() || vcek.len() > MAX_VCEK_LEN {
+            return Err(bad("vcek length out of range"));
+        }
+        Ok(Self { doc, report, vcek })
+    }
+
+    /// The pinned value: the doc hash.
+    pub fn hash(&self) -> Result<[u8; 64]> {
+        self.doc.hash()
+    }
+
+    /// Verifies the report against `roots` and `expect` with REPORT_DATA = the doc hash, and
+    /// that the doc names the release the allowlist assigns to the MEASUREMENT.
+    /// `expect.report_data` is ignored.
+    pub fn verify(&self, expect: &Expectations<'_>, roots: &Roots) -> Result<Verified> {
+        let expect = Expectations {
+            report_data: self.hash()?,
+            ..expect.clone()
+        };
+        let verified = verify_with_roots(&self.report, &self.vcek, &expect, roots)?;
+        if self.doc.release != verified.release {
+            return Err(Error::Genesis(format!(
+                "release {} is not the allowlisted release {}",
+                self.doc.release, verified.release
+            )));
+        }
+        Ok(verified)
+    }
+}
+
+/// Verifies a live RA-TLS leaf as [`verify_leaf`] does, then requires the genesis identity:
+/// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys.
+pub fn verify_leaf_for_genesis(
+    leaf_der: &[u8],
+    doc: &GenesisDoc,
+    expect: &Expectations<'_>,
+    roots: &Roots,
+) -> Result<(Verified, BindingDoc)> {
+    check_issued_by(leaf_der, &doc.ca_pub)?;
+    let (verified, binding) = verify_leaf(leaf_der, expect, roots)?;
+    for (name, live, genesis) in [
+        ("ca_pub", &binding.ca_pub, &doc.ca_pub),
+        ("token_pub", &binding.token_pub, &doc.token_pub),
+        ("reg_pub", &binding.reg_pub, &doc.reg_pub),
+    ] {
+        if live != genesis {
+            return Err(Error::Genesis(format!(
+                "the live {name} is not the genesis {name}"
+            )));
+        }
+    }
+    Ok((verified, binding))
+}
+
+/// Checks that the P-256 key in `ca_pub` (base64url SPKI) signed the DER certificate.
+pub fn check_issued_by(cert_der: &[u8], ca_pub: &str) -> Result<()> {
+    let err = |m: String| Error::Genesis(m);
+    let spki = URL_SAFE_NO_PAD
+        .decode(ca_pub)
+        .map_err(|_| err("ca_pub is not unpadded base64url".into()))?;
+    let key = VerifyingKey::from_public_key_der(&spki)
+        .map_err(|e| err(format!("ca_pub is not a P-256 key: {e}")))?;
+    let cert =
+        x509_cert::Certificate::from_der(cert_der).map_err(|e| err(format!("certificate: {e}")))?;
+    if cert.signature_algorithm().oid != ECDSA_SHA256 {
+        return Err(err(
+            "the certificate is not signed with ECDSA SHA-256".into()
+        ));
+    }
+    let tbs = cert
+        .tbs_certificate()
+        .to_der()
+        .map_err(|e| err(format!("certificate: {e}")))?;
+    let sig = cert
+        .signature()
+        .as_bytes()
+        .ok_or_else(|| err("the certificate signature has unused bits".into()))?;
+    let sig = DerSignature::try_from(sig)
+        .map_err(|_| err("the certificate signature is not DER ECDSA".into()))?;
+    key.verify(&tbs, &sig)
+        .map_err(|_| err("the genesis CA key did not sign the certificate".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn doc() -> GenesisDoc {
+        GenesisDoc {
+            v: 1,
+            genesis_id: "0f".repeat(16),
+            release: "kbs-v0.1.0".into(),
+            ca_epoch: 0,
+            ca_pub: "Y2E".into(),
+            token_pub: "dG9rZW4".into(),
+            reg_pub: "cmVn".into(),
+        }
+    }
+
+    #[test]
+    fn canonical_json_is_sorted_and_round_trips() {
+        let json = doc().canonical_json().unwrap();
+        assert_eq!(
+            String::from_utf8(json.clone()).unwrap(),
+            concat!(
+                r#"{"ca_epoch":0,"ca_pub":"Y2E","genesis_id":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","#,
+                r#""reg_pub":"cmVn","release":"kbs-v0.1.0","token_pub":"dG9rZW4","v":1}"#
+            )
+        );
+        assert_eq!(GenesisDoc::from_canonical_json(&json).unwrap(), doc());
+        let map: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(serde_json::to_vec(&map).unwrap(), json);
+        assert_eq!(
+            doc().hash().unwrap(),
+            <[u8; 64]>::from(Sha512::digest(&json))
+        );
+    }
+
+    #[test]
+    fn every_field_changes_the_hash() {
+        let base = doc().hash().unwrap();
+        for changed in [
+            GenesisDoc {
+                genesis_id: "0e".repeat(16),
+                ..doc()
+            },
+            GenesisDoc {
+                release: "kbs-v0.1.1".into(),
+                ..doc()
+            },
+            GenesisDoc {
+                ca_pub: "Y2F".into(),
+                ..doc()
+            },
+            GenesisDoc {
+                token_pub: "dG9rZW5".into(),
+                ..doc()
+            },
+            GenesisDoc {
+                reg_pub: "cmVo".into(),
+                ..doc()
+            },
+        ] {
+            assert_ne!(changed.hash().unwrap(), base, "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_or_non_canonical_docs_are_rejected() {
+        let json = String::from_utf8(doc().canonical_json().unwrap()).unwrap();
+        for bad in [
+            json.replace(',', ", "),
+            json.replace(r#""v":1"#, r#""v":2"#),
+            json.replace(r#""ca_epoch":0"#, r#""ca_epoch":1"#),
+            json.replace(r#","v":1"#, r#","v":1,"x":1"#),
+            json.replace(r#""ca_pub":"Y2E""#, r#""ca_pub":"Y2E=""#),
+            json.replace("kbs-v0.1.0", "v0.1.0"),
+            json.replace("0f0f", "0F0F"),
+            format!(r#"{{"ca_epoch":0,{}"#, &json[1..]),
+            "a".repeat(MAX_DOC_LEN + 1),
+        ] {
+            assert!(
+                GenesisDoc::from_canonical_json(bad.as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn pins_parse_strictly() {
+        let hash = doc().hash().unwrap();
+        assert_eq!(parse_pin(&hex::encode(hash)).unwrap(), hash);
+        for bad in [
+            String::new(),
+            hex::encode(hash).to_uppercase(),
+            hex::encode(&hash[..32]),
+            format!("{} ", hex::encode(hash)),
+        ] {
+            assert!(parse_pin(&bad).is_err(), "{bad}");
+        }
+    }
+}
