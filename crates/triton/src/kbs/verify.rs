@@ -276,6 +276,8 @@ pub fn check_pin(
 }
 
 /// Appends `kbs_genesis` to the config file and creates the file with mode 0600 if needed.
+/// It holds an exclusive lock and re-reads the pin first, so concurrent first runs never write
+/// two keys. Another pinned genesis is an error; the same one is left as it is.
 pub fn save_pin(path: &Path, genesis: &str) -> anyhow::Result<()> {
     use std::io::Write as _;
     parse_pin(genesis)?;
@@ -289,6 +291,16 @@ pub fn save_pin(path: &Path, genesis: &str) -> anyhow::Result<()> {
     let mut file = options
         .open(path)
         .with_context(|| format!("open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    match config::load(path)?.kbs_genesis {
+        Some(p) if p == genesis => return Ok(()),
+        Some(p) => bail!(
+            "{} already pins the KBS genesis {p}, not {genesis}: this KBS has another identity",
+            path.display()
+        ),
+        None => {}
+    }
     writeln!(file, "\nkbs_genesis = \"{genesis}\"")
         .and_then(|()| file.sync_all())
         .with_context(|| format!("write {}", path.display()))
@@ -612,6 +624,12 @@ mod tests {
         let file = config::load(&path).unwrap();
         assert_eq!(file.kbs_genesis.as_deref(), Some(genesis.as_str()));
         assert!(save_pin(&path, "short").is_err());
+        // The same pin again writes nothing; another pin fails and leaves the file alone.
+        let before = std::fs::read(&path).unwrap();
+        save_pin(&path, &genesis).unwrap();
+        let err = save_pin(&path, &hex::encode([0xcd; 64])).unwrap_err();
+        assert!(err.to_string().contains("another identity"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -675,5 +693,33 @@ mod kds_tests {
         // A VCEK for another chip fails the report checks.
         let other = include_bytes!("../../../triton-attest/tests/data/vcek_milan.der");
         assert!(check(&record, Some(other), &[leaf], &expect, &roots).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_first_runs_write_one_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("triton").join("config.toml");
+        let pins: Vec<String> = (0..8u8)
+            .map(|i| hex::encode([if i % 2 == 0 { 0xab } else { 0xcd }; 64]))
+            .collect();
+        let results: Vec<bool> = std::thread::scope(|scope| {
+            let handles: Vec<_> = pins
+                .iter()
+                .map(|pin| scope.spawn(|| save_pin(&path, pin).is_ok()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let saved = config::load(&path).unwrap().kbs_genesis.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("kbs_genesis").count(), 1, "{text}");
+        // Only the runs with the saved pin succeed.
+        for (pin, ok) in pins.iter().zip(results) {
+            assert_eq!(ok, *pin == saved, "{pin}");
+        }
     }
 }
