@@ -1,6 +1,7 @@
 //! The in-VM core of the Triton confidential KBS. It seals the Triton Master Key (TMK) to the
 //! chip, build and TCB with SNP_GET_DERIVED_KEY, derives the KBS keys from TMK, and serves an
-//! RA-TLS certificate and the evidence endpoint. All key material is generated in the VM.
+//! RA-TLS certificate, the evidence endpoint and the genesis record. All key material is
+//! generated in the VM.
 
 pub mod boot;
 pub mod config;
@@ -10,6 +11,7 @@ pub mod disk;
 pub mod evidence;
 #[cfg(target_os = "linux")]
 pub mod fatal;
+pub mod genesis;
 pub mod header;
 pub mod keys;
 pub mod mounts;
@@ -48,8 +50,6 @@ pub enum Error {
     OtherBuild(String),
     #[error("the seal does not open on this chip and firmware")]
     Unseal,
-    #[error("no sealed TMK on the data disk; a handoff or recovery is required")]
-    NoSealedTmk,
     #[error(
         "no data disk header slot holds a usable sealed TMK; a handoff or recovery is required"
     )]
@@ -58,8 +58,10 @@ pub enum Error {
     Header(String),
     #[error("data disk: {0}")]
     Disk(String),
-    #[error("genesis refused: {0}; a handoff or recovery is required")]
+    #[error("genesis refused: {0}")]
     Genesis(String),
+    #[error("genesis record: {0}")]
+    Record(String),
     #[error("certificate: {0}")]
     Certificate(String),
     #[error("TLS: {0}")]

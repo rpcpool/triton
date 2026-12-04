@@ -1,6 +1,7 @@
-//! `triton-kbs-init`: mounts the VM filesystems, unseals TMK from the data disk header, opens
-//! the encrypted data area, derives the KBS keys, serves the RA-TLS evidence and supervises the
-//! optional service. It never exits: every fatal error powers the VM off. Logs hold no keys.
+//! `triton-kbs-init`: mounts the VM filesystems, unseals TMK or runs genesis on a blank disk,
+//! opens the encrypted data area, derives the KBS keys, serves the RA-TLS evidence and the
+//! genesis record, and supervises the optional service. Every fatal error powers the VM off.
+//! Logs hold no keys.
 
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::convert::Infallible> {
@@ -73,20 +74,34 @@ fn serve(
     use triton_kbs_init::boot::{self, Origin};
     use triton_kbs_init::sev_guest::SevGuest;
     use triton_kbs_init::{
-        Error, config, evidence, keys, net, proxy, ratls, supervise, tls, trustee,
+        Error, config, evidence, genesis, keys, net, proxy, ratls, supervise, tls, trustee,
     };
 
-    // Blank or unparseable header slots power off here, before the firmware is touched.
-    let slots = boot::read_slots(disk)?;
+    // A header that is neither blank nor holds a parseable sealed slot powers off here,
+    // before the firmware is touched.
+    let header = boot::read_header(disk)?;
     let guest = Arc::new(SevGuest::open()?);
     let me = boot::identity(guest.as_ref())?;
-    let boot::Booted { state, origin, .. } =
-        boot::boot(disk, &slots, guest.as_ref(), &me, &config::MIN_SEAL_TCB)?;
+    let boot::Booted { state, origin, .. } = boot::start(
+        disk,
+        &header,
+        guest.as_ref(),
+        &me,
+        config::RELEASE,
+        &config::MIN_SEAL_TCB,
+    )?;
     eprintln!("triton-kbs-init: {} TMK: {origin:?}", config::RELEASE);
 
     let dir = disk.state_dir();
-    let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
     let roots = triton_attest::Roots::pinned()?;
+    if origin == Origin::Genesis {
+        let path =
+            boot::write_genesis_record(dir, &state.tmk, config::RELEASE, guest.as_ref(), &roots)?;
+        eprintln!("triton-kbs-init: wrote {}", path.display());
+    }
+    let record = boot::load_genesis_record(dir, &state.tmk)?;
+    eprintln!("triton-kbs-init: genesis {}", hex::encode(record.hash()?));
+    let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
     let instance = ratls::Instance::new(
         &keys,
         config::RELEASE,
@@ -94,10 +109,6 @@ fn serve(
         guest.as_ref(),
         &roots,
     )?;
-    if origin == Origin::Genesis {
-        let path = boot::write_genesis_record(dir, config::RELEASE, &instance)?;
-        eprintln!("triton-kbs-init: wrote {}", path.display());
-    }
     eprintln!(
         "triton-kbs-init: binding {}",
         String::from_utf8_lossy(&instance.binding_json)
@@ -108,6 +119,7 @@ fn serve(
         &instance.binding_json,
         config::MAX_REPORT_JOBS,
     )?
+    .merge(genesis::router(&record)?)
     .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
     let config = tls::server_config(&instance)?;
     net::loopback_up()?;
