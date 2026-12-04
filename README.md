@@ -270,6 +270,33 @@ TRITON_KATA_TARBALL=/path/to/kata-tools-static-4.2.0-amd64.tar.zst \
 
 `.goreleaser.yaml` describes the CLI release build. The `GoReleaser config check` workflow checks it on each pull request that changes it. Only maintainers can push `v*` tags.
 
+The `KBS release` workflow (`.github/workflows/kbs-release.yml`) publishes the KBS image. A maintainer pushes a signed annotated `kbs-vMAJOR.MINOR.PATCH` tag on a commit in `main`. A tag with a suffix, such as `kbs-v0.1.0-rc1`, gives a pre-release. The workflow builds the image twice on clean runners, with no build cache, and stops if the two builds differ. Then it signs the checksum files with cosign keyless signing, attests the build provenance of every asset, and creates the GitHub release. A manual run of the workflow and a pull request that changes it run the same builds as a dry run. A dry run uploads the assets as a workflow artifact and signs and publishes nothing.
+
+## Verifying a KBS release
+
+Each `kbs-v*` release holds the files that a client needs to check a running KBS:
+
+| Asset | Content |
+|---|---|
+| `OVMF.fd`, `bzImage`, `initrd.cpio` | The firmware, the kernel and the initrd of the KBS VM. |
+| `cmdline`, `launch.json` | The kernel command line and the launch parameters: vCPU count, vCPU models, guest features, guest policy and `HOST_DATA`. |
+| `measurements.json` | The expected launch `MEASUREMENT` for EPYC-Milan, EPYC-Genoa and EPYC-Turin, and the sha256 of each file in the initrd. |
+| `kernel.config` | The kernel configuration. |
+| `triton-kbs-init` | The init binary in the initrd. |
+| `SHA256SUMS`, `triton-kbs-checksums.txt` | The checksums of the image files and of every packaged asset. |
+| `*.sigstore.json` | The cosign signature bundles of the checksum files and the provenance attestation bundle. |
+| `VERIFY.md` | The verification commands for this release. |
+
+To verify a release:
+
+1. Check the files with `sha256sum -c SHA256SUMS`.
+2. Check the signature with `cosign verify-blob`. The certificate identity is `https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/<tag>`, and the issuer is `https://token.actions.githubusercontent.com`. Rekor, the public Sigstore transparency log, holds each signature.
+3. Check the provenance with `gh attestation verify <file> --repo rpcpool/triton --signer-workflow rpcpool/triton/.github/workflows/kbs-release.yml`.
+4. Rebuild the image at the tag with `nix build .#kbs-image` and compare `result/SHA256SUMS` with the release. The build is reproducible, so the files are the same.
+5. Recompute the measurement with `sev-snp-measure` and compare it with `measurements.json` and with the `MEASUREMENT` in an attestation report from the KBS.
+
+`VERIFY.md` in each release has the exact commands. `kbs/image/README.md` describes the launch parameters and the measurement.
+
 ## Security
 
 `SECURITY.md` describes how to report a vulnerability.
