@@ -14,7 +14,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use triton_attest::allowlist::check_release_tag;
-use triton_attest::genesis::{MAX_RECORD_LEN, parse_pin};
+use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, kds_vcek_urls, parse_pin};
 use triton_attest::{
     Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Revocations, Roots, Tcb,
     verify_leaf_for_genesis,
@@ -83,7 +83,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     let url = args.url.trim_end_matches('/').to_owned();
     let (body, leaves) = fetch(&url).await?;
-    let mut checked = check(&body, &leaves, &expect, &Roots::pinned()?)?;
+    let record = GenesisRecord::from_json(&body).context("parse the genesis record")?;
+    let kds = match record.vcek {
+        Some(_) => None,
+        None => Some(fetch_kds_vcek(&record.report).await?),
+    };
+    let mut checked = check(&body, kds.as_deref(), &leaves, &expect, &Roots::pinned()?)?;
     checked.url = url;
     let action = check_pin(&checked.genesis, pin.as_ref(), args.tofu, &path)?;
     checked.pin = match action {
@@ -187,20 +192,29 @@ pub struct Checked {
     pub genesis_tcb: String,
     pub product: String,
     pub chip_id: String,
+    /// Where the VCEK came from: the record (the host's certificate table) or AMD KDS.
+    pub vcek_source: String,
     pub live: Vec<Live>,
     pub pin: String,
 }
 
-/// Verifies the genesis record, then every leaf against the genesis identity.
+/// Verifies the genesis record, then every leaf against the genesis identity. `kds_vcek` is
+/// the VCEK from AMD KDS, for a record that carries none.
 pub fn check(
     record_json: &[u8],
+    kds_vcek: Option<&[u8]>,
     leaves: &[Vec<u8>],
     expect: &Expectations<'_>,
     roots: &Roots,
 ) -> anyhow::Result<Checked> {
     let record = GenesisRecord::from_json(record_json).context("parse the genesis record")?;
+    let (vcek, vcek_source) = match (&record.vcek, kds_vcek) {
+        (Some(v), _) => (v.as_slice(), "host certificate table"),
+        (None, Some(v)) => (v, "AMD KDS"),
+        (None, None) => bail!("the genesis record carries no VCEK and none came from AMD KDS"),
+    };
     let genesis = record
-        .verify(expect, roots)
+        .verify_with_vcek(vcek, expect, roots)
         .context("verify the genesis record")?;
     if leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
@@ -224,6 +238,7 @@ pub fn check(
         genesis_tcb: genesis.tcb.to_string(),
         product: genesis.product.to_string(),
         chip_id: hex::encode(genesis.chip_id),
+        vcek_source: vcek_source.into(),
         live,
         pin: String::new(),
     })
@@ -281,7 +296,7 @@ pub fn save_pin(path: &Path, genesis: &str) -> anyhow::Result<()> {
 
 pub fn render(c: &Checked) -> String {
     let mut out = format!(
-        "url          {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nchip         {} {}\n",
+        "url          {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nchip         {} {}\nvcek         from the {}\n",
         c.url,
         c.genesis,
         c.genesis_id,
@@ -289,7 +304,8 @@ pub fn render(c: &Checked) -> String {
         c.genesis_measurement,
         c.genesis_tcb,
         c.product,
-        c.chip_id
+        c.chip_id,
+        c.vcek_source
     );
     for l in &c.live {
         out.push_str(&format!(
@@ -299,6 +315,43 @@ pub fn render(c: &Checked) -> String {
     }
     out.push_str(&format!("pin          {}\n", c.pin));
     out
+}
+
+/// Fetches the VCEK for a report from AMD KDS. It tries each product that fits the report and
+/// retries rate limits and server errors. The caller checks the VCEK against the pinned roots.
+async fn fetch_kds_vcek(report: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .timeout(TIMEOUT)
+        .build()?;
+    for url in kds_vcek_urls(report)? {
+        for attempt in 1..=3u32 {
+            let response = client
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("GET {url}"))?;
+            let status = response.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                break;
+            }
+            if status.is_success() {
+                let body = response.bytes().await?;
+                if body.is_empty() || body.len() > MAX_VCEK_LEN {
+                    bail!("GET {url}: a VCEK of {} bytes", body.len());
+                }
+                return Ok(body.to_vec());
+            }
+            let retry =
+                status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            if !retry || attempt == 3 {
+                bail!("GET {url}: {status}");
+            }
+            tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+        }
+    }
+    bail!("AMD KDS has no VCEK for this report's chip and TCB")
 }
 
 /// Fetches the genesis record and returns it with every leaf certificate the server presented.
@@ -427,6 +480,7 @@ mod tests {
         let leaves: Vec<Vec<u8>> = leaves.iter().map(|l| l.to_vec()).collect();
         check(
             record,
+            None,
             &leaves,
             &expectations(allow, &none, testing::TCB),
             &testing::roots(),
@@ -462,6 +516,7 @@ mod tests {
         let none = Revocations::default();
         let err = check(
             GENESIS,
+            None,
             &[LEAF.to_vec()],
             &expectations(&allow, &none, testing::TCB),
             &Roots::pinned().unwrap(),
@@ -583,5 +638,42 @@ mod tests {
             r#"{{"version":1,"releases":[{{"release":"{RELEASE}","measurement":"{m}","policy":"0x30000"}}]}}"#
         );
         assert!(load_allowlist(list.as_bytes(), Some(RELEASE)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod kds_tests {
+    use super::*;
+    use triton_attest::testing;
+
+    #[test]
+    fn a_record_without_a_vcek_uses_the_kds_vcek() {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(include_bytes!("testdata/genesis.json")).unwrap();
+        v.as_object_mut().unwrap().remove("vcek");
+        let record = serde_json::to_vec(&v).unwrap();
+        let json = format!(
+            r#"{{"version":1,"releases":[{{"release":"kbs-v0.1.0","measurement":"{}","policy":"0x30000"}}]}}"#,
+            hex::encode(testing::ReportFields::default().measurement)
+        );
+        let allow = load_allowlist(json.as_bytes(), None).unwrap();
+        let none = Revocations::default();
+        let expect = expectations(&allow, &none, testing::TCB);
+        let leaf = include_bytes!("testdata/leaf.der").to_vec();
+        let roots = testing::roots();
+        let err = check(&record, None, std::slice::from_ref(&leaf), &expect, &roots).unwrap_err();
+        assert!(format!("{err:#}").contains("KDS"), "{err:#}");
+        let c = check(
+            &record,
+            Some(testing::VCEK_DER),
+            std::slice::from_ref(&leaf),
+            &expect,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(c.vcek_source, "AMD KDS");
+        // A VCEK for another chip fails the report checks.
+        let other = include_bytes!("../../../triton-attest/tests/data/vcek_milan.der");
+        assert!(check(&record, Some(other), &[leaf], &expect, &roots).is_err());
     }
 }

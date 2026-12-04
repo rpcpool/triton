@@ -305,7 +305,7 @@ pub fn write_genesis_record(
         let record = GenesisRecord {
             doc,
             report: evidence.report,
-            vcek: evidence.vcek,
+            vcek: Some(evidence.vcek),
         };
         write_atomic(&path, &record.to_json()?, false)?;
     }

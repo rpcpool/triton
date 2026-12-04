@@ -22,7 +22,7 @@ fn record_with(fields: ReportFields) -> GenesisRecord {
     GenesisRecord {
         doc: doc(),
         report: testing::signed_report(&fields),
-        vcek: testing::VCEK_DER.to_vec(),
+        vcek: Some(testing::VCEK_DER.to_vec()),
     }
 }
 
@@ -153,7 +153,10 @@ fn malformed_records_are_rejected() {
             m.insert("extra".into(), 1.into());
         }),
         mutate(&|m| {
-            m.remove("vcek");
+            m.remove("report");
+        }),
+        mutate(&|m| {
+            m.insert("vcek".into(), serde_json::Value::Null);
         }),
         mutate(&|m| {
             m.insert("v".into(), 2.into());
@@ -183,4 +186,45 @@ fn malformed_records_are_rejected() {
             String::from_utf8_lossy(&json[..json.len().min(200)])
         );
     }
+}
+
+#[test]
+fn a_record_without_a_vcek_verifies_with_one_from_elsewhere() {
+    let r = GenesisRecord {
+        vcek: None,
+        ..record()
+    };
+    let json = r.to_json().unwrap();
+    assert!(!String::from_utf8_lossy(&json).contains("vcek"));
+    let parsed = GenesisRecord::from_json(&json).unwrap();
+    assert_eq!(parsed, r);
+    let allow = allowlist(MEASUREMENT, "0x30000");
+    assert!(matches!(check(&parsed, &allow), Err(Error::Genesis(_))));
+    let none = Revocations::default();
+    parsed
+        .verify_with_vcek(testing::VCEK_DER, &expect(&allow, &none), &testing::roots())
+        .unwrap();
+    let milan = include_bytes!("data/vcek_milan.der");
+    assert!(
+        parsed
+            .verify_with_vcek(milan, &expect(&allow, &none), &testing::roots())
+            .is_err()
+    );
+}
+
+#[test]
+fn kds_urls_name_the_chip_and_tcb() {
+    let urls = triton_attest::genesis::kds_vcek_urls(&record().report).unwrap();
+    let chip = hex::encode(testing::chip_id());
+    assert_eq!(
+        urls,
+        [
+            format!(
+                "https://kdsintf.amd.com/vcek/v1/Milan/{chip}?blSPL=03&teeSPL=00&snpSPL=08&ucodeSPL=115"
+            ),
+            format!(
+                "https://kdsintf.amd.com/vcek/v1/Genoa/{chip}?blSPL=03&teeSPL=00&snpSPL=08&ucodeSPL=115"
+            ),
+        ]
+    );
 }

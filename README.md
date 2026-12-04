@@ -162,7 +162,7 @@ The confidential KBS creates its identity once, at genesis. It publishes that id
 
 | Check | Passes when |
 |---|---|
-| VCEK chain | The VCEK in the record chains to the pinned AMD ARK and ASK. |
+| VCEK chain | The VCEK chains to the pinned AMD ARK and ASK. The record carries the VCEK from the host's SNP certificate table when the host has one. Otherwise the command fetches it from AMD KDS (`kdsintf.amd.com`) by the report's chip ID and TCB. |
 | signature | The VCEK signs the raw report bytes, and every reserved report byte is zero. |
 | report data | REPORT_DATA equals SHA-512 of the canonical genesis doc. |
 | measurement | MEASUREMENT is in `--measurements` and its release is not in `--revocations`. The doc names the same release. |

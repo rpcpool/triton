@@ -1,6 +1,7 @@
 //! The genesis record: the KBS identity that genesis created, bound to an SNP report.
 //! The genesis doc names the TMK-derived public keys. REPORT_DATA is SHA-512 of its canonical
-//! JSON, and that hash is the value clients pin. The record adds the raw report and the VCEK.
+//! JSON, and that hash is the value clients pin. The record adds the raw report and, when the
+//! host supplies one, the VCEK.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -15,8 +16,8 @@ use x509_cert::der::{Decode as _, Encode as _};
 use crate::allowlist::check_release_tag;
 use crate::binding::BindingDoc;
 use crate::ratls::verify_leaf;
-use crate::report::REPORT_LEN;
-use crate::roots::Roots;
+use crate::report::{REPORT_LEN, Report};
+use crate::roots::{Product, Roots};
 use crate::verify::{Expectations, Verified, verify_with_roots};
 use crate::{Error, Result};
 
@@ -131,22 +132,33 @@ pub fn parse_pin(pin: &str) -> Result<[u8; 64]> {
     Ok(out)
 }
 
-/// The JSON form of a record: `{doc, report, v, vcek}`. `report` and `vcek` are unpadded base64url.
+/// The JSON form of a record: `{doc, report, v, vcek?}`. `report` and `vcek` are unpadded base64url.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecordJson {
     doc: String,
     report: String,
     v: u32,
-    vcek: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_string"
+    )]
+    vcek: Option<String>,
 }
 
-/// The genesis doc with the raw report whose REPORT_DATA is the doc hash, and the DER VCEK.
+/// An optional field that, when present, must be a string and never `null`.
+fn present_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+/// The genesis doc with the raw report whose REPORT_DATA is the doc hash. The DER VCEK comes
+/// from the host's certificate table when it has one; otherwise a verifier fetches it from AMD KDS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenesisRecord {
     pub doc: GenesisDoc,
     pub report: Vec<u8>,
-    pub vcek: Vec<u8>,
+    pub vcek: Option<Vec<u8>>,
 }
 
 impl GenesisRecord {
@@ -158,7 +170,7 @@ impl GenesisRecord {
             doc,
             report: URL_SAFE_NO_PAD.encode(&self.report),
             v: VERSION,
-            vcek: URL_SAFE_NO_PAD.encode(&self.vcek),
+            vcek: self.vcek.as_ref().map(|v| URL_SAFE_NO_PAD.encode(v)),
         })
         .map_err(|e| Error::Genesis(e.to_string()))?;
         Ok(out)
@@ -183,12 +195,18 @@ impl GenesisRecord {
         if report.len() != REPORT_LEN {
             return Err(bad("report has the wrong length"));
         }
-        let vcek = URL_SAFE_NO_PAD
-            .decode(&raw.vcek)
-            .map_err(|_| bad("vcek is not unpadded base64url"))?;
-        if vcek.is_empty() || vcek.len() > MAX_VCEK_LEN {
-            return Err(bad("vcek length out of range"));
-        }
+        let vcek = match raw.vcek {
+            Some(v) => {
+                let vcek = URL_SAFE_NO_PAD
+                    .decode(v)
+                    .map_err(|_| bad("vcek is not unpadded base64url"))?;
+                if vcek.is_empty() || vcek.len() > MAX_VCEK_LEN {
+                    return Err(bad("vcek length out of range"));
+                }
+                Some(vcek)
+            }
+            None => None,
+        };
         Ok(Self { doc, report, vcek })
     }
 
@@ -200,12 +218,27 @@ impl GenesisRecord {
     /// Verifies the report against `roots` and `expect` with REPORT_DATA = the doc hash, and
     /// that the doc names the release the allowlist assigns to the MEASUREMENT.
     /// `expect.report_data` is ignored.
+    /// The record must carry a VCEK; see [`GenesisRecord::verify_with_vcek`] otherwise.
     pub fn verify(&self, expect: &Expectations<'_>, roots: &Roots) -> Result<Verified> {
+        let vcek = self.vcek.as_deref().ok_or_else(|| {
+            Error::Genesis("the record carries no VCEK; fetch it from AMD KDS".into())
+        })?;
+        self.verify_with_vcek(vcek, expect, roots)
+    }
+
+    /// [`GenesisRecord::verify`] with a VCEK from elsewhere, such as AMD KDS. The VCEK still
+    /// has to chain to `roots` and match the report's chip ID and TCB.
+    pub fn verify_with_vcek(
+        &self,
+        vcek: &[u8],
+        expect: &Expectations<'_>,
+        roots: &Roots,
+    ) -> Result<Verified> {
         let expect = Expectations {
             report_data: self.hash()?,
             ..expect.clone()
         };
-        let verified = verify_with_roots(&self.report, &self.vcek, &expect, roots)?;
+        let verified = verify_with_roots(&self.report, vcek, &expect, roots)?;
         if self.doc.release != verified.release {
             return Err(Error::Genesis(format!(
                 "release {} is not the allowlisted release {}",
@@ -215,6 +248,40 @@ impl GenesisRecord {
         Ok(verified)
     }
 }
+
+/// The AMD KDS URLs that may serve the VCEK for a raw report, one per product that matches the
+/// report's TCB layout. KDS answers 404 for the wrong product.
+pub fn kds_vcek_urls(report: &[u8]) -> Result<Vec<String>> {
+    let report = Report::from_bytes(report)?;
+    let tcb = report.reported_tcb()?;
+    let mut urls = Vec::new();
+    for product in Product::ALL {
+        if product.has_fmc() != report.turin_tcb_layout() {
+            continue;
+        }
+        // Turin keys the VCEK by the first 8 bytes of CHIP_ID.
+        let chip = match product {
+            Product::Turin => &report.chip_id()[..8],
+            _ => &report.chip_id()[..],
+        };
+        let mut url = format!(
+            "{KDS}/vcek/v1/{product}/{}?blSPL={:02}&teeSPL={:02}&snpSPL={:02}&ucodeSPL={:02}",
+            hex::encode(chip),
+            tcb.bootloader,
+            tcb.tee,
+            tcb.snp,
+            tcb.microcode
+        );
+        if let Some(fmc) = tcb.fmc {
+            url.push_str(&format!("&fmcSPL={fmc:02}"));
+        }
+        urls.push(url);
+    }
+    Ok(urls)
+}
+
+/// The AMD Key Distribution Service.
+pub const KDS: &str = "https://kdsintf.amd.com";
 
 /// Verifies a live RA-TLS leaf as [`verify_leaf`] does, then requires the genesis identity:
 /// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys.
