@@ -191,6 +191,44 @@ pub fn verify_evidence(
     Ok((verified, binding))
 }
 
+/// Checks that the leaf's subjectAltName names `host`: an IP address entry for an IP literal,
+/// otherwise a DNS entry equal to `host` without case or a trailing dot. Wildcards never match.
+pub fn check_server_name(leaf_der: &[u8], host: &str) -> Result<()> {
+    use std::net::IpAddr;
+    use x509_cert::ext::pkix::SubjectAltName;
+    use x509_cert::ext::pkix::name::GeneralName;
+
+    let mismatch = || Error::ServerName(host.to_owned());
+    let cert = x509_cert::Certificate::from_der(leaf_der).map_err(|e| Error::Cmw(e.to_string()))?;
+    let (_, san) = cert
+        .tbs_certificate()
+        .get_extension::<SubjectAltName>()
+        .map_err(|e| Error::Cmw(format!("subjectAltName: {e}")))?
+        .ok_or_else(mismatch)?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let ip: Option<IpAddr> = bare.parse().ok();
+    let dns = host.strip_suffix('.').unwrap_or(host);
+    let found = san.0.iter().any(|name| match (name, ip) {
+        (GeneralName::IpAddress(octets), Some(ip)) => {
+            let want = match ip {
+                IpAddr::V4(v4) => v4.octets().to_vec(),
+                IpAddr::V6(v6) => v6.octets().to_vec(),
+            };
+            octets.as_bytes() == want.as_slice()
+        }
+        (GeneralName::DnsName(name), None) => {
+            !dns.is_empty()
+                && !name.as_str().contains('*')
+                && name.as_str().eq_ignore_ascii_case(dns)
+        }
+        _ => false,
+    });
+    if found { Ok(()) } else { Err(mismatch()) }
+}
+
 /// The binding doc must name the release that the allowlist assigns to the MEASUREMENT.
 fn check_release(binding: &BindingDoc, verified: &Verified) -> Result<()> {
     if binding.release != verified.release {

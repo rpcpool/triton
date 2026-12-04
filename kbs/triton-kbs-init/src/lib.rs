@@ -8,6 +8,7 @@ pub mod config;
 #[cfg(all(target_os = "linux", feature = "snp-diag"))]
 pub mod diag;
 pub mod disk;
+pub mod endorse;
 pub mod evidence;
 #[cfg(target_os = "linux")]
 pub mod fatal;
@@ -68,6 +69,10 @@ pub enum Error {
     Tls(String),
     #[error("{0}: {1}")]
     Io(String, std::io::Error),
+    #[error("network: {0}")]
+    Net(String),
+    #[error("VCEK: {0}")]
+    Vcek(String),
     #[error("build configuration: {0}")]
     Config(String),
     #[error("supervised service: {0}")]

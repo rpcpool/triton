@@ -21,6 +21,7 @@ This README and the files below describe the design.
 |---|---|
 | `crates/triton-attest` | SNP report parsing, the VCEK chain to pinned AMD ARK and ASK (Milan, Genoa, Turin), TCB minimums, guest policy, the MEASUREMENT allowlist and revocations, the RA-TLS binding doc and the genesis record. The CLI and the KBS both use it. |
 | `kbs/triton-kbs-init` | The KBS VM core. tini runs it as the only child of PID 1. It mounts the VM filesystems, unseals TMK from a data disk header slot with `SNP_GET_DERIVED_KEY` (VCEK root, POLICY, MEASUREMENT and TCB_VERSION), opens the encrypted data area, derives the CA, token, registry and storage keys from TMK, serves the RA-TLS leaf, `/.well-known/triton-kbs/evidence` and `/.well-known/triton-kbs/genesis`, forwards the KBS protocol paths to Trustee, and supervises Trustee. On a blank data disk it runs genesis. Tests use deterministic doubles for the PSP, the report source and the disk. |
+| `kbs/launcher` | `triton_kbs_launch.py`, the host-side launcher that the deployment image runs. It fetches the VCEK chain and starts QEMU. See [Launcher](#launcher). |
 | `kbs/trustee` | The Trustee pin, its configs, the token signer placeholder and the resource policy. `default.nix` builds the static `kbs` and `grpc-as` binaries. |
 | `kbs/workspace.toml` | The KBS-only Cargo workspace. The flake installs it as the root `Cargo.toml`. |
 | `kbs/Cargo.lock` | The root `Cargo.lock`, pruned to the KBS workspace. |
@@ -33,7 +34,48 @@ This README and the files below describe the design.
 
 PID 1 is a static [tini](https://github.com/krallin/tini) (MIT). It reaps orphans and forwards SIGTERM and SIGINT to `triton-kbs-init`, its only child. The kernel starts it with `rdinit=/sbin/tini -- -g /sbin/triton-kbs-init`. The kernel passes the words after the first `--` to init as arguments and stops at a second `--`, so the command line has only one.
 
-`triton-kbs-init` never exits. It mounts `/proc`, `/sys`, devtmpfs on `/dev` and a tmpfs on `/run`, waits for the data disk and reads its header slots before it opens `/dev/sev-guest`. It disables core dumps. On a fatal error, a panic, SIGTERM or SIGINT it logs the reason, syncs and powers the VM off. If the power-off fails it aborts, tini exits and the kernel panics.
+`triton-kbs-init` never exits. It mounts `/proc`, `/sys`, devtmpfs on `/dev` and a tmpfs on `/run`, waits for the data disk, configures the network and reads the data disk header slots before it opens `/dev/sev-guest`. It disables core dumps.
+
+## Network
+
+The VM has one `virtio-net-pci` NIC on QEMU user-mode networking. The launcher starts QEMU with `restrict=on`, so the guest cannot open connections to the host or the internet. Only the `hostfwd` rule reaches the guest: the host's port 443 forwards to the guest's port 443.
+
+- **Address.** The init sets a static address with ioctls: `eth0` at 10.0.2.15/24 with a default route via 10.0.2.2. These are QEMU's user-mode defaults. They are constants in `config.rs`, so the measurement covers them. `launch.json` holds the same values under `net`, and a unit test keeps them equal. There is no DHCP client.
+- **Fail closed.** The init waits up to 10 s for the interface. Without it the VM powers off with `network: interface eth0 is missing`.
+- **Log.** A good configuration logs `network eth0 10.0.2.15/24 via 10.0.2.2`.
+
+The guest needs no outbound traffic. The host fetches the VCEK chain and passes it in fw_cfg, as [VCEK](#vcek) describes.
+
+## VCEK
+
+The genesis record, the RA-TLS leaf and the evidence endpoint each carry the VCEK that signs the report. Before genesis or unsealing, the init finds that VCEK and checks it. Without a verified VCEK it powers off.
+
+1. It takes a report with `SNP_GET_EXT_REPORT`. If the host's certificate table holds a VCEK, the init uses it.
+2. If that table is empty, the init reads `/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/snp-certs/raw` (`CONFIG_FW_CFG_SYSFS=y`). Without the file it powers off with `VCEK: the host certificate table is empty and fw_cfg opt/one.triton/snp-certs is missing`.
+3. The fw_cfg file is a GHCB certificate table: 24-byte entries of GUID, little-endian u32 offset and u32 length, then a 24-byte zero entry, then the DER certificates. The GUIDs are the VCEK, ASK and ARK GUIDs from the GHCB specification. `triton_attest::certtable` parses it strictly: exactly one VCEK, ASK and ARK, each 1 to 4096 bytes, back to back after the terminator in entry order, with no trailing bytes.
+4. The fw_cfg table is host input, so the init trusts none of it before these checks: the VCEK chains to the pinned ASK, the table's ASK and ARK equal the pinned ones, the VCEK's hwID and TCB equal the report's CHIP_ID and REPORTED_TCB, and the VCEK signs the report. Any failure powers the VM off.
+5. Every later report must match the same VCEK and verify with it. A report after a host TCB change does not, so the evidence endpoint answers 503 until the VM restarts with a new VCEK.
+
+The init logs `VCEK from <source>: <product> chip <hwID> tcb <TCB>`.
+
+## Launcher
+
+`kbs/launcher/triton_kbs_launch.py` runs on the host side, in the deployment image next to QEMU. It needs Python 3 and has no other dependencies.
+
+- **Chip and TCB.** `SEV_GET_ID2` and `SNP_PLATFORM_STATUS` on `/dev/sev` give the chip ID and REPORTED_TCB. Both commands work on a read-only descriptor and need no guest. The product comes from the CPU family and model in `/proc/cpuinfo`, or from `--product`. A masked chip ID fails.
+- **Certificates.** It fetches the VCEK from AMD KDS at `/vcek/v1/<product>/<hwid>?blSPL=..&teeSPL=..&snpSPL=..&ucodeSPL=..`, with `&fmcSPL=..` on Turin, where `hwid` is the first 8 bytes of the chip ID. It fetches the ASK and ARK from `/vcek/v1/<product>/cert_chain`. It caches the files and the certificate table under `<cache>/<product>/<hwid>/<tcb>/`.
+- **QEMU.** It builds the QEMU command from `launch.json` and the image folder: the measured launch, the data disk, the user-mode NIC with `restrict=on` and `hostfwd`, and `-fw_cfg name=opt/one.triton/snp-certs,file=<table>`. `--dry-run` prints the command. `--host-port` and `--bind` set the forwarded host port.
+- **TCB change.** It runs QEMU as a child and reads REPORTED_TCB every `--tcb-interval` seconds. When the TCB changes it stops QEMU and exits with code 75, so the pod restarts and fetches a matching VCEK.
+- **Test helper.** `blob --vcek --ask --ark -o` writes a certificate table from DER or PEM files. The boot smoke uses it with the test chain.
+
+The launcher checks only the certificate format. The guest does the trust checks.
+
+```bash
+triton_kbs_launch.py run --image /opt/kbs-image --disk /data/kbs.img --cache /var/cache/triton-kbs
+python3 -m unittest discover -s kbs/launcher
+```
+
+A port below 1024 needs `CAP_NET_BIND_SERVICE` or a lower `net.ipv4.ip_unprivileged_port_start` in the pod. On a fatal error, a panic, SIGTERM or SIGINT it logs the reason, syncs and powers the VM off. If the power-off fails it aborts, tini exits and the kernel panics.
 
 ## Data disk
 
@@ -58,7 +100,7 @@ The host attaches one raw block device. The host is untrusted, so the guest trea
 
 ### Test boot
 
-The `insecure-test-boot` feature replaces `/dev/sev-guest` with a fixed fake PSP. It uses the same header rules and genesis as the release boot, and writes the genesis record with reports signed by the test AMD chain from `triton-attest`. Every test boot also reseals into the other slot. It then serves the TLS listener with test-signed reports, starts Trustee and probes it. The probes check the RCAR `auth` and `attest` answers, a resource read without a token, the evidence endpoint, the genesis record and the live leaf as the CLI checks them, every admin path (404 at the proxy, 401 from Trustee on loopback), and that the stored resource policy matches the image. Each good test boot then changes the stored policy, and the next boot checks that the init restored it. Only the `kbs-test` and `kbs-test-initrd` flake outputs enable it. The boot smoke job uses them to format, reopen and tamper with a disk. In the same job the release initrd boots a blank disk under TCG: it powers off at the missing `/dev/sev-guest` before genesis starts, and the disk stays all zeros. Every test boot prints `INSECURE TEST BUILD`. The image job fails if the measured init contains that string, and the feature does not compile when `TRITON_KBS_RELEASE` is set.
+The `insecure-test-boot` feature replaces `/dev/sev-guest` with a fixed fake PSP. It uses the same header rules and genesis as the release boot, and writes the genesis record with reports signed by the test AMD chain from `triton-attest`. Every test boot also reseals into the other slot. It then serves the TLS listener with test-signed reports, starts Trustee and probes it. The probes check the RCAR `auth` and `attest` answers, a resource read without a token, the evidence endpoint, the genesis record and the live leaf as the CLI checks them, every admin path (404 at the proxy, 401 from Trustee on loopback), and that the stored resource policy matches the image. Each good test boot then changes the stored policy, and the next boot checks that the init restored it. Only the `kbs-test` and `kbs-test-initrd` flake outputs enable it. The boot smoke job uses them to format, reopen and tamper with a disk. In the same job the release initrd boots a blank disk under TCG: it configures the network, powers off at the missing `/dev/sev-guest` before genesis starts, and the disk stays all zeros. Without a NIC it powers off at the network step. The test boots run on the launcher's user-mode network. The runner fetches the genesis record and the leaf through the forwarded port, checks the leaf names and the genesis hash, and the guest checks that `restrict=on` blocks its own outbound connection. One test boot gets the test chain as a fw_cfg certificate table and verifies it as the release boot does. A truncated table powers off before genesis. Every test boot prints `INSECURE TEST BUILD`. The image job fails if the measured init contains that string, and the feature does not compile when `TRITON_KBS_RELEASE` is set.
 
 ## Genesis record
 
@@ -77,9 +119,9 @@ The genesis doc is canonical JSON (RFC 8785: sorted keys, no whitespace, no esca
 The doc holds no time, because the VM has no trusted clock. It holds no MEASUREMENT or TCB: the report carries both, signed by the chip. The doc is a function of TMK and the release, so a rewrite after an interrupted boot gives the same doc.
 
 - **Report.** REPORT_DATA is SHA-512 of the canonical doc. This value is the genesis hash, and clients pin it. The init gets the report and the VCEK from `SNP_GET_EXT_REPORT` and checks the VCEK chain, the signature and REPORT_DATA before it stores anything.
-- **Record.** `{"doc": "<canonical doc>", "report": "<base64url raw report>", "v": 1, "vcek": "<base64url DER VCEK>"}`, at most 16 KiB. `vcek` is optional. The init fills it from the host's SNP certificate table, and a verifier fetches the VCEK from AMD KDS when it is absent. It is `genesis.json` on the encrypted data area. Every boot loads it and checks that it names the keys of the unsealed TMK, and powers off if it does not. The init then logs `genesis <hash>`.
+- **Record.** `{"doc": "<canonical doc>", "report": "<base64url raw report>", "v": 1, "vcek": "<base64url DER VCEK>"}`, at most 16 KiB. `vcek` is optional in the format. The init always fills it with the verified VCEK from [VCEK](#vcek). A verifier fetches the VCEK from AMD KDS when a record has none. It is `genesis.json` on the encrypted data area. Every boot loads it and checks that it names the keys of the unsealed TMK, and powers off if it does not. The init then logs `genesis <hash>`.
 - **Endpoint.** The init serves the stored bytes at `GET /.well-known/triton-kbs/genesis` on its own TLS listener. The proxy never forwards the path to Trustee.
-- **Client.** `triton kbs verify` parses the record strictly, verifies the report against the pinned AMD roots, a MEASUREMENT allowlist, the guest policy and a TCB minimum, and requires the doc release to be the allowlisted release. It then checks that the genesis CA key signs the live TLS leaf and that the leaf's binding doc names the genesis keys. Last it compares the genesis hash with the pin. Trust on first use needs `--tofu`. See the root `README.md`.
+- **Client.** `triton kbs verify` parses the record strictly, verifies the report against the pinned AMD roots, a MEASUREMENT allowlist, the guest policy and a TCB minimum, and requires the doc release to be the allowlisted release. It checks that the live TLS leaf names the host of `--url` in its subjectAltName. It then checks that the genesis CA key signs the live TLS leaf and that the leaf's binding doc names the genesis keys. Last it compares the genesis hash with the pin. Trust on first use needs `--tofu`. See the root `README.md`.
 
 ## Trustee
 
@@ -91,7 +133,8 @@ The image runs vanilla Trustee: `kbs` and the gRPC attestation service `grpc-as`
 - **Config.** `kbs.toml`, `as.json` and `no-token-signer.pem` are in the initrd under `/etc/trustee`, so the measurement covers them. Nothing comes from the host. `kbs` serves plain HTTP on loopback. `[admin]` is `DenyAll`, so every admin path answers 401 on loopback, and the proxy never forwards one. Trustee trusts one attestation token signer, `no-token-signer.pem`, whose private key was destroyed when it was made. It is a temporary placeholder: no token verifies, so every resource request fails before the policy runs, until the triton plugin brings a token key derived from TMK.
 - **Storage.** The KBS resource policy and resources are under `/var/lib/triton-kbs/trustee` on the encrypted data disk (LocalFs). RCAR sessions, the AS policies and reference values stay in memory, so each AS start loads Trustee's built-in policies.
 - **Policy.** The resource policy denies every request until the triton plugin exists. Its `platform_ok` rule holds the platform rules for later allow rules: an affirming SNP EAR, no debug, no migration agent, and a reported TCB at or above `MIN_SEAL_TCB`. A unit test keeps `min_tcb` equal to `MIN_SEAL_TCB`. Trustee keeps a stored policy and never replaces it, so before each start the init writes the image's `resource-policy.rego` over the stored copy.
-- **Start.** The init starts Trustee only after it has unsealed TMK, opened the data disk, written the policy and bound port 443. It brings up `lo` first.
+- **VCEKs.** The VM has no outbound network, so the AS cannot reach AMD KDS. `as.json` sets the SNP verifier's `vcek_sources` to one `OfflineStore` at `/run/triton-kbs/kds-store`. Before Trustee starts, the init writes its own verified VCEK there as `vcek/<hwid>/<tcb>_vcek.der` and `vcek/<hwid>/vcek.der`, the names Trustee v0.23.0 looks up. Trustee then verifies guests on the same chip and TCB. A guest on another chip must send its certificate chain in its evidence, which Trustee checks against its own AMD roots. A shared store for other chips is a follow-up.
+- **Start.** The init starts Trustee only after it has unsealed TMK, opened the data disk, written the policy and the VCEK, and bound port 443. It configures the network at boot.
 
 ### One TLS listener
 
@@ -114,6 +157,7 @@ These build-time variables go into the measured binary:
 | `TRITON_KBS_RELEASE` | The release tag in the binding doc. |
 | `TRITON_KBS_DATA_DEVICE` | The data disk device. The image build sets `/dev/vda`. Unset makes every boot power off. |
 | `TRITON_KBS_DATA_FSTYPE` | The filesystem on the encrypted data area. The default is `ext4`. |
+| `TRITON_KBS_SERVER_NAMES` | The DNS names and IP addresses in the RA-TLS leaf's subjectAltName, separated by commas or whitespace. The flake sets `serverNames`, by default `kbs.ontriton.io 10.43.0.51`: the public host and the in-cluster Service address. A bad entry powers the VM off. |
 | `TRITON_KBS_CHILD` | The supervised services, separated by `;`. Each is a whitespace-separated argv with an absolute path. Unset runs none. The flake sets `grpc-as` and `kbs`. Each service restarts with backoff from 1 s to 30 s; the sixth failure in a row powers the VM off. |
 
 ## Build inputs

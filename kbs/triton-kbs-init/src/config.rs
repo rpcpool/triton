@@ -1,11 +1,12 @@
 //! Build-time configuration. It is compiled into the measured image; nothing here is read
 //! from the host at run time.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use triton_attest::Tcb;
 
 use crate::ratls::ServerNames;
+use crate::{Error, Result};
 
 /// This build's release tag. The release build sets `TRITON_KBS_RELEASE`.
 pub const RELEASE: &str = match option_env!("TRITON_KBS_RELEASE") {
@@ -46,13 +47,74 @@ pub const MIN_SEAL_TCB: Tcb = Tcb {
     fmc: None,
 };
 
-/// The public host name and the guest Service address.
-pub fn server_names() -> ServerNames {
-    ServerNames {
-        dns: vec!["kbs.ontriton.io".into()],
-        ips: vec![IpAddr::V4(Ipv4Addr::new(10, 43, 0, 51))],
+/// The RA-TLS leaf names from `TRITON_KBS_SERVER_NAMES`: DNS names and IP addresses,
+/// separated by commas or whitespace. The default is the public host and the guest Service address.
+pub const SERVER_NAMES: &str = match option_env!("TRITON_KBS_SERVER_NAMES") {
+    Some(names) => names,
+    None => "kbs.ontriton.io 10.43.0.51",
+};
+
+/// [`SERVER_NAMES`], parsed. A bad entry is a build configuration error.
+pub fn server_names() -> Result<ServerNames> {
+    ServerNames::parse(SERVER_NAMES)
+}
+
+/// The guest network interface and its static IPv4 configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuestNet {
+    pub interface: &'static str,
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Ipv4Addr,
+}
+
+/// QEMU user-mode networking defaults: the guest is 10.0.2.15/24 and the host side is 10.0.2.2.
+/// `launch.json` holds the same values for the launcher.
+pub const GUEST_NET: GuestNet = GuestNet {
+    interface: "eth0",
+    address: Ipv4Addr::new(10, 0, 2, 15),
+    prefix: 24,
+    gateway: Ipv4Addr::new(10, 0, 2, 2),
+};
+
+impl GuestNet {
+    pub fn netmask(&self) -> Ipv4Addr {
+        Ipv4Addr::from(
+            u32::MAX
+                .checked_shl(32 - u32::from(self.prefix))
+                .unwrap_or(0),
+        )
+    }
+
+    /// Checks that the address and the gateway are distinct hosts in one subnet.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |why: &str| Err(Error::Config(format!("guest network {self:?}: {why}")));
+        let name = self.interface.as_bytes();
+        if name.is_empty() || name.len() >= 16 || !name.iter().all(|b| b.is_ascii_alphanumeric()) {
+            return bad("bad interface name");
+        }
+        if !(8..=30).contains(&self.prefix) {
+            return bad("prefix must be 8 to 30");
+        }
+        let mask = u32::from(self.netmask());
+        let (a, g) = (u32::from(self.address), u32::from(self.gateway));
+        if a & mask != g & mask {
+            return bad("the gateway is not in the subnet");
+        }
+        for host in [a, g] {
+            if host & !mask == 0 || host & !mask == !mask {
+                return bad("an address is the network or broadcast address");
+            }
+        }
+        if a == g {
+            return bad("the address is the gateway");
+        }
+        Ok(())
     }
 }
+
+/// Trustee's offline VCEK store on tmpfs. `as.json` names it.
+pub const KDS_STORE: &str = "/run/triton-kbs/kds-store";
 
 #[cfg(test)]
 mod tests {
@@ -69,6 +131,89 @@ mod tests {
         assert!(rego.lines().any(|l| l == want), "{want}");
         assert!(rego.lines().any(|l| l == "default allow := false"));
         assert!(!rego.lines().any(|l| l.starts_with("allow")));
+    }
+
+    #[test]
+    fn the_default_names_are_the_public_host_and_the_service_address() {
+        let names = ServerNames::parse("kbs.ontriton.io 10.43.0.51").unwrap();
+        assert_eq!(names.dns, ["kbs.ontriton.io"]);
+        assert_eq!(names.ips, [std::net::IpAddr::from([10, 43, 0, 51])]);
+        server_names().unwrap();
+    }
+
+    #[test]
+    fn the_guest_network_matches_launch_json() {
+        GUEST_NET.validate().unwrap();
+        let launch: serde_json::Value =
+            serde_json::from_str(include_str!("../../image/launch.json")).unwrap();
+        let net = &launch["net"];
+        assert_eq!(net["interface"], GUEST_NET.interface);
+        assert_eq!(net["address"], GUEST_NET.address.to_string());
+        assert_eq!(net["prefix"], GUEST_NET.prefix);
+        assert_eq!(net["gateway"], GUEST_NET.gateway.to_string());
+        let port: SocketAddr = LISTEN.parse().unwrap();
+        assert_eq!(net["port"], port.port());
+        assert_eq!(GUEST_NET.netmask(), Ipv4Addr::new(255, 255, 255, 0));
+    }
+
+    #[test]
+    fn bad_guest_networks_fail() {
+        let ip = Ipv4Addr::new;
+        for bad in [
+            GuestNet {
+                prefix: 31,
+                ..GUEST_NET
+            },
+            GuestNet {
+                prefix: 4,
+                ..GUEST_NET
+            },
+            GuestNet {
+                gateway: ip(10, 0, 3, 2),
+                ..GUEST_NET
+            },
+            GuestNet {
+                gateway: GUEST_NET.address,
+                ..GUEST_NET
+            },
+            GuestNet {
+                address: ip(10, 0, 2, 0),
+                ..GUEST_NET
+            },
+            GuestNet {
+                address: ip(10, 0, 2, 255),
+                ..GUEST_NET
+            },
+            GuestNet {
+                interface: "",
+                ..GUEST_NET
+            },
+            GuestNet {
+                interface: "eth0/../x",
+                ..GUEST_NET
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let small = GuestNet {
+            address: ip(192, 168, 7, 9),
+            gateway: ip(192, 168, 7, 1),
+            prefix: 28,
+            ..GUEST_NET
+        };
+        small.validate().unwrap();
+        assert_eq!(small.netmask(), ip(255, 255, 255, 240));
+    }
+
+    #[test]
+    fn the_as_config_reads_vceks_only_from_the_offline_store() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../trustee/as.json")).unwrap();
+        let sources = &config["verifier_config"]["snp_verifier"]["vcek_sources"];
+        assert_eq!(
+            sources,
+            &serde_json::json!([{"type": "OfflineStore", "path": KDS_STORE}])
+        );
     }
 
     #[test]

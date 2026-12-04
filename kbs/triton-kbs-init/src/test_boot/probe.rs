@@ -5,22 +5,32 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::routing::get;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use triton_attest::{
     Allowlist, Expectations, GenesisRecord, Revocations, testing, verify_leaf_for_genesis,
 };
 
-use super::{RELEASE, TestReports};
+use super::RELEASE;
+use crate::endorse::Endorsed;
 use crate::evidence::{self, EvidenceResponse};
 use crate::keys::DerivedKeys;
 use crate::ratls::Instance;
 use crate::seal::State;
 use crate::snp::ReportSource;
-use crate::{Error, Result, config, genesis, net, proxy, supervise, tls, trustee};
+use crate::{Error, Result, config, genesis, proxy, supervise, tls, trustee};
+
+/// A test-only path. The boot smoke runner requests it through the forwarded port.
+const EXTERNAL_PATH: &str = "/.well-known/triton-kbs/test-forwarded";
+/// How long a passed probe waits for that request before the test boot powers off.
+const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The host port that the boot smoke forwards to the guest listener.
+const OUTBOUND_PORT: u16 = 18443;
 
 /// Trustee may take this long to answer its first request under TCG.
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
@@ -46,21 +56,40 @@ pub fn serve_and_probe(
     state_dir: &Path,
     state: &State,
     record: &GenesisRecord,
+    reports: Arc<Endorsed>,
     services: Vec<Vec<String>>,
 ) -> Result<()> {
-    net::loopback_up()?;
     trustee::prepare(state_dir)?;
-    let reports: Arc<dyn ReportSource> = Arc::new(TestReports);
+    let store = Path::new(config::KDS_STORE);
+    trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
+    for path in trustee::vcek_paths(store, reports.vcek()) {
+        let io = |e| Error::Io(path.display().to_string(), e);
+        if std::fs::read(&path).map_err(io)? != reports.vcek_der() {
+            return Err(Error::Supervise("test probe: staged VCEK differs".into()));
+        }
+    }
+    eprintln!("triton-kbs-init: test: staged the VCEK for Trustee");
     let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
     let instance = Instance::new(
         &keys,
         RELEASE,
-        &config::server_names(),
+        &config::server_names()?,
         reports.as_ref(),
         &testing::roots(),
     )?;
+    // The boot smoke runner fetches through the forwarded port, then calls this path.
+    let external = Arc::new(Notify::new());
+    let called = external.clone();
+    let reports: Arc<dyn ReportSource> = reports;
     let router = evidence::router(reports, &instance.binding_json, config::MAX_REPORT_JOBS)?
         .merge(genesis::router(record)?)
+        .route(
+            EXTERNAL_PATH,
+            get(move || {
+                called.notify_one();
+                async { "ok" }
+            }),
+        )
         .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
     let server = tls::server_config(&instance)?;
     let ca = instance.ca_der.clone();
@@ -75,9 +104,27 @@ pub fn serve_and_probe(
             .port();
         tokio::select! {
             stopped = supervise::serve(listener, server, router, services) => Err(stopped),
-            probed = probe(port, &ca, &leaf, state_dir) => probed,
+            probed = async {
+                probe(port, &ca, &leaf, state_dir).await?;
+                match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
+                    Ok(()) => eprintln!("triton-kbs-init: test: request over the forwarded port"),
+                    Err(_) => eprintln!("triton-kbs-init: test: no request over the forwarded port"),
+                }
+                outbound().await;
+                Ok(())
+            } => probed,
         }
     })
+}
+
+/// Connects from the guest to the host side of the forwarded port. QEMU's `restrict=on` must
+/// drop it; without it the connection loops back to this listener and succeeds.
+async fn outbound() {
+    let target = (config::GUEST_NET.gateway, OUTBOUND_PORT);
+    match timeout(Duration::from_secs(5), TcpStream::connect(target)).await {
+        Ok(Ok(_)) => eprintln!("triton-kbs-init: test: outbound connection to the host succeeded"),
+        _ => eprintln!("triton-kbs-init: test: outbound connection to the host blocked"),
+    }
 }
 
 fn failed(what: &str, response: &Response) -> Error {

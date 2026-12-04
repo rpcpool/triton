@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -12,6 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::boot::{self, Header, Origin};
 use crate::disk::Storage;
+use crate::endorse::{self, Endorsed};
 use crate::seal::{Identity, State};
 use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
 use crate::{Error, Result};
@@ -45,6 +47,37 @@ impl ReportSource for TestReports {
     }
 }
 
+/// Test-signed reports from a host with an empty certificate table.
+struct NoTableReports;
+
+impl ReportSource for NoTableReports {
+    fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
+        let mut evidence = TestReports.report(report_data)?;
+        evidence.vcek.clear();
+        Ok(evidence)
+    }
+}
+
+/// The release VCEK path with the test chain: a fw_cfg certificate table when the host passes
+/// one, otherwise the test VCEK as a host certificate table would carry it.
+fn endorsed() -> Result<Arc<Endorsed>> {
+    let roots = testing::roots();
+    let reports = match endorse::read_fw_cfg(endorse::FW_CFG_CERTS)? {
+        Some(raw) => Endorsed::new(Arc::new(NoTableReports), &roots, &move || {
+            Ok(Some(raw.clone()))
+        })?,
+        None => Endorsed::new(Arc::new(TestReports), &roots, &|| Ok(None))?,
+    };
+    eprintln!(
+        "triton-kbs-init: test: VCEK from {}: {} chip {} tcb {}",
+        reports.source,
+        reports.product(),
+        hex::encode(reports.vcek().hw_id()),
+        reports.vcek().tcb()
+    );
+    Ok(Arc::new(reports))
+}
+
 struct FixedPsp;
 
 impl DerivedKeySource for FixedPsp {
@@ -64,11 +97,20 @@ pub fn run(
     disk: &dyn Storage,
     services: Vec<Vec<String>>,
 ) -> Error {
-    let probed = boot_once(disk).and_then(|(state, record)| {
+    // As in the release boot, the VCEK check runs before genesis touches the disk.
+    let probed = endorsed().and_then(|reports| {
+        let (state, record) = boot_once(disk)?;
         if services.is_empty() {
             return Ok(());
         }
-        probe::serve_and_probe(runtime, disk.state_dir(), &state, &record, services)
+        probe::serve_and_probe(
+            runtime,
+            disk.state_dir(),
+            &state,
+            &record,
+            reports,
+            services,
+        )
     });
     match probed {
         Ok(()) => Error::Shutdown("the test boot"),

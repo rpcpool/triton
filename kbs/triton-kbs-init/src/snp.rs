@@ -52,7 +52,8 @@ pub trait DerivedKeySource {
     fn derived_key(&self, request: &KeyRequest) -> Result<Zeroizing<[u8; 32]>>;
 }
 
-/// A raw report and the DER VCEK that signs it.
+/// A raw report and the DER VCEK that signs it. The VCEK is empty when the host's
+/// certificate table holds none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
     pub report: Vec<u8>,

@@ -1,0 +1,163 @@
+"""Unit tests for triton_kbs_launch. Run: python3 -m unittest discover -s kbs/launcher"""
+
+import json
+import os
+import struct
+import tempfile
+import unittest
+
+import triton_kbs_launch as L
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+DATA = os.path.join(ROOT, "crates", "triton-attest", "tests", "data")
+LAUNCH = os.path.join(ROOT, "kbs", "image", "launch.json")
+
+
+def read(name):
+    with open(os.path.join(DATA, name), "rb") as f:
+        return f.read()
+
+
+CHIP = bytes(range(1, 65))
+MILAN_TCB = {"bl": 3, "tee": 0, "snp": 8, "ucode": 115}
+TURIN_TCB = {"fmc": 1, "bl": 2, "tee": 0, "snp": 5, "ucode": 9}
+
+
+class CertTable(unittest.TestCase):
+    def test_matches_the_rust_golden_table(self):
+        # triton-attest parses and verifies the same file, so both sides agree on the layout.
+        blob = L.cert_table(L.der(read("test-vcek.der")), L.der(read("test-ask.pem")), L.der(read("test-ark.pem")))
+        self.assertEqual(blob, read("test-cert-table.bin"))
+
+    def test_layout(self):
+        vcek, ask, ark = b"\x30" + b"v" * 9, b"\x30" + b"s" * 19, b"\x30" + b"r" * 29
+        blob = L.cert_table(vcek, ask, ark)
+        self.assertEqual(len(blob), 4 * 24 + 60)
+        entries = [struct.unpack_from("<16sII", blob, i * 24) for i in range(4)]
+        self.assertEqual(entries[0], (L.GUID_VCEK, 96, 10))
+        self.assertEqual(entries[1], (L.GUID_ASK, 106, 20))
+        self.assertEqual(entries[2], (L.GUID_ARK, 126, 30))
+        self.assertEqual(blob[72:96], bytes(24))
+        self.assertEqual(blob[96:], vcek + ask + ark)
+
+    def test_rejects_non_der_and_oversized(self):
+        for bad in (b"", b"\x31abc", b"\x30" + bytes(L.MAX_CERT_LEN)):
+            with self.assertRaises(L.LaunchError):
+                L.cert_table(bad, b"\x30", b"\x30")
+
+    def test_pem_parsing(self):
+        two = read("test-ask.pem") + read("test-ark.pem")
+        self.assertEqual(len(L.pem_blocks(two.decode())), 2)
+        with self.assertRaises(L.LaunchError):
+            L.der(two)
+        with self.assertRaises(L.LaunchError):
+            L.pem_blocks("-----BEGIN CERTIFICATE-----\nAAAA\n")
+
+
+class Kds(unittest.TestCase):
+    def test_milan_url(self):
+        self.assertEqual(
+            L.vcek_url("Milan", CHIP, MILAN_TCB),
+            "https://kdsintf.amd.com/vcek/v1/Milan/" + CHIP.hex() + "?blSPL=03&teeSPL=00&snpSPL=08&ucodeSPL=115",
+        )
+
+    def test_turin_url_uses_eight_bytes_and_fmc(self):
+        self.assertEqual(
+            L.vcek_url("Turin", CHIP, TURIN_TCB),
+            "https://kdsintf.amd.com/vcek/v1/Turin/0102030405060708?blSPL=02&teeSPL=00&snpSPL=05&ucodeSPL=09&fmcSPL=01",
+        )
+
+    def test_masked_or_short_chip_ids_fail(self):
+        with self.assertRaises(L.LaunchError):
+            L.hw_id("Milan", bytes(64))
+        with self.assertRaises(L.LaunchError):
+            L.hw_id("Milan", CHIP[:8])
+
+    def test_tcb_parsing(self):
+        self.assertEqual(L.parse_tcb(bytes([3, 0, 0, 0, 0, 0, 8, 115]), False), MILAN_TCB)
+        self.assertEqual(L.parse_tcb(bytes([1, 2, 0, 5, 0, 0, 0, 9]), True), TURIN_TCB)
+        with self.assertRaises(L.LaunchError):
+            L.parse_tcb(bytes([3, 0, 1, 0, 0, 0, 8, 115]), False)
+        with self.assertRaises(L.LaunchError):
+            L.parse_tcb(bytes([1, 2, 0, 5, 1, 0, 0, 9]), True)
+
+    def test_tcb_prefix_matches_trustee(self):
+        self.assertEqual(L.tcb_prefix(MILAN_TCB), "bl03_tee00_snp08_ucode115")
+        self.assertEqual(L.tcb_prefix(TURIN_TCB), "bl02_tee00_snp05_ucode09_fmc01")
+
+    def test_products(self):
+        self.assertEqual(L.product_of(0x19, 0x01), "Milan")
+        self.assertEqual(L.product_of(0x19, 0x11), "Genoa")
+        self.assertEqual(L.product_of(0x19, 0xA0), "Genoa")
+        self.assertEqual(L.product_of(0x1A, 0x02), "Turin")
+        with self.assertRaises(L.LaunchError):
+            L.product_of(0x17, 0x31)
+
+    def test_cache_fetches_once(self):
+        calls = []
+        chain = (read("test-ask.pem") + read("test-ark.pem"))
+
+        def get(url):
+            calls.append(url)
+            return chain if url.endswith("/cert_chain") else read("test-vcek.der")
+
+        with tempfile.TemporaryDirectory() as cache:
+            first = L.certificates(cache, "Milan", CHIP, MILAN_TCB, get)
+            again = L.certificates(cache, "Milan", CHIP, MILAN_TCB, get)
+            self.assertEqual(first, again)
+            self.assertEqual(len(calls), 2)
+            with open(first, "rb") as f:
+                self.assertEqual(f.read(), read("test-cert-table.bin"))
+            other = L.certificates(cache, "Milan", CHIP, dict(MILAN_TCB, snp=9), get)
+            self.assertNotEqual(first, other)
+            self.assertEqual(len(calls), 4)
+
+
+class Qemu(unittest.TestCase):
+    def setUp(self):
+        with open(LAUNCH) as f:
+            self.launch = json.load(f)
+        self.image = tempfile.mkdtemp()
+        with open(os.path.join(self.image, "cmdline"), "w") as f:
+            f.write(self.launch["cmdline"])
+
+    def argv(self, **kw):
+        return L.qemu_argv(self.launch, self.image, "Turin", "/c/snp-certs.bin", "/d/data.img", **kw)
+
+    def test_network_is_user_mode_with_outbound_blocked(self):
+        argv = self.argv()
+        net = argv[argv.index("-netdev") + 1]
+        self.assertEqual(
+            net, "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp::443-10.0.2.15:443"
+        )
+        self.assertIn("virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=", argv)
+        net = self.argv(host_port=8443, bind="127.0.0.1")
+        self.assertIn("hostfwd=tcp:127.0.0.1:8443-10.0.2.15:443", net[net.index("-netdev") + 1])
+
+    def test_measured_parameters_come_from_launch_json(self):
+        argv = self.argv()
+        self.assertEqual(argv[argv.index("-cpu") + 1], "EPYC-Turin")
+        self.assertEqual(argv[argv.index("-smp") + 1], "4,maxcpus=4")
+        self.assertEqual(argv[argv.index("-append") + 1], self.launch["cmdline"])
+        self.assertIn("sev-snp-guest,id=sev0,cbitpos=51,reduced-phys-bits=1,policy=0x30000,kernel-hashes=on", argv)
+        self.assertEqual(argv[argv.index("-fw_cfg") + 1], "name=opt/one.triton/snp-certs,file=/c/snp-certs.bin")
+
+    def test_a_changed_cmdline_or_host_data_fails(self):
+        with open(os.path.join(self.image, "cmdline"), "w") as f:
+            f.write(self.launch["cmdline"] + " x")
+        with self.assertRaises(L.LaunchError):
+            self.argv()
+        with open(os.path.join(self.image, "cmdline"), "w") as f:
+            f.write(self.launch["cmdline"])
+        self.launch["host_data"] = "01" + self.launch["host_data"][2:]
+        with self.assertRaises(L.LaunchError):
+            self.argv()
+
+    def test_network_of(self):
+        self.assertEqual(L.network_of("10.0.2.15", 24), "10.0.2.0")
+        self.assertEqual(L.network_of("192.168.7.9", 28), "192.168.7.0")
+
+
+if __name__ == "__main__":
+    unittest.main()

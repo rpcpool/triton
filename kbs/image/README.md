@@ -15,7 +15,7 @@ The `kbs` build sets `TRITON_KBS_DATA_DEVICE=/dev/vda` and `TRITON_KBS_DATA_FSTY
 | File | Content |
 |---|---|
 | `default.nix` | The Nix derivations. `flake.nix` imports them. |
-| `launch.json` | The launch parameters: command line, vCPU count and types, guest features, policy, `HOST_DATA` and VMM type. |
+| `launch.json` | The launch parameters: command line, vCPU count and types, guest features, policy, `HOST_DATA`, VMM type and the guest network (`net`). `kbs/launcher` builds the QEMU command from it. |
 | `kernel-kata-4.2.0.config` | The kernel config base: Kata Containers 4.2.0's confidential guest config (`config-6.18.35-202` from the release tarball), byte for byte. |
 | `kernel.config` | The kernel config fragment. The build applies it on top of the base, runs `olddefconfig` and fails if the last line for any symbol does not hold in the result. |
 | `initramfs.list` | The initrd layout for `gen_init_cpio`. |
@@ -72,7 +72,7 @@ Compare each value with `measurements.json` and with the `MEASUREMENT` field of 
 
 ## Launch parameters
 
-The measurement assumes exactly this QEMU launch. The host that launches the VM must use the same values. QEMU must support SEV-SNP with `kernel-hashes` (upstream 9.1 or later). The CPU model must exist in that QEMU (`qemu-system-x86_64 -cpu help`).
+The measurement assumes exactly this QEMU launch. The host that launches the VM must use the same values. `kbs/launcher/triton_kbs_launch.py` builds this command from `launch.json` and adds the VCEK chain; see `kbs/README.md`. QEMU must support SEV-SNP with `kernel-hashes` (upstream 9.1 or later). The CPU model must exist in that QEMU (`qemu-system-x86_64 -cpu help`).
 
 ```bash
 qemu-system-x86_64 \
@@ -89,10 +89,13 @@ qemu-system-x86_64 \
   -append "$(cat cmdline)" \
   -drive file=data.img,if=none,format=raw,id=data0 \
   -device virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on \
+  -netdev user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp::443-10.0.2.15:443 \
+  -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile= \
+  -fw_cfg name=opt/one.triton/snp-certs,file=snp-certs.bin \
   -serial stdio
 ```
 
-`data.img` is the data disk, a raw block device of at least 32 MiB. Do not format it. A blank disk powers off until genesis or a handoff writes a header slot. `-no-reboot` turns the guest power-off and the `panic=-1` reboot into a QEMU exit.
+`data.img` is the data disk, a raw block device of at least 32 MiB. Do not format it. A blank disk runs genesis. `snp-certs.bin` is the GHCB certificate table with this chip's VCEK, ASK and ARK. The guest needs it when the host's SNP certificate table is empty. `restrict=on` blocks every guest connection to the host and the internet. The `hostfwd` rule still forwards the host's port 443 to the guest. `romfile=` keeps the NIC option ROM out of the guest firmware. `-no-reboot` turns the guest power-off and the `panic=-1` reboot into a QEMU exit.
 
 | Parameter | Value | Part of `MEASUREMENT` |
 |---|---|---|
@@ -107,7 +110,8 @@ qemu-system-x86_64 \
 | `HOST_DATA` | not set (all zero) | no, checked separately |
 | ID block, author key | none | no |
 | Memory | 2048 MiB here; any size gives the same `MEASUREMENT`. The initrd and Trustee fit in the 512 MiB of the boot smoke, which logs the free memory after Trustee starts. | no |
-| Devices | added by the host role: `virtio-net-pci` on a tap in bridge `kbs0` and `virtio-blk-pci` for the data disk, both with `disable-legacy=on,iommu_platform=on` | no |
+| Devices | `virtio-net-pci` on user-mode networking and `virtio-blk-pci` for the data disk, both with `disable-legacy=on,iommu_platform=on` | no; the guest address 10.0.2.15/24 via 10.0.2.2 is in the measured init |
+| fw_cfg | `opt/one.triton/snp-certs`, the VCEK chain | no; the guest verifies it against pinned AMD roots and its own report |
 | Data disk | the only virtio-blk device, so the guest sees `/dev/vda`; raw, encrypted and authenticated by the guest | no; its device path, layout and dm parameters are in the measured init |
 
 ## Kernel config
@@ -124,13 +128,13 @@ The SNP hardware check tests the measurement and the sealing key on real SNP har
 - `.#kbs-diag-image` holds the release OVMF and kernel with the diagnostic initrd. Variant `a` uses the release command line. Variant `b` adds `triton.diag=b`, which the kernel ignores, so only its `MEASUREMENT` differs. `measurements-a.json` and `measurements-b.json` hold the predictions for `EPYC-Turin` and `EPYC-v4`.
 - `.#kbs-diag-matrix` finds the layer where an SNP boot stops. It holds two firmwares: `ours` (release) and `kata`. It holds three kernels: `ours` (release), `earlycon` (`.#kbs-kernel-earlycon`, adds `kernel-earlycon.config`) and `kata`. It also holds the diagnostic initrd and the command lines `a`, `b`, `e` and `f`. `e` adds `earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 ignore_loglevel`, and `f` is `e` with `triton.diag=b`. `measurements.json` predicts EPYC-Turin for every `firmware/kernel/cmdline`.
 - `.#kbs-kata` (`kata.nix`) extracts `AMDSEV.fd`, `vmlinuz-6.18.35-202` and the static `qemu-system-x86_64` from the Kata Containers 4.2.0 release tarball. Kata's `kata-qemu-snp` uses these parts.
-- `.#kbs-snp-check-oci` is an OCI image with QEMU from the pinned nixpkgs (`qemu_test`), the release image, the diagnostic image, the matrix and the Kata parts. Its entrypoint `snp-check.sh` boots each run under SEV-SNP for at most 120 s. It always runs `base` (release OVMF and kernel, diagnostic initrd), `kata-kernel` (Kata's kernel as a control) and `release-blank` (the release image on a blank disk). When `base` reaches the report, it boots `base-2` and `base-b` and stops. Otherwise it first runs `dbg-early` (release OVMF, earlycon kernel), `kata-fw` and `kata-qemu` to find the layer where the boot stops. The worst case is eight runs. It prints the QEMU argv, the console, the debug console log and matching host `/dev/kmsg` lines for each run. Then it prints one `RESULT` line per check item, one `MATRIX <run> <reached> <exit>` line per run and a `VERDICT`. The operator runs it once on an SNP host.
+- `.#kbs-snp-check-oci` is an OCI image with QEMU from the pinned nixpkgs (`qemu_test`), the release image, the diagnostic image, the matrix and the Kata parts. Its entrypoint `snp-check.sh` boots each run under SEV-SNP for at most 120 s. It always runs `base` (release OVMF and kernel, diagnostic initrd), `kata-kernel` (Kata's kernel as a control) and `release-blank` (the release image on a blank disk, with a user-mode NIC and no fw_cfg certificate table; it passes when the init configures its network and then either powers off for a missing VCEK with the disk still blank or finds the VCEK in the host's certificate table). When `base` reaches the report, it boots `base-2` and `base-b` and stops. Otherwise it first runs `dbg-early` (release OVMF, earlycon kernel), `kata-fw` and `kata-qemu` to find the layer where the boot stops. The worst case is eight runs. It prints the QEMU argv, the console, the debug console log and matching host `/dev/kmsg` lines for each run. Then it prints one `RESULT` line per check item, one `MATRIX <run> <reached> <exit>` line per run and a `VERDICT`. The operator runs it once on an SNP host.
 
 CI keeps the diagnostic out of the release. The release init must not contain the `SNP DIAGNOSTIC BUILD` marker, the diagnostic init must contain it, and no released file may hold it. No matrix firmware or kernel other than `ours` may equal a release file, and the release command line and kernel config hold no early-console option. The `SNP check matrix smoke` job boots each matrix kernel and firmware under TCG. The diagnostic image builds twice and must match byte for byte. On `main` only, the `SNP hardware check image` job pushes the image, tagged `snp-check-<commit>`, to the operator's registry after both legs agree. It authenticates through workload identity federation that accepts only this repository on `refs/heads/main`. The repository variables `KBS_DIAG_IMAGE`, `KBS_WIF_PROVIDER` and `KBS_WIF_SERVICE_ACCOUNT` hold the image path and the identity.
 
 ## Placeholders and gaps
 
 - Trustee runs, but the triton plugin, the release signer keys and the on-chain delay do not exist yet. The resource policy releases nothing.
-- A `Boot smoke (no SNP)` CI job boots the kernel in QEMU TCG without SEV. It is not a security check. With the release initrd it checks that a blank disk powers off with the "no sealed TMK" line and stays unwritten, that a missing disk powers off, and that a disk with a header reaches the missing `/dev/sev-guest`. Trustee never starts in these cases. With the test initrd it runs genesis on a blank disk and reopens it with the same filesystem while the reseals alternate between slots. After each good boot it starts Trustee under the init and probes the TLS listener, as `kbs/README.md` describes. It checks that a corrupted newest slot falls back to the older slot, and that two corrupted slots or flipped data bytes power off without reformatting.
+- A `Boot smoke (no SNP)` CI job boots the kernel in QEMU TCG without SEV. It is not a security check. With the release initrd it checks that the init configures the network, that a blank disk powers off at the missing `/dev/sev-guest` and stays unwritten, that a missing disk or NIC powers off, and that a disk with a header reaches the missing `/dev/sev-guest`. Trustee never starts in these cases. With the test initrd it runs genesis on a blank disk and reopens it with the same filesystem while the reseals alternate between slots. After each good boot it starts Trustee under the init and probes the TLS listener, as `kbs/README.md` describes. The runner also reads the genesis record and the leaf through the forwarded port, and one boot verifies the test VCEK chain from fw_cfg. It checks that a corrupted newest slot falls back to the older slot, and that two corrupted slots or flipped data bytes power off without reformatting.
 - The Rust measurement tool for the cross-check does not exist yet. Only `sev-snp-measure` computes the value.
 - The values are computed, not yet checked against a real launch on a Turin host. The SNP hardware check above does that check.

@@ -7,5 +7,15 @@
   },
   "storage_backend": {
     "storage_type": "Memory"
+  },
+  "verifier_config": {
+    "snp_verifier": {
+      "vcek_sources": [
+        {
+          "path": "/run/triton-kbs/kds-store",
+          "type": "OfflineStore"
+        }
+      ]
+    }
   }
 }
