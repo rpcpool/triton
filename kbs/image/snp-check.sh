@@ -164,6 +164,10 @@ boot() {
   if [ -n "$disk" ]; then
     args+=(-drive "file=$disk,if=none,format=raw,id=data0" -device "virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on")
   fi
+  if [ "$image" = release ]; then
+    # The release init needs its NIC. User-mode networking with outbound blocked, as the launcher runs it.
+    args+=(-netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2" -device "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=")
+  fi
   say "run $name start qemu=$qemu fw=$fw kernel=$kernel cmdline=$cmd cpu=$cpu hashes=$hashes style=$style image=$image measurement-key=${mkey[$name]:-none}"
   say "run $name argv $(printf '%q ' "$q" "${args[@]}")"
   kmsg_mark
@@ -244,12 +248,16 @@ if [ -n "$p" ]; then
 else
   result item1-measurement FAIL "no run reached the report"
 fi
-# The release image boots only if OVMF accepts its kernel, initrd and command line hashes.
-if grep -qxF 'triton-kbs-init: fatal: no sealed TMK on the data disk; a handoff or recovery is required; powering off' "$work/release-blank.log" &&
-  cmp -s "$work/blank.img" <(head -c 64M /dev/zero); then
-  result item1-release-boot PASS "the release image booted under SNP and powered off on a blank disk"
+# The release image boots only if OVMF accepts its hashes. Without a fw_cfg certificate table the
+# init powers off before genesis, unless the host's certificate table holds the VCEK.
+rlog=$work/release-blank.log
+if grep -qxF 'triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2' "$rlog" &&
+  { grep -qxF 'triton-kbs-init: fatal: VCEK: the host certificate table is empty and fw_cfg opt/one.triton/snp-certs is missing; powering off' "$rlog" &&
+    cmp -s "$work/blank.img" <(head -c 64M /dev/zero) ||
+    grep -qE '^triton-kbs-init: VCEK from the host certificate table: ' "$rlog"; }; then
+  result item1-release-boot PASS "the release image booted under SNP, configured its network and checked for a VCEK"
 else
-  result item1-release-boot FAIL "the release image did not reach the blank-disk power-off"
+  result item1-release-boot FAIL "the release image did not reach the VCEK check"
 fi
 
 # Item 2: /dev/sev-guest returns a report with the launch policy and no host data.
