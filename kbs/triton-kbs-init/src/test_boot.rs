@@ -1,19 +1,19 @@
 //! INSECURE TEST BUILD only (feature `insecure-test-boot`): a fake PSP and test-signed reports
-//! replace /dev/sev-guest. CI runs genesis, reopens and reseals the disk, starts Trustee and
-//! probes the TLS listener. The release image never enables the feature; CI checks for [`MARKER`].
+//! replace /dev/sev-guest. CI runs genesis, writes the genesis record, reopens and reseals the
+//! disk, starts Trustee and probes the TLS listener. The release image never enables the feature.
 
 use std::fs;
 use std::io::Write as _;
 
 use hkdf::Hkdf;
 use sha2::Sha256;
-use triton_attest::Tcb;
+use triton_attest::{GenesisRecord, Tcb, testing};
 use zeroize::Zeroizing;
 
-use crate::boot;
+use crate::boot::{self, Header, Origin};
 use crate::disk::Storage;
 use crate::seal::{Identity, State};
-use crate::snp::{DerivedKeySource, KeyRequest};
+use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
 use crate::{Error, Result};
 
 mod probe;
@@ -26,6 +26,24 @@ const _: () = assert!(
 /// Printed at every test boot. A release init must not contain it.
 pub const MARKER: &str = "INSECURE TEST BUILD";
 const COUNT_FILE: &str = "test-boot-count";
+/// The release tag of every test boot.
+pub const RELEASE: &str = "kbs-v0.0.0-test";
+
+/// Test-signed reports from the fake AMD chain in `triton_attest::testing`.
+pub(crate) struct TestReports;
+
+impl ReportSource for TestReports {
+    fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
+        let fields = testing::ReportFields {
+            report_data: *report_data,
+            ..testing::ReportFields::default()
+        };
+        Ok(Evidence {
+            report: testing::signed_report(&fields),
+            vcek: testing::VCEK_DER.to_vec(),
+        })
+    }
+}
 
 struct FixedPsp;
 
@@ -46,11 +64,11 @@ pub fn run(
     disk: &dyn Storage,
     services: Vec<Vec<String>>,
 ) -> Error {
-    let probed = boot_once(disk).and_then(|state| {
+    let probed = boot_once(disk).and_then(|(state, record)| {
         if services.is_empty() {
             return Ok(());
         }
-        probe::serve_and_probe(runtime, disk.state_dir(), &state, services)
+        probe::serve_and_probe(runtime, disk.state_dir(), &state, &record, services)
     });
     match probed {
         Ok(()) => Error::Shutdown("the test boot"),
@@ -58,7 +76,7 @@ pub fn run(
     }
 }
 
-fn boot_once(disk: &dyn Storage) -> Result<State> {
+fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
     eprintln!("triton-kbs-init: {MARKER}: fixed fake PSP, not for release");
     let me = Identity {
         policy: 0x30000,
@@ -73,16 +91,15 @@ fn boot_once(disk: &dyn Storage) -> Result<State> {
         microcode: 0,
         fmc: None,
     };
-    let state = match boot::read_slots(disk) {
-        Err(Error::NoSealedTmk) => {
-            let state = boot::genesis(disk, &FixedPsp, &me, "kbs-v0.0.0-test", &min)?;
-            let pending = disk.state_dir().join(boot::GENESIS_PENDING_FILE);
-            fs::remove_file(&pending).map_err(|e| Error::Io(pending.display().to_string(), e))?;
+    // The same header rules as the release boot: only a blank header runs genesis.
+    let header = boot::read_header(disk)?;
+    let booted = boot::start(disk, &header, &FixedPsp, &me, RELEASE, &min)?;
+    let state = match header {
+        Header::Blank => {
             eprintln!("triton-kbs-init: test: genesis formatted the data disk");
-            state
+            booted.state
         }
-        Ok(slots) => {
-            let booted = boot::boot(disk, &slots, &FixedPsp, &me, &min)?;
+        Header::Sealed(_) => {
             eprintln!(
                 "triton-kbs-init: test: unsealed TMK and opened the data disk ({:?})",
                 booted.origin
@@ -99,8 +116,14 @@ fn boot_once(disk: &dyn Storage) -> Result<State> {
             eprintln!("triton-kbs-init: test: resealed into slot {slot} generation {generation}");
             booted.state
         }
-        Err(e) => return Err(e),
     };
+    let dir = disk.state_dir();
+    if booted.origin == Origin::Genesis {
+        boot::write_genesis_record(dir, &state.tmk, RELEASE, &TestReports, &testing::roots())?;
+        eprintln!("triton-kbs-init: test: wrote the genesis record");
+    }
+    let record = boot::load_genesis_record(dir, &state.tmk)?;
+    eprintln!("triton-kbs-init: genesis {}", hex::encode(record.hash()?));
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
     let count: u32 = match fs::read_to_string(&path) {
@@ -116,5 +139,5 @@ fn boot_once(disk: &dyn Storage) -> Result<State> {
     writeln!(file, "{count}").map_err(io)?;
     file.sync_all().map_err(io)?;
     eprintln!("triton-kbs-init: test: boot count {count}");
-    Ok(state)
+    Ok((state, record))
 }

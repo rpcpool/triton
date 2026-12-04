@@ -4,6 +4,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod kbs;
 mod machine;
 #[cfg(all(feature = "shreds", target_os = "linux"))]
 mod receive;
@@ -25,6 +26,9 @@ enum Command {
     Shreds(Shreds),
     /// Create and manage Triton machines.
     Machine(machine::Args),
+    /// Verify the confidential KBS and pin its genesis identity.
+    #[command(subcommand)]
+    Kbs(kbs::Command),
 }
 
 #[cfg(feature = "shreds")]
@@ -45,6 +49,7 @@ async fn main() -> ExitCode {
         #[cfg(feature = "shreds")]
         Command::Shreds(Shreds::Status(args)) => status::run(args).await,
         Command::Machine(args) => machine::run(args).await,
+        Command::Kbs(command) => kbs::run(command).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

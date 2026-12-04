@@ -30,12 +30,13 @@ humantime = "2"
 jsonwebtoken = { version = "10", default-features = false }
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
 toml = "0.9"
 triton-attest = { path = "../triton-attest" }
 triton-machine-image.workspace = true
@@ -55,4 +56,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optio
 [dev-dependencies]
 axum = "0.8"
 cmw = "0.1.2"
+triton-attest = { path = "../triton-attest", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

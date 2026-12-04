@@ -562,8 +562,8 @@ jobs:
 
   boot-smoke:
     name: Boot smoke (no SNP)
-    # A sanity check only: TCG without SEV. The release initrd fails closed on a blank disk.
-    # The INSECURE test initrd runs genesis with a fake PSP, so the format and reopen paths run.
+    # A sanity check only: TCG without SEV. The release initrd starts genesis on a blank disk and
+    # fails closed at the missing guest device. The INSECURE test initrd runs genesis with a fake PSP.
     needs: image
     if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
@@ -616,6 +616,7 @@ jobs:
             grep -Fx 'triton-kbs-init: test: kbs attest without evidence 401' console.log
             grep -Fx 'triton-kbs-init: test: kbs resource without a token 401' console.log
             grep -Fx 'triton-kbs-init: test: evidence 200' console.log
+            grep -Fx 'triton-kbs-init: test: genesis 200, record and live leaf verified' console.log
             # Every admin path is blocked at the proxy and refused by Trustee's DenyAll admin mode.
             test "$(grep -cE '^triton-kbs-init: test: admin [A-Z]+ /kbs/v0/[a-z0-9/_-]+: proxy 404, trustee 401$' console.log)" -eq 7
             if grep -E '^triton-kbs-init: test: admin ' console.log | grep -vE 'proxy 404, trustee 401$'; then exit 1; fi
@@ -624,14 +625,18 @@ jobs:
             grep -Fx 'triton-kbs-init: test: kbs probes passed' console.log
           }
           no_trustee() { if grep -F "$trustee" console.log; then exit 1; fi; }
+          # The genesis hash line that every test boot prints after it loads the record.
+          genesis() { grep -xE 'triton-kbs-init: genesis [0-9a-f]{128}' console.log; }
           release=image/initrd.cpio test=image/test-initrd.cpio
 
           echo '::group::Release initrd, blank disk'
+          # A blank header means genesis, which needs the guest device. TCG has none, so the init
+          # powers off before genesis starts and the disk stays blank.
           truncate -s 128M blank.img
           # shellcheck disable=SC2046
           boot $release $(disk blank.img)
-          fatal 'no sealed TMK on the data disk; a handoff or recovery is required'
-          if grep -E 'INSECURE|EXT4-fs|device-mapper: (integrity|crypt)' console.log; then exit 1; fi
+          fatal '/dev/sev-guest: No such file or directory (os error 2)'
+          if grep -E 'INSECURE|EXT4-fs|device-mapper: (integrity|crypt)|genesis|TMK' console.log; then exit 1; fi
           no_trustee
           cmp blank.img <(head -c 128M /dev/zero)
           echo '::endgroup::'
@@ -664,7 +669,10 @@ jobs:
           # shellcheck disable=SC2046
           boot $test $(disk data.img)
           grep -F 'triton-kbs-init: INSECURE TEST BUILD' console.log
+          grep -Fx 'triton-kbs-init: data disk header is blank: genesis' console.log
           grep -Fx 'triton-kbs-init: test: genesis formatted the data disk' console.log
+          grep -Fx 'triton-kbs-init: test: wrote the genesis record' console.log
+          first_genesis=$(genesis)
           grep -Fx 'triton-kbs-init: test: boot count 1' console.log
           probes
           fatal 'shutdown requested by the test boot'
@@ -681,9 +689,11 @@ jobs:
           grep -Fx 'triton-kbs-init: test: unsealed TMK and opened the data disk (Unsealed { resealed: false })' console.log
           grep -Fx 'triton-kbs-init: test: resealed into slot B generation 2' console.log
           grep -Fx 'triton-kbs-init: test: boot count 2' console.log
+          # A sealed disk keeps its genesis record and hash.
+          test "$(genesis)" = "$first_genesis"
           # The genesis boot tampered with the stored policy. The init restores it before Trustee starts.
           probes
-          if grep -E 'genesis formatted|ignored|unusable' console.log; then exit 1; fi
+          if grep -E 'genesis formatted|header is blank|wrote the genesis record|ignored|unusable' console.log; then exit 1; fi
           test "$(tail -c +4097 data.img | head -c 8)" = TKBSDISK
           test "$(uuid)" = "$first"
           echo '::endgroup::'
@@ -717,6 +727,7 @@ jobs:
           grep -Fx 'triton-kbs-init: test: boot count 3' console.log
           grep -Fx 'triton-kbs-init: test: kbs probes passed' console.log
           test "$(uuid)" = "$first"
+          test "$(genesis)" = "$first_genesis"
           echo '::endgroup::'
 
           echo '::group::Test initrd, reopen from slot B'
@@ -738,9 +749,23 @@ jobs:
           grep -Fx 'triton-kbs-init: data disk slot A unusable: the seal does not open on this chip and firmware' console.log
           grep -Fx 'triton-kbs-init: data disk slot B unusable: the seal does not open on this chip and firmware' console.log
           fatal 'no data disk header slot holds a usable sealed TMK; a handoff or recovery is required'
-          if grep -E 'EXT4-fs|test: (genesis|boot count)' console.log; then exit 1; fi
+          if grep -E 'EXT4-fs|test: (genesis|boot count)|header is blank' console.log; then exit 1; fi
           no_trustee
           cmp header.img header.before
+          echo '::endgroup::'
+
+          echo '::group::Test initrd, a malformed slot beside a blank one'
+          # Only two blank slots run genesis. Any other byte in the header fails closed.
+          truncate -s 128M junk.img
+          printf 'NOTADISK' | dd of=junk.img conv=notrunc status=none
+          cp junk.img junk.before
+          # shellcheck disable=SC2046
+          boot $test $(disk junk.img)
+          grep -Fx 'triton-kbs-init: data disk slot A unusable: data disk header: unknown magic' console.log
+          fatal 'no data disk header slot holds a usable sealed TMK; a handoff or recovery is required'
+          if grep -E 'EXT4-fs|header is blank|test: (genesis|boot count)' console.log; then exit 1; fi
+          no_trustee
+          cmp junk.img junk.before
           echo '::endgroup::'
 
           echo '::group::Test initrd, tampered data area'

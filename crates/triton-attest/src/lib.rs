@@ -1,10 +1,11 @@
 //! AMD SEV-SNP attestation checks shared by the triton CLI and the confidential KBS.
 //! It parses reports with the virtee `sev` crate, checks the VCEK chain against pinned AMD
-//! roots, and checks TCB, guest policy, MEASUREMENT and the RA-TLS binding doc.
+//! roots, and checks TCB, guest policy, MEASUREMENT, the RA-TLS binding doc and the genesis record.
 //! It has no I/O, so the CLI and the KBS run the same checks on the same bytes.
 
 pub mod allowlist;
 pub mod binding;
+pub mod genesis;
 pub mod policy;
 pub mod ratls;
 pub mod report;
@@ -17,6 +18,7 @@ pub mod verify;
 
 pub use allowlist::{Allowlist, AllowlistEntry, Revocations};
 pub use binding::{BindingDoc, evidence_report_data, spki_sha256};
+pub use genesis::{GenesisDoc, GenesisRecord, verify_leaf_for_genesis};
 pub use policy::GuestPolicy;
 pub use ratls::{RaTlsEvidence, verify_evidence, verify_leaf};
 pub use report::Report;
@@ -60,6 +62,8 @@ pub enum Error {
     ReportData,
     #[error("binding doc: {0}")]
     Binding(String),
+    #[error("genesis record: {0}")]
+    Genesis(String),
     #[error("RA-TLS CMW: {0}")]
     Cmw(String),
     #[error("allowlist: {0}")]
