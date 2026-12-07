@@ -80,10 +80,24 @@
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
 
+      # QEMU 10.2.4 for the VM image and the SNP hardware check.
+      qemu = pkgs.qemu_test;
+      launcher = import ./kbs/launcher { inherit pkgs; };
+
       # The SNP hardware check image. It boots the diagnostic and release images; it is never released.
       snpCheck = import ./kbs/image/snp-check.nix {
-        inherit pkgs kata;
+        inherit pkgs kata qemu;
+        inherit (launcher) launcher;
+        check = kbs-check;
+        kbsHost = builtins.head (lib.splitString " " serverNames);
         inherit (image) image diagImage diagMatrix;
+      };
+
+      # The KBS VM image: the launcher, QEMU and the kbs-image files. `test` is the TCG smoke variant.
+      vm = import ./kbs/image/vm.nix {
+        inherit pkgs qemu;
+        inherit (launcher) launcher testLauncher;
+        inherit (image) image;
       };
 
       # The DNS names and IP addresses in the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
@@ -165,6 +179,11 @@
         pname = "triton-kbs-diag";
         features = [ "triton-kbs-init/snp-diag" ];
       };
+      # The SNP hardware check verifier, triton-kbs-check. It is never released.
+      kbs-check = mkKbs {
+        pname = "triton-kbs-check";
+        features = [ "triton-kbs-init/snp-check" ];
+      };
     in
     {
       packages.${system} = {
@@ -189,6 +208,11 @@
         kbs-kata = kata;
         kbs-snp-check-runner = snpCheck.runner;
         kbs-snp-check-oci = snpCheck.oci;
+        inherit kbs-check;
+        kbs-launcher = launcher.launcher;
+        kbs-launcher-test = launcher.testLauncher;
+        kbs-vm = vm.release;
+        kbs-vm-test = vm.test;
         inherit (image) sev-snp-measure;
         default = kbs;
       };
