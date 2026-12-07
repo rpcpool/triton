@@ -11,6 +11,17 @@ version = "0.1.0"
 insecure-test-boot = ["tokio/io-util", "triton-attest/testing"]
 # Diagnostic images only: prints public report fields and derived-key fingerprints, then powers off.
 snp-diag = []
+# The SNP hardware check image only: builds the triton-kbs-check verifier. The release never enables it.
+snp-check = []
+
+[[bin]]
+name = "triton-kbs-init"
+path = "src/main.rs"
+
+[[bin]]
+name = "triton-kbs-check"
+path = "src/bin/triton-kbs-check.rs"
+required-features = ["snp-check"]
 
 [dependencies]
 aes-gcm = "0.10"
