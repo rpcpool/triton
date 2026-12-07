@@ -65,7 +65,7 @@ The init logs `VCEK from <source>: <product> chip <hwID> tcb <TCB>`.
 - **Chip and TCB.** `SEV_GET_ID2` and `SNP_PLATFORM_STATUS` on `/dev/sev` give the chip ID and REPORTED_TCB. Both commands work on a read-only descriptor and need no guest. The product comes from the CPU family and model in `/proc/cpuinfo`, or from `--product`. A masked chip ID fails.
 - **Certificates.** It fetches the VCEK from AMD KDS at `/vcek/v1/<product>/<hwid>?blSPL=..&teeSPL=..&snpSPL=..&ucodeSPL=..`, with `&fmcSPL=..` on Turin, where `hwid` is the first 8 bytes of the chip ID. It fetches the ASK and ARK from `/vcek/v1/<product>/cert_chain`. It caches the files and the certificate table under `<cache>/<product>/<hwid>/<tcb>/`.
 - **QEMU.** It builds the QEMU command from `launch.json` and the image folder: the measured launch, the data disk, the user-mode NIC with `restrict=on` and `hostfwd`, and `-fw_cfg name=opt/one.triton/snp-certs,file=<table>`. `--dry-run` prints the command. `--host-port` and `--bind` set the forwarded host port.
-- **TCB change.** It runs QEMU as a child and reads REPORTED_TCB every `--tcb-interval` seconds. When the TCB changes it stops QEMU and exits with code 75, so the pod restarts and fetches a matching VCEK.
+- **TCB change.** It runs QEMU as a child and reads REPORTED_TCB every `--tcb-interval` seconds. When the TCB changes it stops QEMU and exits with code 75, so the pod restarts and fetches a matching VCEK. A failed TCB read also stops and reaps QEMU, and the launcher exits with code 1.
 - **Test helper.** `blob --vcek --ask --ark -o` writes a certificate table from DER or PEM files. The boot smoke uses it with the test chain.
 
 The launcher checks only the certificate format. The guest does the trust checks.
