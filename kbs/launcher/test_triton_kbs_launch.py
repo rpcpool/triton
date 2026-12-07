@@ -160,6 +160,35 @@ class Image(unittest.TestCase):
             L.run(args)
 
 
+class TcgLauncher(unittest.TestCase):
+    def test_the_default_qemu_is_found_on_path(self):
+        image = tempfile.mkdtemp()
+        with open(LAUNCH) as f:
+            launch = f.read()
+        files = {"OVMF.fd": "", "bzImage": "", "initrd.cpio": "", "cmdline": json.loads(launch)["cmdline"], "launch.json": launch}
+        for name, body in files.items():
+            with open(os.path.join(image, name), "w") as f:
+                f.write(body)
+        with open(os.path.join(image, "SHA256SUMS"), "w") as f:
+            for name in files:
+                f.write(f"{L.sha256_file(os.path.join(image, name))}  {name}\n")
+        calls = []
+
+        def execvp(path, argv):
+            calls.append((path, argv))
+            raise OSError("stop")
+
+        real = T.os.execvp
+        T.os.execvp = execvp
+        try:
+            code = T.main(["run", "--image", image, "--disk", "/d/data.img", "--certs", "/c/certs.bin"])
+        finally:
+            T.os.execvp = real
+        self.assertEqual(code, 1)
+        self.assertEqual(calls[0][0], "qemu-system-x86_64")
+        self.assertEqual(calls[0][1][:3], ["qemu-system-x86_64", "-accel", "tcg"])
+
+
 class Qemu(unittest.TestCase):
     def setUp(self):
         with open(LAUNCH) as f:

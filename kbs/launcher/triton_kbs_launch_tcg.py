@@ -65,7 +65,7 @@ def main(argv=None):
         argv = tcg_argv(snp)
         L.log("qemu " + L.shlex.join(argv))
         sys.stdout.flush()
-        os.execv(argv[0], argv)
+        os.execvp(argv[0], argv)
     except (L.LaunchError, OSError, ValueError, KeyError, StopIteration) as e:
         L.log(f"fatal: {e}")
         return 1
