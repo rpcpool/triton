@@ -34,12 +34,12 @@ pub struct Created {
 }
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
-    let kbs = args.kbs.resolve()?;
+    let kbs = args.kbs.resolve().await?;
     let owner = client.owner();
     if kbs.is_some() && owner.is_none() {
         bail!(
             "the KBS releases secrets to the owner named in the init-data: \
-             pass --owner (or TRITON_OWNER) with your account ID, or --kbs off"
+             pass --owner (or TRITON_OWNER) with your account ID, or --no-kbs"
         );
     }
     if let Some(o) = owner {

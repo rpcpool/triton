@@ -12,7 +12,11 @@ mod receive;
 mod status;
 
 #[derive(Parser)]
-#[command(name = "triton", version, about = "Triton customer CLI")]
+#[command(
+    name = "triton",
+    version,
+    about = "Triton customer CLI: verify the confidential KBS (`triton kbs`) and run confidential machines (`triton machine`)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -27,7 +31,7 @@ enum Command {
     /// Create and manage Triton machines.
     Machine(machine::Args),
     /// Verify the confidential KBS and pin its genesis identity.
-    #[command(subcommand)]
+    #[command(subcommand, after_help = kbs::EXAMPLES)]
     Kbs(kbs::Command),
 }
 

@@ -29,6 +29,7 @@ hex = "0.4"
 humantime = "2"
 jsonwebtoken = { version = "10", default-features = false }
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
@@ -55,6 +56,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optio
 
 [dev-dependencies]
 axum = "0.8"
+futures-util = "0.3"
 cmw = "0.1.2"
 triton-attest = { path = "../triton-attest", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
