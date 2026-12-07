@@ -80,8 +80,8 @@
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
 
-      # QEMU 10.2.4 for the VM image and the SNP hardware check.
-      qemu = pkgs.qemu_test;
+      # QEMU 10.2.4 for the VM image and the SNP hardware check. See kbs/image/qemu.nix.
+      qemu = import ./kbs/image/qemu.nix { inherit pkgs; };
 
       # The SNP hardware check image. It boots the diagnostic and release images; it is never released.
       snpCheck = import ./kbs/image/snp-check.nix {

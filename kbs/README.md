@@ -89,7 +89,7 @@ A port below 1024 needs `CAP_NET_BIND_SERVICE` or a lower `net.ipv4.ip_unprivile
 The flake output `kbs-vm` is an OCI image (a `dockerTools.buildLayeredImage` tarball) that runs the KBS VM. It holds:
 
 - the static launcher (`kbs-launcher`), a binary with no store references,
-- QEMU 10.2.4 (`qemu_test` from the pinned nixpkgs), the same QEMU as the SNP hardware check,
+- QEMU 10.2.4 (`qemu_test` from the pinned nixpkgs), the same QEMU as the SNP hardware check. `kbs/image/qemu.nix` keeps only `qemu-system-x86_64`, its data and libfdt, so no shell enters the closure,
 - the CA bundle for the HTTPS requests to AMD KDS,
 - the `kbs-image` folder of the same build: `OVMF.fd`, `bzImage`, `initrd.cpio`, `cmdline`, `kernel.config`, `launch.json`, `measurements.json` and `SHA256SUMS`.
 

@@ -54,7 +54,7 @@ if [ -n "$found" ]; then
   exit 1
 fi
 # No interpreter: no shell, Python or Perl binary, and no store path of those packages.
-found=$(find "$work/vm/root" \( -name sh -o -name bash -o -name dash -o -name ash -o -name zsh -o -name busybox \
+found=$(find "$work/vm/root" \( -type f -o -type l \) \( -name sh -o -name bash -o -name dash -o -name ash -o -name zsh -o -name busybox \
   -o -name python -o -name 'python[0-9]*' -o -name perl -o -name 'perl[0-9]*' \) -print)
 found+=$(find "$work/vm/root/nix/store" -mindepth 1 -maxdepth 1 \( -name '*-bash-[0-9]*' -o -name '*-bash-interactive-*' \
   -o -name '*-python3-[0-9]*' -o -name '*-perl-[0-9]*' -o -name '*-busybox-*' -o -name '*-dash-[0-9]*' \) -print)
