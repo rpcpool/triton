@@ -15,7 +15,7 @@ The `kbs` build sets `TRITON_KBS_DATA_DEVICE=/dev/vda` and `TRITON_KBS_DATA_FSTY
 | File | Content |
 |---|---|
 | `default.nix` | The Nix derivations. `flake.nix` imports them. |
-| `launch.json` | The launch parameters: command line, vCPU count and types, guest features, policy, `HOST_DATA`, VMM type and the guest network (`net`). `kbs/launcher` builds the QEMU command from it. |
+| `launch.json` | The launch parameters: command line, vCPU count and types, guest features, policy, `HOST_DATA`, VMM type and the guest network (`net`). `triton-kbs-launch` builds the QEMU command from it. |
 | `kernel-kata-4.2.0.config` | The kernel config base: Kata Containers 4.2.0's confidential guest config (`config-6.18.35-202` from the release tarball), byte for byte. |
 | `kernel.config` | The kernel config fragment. The build applies it on top of the base, runs `olddefconfig` and fails if the last line for any symbol does not hold in the result. |
 | `initramfs.list` | The initrd layout for `gen_init_cpio`. |
@@ -73,7 +73,7 @@ Compare each value with `measurements.json` and with the `MEASUREMENT` field of 
 
 ## Launch parameters
 
-The measurement assumes exactly this QEMU launch. The host that launches the VM must use the same values. `kbs/launcher/triton_kbs_launch.py` builds this command from `launch.json` and adds the VCEK chain; see `kbs/README.md`. QEMU must support SEV-SNP with `kernel-hashes` (upstream 9.1 or later). The CPU model must exist in that QEMU (`qemu-system-x86_64 -cpu help`).
+The measurement assumes exactly this QEMU launch. The host that launches the VM must use the same values. `triton-kbs-launch` (`kbs/triton-kbs-launch`) builds this command from `launch.json` and adds the VCEK chain; see `kbs/README.md`. QEMU must support SEV-SNP with `kernel-hashes` (upstream 9.1 or later). The CPU model must exist in that QEMU (`qemu-system-x86_64 -cpu help`).
 
 ```bash
 qemu-system-x86_64 \
@@ -129,20 +129,20 @@ The SNP hardware check tests the measurement and the sealing key on real SNP har
 - `.#kbs-diag-image` holds the release OVMF and kernel with the diagnostic initrd. Variant `a` uses the release command line. Variant `b` adds `triton.diag=b`, which the kernel ignores, so only its `MEASUREMENT` differs. `measurements-a.json` and `measurements-b.json` hold the predictions for `EPYC-Turin` and `EPYC-v4`.
 - `.#kbs-diag-matrix` finds the layer where an SNP boot stops. It holds two firmwares: `ours` (release) and `kata`. It holds three kernels: `ours` (release), `earlycon` (`.#kbs-kernel-earlycon`, adds `kernel-earlycon.config`) and `kata`. It also holds the diagnostic initrd and the command lines `a`, `b`, `e` and `f`. `e` adds `earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 ignore_loglevel`, and `f` is `e` with `triton.diag=b`. `measurements.json` predicts EPYC-Turin for every `firmware/kernel/cmdline`.
 - `.#kbs-kata` (`kata.nix`) extracts `AMDSEV.fd`, `vmlinuz-6.18.35-202` and the static `qemu-system-x86_64` from the Kata Containers 4.2.0 release tarball. Kata's `kata-qemu-snp` uses these parts.
-- `.#kbs-check` builds `triton-kbs-check`, the verifier of the check, from `triton-kbs-init` with the `snp-check` feature. It verifies a genesis record, the live RA-TLS leaf and an evidence answer against the release `measurements.json`, with the pinned AMD roots, as `triton kbs verify` does. The release `kbs` output never holds it.
+- `.#kbs-check` builds `triton-kbs-check` (`kbs/triton-kbs-check`), which makes every pass/fail decision of the check. `classify` names the last layer a run reached. `verdict` reads a JSON list of the runs and their log files, and prints one JSON line per item, informational lines and a verdict. It reads every fact from the files itself. It verifies the genesis record, the live RA-TLS leaf and the evidence answer against the release `measurements.json`, with the pinned AMD roots, as `triton kbs verify` does. A missing run or file fails its items, and the verdict passes only when all seven items pass. The release `kbs` output never holds it.
 - `.#kbs-snp-check-oci` is an OCI image with the VM image's QEMU (`qemu_test` 10.2.4 from the pinned nixpkgs), the release launcher, `triton-kbs-check`, the release image, the diagnostic image, the matrix and the Kata parts. Its entrypoint `snp-check.sh` boots each run under SEV-SNP for at most 120 s (`KBS_CHECK_RUN_TIMEOUT`), and the release run for at most 300 s (`KBS_CHECK_RELEASE_TIMEOUT`).
 
 Every run with our firmware goes through the launcher, so it gets the fw_cfg certificate table for the real chip from AMD KDS. The table is cached in `KBS_CHECK_CERT_CACHE` (default `/work/kds-cache`). A diagnostic run gets an image folder with its own `launch.json` and `SHA256SUMS`, and a 1 MiB placeholder disk that the diagnostic init never opens. Runs with Kata's firmware boot QEMU directly with the debug console. Kata's QEMU runs through a wrapper that adds its data folder.
 
-The check always runs `base` (release OVMF and kernel, diagnostic initrd), `kata-kernel` (Kata's kernel as a control) and `release-blank`. `release-blank` is the release image as built, on a 128 MiB scratch disk, through the launcher. While it runs, the check fetches the genesis record, the live leaf and an evidence answer for a fresh nonce through the forwarded port. Then it stops the VM, runs `triton-kbs-check` and deletes the scratch disk. When `base` reaches the report, the check boots `base-2` and `base-b` and stops. Otherwise it first runs `dbg-early` (release OVMF, earlycon kernel), `kata-fw` and `kata-qemu` to find the layer where the boot stops. The worst case is eight runs. It prints the launcher or QEMU argv, the console, the debug console log and matching host `/dev/kmsg` lines for each run. Then it prints one `RESULT` line per check item, one `MATRIX <run> <reached> <exit>` line per run and a `VERDICT`. The operator runs it once on an SNP host.
+The check always runs `base` (release OVMF and kernel, diagnostic initrd), `kata-kernel` (Kata's kernel as a control) and `release-blank`. `release-blank` is the release image as built, on a 128 MiB scratch disk, through the launcher. While it runs, the check fetches the genesis record, the live leaf and an evidence answer for a fresh nonce through the forwarded port. Then it stops the VM. When `base` reaches the report, the check boots `base-2` and `base-b` and stops. Otherwise it first runs `dbg-early` (release OVMF, earlycon kernel), `kata-fw` and `kata-qemu` to find the layer where the boot stops. The worst case is eight runs. It prints the launcher or QEMU argv, the console, the debug console log and matching host `/dev/kmsg` lines for each run. Then `triton-kbs-check verdict` decides the items, and the check prints one `RESULT` line per item, one `MATRIX <run> <reached> <exit>` line per run and a `VERDICT`. The `VERDICT` is `PASS` only when `triton-kbs-check` exits 0 and prints a `PASS` verdict. The check then deletes the scratch disk. The operator runs it once on an SNP host.
 
 | Item | Passes when |
 |---|---|
 | `item1-measurement` | Two boots of the first run that reached the report, and its `triton.diag=b` variant, give the predicted `MEASUREMENT`s. |
-| `item1-release-boot` | The launcher verified the release image files, and the release init booted under SNP and configured its network. |
+| `item1-release-boot` | The launcher logged that the release image folder matches its `SHA256SUMS`, and the release init booted under SNP and configured its network. |
 | `item2-report` | The report has policy `0x30000`, VMPL 0 and zero `HOST_DATA`, and its `REPORT_DATA` matches. |
 | `item3-derived-key` | The sealing key fingerprint is the same across two boots of one image and differs for the `b` image. |
-| `item4-vcek-fw-cfg` | The launcher got the certificate table from AMD KDS or its cache, and the release init logged `VCEK from fw_cfg`. |
+| `item4-vcek-fw-cfg` | The launcher got a verified certificate table from AMD KDS or its cache, and the release init logged `VCEK from fw_cfg`. |
 | `item5-genesis` | The blank scratch disk ran genesis, the disk has a header, and the served genesis record verifies against the image's `measurements.json` with the live leaf. Its hash equals the hash that the init logged. |
 | `item6-evidence` | The evidence endpoint answered for the nonce, and the answer verifies for the same chip and `MEASUREMENT`. |
 

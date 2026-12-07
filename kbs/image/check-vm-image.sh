@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Checks a KBS VM image: the entrypoint is the release launcher with the pinned QEMU, the image files
-# equal the kbs-image build, and no file holds a test or diagnostic marker. A test image must hold one.
+# Checks a KBS VM image: the entrypoint is the static release launcher with the pinned QEMU, the image files
+# equal the kbs-image build, no file holds a test or diagnostic marker, and no shell or Python is present.
 # Usage: kbs/image/check-vm-image.sh <kbs-vm tarball> <kbs-image folder> <kbs-launcher path> [<kbs-vm-test tarball>]
 set -euo pipefail
 
@@ -48,21 +48,37 @@ if grep -rlaE "$markers" "$work/vm/root"; then
   echo "the VM image holds a test or diagnostic marker"
   exit 1
 fi
-found=$(find "$work/vm/root" \( -name triton_kbs_launch_tcg.py -o -name triton-kbs-launch-test -o -name triton-kbs-check \) -print)
+found=$(find "$work/vm/root" \( -name triton-kbs-launch-test -o -name triton-kbs-check \) -print)
 if [ -n "$found" ]; then
   echo "the VM image holds a test or check tool: $found"
+  exit 1
+fi
+# No interpreter: no shell, Python or Perl binary, and no store path of those packages.
+found=$(find "$work/vm/root" \( -name sh -o -name bash -o -name dash -o -name ash -o -name zsh -o -name busybox \
+  -o -name python -o -name 'python[0-9]*' -o -name perl -o -name 'perl[0-9]*' \) -print)
+found+=$(find "$work/vm/root/nix/store" -mindepth 1 -maxdepth 1 \( -name '*-bash-[0-9]*' -o -name '*-bash-interactive-*' \
+  -o -name '*-python3-[0-9]*' -o -name '*-perl-[0-9]*' -o -name '*-busybox-*' -o -name '*-dash-[0-9]*' \) -print)
+if [ -n "$found" ]; then
+  echo "the VM image holds a shell or an interpreter:"
+  echo "$found"
+  exit 1
+fi
+# The launcher is one static binary with no store references.
+test "$(nix-store -qR "$launcher")" = "$launcher"
+if grep -qa '/lib64/ld-linux' "$launcher/bin/triton-kbs-launch"; then
+  echo "the launcher is not static"
   exit 1
 fi
 if "$launcher/bin/triton-kbs-launch" run --help | grep -E -- '--certs|tcg'; then
   echo "the release launcher has a test option"
   exit 1
 fi
-echo "VM image: release launcher, no test or diagnostic marker"
+echo "VM image: static release launcher, no test or diagnostic marker, no shell or interpreter"
 
 if [ -n "$test_vm" ]; then
   unpack "$test_vm" "$work/test"
   entry=$(jq -r '.config.Entrypoint[0]' "$work/test/config.json")
-  case $entry in /nix/store/*-triton-kbs-launch-test/bin/triton-kbs-launch-test) ;; *) exit 1 ;; esac
+  case $entry in /nix/store/*-triton-kbs-launch-test-*/bin/triton-kbs-launch-test) ;; *) exit 1 ;; esac
   common "$work/test" "$entry"
   grep -qaF 'INSECURE TEST LAUNCHER' "$work/test/root$entry"
   echo "VM test image: test launcher with its marker"

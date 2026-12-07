@@ -46,13 +46,13 @@ jobs:
         run: kbs/sync-lock.sh --check
 
       - name: Check formatting
-        run: cargo fmt -p triton-attest -p triton-kbs-init --check
+        run: cargo fmt -p triton-attest -p triton-kbs-init -p triton-kbs-launch -p triton-kbs-check --check
 
       - name: Run clippy
-        run: cargo clippy --locked -p triton-attest -p triton-kbs-init --all-targets -- -D warnings
+        run: cargo clippy --locked -p triton-attest -p triton-kbs-init -p triton-kbs-launch -p triton-kbs-check --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked -p triton-attest -p triton-kbs-init
+        run: cargo test --locked -p triton-attest -p triton-kbs-init -p triton-kbs-launch -p triton-kbs-check
 
       - name: Lint and test the insecure test boot build
         # The boot smoke test image enables this feature. The release image never does.
@@ -66,12 +66,11 @@ jobs:
           cargo clippy --locked -p triton-kbs-init --features triton-kbs-init/snp-diag --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-init --features triton-kbs-init/snp-diag
 
-      - name: Lint the SNP check verifier
-        # The SNP hardware check image holds triton-kbs-check. The release never builds it.
-        run: cargo clippy --locked -p triton-kbs-init --features triton-kbs-init/snp-check --all-targets -- -D warnings
-
-      - name: Test the launcher
-        run: python3 -m unittest discover -v -s kbs/launcher
+      - name: Lint and test the TCG test launcher
+        # The VM image smoke's test image enables this feature. The release launcher never does.
+        run: |
+          cargo clippy --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
+          cargo test --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
 
       - name: Build for musl
         # The image ships the musl build, so a musl-only compile error fails here before the Nix legs.
@@ -82,9 +81,11 @@ jobs:
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-attest -p triton-kbs-init --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/insecure-test-boot --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/snp-diag --all-targets -- -D warnings
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/snp-check --all-targets -- -D warnings
+          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch -p triton-kbs-check --all-targets -- -D warnings
+          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
           cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-init
           cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/insecure-test-boot
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-launch
 
       # The Nix build fetches the pinned Trustee commit by hash. These steps check the tag and the default policies.
       - name: Check that the Trustee tag names the pinned commit
@@ -626,9 +627,9 @@ jobs:
           fwd=18443
           read -r -a nic <<< "-netdev user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$fwd-10.0.2.15:443 -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile="
           # The test chain as the launcher's fw_cfg certificate table, and a truncated copy.
+          # The launcher's unit tests check that its `blob` command writes these bytes.
           d=crates/triton-attest/tests/data
-          python3 -I kbs/launcher/triton_kbs_launch.py blob --vcek $d/test-vcek.der --ask $d/test-ask.pem --ark $d/test-ark.pem -o certs.bin
-          cmp certs.bin $d/test-cert-table.bin
+          cp $d/test-cert-table.bin certs.bin
           head -c -1 certs.bin > certs-truncated.bin
           certs() { echo "-fw_cfg name=opt/one.triton/snp-certs,file=$1"; }
           # Polls the forwarded port while QEMU runs. When the guest answers, it saves the genesis
@@ -1030,25 +1031,25 @@ jobs:
           cat err.log out.log
           test "$status" -eq 1
           grep -xE "triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS $sums" err.log
-          grep -xF "triton-kbs-launch: fatal: [Errno 2] No such file or directory: '/dev/sev'" err.log
+          grep -xF "triton-kbs-launch: fatal: open /dev/sev: No such file or directory (os error 2)" err.log
           cmp data/blank.img <(head -c 128M /dev/zero)
           # TRITON_KBS_DISK replaces --disk, and the release entrypoint has no test option.
           docker run --rm -e TRITON_KBS_DISK=/data/blank.img -v "$PWD/data:/data" triton-kbs-vm:release --product Milan > env.log 2>&1 || true
           cat env.log
-          grep -xF "triton-kbs-launch: fatal: [Errno 2] No such file or directory: '/dev/sev'" env.log
+          grep -xF "triton-kbs-launch: fatal: open /dev/sev: No such file or directory (os error 2)" env.log
           status=0
           docker run --rm triton-kbs-vm:release --disk /x --certs /x > help.log 2>&1 || status=$?
           cat help.log
           test "$status" -eq 2
-          grep -F 'unrecognized arguments: --certs /x' help.log
+          grep -xF 'triton-kbs-launch: unrecognized argument: --certs' help.log
           if grep -F 'INSECURE TEST LAUNCHER' err.log help.log; then exit 1; fi
 
       - name: Boot the test entrypoint under TCG
         # The release initrd boots, configures its network and powers off at the missing /dev/sev-guest.
+        # QEMU exits 0, and the launcher reads the fatal line on the console and exits 70.
         run: |
           set -euo pipefail
-          d=crates/triton-attest/tests/data
-          python3 -I kbs/launcher/triton_kbs_launch.py blob --vcek $d/test-vcek.der --ask $d/test-ask.pem --ark $d/test-ark.pem -o certs.bin
+          cp crates/triton-attest/tests/data/test-cert-table.bin certs.bin
           mkdir -p data
           truncate -s 128M data/tcg.img
           status=0
@@ -1057,7 +1058,8 @@ jobs:
           cat err.log
           tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
           cat console.log
-          test "$status" -eq 0
+          test "$status" -eq 70
+          grep -F 'triton-kbs-launch: QEMU exited 0 after a guest failure: triton-kbs-init: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off; exit 70' err.log
           grep -F 'triton-kbs-launch: INSECURE TEST LAUNCHER: TCG, no SEV-SNP, certificate table /certs.bin' err.log
           grep -E '^triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS [0-9a-f]{64}$' err.log
           grep -F 'name=opt/one.triton/snp-certs,file=/certs.bin' err.log

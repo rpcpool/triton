@@ -82,12 +82,11 @@
 
       # QEMU 10.2.4 for the VM image and the SNP hardware check.
       qemu = pkgs.qemu_test;
-      launcher = import ./kbs/launcher { inherit pkgs; };
 
       # The SNP hardware check image. It boots the diagnostic and release images; it is never released.
       snpCheck = import ./kbs/image/snp-check.nix {
         inherit pkgs kata qemu;
-        inherit (launcher) launcher;
+        launcher = kbs-launcher;
         check = kbs-check;
         kbsHost = builtins.head (lib.splitString " " serverNames);
         inherit (image) image diagImage diagMatrix;
@@ -96,7 +95,8 @@
       # The KBS VM image: the launcher, QEMU and the kbs-image files. `test` is the TCG smoke variant.
       vm = import ./kbs/image/vm.nix {
         inherit pkgs qemu;
-        inherit (launcher) launcher testLauncher;
+        launcher = kbs-launcher;
+        testLauncher = kbs-launcher-test;
         inherit (image) image;
       };
 
@@ -106,14 +106,22 @@
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
       target = "x86_64-unknown-linux-musl";
 
+      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
+
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
-      # `features` is only for the test and diagnostic inits; the release `kbs` output never sets it.
+      # `features` is only for test and diagnostic builds; the release `kbs` output never sets it.
+      # `packages` selects the crates; `only` installs one binary; `noRefs` forbids store references.
       mkKbs =
         {
           pname,
           features ? [ ],
+          packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check",
+          only ? null,
+          noRefs ? false,
         }:
-        pkgs.stdenv.mkDerivation {
+        pkgs.stdenv.mkDerivation (
+        lib.optionalAttrs noRefs { allowedReferences = [ ]; }
+        // {
         inherit pname;
         version = "0.0.0";
         inherit src;
@@ -142,14 +150,16 @@
           [source.crates-io]
           replace-with = "vendored-sources"
           [source.vendored-sources]
-          directory = "${pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; }}"
+          directory = "${vendor}"
           EOF
-          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo"
+          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo${
+            lib.optionalString noRefs " --remap-path-prefix=${vendor}=/cargo/vendor"
+          }"
           runHook postConfigure
         '';
         buildPhase = ''
           runHook preBuild
-          cargo build --release --locked --offline --workspace ${
+          cargo build --release --locked --offline ${packages} ${
             lib.optionalString (features != [ ]) "--features ${lib.concatStringsSep "," features}"
           }
           runHook postBuild
@@ -157,16 +167,22 @@
         doCheck = features == [ ];
         checkPhase = ''
           runHook preCheck
-          cargo test --release --locked --offline --workspace
+          cargo test --release --locked --offline ${packages}
           runHook postCheck
         '';
         installPhase = ''
           runHook preInstall
           mkdir -p $out/bin
-          find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +
+          ${
+            if only == null then
+              "find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +"
+            else
+              "install -m555 -t $out/bin target/${target}/release/${only}"
+          }
           runHook postInstall
         '';
-      };
+      }
+      );
 
       kbs = mkKbs { pname = "triton-kbs"; };
       # The INSECURE test init for the boot smoke only. It is never released or measured.
@@ -179,10 +195,26 @@
         pname = "triton-kbs-diag";
         features = [ "triton-kbs-init/snp-diag" ];
       };
-      # The SNP hardware check verifier, triton-kbs-check. It is never released.
+      # The SNP hardware check verdict, triton-kbs-check. It is never released.
       kbs-check = mkKbs {
         pname = "triton-kbs-check";
-        features = [ "triton-kbs-init/snp-check" ];
+        packages = "-p triton-kbs-check";
+        only = "triton-kbs-check";
+      };
+      # The host-side launcher of the VM image: one static binary with no store references.
+      kbs-launcher = mkKbs {
+        pname = "triton-kbs-launch";
+        packages = "-p triton-kbs-launch";
+        only = "triton-kbs-launch";
+        noRefs = true;
+      };
+      # The INSECURE TCG test launcher for the VM image smoke. Only kbs-vm-test holds it.
+      kbs-launcher-test = mkKbs {
+        pname = "triton-kbs-launch-test";
+        packages = "-p triton-kbs-launch";
+        features = [ "triton-kbs-launch/insecure-tcg" ];
+        only = "triton-kbs-launch-test";
+        noRefs = true;
       };
     in
     {
@@ -209,8 +241,7 @@
         kbs-snp-check-runner = snpCheck.runner;
         kbs-snp-check-oci = snpCheck.oci;
         inherit kbs-check;
-        kbs-launcher = launcher.launcher;
-        kbs-launcher-test = launcher.testLauncher;
+        inherit kbs-launcher kbs-launcher-test;
         kbs-vm = vm.release;
         kbs-vm-test = vm.test;
         inherit (image) sev-snp-measure;
