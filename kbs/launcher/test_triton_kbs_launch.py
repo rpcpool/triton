@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 import triton_kbs_launch as L
+import triton_kbs_launch_tcg as T
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -115,6 +116,50 @@ class Kds(unittest.TestCase):
             self.assertEqual(len(calls), 4)
 
 
+class Image(unittest.TestCase):
+    def setUp(self):
+        self.image = tempfile.mkdtemp()
+        for name in L.IMAGE_FILES + ("measurements.json",):
+            with open(os.path.join(self.image, name), "w") as f:
+                f.write(name)
+        self.write_sums(L.IMAGE_FILES + ("measurements.json",))
+
+    def write_sums(self, names, extra=""):
+        with open(os.path.join(self.image, "SHA256SUMS"), "w") as f:
+            for name in names:
+                f.write(f"{L.sha256_file(os.path.join(self.image, name))}  {name}\n")
+            f.write(extra)
+
+    def test_a_matching_image_passes(self):
+        self.assertEqual(len(L.verify_image(self.image)), 64)
+
+    def test_a_changed_file_fails(self):
+        for name in ("initrd.cpio", "measurements.json"):
+            with open(os.path.join(self.image, name), "a") as f:
+                f.write("x")
+            with self.assertRaisesRegex(L.LaunchError, f"{name} does not match"):
+                L.verify_image(self.image)
+            self.write_sums(L.IMAGE_FILES + ("measurements.json",))
+
+    def test_an_unlisted_launch_file_fails(self):
+        self.write_sums([n for n in L.IMAGE_FILES if n != "bzImage"])
+        with self.assertRaisesRegex(L.LaunchError, "does not list bzImage"):
+            L.verify_image(self.image)
+
+    def test_malformed_lines_fail(self):
+        good = L.sha256_file(os.path.join(self.image, "cmdline"))
+        for extra in (f"{good} cmdline\n", f"{good}  ../cmdline\n", f"{good.upper()}  cmdline2\n", f"{good}  cmdline\n"):
+            self.write_sums(L.IMAGE_FILES, extra)
+            with self.assertRaises(L.LaunchError, msg=extra):
+                L.verify_image(self.image)
+
+    def test_run_needs_a_disk(self):
+        args = L.parser().parse_args(["run", "--image", self.image])
+        args.disk = None
+        with self.assertRaisesRegex(L.LaunchError, "no data disk"):
+            L.run(args)
+
+
 class Qemu(unittest.TestCase):
     def setUp(self):
         with open(LAUNCH) as f:
@@ -154,6 +199,33 @@ class Qemu(unittest.TestCase):
         self.launch["host_data"] = "01" + self.launch["host_data"][2:]
         with self.assertRaises(L.LaunchError):
             self.argv()
+
+    def test_tcg_mode_drops_only_kvm_snp_and_firmware(self):
+        snp = self.argv()
+        tcg = T.tcg_argv(snp)
+        self.assertEqual(tcg[1:3], ["-accel", "tcg"])
+        self.assertEqual(tcg[tcg.index("-machine") + 1], "q35,memory-backend=ram0")
+        self.assertEqual(tcg[tcg.index("-cpu") + 1], "max")
+        for gone in ("-enable-kvm", "-bios"):
+            self.assertNotIn(gone, tcg)
+        self.assertFalse(any(a.startswith("sev-snp-guest") for a in tcg))
+        kept = list(snp)
+        for flag, value in (("-object", "sev-snp-guest,"), ("-bios", "")):
+            i = next(i for i, a in enumerate(kept) if a == flag and kept[i + 1].startswith(value))
+            del kept[i : i + 2]
+        kept.remove("-enable-kvm")
+        for flag in ("-machine", "-cpu"):
+            del kept[kept.index(flag) : kept.index(flag) + 2]
+        rest = list(tcg)
+        for flag in ("-accel", "-machine", "-cpu"):
+            del rest[rest.index(flag) : rest.index(flag) + 2]
+        self.assertEqual(rest, kept)
+
+    def test_the_release_launcher_has_no_test_mode(self):
+        with open(os.path.join(HERE, "triton_kbs_launch.py")) as f:
+            source = f.read()
+        self.assertNotIn(T.MARKER, source)
+        self.assertNotIn("tcg", source.lower())
 
     def test_network_of(self):
         self.assertEqual(L.network_of("10.0.2.15", 24), "10.0.2.0")
