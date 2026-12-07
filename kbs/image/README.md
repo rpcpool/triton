@@ -43,14 +43,14 @@ ls result/
 # OVMF.fd  SHA256SUMS  bzImage  cmdline  initrd.cpio  kernel.config  launch.json  measurements.json
 ```
 
-Single parts: `.#kbs` (the init), `.#kbs-trustee`, `.#kbs-dmsetup`, `.#kbs-mke2fs`, `.#kbs-ovmf`, `.#kbs-kernel`, `.#kbs-initrd`, `.#kbs-measurements` and `.#sev-snp-measure`. `.#kbs-test-initrd` holds the INSECURE test init (`.#kbs-test`) for the boot smoke only. It is not released or measured. `.#kbs-diag`, `.#kbs-diag-initrd`, `.#kbs-diag-image`, `.#kbs-check`, `.#kbs-snp-check-runner` and `.#kbs-snp-check-oci` are the SNP hardware check. They are not released either. `.#kbs-vm` is the OCI image that runs the VM with the launcher, and `.#kbs-vm-test` is its TCG test variant.
+Single parts: `.#kbs` (the init), `.#kbs-tests` (the KBS workspace tests, in their own derivation), `.#kbs-trustee`, `.#kbs-dmsetup`, `.#kbs-mke2fs`, `.#kbs-ovmf`, `.#kbs-kernel`, `.#kbs-initrd`, `.#kbs-measurements` and `.#sev-snp-measure`. `.#kbs-test-initrd` holds the INSECURE test init (`.#kbs-test`) for the boot smoke only. It is not released or measured. `.#kbs-diag`, `.#kbs-diag-initrd`, `.#kbs-diag-image`, `.#kbs-check`, `.#kbs-snp-check-runner` and `.#kbs-snp-check-oci` are the SNP hardware check. They are not released either. `.#kbs-vm` is the OCI image that runs the VM with the launcher, and `.#kbs-vm-test` is its TCG test variant.
 
 The build is reproducible. The `KBS` workflow checks it in two stages:
 
 1. The kernel and OVMF have their own jobs. The cache key is the derivation name, so it changes with any build input. On a cache miss, two clean runners build the part with no shared cache. The `verify` job compares the two binary-cache copies byte for byte and saves the part to the GitHub Actions cache only when they match.
 2. Two image jobs import the verified kernel and OVMF and build the rest themselves: the KBS binaries with the init, the initrd, the measurement and the GoReleaser package. The `reproducible` job fails if any output NAR hash, any file, any release checksum or the measurement differs.
 
-The cache holds only parts that two independent builds agreed on. A release build must not use it. It must build every part from scratch twice.
+The cache holds only parts that two independent builds agreed on. A release build and every image push build every part from scratch twice, with no cache. So the `KBS` workflow pushes no image.
 
 ## measurements.json
 
@@ -148,11 +148,11 @@ The check always runs `base` (release OVMF and kernel, diagnostic initrd), `kata
 
 The pod needs `/dev/kvm`, `/dev/sev` (read-write for QEMU) and HTTPS egress to `kdsintf.amd.com` unless the cache volume already holds the table. The forwarded port (`KBS_CHECK_PORT`, default 18443) binds to 127.0.0.1 in the pod.
 
-CI keeps the diagnostic out of the release. The release init must not contain the `SNP DIAGNOSTIC BUILD` marker, the diagnostic init must contain it, and no released file may hold it. No matrix firmware or kernel other than `ours` may equal a release file, and the release command line and kernel config hold no early-console option. The `SNP check matrix smoke` job boots each matrix kernel and firmware under TCG. The diagnostic image builds twice and must match byte for byte. On `main` only, the `SNP hardware check image` job pushes the image, tagged `snp-check-<commit>`, to the operator's registry after both legs agree. It authenticates through workload identity federation that accepts only this repository on `refs/heads/main`. The repository variables `KBS_DIAG_IMAGE`, `KBS_WIF_PROVIDER` and `KBS_WIF_SERVICE_ACCOUNT` hold the image path and the identity.
+CI keeps the diagnostic out of the release. The release init must not contain the `SNP DIAGNOSTIC BUILD` marker, the diagnostic init must contain it, and no released file may hold it. No matrix firmware or kernel other than `ours` may equal a release file, and the release command line and kernel config hold no early-console option. The `SNP check matrix smoke` job boots each matrix kernel and firmware under TCG. The diagnostic image builds twice and must match byte for byte. The `SNP hardware check image` job builds the image from the parts that both legs agreed on and checks its contents. CI pushes no image, because those parts come from the GitHub Actions cache. To run the check, build `.#kbs-snp-check-oci` and push it to your own registry.
 
 ## Placeholders and gaps
 
-- Trustee runs, but the triton plugin, the release signer keys and the on-chain delay do not exist yet. The resource policy releases nothing.
+- Trustee runs, but the triton plugin, the release signer keys and the on-chain delay are not built. The resource policy releases nothing. `kbs/README.md` lists the parts that are not built.
 - A `Boot smoke (no SNP)` CI job boots the kernel in QEMU TCG without SEV. It is not a security check. With the release initrd it checks that the init configures the network, that a blank disk powers off at the missing `/dev/sev-guest` and stays unwritten, that a missing disk or NIC powers off, and that a disk with a header reaches the missing `/dev/sev-guest`. Trustee never starts in these cases. With the test initrd it runs genesis on a blank disk and reopens it with the same filesystem while the reseals alternate between slots. After each good boot it starts Trustee under the init and probes the TLS listener, as `kbs/README.md` describes. The runner also reads the genesis record and the leaf through the forwarded port, and one boot verifies the test VCEK chain from fw_cfg. It checks that a corrupted newest slot falls back to the older slot, and that two corrupted slots or flipped data bytes power off without reformatting.
-- The Rust measurement tool for the cross-check does not exist yet. Only `sev-snp-measure` computes the value.
-- The values are computed, not yet checked against a real launch on a Turin host. The SNP hardware check above does that check.
+- No Rust measurement tool cross-checks the value. Only `sev-snp-measure` computes it.
+- CI computes the values and does not launch them on SNP hardware. The SNP hardware check above checks them on a Turin host.

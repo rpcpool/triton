@@ -62,7 +62,7 @@ triton machine --owner <account> image push oci:./app-layout --name app --tag v1
 
 The source is a Docker image name or `docker:<ref>`, which `docker save` exports (Docker 25 or newer). `oci:<path>` reads an OCI image layout directory or tar. An existing path also counts as `oci:`. An image index resolves to its linux/amd64 manifest.
 
-The target is `<registry>/<owner>/<name>:<tag>`. `--registry` (or `TRITON_REGISTRY`) sets the registry. The default is `registry.ontriton.io`, the scheduler's default `--owner-registry`. `--name` defaults to the last path part of the source name, and `--tag` to the source tag or `latest`. `--plain-http` uses HTTP, for the in-cluster registry `10.43.0.50:5000`.
+The target is `<registry>/<owner>/<name>:<tag>`. `--registry` (or `TRITON_REGISTRY`) sets the registry. The default is `registry.ontriton.io`, the scheduler's default `--owner-registry`. `--name` defaults to the last path part of the source name, and `--tag` to the source tag or `latest`. `--plain-http` uses HTTP, for a registry inside the Triton Machines cluster.
 
 Push needs `--owner`, because the registry scopes each account to `<owner>/`. It uses the registry credentials in `~/.docker/config.json` first. Otherwise it sends the owner and the API token as Basic auth.
 
@@ -98,9 +98,9 @@ The guest attests to a Trustee KBS and fetches secrets from it. `create` puts th
 | `aa.toml` | `[token_configs.kbs]` with `url` and `cert`, for the attestation agent |
 | `cdh.toml` | `[kbc]` with `name = "cc_kbc"`, `url` and `kbs_cert`, for the Confidential Data Hub |
 
-`--kbs` (or `TRITON_KBS`) sets the KBS URL. The default is `https://10.43.0.51:8080`, the in-cluster KBS service address. `--kbs-cert` (or `TRITON_KBS_CERT`) names its PEM certificate, which an `https://` KBS needs. `--kbs off` leaves out both TOML files. With a KBS, `create` needs `--owner`.
+`--kbs` (or `TRITON_KBS`) sets the KBS URL. The default is the KBS service inside the Triton Machines cluster. `triton machine create --help` prints the address. `--kbs-cert` (or `TRITON_KBS_CERT`) names its PEM certificate, which an `https://` KBS needs. `--kbs off` leaves out both TOML files. With a KBS, `create` needs `--owner`.
 
-`--kbs-registry-auth` adds `[image] authenticated_registry_credentials_uri = "kbs:///<owner>/registry/auth"` to `cdh.toml`, so the guest pulls with credentials from the KBS. It also marks the in-cluster registry `10.43.0.50:5000` as plain HTTP. Store the credentials in the KBS first, or the pull fails.
+`--kbs-registry-auth` adds `[image] authenticated_registry_credentials_uri = "kbs:///<owner>/registry/auth"` to `cdh.toml`, so the guest pulls with credentials from the KBS. It also marks the in-cluster registry as plain HTTP. Store the credentials in the KBS first, or the pull fails.
 
 The init-data is not secret. The host sees it in the Pod annotation, so it must hold no credentials.
 
@@ -155,10 +155,10 @@ The broker verifies the AMD certificate chain from the ARK to the VCEK. `verify`
 ## KBS verification
 
 ```bash
-triton kbs verify --measurements allowlist.json --genesis <hash>
+triton kbs verify --measurements measurements.json --release kbs-v0.1.0 --genesis <hash>
 ```
 
-The confidential KBS creates its identity once, at genesis. It publishes that identity as a genesis record at `/.well-known/triton-kbs/genesis`. `triton kbs verify` fetches the record over TLS and checks it, then checks the live RA-TLS certificate of the same connection against it. All checks come from `crates/triton-attest`.
+`measurements.json` is the asset of the same name in the [KBS release](#verifying-a-kbs-release). Verify the release first. The confidential KBS creates its identity once, at genesis. It publishes that identity as a genesis record at `/.well-known/triton-kbs/genesis`. `triton kbs verify` fetches the record over TLS and checks it, then checks the live RA-TLS certificate of the same connection against it. All checks come from `crates/triton-attest`.
 
 | Check | Passes when |
 |---|---|
@@ -171,7 +171,7 @@ The confidential KBS creates its identity once, at genesis. It publishes that id
 | live endpoint | The genesis CA key signs the TLS leaf. The leaf passes the same report checks, and its binding doc names the genesis CA, token and registry keys. |
 | pin | The genesis hash equals `--genesis`, `TRITON_KBS_GENESIS` or `kbs_genesis` in the config file. |
 
-The genesis hash is SHA-512 of the canonical genesis doc, as 128 hex characters. The command prints it. Check it once against a value that Triton publishes, then pin it. Every later run then rejects a KBS with another identity, even if that KBS runs an allowed build. With no pin the command fails and prints the hash. `--tofu` trusts the first hash it sees and appends `kbs_genesis = "<hash>"` to `~/.config/triton/config.toml`.
+The genesis hash is SHA-512 of the canonical genesis doc, as 128 hex characters. The command prints it. Check it once against the value that Triton publishes, then pin it. Triton publishes the genesis hash of the production KBS in the release notes and `VERIFY.md` of the release that ran genesis. No production genesis exists yet; see [Not built yet](kbs/README.md#not-built-yet). Every later run then rejects a KBS with another identity, even if that KBS runs an allowed build. With no pin the command fails and prints the hash. `--tofu` trusts the first hash it sees and appends `kbs_genesis = "<hash>"` to `~/.config/triton/config.toml`.
 
 `--measurements` takes an `allowlist.json` (`{"version":1,"releases":[{"release","measurement","policy"}]}`) or the `measurements.json` of a KBS release together with `--release <kbs-v tag>`. `--url` (or `TRITON_KBS_URL`) sets the KBS address. The default is `https://kbs.ontriton.io`. `--json` prints the result as JSON.
 
@@ -268,9 +268,13 @@ TRITON_KATA_TARBALL=/path/to/kata-tools-static-4.2.0-amd64.tar.zst \
 
 ## Releasing
 
-`.goreleaser.yaml` describes the CLI release build. The `GoReleaser config check` workflow checks it on each pull request that changes it. Only maintainers can push `v*` tags.
+No CLI release workflow exists. `.goreleaser.yaml` describes the CLI build, and the `GoReleaser config check` workflow checks it on each pull request that changes it.
 
-The `KBS release` workflow (`.github/workflows/kbs-release.yml`) publishes the KBS image. A maintainer pushes a signed annotated `kbs-vMAJOR.MINOR.PATCH` tag on a commit in `main`. A tag with a suffix, such as `kbs-v0.1.0-rc1`, gives a pre-release. The workflow builds the image twice on clean runners, with no build cache, and stops if the two builds differ. Then it signs the checksum files with cosign keyless signing, attests the build provenance of every asset, and creates the GitHub release. A manual run of the workflow and a pull request that changes it run the same builds as a dry run. A dry run uploads the assets as a workflow artifact and signs and publishes nothing.
+The `KBS release` workflow (`.github/workflows/kbs-release.yml`) publishes the KBS image. A maintainer pushes a signed annotated `kbs-vMAJOR.MINOR.PATCH` tag on the commit at the tip of `main`. The workflow rejects a tag on any other commit, including an older commit of `main`. If `main` moves before the workflow starts, tag the new tip with the next version. A tag with a suffix, such as `kbs-v0.1.0-rc1`, gives a pre-release.
+
+The workflow builds the image and the VM image twice on clean runners, with no build cache, and stops if the two builds differ. It pushes the VM image to the release registry and signs and attests it by digest. It signs the checksum files with cosign keyless signing, attests the build provenance of every asset, and creates the GitHub release. A manual run of the workflow and a pull request that changes it run the same builds as a dry run. A dry run uploads the assets as a workflow artifact and signs, pushes and publishes nothing.
+
+The `KBS` workflow on pull requests and `main` builds and tests the same outputs, with cached kernel and OVMF builds. It pushes no image.
 
 ## Verifying a KBS release
 
@@ -283,23 +287,30 @@ Each `kbs-v*` release holds the files that a client needs to check a running KBS
 | `measurements.json` | The expected launch `MEASUREMENT` for EPYC-Milan, EPYC-Genoa and EPYC-Turin, and the sha256 of each file in the initrd. |
 | `kernel.config` | The kernel configuration. |
 | `triton-kbs-init` | The init binary in the initrd. |
-| `SHA256SUMS`, `triton-kbs-checksums.txt` | The checksums of the image files and of every packaged asset. |
+| `SHA256SUMS` | The checksums of the image files: `OVMF.fd`, `bzImage`, `initrd.cpio`, `cmdline`, `launch.json`, `measurements.json` and `kernel.config`. |
+| `triton-kbs-checksums.txt` | The checksums of the image files, `triton-kbs-init` and `SHA256SUMS`. |
+| `kbs-vm-image.txt` | The manifest digest of the KBS VM image. The release notes name the image. |
 | `*.sigstore.json` | The cosign signature bundles of the checksum files and the provenance attestation bundle. |
 | `VERIFY.md` | The verification commands for this release. |
+
+The provenance attestation covers every asset, `VERIFY.md` and `kbs-vm-image.txt` included. The checksum files do not list those two.
 
 To verify a release:
 
 1. Check the files with `sha256sum -c SHA256SUMS`.
-2. Check the signature with `cosign verify-blob`. The certificate identity is `https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/<tag>`, and the issuer is `https://token.actions.githubusercontent.com`. Rekor, the public Sigstore transparency log, holds each signature.
+2. Check the signature with `cosign verify-blob`. The certificate identity is `https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/<tag>`, the issuer is `https://token.actions.githubusercontent.com` and the workflow trigger is `push`. Rekor, the public Sigstore transparency log, holds each signature.
 3. Check the provenance with `gh attestation verify <file> --repo rpcpool/triton --signer-workflow rpcpool/triton/.github/workflows/kbs-release.yml`.
 4. Rebuild the image at the tag with `nix build .#kbs-image` and compare `result/SHA256SUMS` with the release. The build is reproducible, so the files are the same.
-5. Recompute the measurement with `sev-snp-measure` and compare it with `measurements.json` and with the `MEASUREMENT` in an attestation report from the KBS.
+5. Recompute the measurement with the hash-pinned `sev-snp-measure` wheel and compare it with `measurements.json` and with the `MEASUREMENT` in an attestation report from the KBS.
+6. Verify the VM image by digest with `cosign verify` and `gh attestation verify oci://<image>@<digest>`, and compare its image files with the release files.
 
 `VERIFY.md` in each release has the exact commands. `kbs/image/README.md` describes the launch parameters and the measurement.
 
+The KBS is not deployed yet. [Not built yet](kbs/README.md#not-built-yet) and [Known limitations](kbs/README.md#known-limitations) in `kbs/README.md` list what a release does not cover.
+
 ## Security
 
-`SECURITY.md` describes how to report a vulnerability.
+`SECURITY.md` describes how to report a vulnerability, the supported versions and the response times.
 
 ## License
 
