@@ -11,10 +11,14 @@ use sha2::{Digest as _, Sha256};
 use triton_attest::allowlist::check_release_tag;
 use triton_attest::{Allowlist, AllowlistEntry, GuestPolicy, Product};
 
-use super::sigstore::{self, GITHUB_ACTIONS_ISSUER, Identity, Trust};
+use sigstore_verify::trust_root::TrustedRoot;
+
+use super::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer};
 
 /// The repository whose `kbs-release.yml` workflow signs KBS releases.
 pub const REPOSITORY: &str = "rpcpool/triton";
+/// GitHub's numeric ID of [`REPOSITORY`].
+pub const REPOSITORY_ID: &str = "1482033464";
 /// The release assets that `fetch-release` saves and every check reads.
 pub const ASSETS: [&str; 3] = [
     "SHA256SUMS",
@@ -24,9 +28,15 @@ pub const ASSETS: [&str; 3] = [
 const MAX_ASSET_LEN: usize = 256 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The Fulcio SAN of the release workflow run for `tag`.
-pub fn workflow_identity(tag: &str) -> String {
-    format!("https://github.com/{REPOSITORY}/.github/workflows/kbs-release.yml@refs/tags/{tag}")
+/// The release workflow run for `tag`, as the signing certificate must name it.
+pub fn signer(tag: &str) -> Signer<'_> {
+    Signer {
+        repository: REPOSITORY,
+        repository_id: REPOSITORY_ID,
+        workflow: "kbs-release.yml",
+        tag,
+        issuer: GITHUB_ACTIONS_ISSUER,
+    }
 }
 
 /// `$XDG_CACHE_HOME/triton/kbs-releases`, or `~/.cache/triton/kbs-releases`.
@@ -151,15 +161,10 @@ pub fn verify_assets(
     sums: &[u8],
     bundle: &[u8],
     measurements: &[u8],
-    trust: &Trust<'_>,
+    root: &TrustedRoot,
 ) -> anyhow::Result<Vec<(Measured, GuestPolicy)>> {
     check_release_tag(tag)?;
-    let san = workflow_identity(tag);
-    let identity = Identity {
-        san: &san,
-        issuer: GITHUB_ACTIONS_ISSUER,
-    };
-    sigstore::verify_blob(sums, bundle, &identity, trust)
+    sigstore::verify_blob(sums, bundle, &signer(tag), root)
         .with_context(|| format!("the cosign bundle of {tag} SHA256SUMS"))?;
     let want = listed_sha256(sums, "measurements.json")?;
     ensure!(
@@ -175,6 +180,7 @@ pub fn load(dir: &Path, tags: &[String]) -> anyhow::Result<Releases> {
         !tags.is_empty(),
         "name the KBS releases to accept with --release, such as --release kbs-v0.1.0"
     );
+    let root = sigstore::trusted_root()?;
     let mut releases = Vec::new();
     let mut measured = Vec::new();
     for tag in tags {
@@ -190,7 +196,7 @@ pub fn load(dir: &Path, tags: &[String]) -> anyhow::Result<Releases> {
             })
         };
         let [sums, bundle, json] = [read(ASSETS[0])?, read(ASSETS[1])?, read(ASSETS[2])?];
-        for (m, policy) in verify_assets(tag, &sums, &bundle, &json, &Trust::pinned())? {
+        for (m, policy) in verify_assets(tag, &sums, &bundle, &json, &root)? {
             releases.push(AllowlistEntry {
                 release: tag.clone(),
                 measurement: m.measurement,
@@ -221,7 +227,13 @@ pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Vec<Measured>> {
         let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
         assets.push(super::http::get_bounded(&client, &url, MAX_ASSET_LEN).await?);
     }
-    let measured = verify_assets(tag, &assets[0], &assets[1], &assets[2], &Trust::pinned())?;
+    let measured = verify_assets(
+        tag,
+        &assets[0],
+        &assets[1],
+        &assets[2],
+        &sigstore::trusted_root()?,
+    )?;
     let folder = dir.join(tag);
     std::fs::create_dir_all(&folder).with_context(|| format!("create {}", folder.display()))?;
     for (name, bytes) in ASSETS.iter().zip(&assets) {
@@ -279,27 +291,20 @@ mod tests {
 
     #[test]
     fn unsigned_or_mismatched_assets_fail() {
+        let root = sigstore::trusted_root().unwrap();
         let json = measurements_json(testing::ReportFields::default().measurement);
         let sums = format!(
             "{}  measurements.json\n",
             hex::encode(Sha256::digest(&json))
         );
-        // A real bundle by another signer over another file: the signature check fails first.
-        let bundle = include_bytes!("testdata/sigstore/cosign_checksums.txt.sigstore.json");
-        let err = verify_assets(
-            TAG,
-            sums.as_bytes(),
-            bundle,
-            json.as_bytes(),
-            &Trust::pinned(),
-        )
-        .unwrap_err();
+        // A real GitHub Actions bundle from another repository and workflow.
+        let bundle = include_bytes!("testdata/sigstore/goreleaser-checksums.txt.sigstore.json");
+        let err = verify_assets(TAG, sums.as_bytes(), bundle, json.as_bytes(), &root).unwrap_err();
         assert!(format!("{err:#}").contains("cosign bundle"), "{err:#}");
-        let blob = include_bytes!("testdata/sigstore/cosign_checksums.txt");
-        let err = verify_assets(TAG, blob, bundle, json.as_bytes(), &Trust::pinned()).unwrap_err();
-        assert!(format!("{err:#}").contains("signed by"), "{err:#}");
+        let blob = include_bytes!("testdata/sigstore/goreleaser-checksums.txt");
+        assert!(verify_assets(TAG, blob, bundle, json.as_bytes(), &root).is_err());
         assert_eq!(
-            workflow_identity(TAG),
+            signer(TAG).san(),
             "https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/kbs-v0.1.0"
         );
     }
