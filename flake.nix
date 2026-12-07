@@ -107,11 +107,12 @@
       target = "x86_64-unknown-linux-musl";
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
-      # `features` is only for the test and diagnostic inits; the release `kbs` output never sets it.
+      # `features` is only for the test and diagnostic inits. `test` runs cargo test in place of the build.
       mkKbs =
         {
           pname,
           features ? [ ],
+          test ? false,
         }:
         pkgs.stdenv.mkDerivation {
         inherit pname;
@@ -149,26 +150,30 @@
         '';
         buildPhase = ''
           runHook preBuild
-          cargo build --release --locked --offline --workspace ${
+          cargo ${if test then "test" else "build"} --release --locked --offline --workspace ${
             lib.optionalString (features != [ ]) "--features ${lib.concatStringsSep "," features}"
           }
           runHook postBuild
         '';
-        doCheck = features == [ ];
-        checkPhase = ''
-          runHook preCheck
-          cargo test --release --locked --offline --workspace
-          runHook postCheck
-        '';
         installPhase = ''
           runHook preInstall
           mkdir -p $out/bin
-          find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +
+          ${
+            if test then
+              "touch $out/tests-passed"
+            else
+              "find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +"
+          }
           runHook postInstall
         '';
       };
 
       kbs = mkKbs { pname = "triton-kbs"; };
+      # The KBS workspace tests. Dev-dependency features such as triton-attest/testing build only here.
+      kbs-tests = mkKbs {
+        pname = "triton-kbs-tests";
+        test = true;
+      };
       # The INSECURE test init for the boot smoke only. It is never released or measured.
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
@@ -187,7 +192,7 @@
     in
     {
       packages.${system} = {
-        inherit kbs;
+        inherit kbs kbs-tests;
         kbs-src = src;
         kbs-tini = tini;
         kbs-image = image.image;
@@ -226,7 +231,7 @@
         SOURCE_DATE_EPOCH = "1";
       };
       checks.${system} = {
-        inherit kbs;
+        inherit kbs kbs-tests;
         kbs-image = image.image;
       };
     };
