@@ -1,10 +1,13 @@
-# Body of kbs-snp-check (snp-check.nix sets $release, $diag, $matrix and $kata). Boots SNP launches that
-# each change one layer, prints every console and debug console log, one RESULT line per check item,
-# a MATRIX summary and a VERDICT. Logs hold no key material. See kbs/image/README.md.
+# Body of kbs-snp-check (snp-check.nix sets $release, $diag, $matrix, $kata, $launcher, $verifier,
+# $kata_qemu_wrapper and $kbs_host). Boots SNP launches that each change one layer, prints every
+# console log, one RESULT line per check item, a MATRIX summary and a VERDICT. See kbs/image/README.md.
 work=${KBS_CHECK_WORK:-/work}
 run_timeout=${KBS_CHECK_RUN_TIMEOUT:-120}
+release_timeout=${KBS_CHECK_RELEASE_TIMEOUT:-300}
 debug_lines=${KBS_CHECK_DEBUGCON_LINES:-200}
-mkdir -p "$work"
+cert_cache=${KBS_CHECK_CERT_CACHE:-$work/kds-cache}
+port=${KBS_CHECK_PORT:-18443}
+mkdir -p "$work" "$cert_cache"
 
 say() { printf 'kbs-snp-check: %s\n' "$*"; }
 fail=0
@@ -93,12 +96,33 @@ classify() {
   fi
 }
 
+# release_client PID: while the launcher PID runs, fetches the genesis record, the live leaf and an
+# evidence answer for a fresh nonce through the forwarded port.
+release_client() {
+  local url="https://$kbs_host:$port/.well-known/triton-kbs" resolve="$kbs_host:$port:127.0.0.1" nonce
+  for _ in $(seq "$release_timeout"); do
+    kill -0 "$1" 2> /dev/null || return 1
+    if curl -sfk --max-time 5 --resolve "$resolve" -o "$work/genesis.json" "$url/genesis"; then
+      openssl s_client -connect "127.0.0.1:$port" -servername "$kbs_host" < /dev/null 2> /dev/null |
+        openssl x509 -outform DER -out "$work/leaf.der"
+      nonce=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+      printf '%s' "$nonce" > "$work/nonce"
+      curl -sfk --max-time 60 --resolve "$resolve" -o "$work/evidence.json" "$url/evidence?nonce=$nonce" || true
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 declare -A spec reached code mkey
 runs=()
 # boot NAME [key=value...]: one SNP launch of at most $run_timeout s. Keys and defaults:
 # qemu=nix|kata, fw=ours|kata, kernel=ours|earlycon|kata, cmd=a|b|e|f (files in $matrix),
 # cpu=EPYC-Turin, hashes=on|off, style=ours|kata (Kata-like vCPU, memory and RAM backend),
 # image=matrix|release (release uses the release OVMF, kernel, initrd and command line), disk=FILE.
+# Runs with our firmware, style=ours and hashes=on go through the launcher, which adds the fw_cfg
+# certificate table from AMD KDS. The release run also fetches and keeps its genesis record.
 boot() {
   local name=$1 qemu=nix fw=ours kernel=ours cmd=a cpu=EPYC-Turin hashes=on style=ours image=matrix disk='' kv status=0
   shift
@@ -138,6 +162,10 @@ boot() {
   else
     fwf=$matrix/OVMF-$fw.fd kf=$matrix/bzImage-$kernel initrd=$matrix/initrd.cpio cmdf=$matrix/cmdline-$cmd
   fi
+  if [ "$fw" = ours ] && [ "$style" = ours ] && [ "$hashes" = on ]; then
+    launched "$name" "$image" "$qemu" "$cpu" "$fwf" "$kf" "$initrd" "$cmdf" "$disk"
+    return
+  fi
   local args=(-enable-kvm -nodefaults -display none -monitor none -no-reboot)
   if [ "$qemu" = kata ]; then
     q=$kata_qemu
@@ -172,6 +200,53 @@ boot() {
   say "run $name argv $(printf '%q ' "$q" "${args[@]}")"
   kmsg_mark
   timeout "$run_timeout" "$q" "${args[@]}" > "$work/$name.qemu" 2>&1 || status=$?
+  finish "$name" "$status"
+}
+
+# launched NAME IMAGE QEMU CPU OVMF KERNEL INITRD CMDLINE DISK: one SNP launch through the launcher.
+# A matrix run gets an image folder with its own launch.json and SHA256SUMS; the release run uses
+# the release folder as built. The console goes to NAME.serial, the launcher and QEMU log to NAME.qemu.
+launched() {
+  local name=$1 image=$2 qemu=$3 cpu=$4 dir=$work/$1.image disk=$9 q=$nix_qemu t=$run_timeout status=0 lpid
+  if [ "$image" = release ]; then
+    dir=$release t=$release_timeout
+  else
+    mkdir -p "$dir"
+    ln -sf "$5" "$dir/OVMF.fd"
+    ln -sf "$6" "$dir/bzImage"
+    ln -sf "$7" "$dir/initrd.cpio"
+    cp "$8" "$dir/cmdline"
+    jq --rawfile c "$8" --arg cpu "$cpu" '.cmdline = $c | .vcpu_types = [$cpu]' "$release/launch.json" > "$dir/launch.json"
+    (cd "$dir" && sha256sum OVMF.fd bzImage initrd.cpio cmdline launch.json > SHA256SUMS)
+  fi
+  if [ -z "$disk" ]; then
+    disk=$work/$name.disk
+    truncate -s 1M "$disk"
+  fi
+  if [ "$qemu" = kata ]; then q=$kata_qemu_wrapper; fi
+  local args=(run --image "$dir" --disk "$disk" --cache "$cert_cache" --memory 2048 --host-port "$port" --bind 127.0.0.1 --qemu "$q")
+  say "run $name start launcher qemu=$qemu image=$image cpu=$cpu measurement-key=${mkey[$name]:-none}"
+  say "run $name argv $(printf '%q ' "$launcher" "${args[@]}")"
+  # Only the release run fetches these files; the verification after the later runs reads them.
+  if [ "$image" = release ]; then rm -f "$work/genesis.json" "$work/leaf.der" "$work/evidence.json" "$work/nonce"; fi
+  kmsg_mark
+  timeout "$t" "$launcher" "${args[@]}" > "$work/$name.serial" 2> "$work/$name.qemu" &
+  lpid=$!
+  if [ "$image" = release ]; then
+    if release_client "$lpid"; then
+      say "run $name: fetched the genesis record through the forwarded port; stopping the VM"
+    else
+      say "run $name: no genesis record through the forwarded port"
+    fi
+    kill -TERM "$lpid" 2> /dev/null || true
+  fi
+  wait "$lpid" || status=$?
+  finish "$name" "$status"
+}
+
+# finish NAME STATUS: prints the logs of a run and classifies it.
+finish() {
+  local name=$1 status=$2
   prefix "kbs-snp-check: run $name qemu: " "$work/$name.qemu"
   kmsg_show "$name"
   touch "$work/$name.serial" "$work/$name.debugcon"
@@ -195,8 +270,9 @@ expected() { if [ -n "$1" ]; then jq -r --arg k "$1" '.[$k] // empty' "$matrix/m
 # base is the release OVMF and kernel with the diagnostic initrd. kata-kernel is Kata's kernel as a control.
 boot base
 boot kata-kernel kernel=kata cmd=e
-truncate -s 64M "$work/blank.img"
-boot release-blank image=release disk="$work/blank.img"
+# The release image on a scratch disk: genesis runs, and the runner fetches the record. The disk is deleted below.
+truncate -s 128M "$work/scratch.img"
+boot release-blank image=release disk="$work/scratch.img"
 # Only when base stops before the report, one layer changes per run to find where it stops.
 if [ "${reached[base]}" != report ]; then
   boot dbg-early kernel=earlycon cmd=e
@@ -248,17 +324,51 @@ if [ -n "$p" ]; then
 else
   result item1-measurement FAIL "no run reached the report"
 fi
-# The release image boots only if OVMF accepts its hashes. Without a fw_cfg certificate table the
-# init powers off before genesis, unless the host's certificate table holds the VCEK.
+# The release run: the launcher checked the image, OVMF accepted its hashes and the init configured its network.
 rlog=$work/release-blank.log
-if grep -qxF 'triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2' "$rlog" &&
-  { grep -qxF 'triton-kbs-init: fatal: VCEK: the host certificate table is empty and fw_cfg opt/one.triton/snp-certs is missing; powering off' "$rlog" &&
-    cmp -s "$work/blank.img" <(head -c 64M /dev/zero) ||
-    grep -qE '^triton-kbs-init: VCEK from the host certificate table: ' "$rlog"; }; then
-  result item1-release-boot PASS "the release image booted under SNP, configured its network and checked for a VCEK"
+rqemu=$work/release-blank.qemu
+if grep -qE '^triton-kbs-launch: image .* matches SHA256SUMS [0-9a-f]{64}$' "$rqemu" &&
+  grep -qxF 'triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2' "$rlog"; then
+  result item1-release-boot PASS "the launcher verified the release image, which booted under SNP and configured its network"
 else
-  result item1-release-boot FAIL "the release image did not reach the VCEK check"
+  result item1-release-boot FAIL "the release image did not boot through the launcher"
 fi
+
+# Item 4: the launcher put this chip's certificate table from AMD KDS in fw_cfg, and the init verified the VCEK from it.
+if grep -qE '^triton-kbs-launch: certificates from (AMD KDS into|the cache) ' "$rqemu" &&
+  grep -qE '^triton-kbs-init: VCEK from fw_cfg: [A-Za-z]+ chip [0-9a-f]+ tcb ' "$rlog"; then
+  result item4-vcek-fw-cfg PASS "$(grep -m1 -oE 'VCEK from fw_cfg: [A-Za-z]+ chip [0-9a-f]{16}' "$rlog")..."
+else
+  result item4-vcek-fw-cfg FAIL "$(grep -m1 -E '^triton-kbs-init: (VCEK|fatal)' "$rlog" || echo 'no VCEK line')"
+fi
+
+# Item 5: a blank disk runs genesis; the served record verifies against the image's measurements.json
+# and its hash is the one the init logged. Item 6: the evidence endpoint answers for a fresh nonce.
+verified=0
+if [ -s "$work/genesis.json" ] && [ -s "$work/leaf.der" ] && [ -s "$work/evidence.json" ]; then
+  if "$verifier" --measurements "$release/measurements.json" --genesis "$work/genesis.json" --leaf "$work/leaf.der" \
+    --evidence "$work/evidence.json" --nonce "$(cat "$work/nonce")" --host "$kbs_host" > "$work/verify.log" 2>&1; then
+    verified=1
+  fi
+  prefix 'kbs-snp-check: verify: ' "$work/verify.log"
+fi
+served=$(grep -m1 -oE '^triton-kbs-check: genesis [0-9a-f]{128} verified' "$work/verify.log" 2> /dev/null | awk '{print $3}' || true)
+logged=$(grep -m1 -oE '^triton-kbs-init: genesis [0-9a-f]{128}$' "$rlog" | awk '{print $3}' || true)
+if grep -qxF 'triton-kbs-init: data disk header is blank: genesis' "$rlog" &&
+  grep -qE '^triton-kbs-init: [^ ]+ TMK: Genesis$' "$rlog" &&
+  [ "$(head -c 8 "$work/scratch.img")" = TKBSDISK ] &&
+  [ -n "$served" ] && [ "$served" = "$logged" ] &&
+  grep -qE '^triton-kbs-check: leaf names ' "$work/verify.log"; then
+  result item5-genesis PASS "genesis on the scratch disk; record $served verified with the live leaf"
+else
+  result item5-genesis FAIL "served '$served' logged '$logged'"
+fi
+if [ "$verified" = 1 ] && grep -qE '^triton-kbs-check: evidence verified ' "$work/verify.log"; then
+  result item6-evidence PASS "$(grep -m1 -oE 'evidence verified .*' "$work/verify.log")"
+else
+  result item6-evidence FAIL "$(grep -m1 -E '^triton-kbs-check: FAIL' "$work/verify.log" 2> /dev/null || echo 'no evidence answer')"
+fi
+rm -f "$work/scratch.img"
 
 # Item 2: /dev/sev-guest returns a report with the launch policy and no host data.
 if [ -n "$p" ]; then

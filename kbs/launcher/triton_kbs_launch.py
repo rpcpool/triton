@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Launches the KBS VM: reads the chip ID and reported TCB from /dev/sev, fetches the VCEK, ASK
-and ARK from AMD KDS (cached by chip and TCB), writes them as a GHCB certificate table and starts
-QEMU with the table in fw_cfg and the launch parameters from launch.json. See kbs/README.md."""
+"""Launches the KBS VM: checks the image files against SHA256SUMS, reads the chip ID and reported
+TCB from /dev/sev, fetches the VCEK, ASK and ARK from AMD KDS (cached by chip and TCB), writes them
+as a GHCB certificate table and starts QEMU with the table in fw_cfg and the launch parameters
+from launch.json. See kbs/README.md."""
 
 import argparse
 import base64
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 import shlex
@@ -38,6 +40,9 @@ CPU_MODEL = {"Milan": "EPYC-Milan", "Genoa": "EPYC-Genoa", "Turin": "EPYC-Turin"
 
 # Exit code when the reported TCB changes under a running VM.
 EXIT_TCB_CHANGED = 75
+
+# The image files that QEMU reads. SHA256SUMS must list each of them.
+IMAGE_FILES = ("OVMF.fd", "bzImage", "initrd.cpio", "cmdline", "launch.json")
 
 
 class LaunchError(Exception):
@@ -245,6 +250,39 @@ def certificates(cache, product, chip_id, tcb, get=fetch):
     return blob
 
 
+# --- Image -------------------------------------------------------------------------------------
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_image(image):
+    """Checks every file in the image's SHA256SUMS and returns the sha256 of SHA256SUMS.
+    SHA256SUMS must list each file in IMAGE_FILES by its plain name."""
+    sums = os.path.join(image, "SHA256SUMS")
+    listed = {}
+    with open(sums) as f:
+        for n, line in enumerate(f, 1):
+            digest, sep, name = line.rstrip("\n").partition("  ")
+            if not sep or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                raise LaunchError(f"SHA256SUMS line {n} is not '<sha256>  <name>'")
+            if not name or "/" in name or name in (".", "..") or name in listed:
+                raise LaunchError(f"SHA256SUMS line {n} names {name!r}")
+            listed[name] = digest
+    missing = [name for name in IMAGE_FILES if name not in listed]
+    if missing:
+        raise LaunchError(f"SHA256SUMS does not list {' '.join(missing)}")
+    for name, digest in listed.items():
+        if sha256_file(os.path.join(image, name)) != digest:
+            raise LaunchError(f"{name} does not match SHA256SUMS")
+    return sha256_file(sums)
+
+
 # --- QEMU --------------------------------------------------------------------------------------
 
 
@@ -332,43 +370,73 @@ def supervise(argv, read_tcb, initial, interval, grace=30):
             signal.signal(s, handler)
 
 
-def main(argv=None):
+def parser():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
     b = sub.add_parser("blob", help="write a certificate table from VCEK, ASK and ARK files")
     for name in ("vcek", "ask", "ark"):
         b.add_argument(f"--{name}", required=True, help="DER or PEM file")
     b.add_argument("-o", "--output", required=True)
+    c = sub.add_parser("certs", help="fetch the certificate table for this chip and print its path")
+    run_common(c)
     r = sub.add_parser("run", help="fetch the certificates and run QEMU")
+    run_common(r)
     r.add_argument("--image", required=True, help="the kbs-image folder")
-    r.add_argument("--disk", required=True, help="the raw data disk")
-    r.add_argument("--cache", default="/var/cache/triton-kbs-launch")
-    r.add_argument("--device", default="/dev/sev")
-    r.add_argument("--product", choices=sorted(CPU_MODEL), help="default: from /proc/cpuinfo")
+    r.add_argument("--disk", default=os.environ.get("TRITON_KBS_DISK"), help="the raw data disk; default $TRITON_KBS_DISK")
     r.add_argument("--memory", type=int, default=2048, help="MiB")
     r.add_argument("--host-port", type=int, default=443)
     r.add_argument("--bind", default="", help="host address for the forwarded port; default all")
     r.add_argument("--qemu", default="qemu-system-x86_64")
     r.add_argument("--tcb-interval", type=float, default=300, help="seconds between TCB checks")
     r.add_argument("--dry-run", action="store_true", help="print the QEMU command and exit")
-    args = p.parse_args(argv)
+    return p
+
+
+def run_common(p):
+    p.add_argument(
+        "--cache",
+        default=os.environ.get("TRITON_KBS_CACHE", "/var/cache/triton-kbs-launch"),
+        help="the certificate cache folder; default $TRITON_KBS_CACHE or /var/cache/triton-kbs-launch",
+    )
+    p.add_argument("--device", default="/dev/sev")
+    p.add_argument("--product", choices=sorted(CPU_MODEL), help="default: from /proc/cpuinfo")
+
+
+def platform_certs(args):
+    """Reads the chip and TCB and returns (product, raw TCB, certificate table path)."""
+    product = args.product or detect_product()
+    chip_id, tcb_raw = read_platform(args.device)
+    tcb = parse_tcb(tcb_raw, product == "Turin")
+    log(f"{product} chip {hw_id(product, chip_id)} reported TCB {tcb_prefix(tcb)}")
+    return product, tcb_raw, certificates(args.cache, product, chip_id, tcb)
+
+
+def run(args):
+    if not args.disk:
+        raise LaunchError("no data disk: pass --disk or set TRITON_KBS_DISK")
+    sums = verify_image(args.image)
+    log(f"image {args.image} matches SHA256SUMS {sums}")
+    with open(os.path.join(args.image, "launch.json")) as f:
+        launch = json.load(f)
+    product, tcb_raw, certs = platform_certs(args)
+    argv = qemu_argv(launch, args.image, product, certs, args.disk, args.memory, args.host_port, args.bind, args.qemu)
+    if args.dry_run:
+        print(shlex.join(argv))
+        return 0
+    return supervise(argv, lambda: read_platform(args.device)[1], tcb_raw, args.tcb_interval)
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
     try:
         if args.command == "blob":
             data = [der(open(getattr(args, n), "rb").read()) for n in ("vcek", "ask", "ark")]
             write_atomic(args.output, cert_table(*data))
             return 0
-        product = args.product or detect_product()
-        chip_id, tcb_raw = read_platform(args.device)
-        tcb = parse_tcb(tcb_raw, product == "Turin")
-        log(f"{product} chip {hw_id(product, chip_id)} reported TCB {tcb_prefix(tcb)}")
-        certs = certificates(args.cache, product, chip_id, tcb)
-        with open(os.path.join(args.image, "launch.json")) as f:
-            launch = json.load(f)
-        argv = qemu_argv(launch, args.image, product, certs, args.disk, args.memory, args.host_port, args.bind, args.qemu)
-        if args.dry_run:
-            print(shlex.join(argv))
+        if args.command == "certs":
+            print(platform_certs(args)[2])
             return 0
-        return supervise(argv, lambda: read_platform(args.device)[1], tcb_raw, args.tcb_interval)
+        return run(args)
     except (LaunchError, OSError, ValueError, KeyError) as e:
         log(f"fatal: {e}")
         return 1
