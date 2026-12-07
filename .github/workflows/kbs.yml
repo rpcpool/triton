@@ -25,6 +25,8 @@ on:
       - flake.nix
       - .goreleaser.kbs.yaml
       - kbs/**
+  # Runs the same checks on a stacked branch whose pull request does not target main.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -66,6 +68,10 @@ jobs:
           cargo clippy --locked -p triton-kbs-init --features triton-kbs-init/snp-diag --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-init --features triton-kbs-init/snp-diag
 
+      - name: Lint the SNP check verifier
+        # The SNP hardware check image holds triton-kbs-check. The release never builds it.
+        run: cargo clippy --locked -p triton-kbs-init --features triton-kbs-init/snp-check --all-targets -- -D warnings
+
       - name: Test the launcher
         run: python3 -m unittest discover -v -s kbs/launcher
 
@@ -78,6 +84,7 @@ jobs:
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-attest -p triton-kbs-init --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/insecure-test-boot --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/snp-diag --all-targets -- -D warnings
+          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/snp-check --all-targets -- -D warnings
           cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-init
           cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-init --features triton-kbs-init/insecure-test-boot
 
@@ -363,6 +370,9 @@ jobs:
       - name: Build the image
         run: nix build -L --no-update-lock-file .#kbs-image
 
+      - name: Build the VM image
+        run: nix build -L --no-update-lock-file --no-link .#kbs-vm .#kbs-vm-test .#kbs-check
+
       - name: nix flake check
         run: nix flake check -L --no-update-lock-file
 
@@ -494,6 +504,17 @@ jobs:
             done
           done
 
+      - name: Check the VM image
+        # The VM image holds the release launcher and the kbs-image files of this build, and no test marker.
+        run: |
+          set -euo pipefail
+          build() { nix build --no-update-lock-file --no-link --print-out-paths ".#$1"; }
+          kbs/image/check-vm-image.sh "$(build kbs-vm)" "$(readlink -f result)" "$(build kbs-launcher)" "$(build kbs-vm-test)"
+          # The release packages neither image, and the release binaries hold no check tool.
+          if grep -E 'kbs-vm|triton-kbs-launch|triton-kbs-check' dist/triton-kbs-checksums.txt; then echo "the release lists a VM image file"; exit 1; fi
+          test ! -e target/kbs/bin/triton-kbs-check
+          test -x "$(build kbs-check)/bin/triton-kbs-check"
+
       - name: Record output hashes
         run: |
           set -euo pipefail
@@ -510,7 +531,7 @@ jobs:
           mkdir out/matrix
           cp -L "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-diag-matrix)"/* out/matrix/
           {
-            for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image kbs-test kbs-test-initrd kbs-diag kbs-diag-initrd kbs-diag-image kbs-kernel-earlycon kbs-kata kbs-diag-matrix; do
+            for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image kbs-test kbs-test-initrd kbs-diag kbs-diag-initrd kbs-diag-image kbs-kernel-earlycon kbs-kata kbs-diag-matrix kbs-check kbs-launcher kbs-launcher-test kbs-vm kbs-vm-test; do
               path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
               echo "$p $(nix hash path "$path") $path"
             done
@@ -541,6 +562,24 @@ jobs:
           path: out/
           if-no-files-found: error
 
+      - name: Export the VM images
+        # vm-smoke boots them; vm-image pushes kbs-vm after it checks the NAR hash that both legs agreed on.
+        if: matrix.leg == 'a'
+        run: |
+          set -euo pipefail
+          mkdir vm
+          cp "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-vm)" vm/kbs-vm.tar.gz
+          cp "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-vm-test)" vm/kbs-vm-test.tar.gz
+          ls -l vm
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.leg == 'a'
+        with:
+          name: kbs-vm
+          path: vm/
+          if-no-files-found: error
+          compression-level: 0
+
       - name: Export the SNP hardware check inputs
         # snp-check-image imports these instead of building Trustee and the images again.
         # It accepts them only when their NAR hashes match nar-hashes.txt, which reproducible checks against leg b.
@@ -548,7 +587,7 @@ jobs:
         run: |
           set -euo pipefail
           paths=()
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee; do
+          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee kbs-check kbs-launcher; do
             paths+=("$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")")
           done
           nix copy --to "file://$PWD/snp-check-inputs?compression=zstd" "${paths[@]}"
@@ -953,6 +992,84 @@ jobs:
           echo
           grep -E '^(path|kernel|firmware|cpu_features|default_vcpus|default_memory|machine_type|snp_guest_policy) ' "$KATA_PATH/share/defaults/kata-containers/runtime-rs/configuration-qemu-snp-runtime-rs.toml"
 
+  vm-smoke:
+    name: VM image smoke (no SNP)
+    # Runs both VM image entrypoints in Docker. The release entrypoint checks the image files and stops at
+    # the missing /dev/sev. The test entrypoint boots the same files under TCG with a test certificate table.
+    needs: image
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-vm
+          path: vm
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-image-a
+          path: image
+
+      - name: Load the images
+        run: |
+          set -euo pipefail
+          docker load -i vm/kbs-vm.tar.gz
+          docker load -i vm/kbs-vm-test.tar.gz
+          docker image inspect triton-kbs-vm:release --format '{{json .Config.Entrypoint}}'
+          docker image inspect triton-kbs-vm-test:test --format '{{json .Config.Entrypoint}}'
+
+      - name: Run the release entrypoint without SEV
+        run: |
+          set -euo pipefail
+          mkdir data
+          truncate -s 128M data/blank.img
+          sums=$(sha256sum < image/SHA256SUMS | cut -d' ' -f1)
+          status=0
+          docker run --rm -v "$PWD/data:/data" triton-kbs-vm:release --disk /data/blank.img --product Milan > out.log 2> err.log || status=$?
+          cat err.log out.log
+          test "$status" -eq 1
+          grep -xE "triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS $sums" err.log
+          grep -xF "triton-kbs-launch: fatal: [Errno 2] No such file or directory: '/dev/sev'" err.log
+          cmp data/blank.img <(head -c 128M /dev/zero)
+          # TRITON_KBS_DISK replaces --disk, and the release entrypoint has no test option.
+          docker run --rm -e TRITON_KBS_DISK=/data/blank.img -v "$PWD/data:/data" triton-kbs-vm:release --product Milan > env.log 2>&1 || true
+          cat env.log
+          grep -xF "triton-kbs-launch: fatal: [Errno 2] No such file or directory: '/dev/sev'" env.log
+          status=0
+          docker run --rm triton-kbs-vm:release --disk /x --certs /x > help.log 2>&1 || status=$?
+          cat help.log
+          test "$status" -eq 2
+          grep -F 'unrecognized arguments: --certs /x' help.log
+          if grep -F 'INSECURE TEST LAUNCHER' err.log help.log; then exit 1; fi
+
+      - name: Boot the test entrypoint under TCG
+        # The release initrd boots, configures its network and powers off at the missing /dev/sev-guest.
+        run: |
+          set -euo pipefail
+          d=crates/triton-attest/tests/data
+          python3 -I kbs/launcher/triton_kbs_launch.py blob --vcek $d/test-vcek.der --ask $d/test-ask.pem --ark $d/test-ark.pem -o certs.bin
+          mkdir -p data
+          truncate -s 128M data/tcg.img
+          status=0
+          timeout 600 docker run --rm -v "$PWD/data:/data" -v "$PWD/certs.bin:/certs.bin:ro" triton-kbs-vm-test:test \
+            --disk /data/tcg.img --certs /certs.bin > raw.log 2> err.log || status=$?
+          cat err.log
+          tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
+          cat console.log
+          test "$status" -eq 0
+          grep -F 'triton-kbs-launch: INSECURE TEST LAUNCHER: TCG, no SEV-SNP, certificate table /certs.bin' err.log
+          grep -E '^triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS [0-9a-f]{64}$' err.log
+          grep -F 'name=opt/one.triton/snp-certs,file=/certs.bin' err.log
+          grep -Fx 'Run /sbin/tini as init process' console.log
+          grep -Fx 'triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2' console.log
+          grep -Fx 'triton-kbs-init: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off' console.log
+          grep -F 'reboot: Power down' console.log
+          if grep -E 'Kernel panic|Attempted to kill init|panicked at|INSECURE TEST BUILD|EXT4-fs' console.log; then exit 1; fi
+          cmp data/tcg.img <(head -c 128M /dev/zero)
+
   reproducible:
     name: Reproducible image
     needs: image
@@ -1051,7 +1168,7 @@ jobs:
         # reproducible checked that both legs wrote the same nar-hashes.txt. Each import must match it.
         run: |
           set -euo pipefail
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee; do
+          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee kbs-check kbs-launcher; do
             want=$(awk -v p="$p" '$1 == p {print $2 " " $3}' verified/nar-hashes.txt)
             path=${want#* }
             test -n "$path"
@@ -1062,7 +1179,7 @@ jobs:
           done
           rm -rf snp-check-inputs
           # Every path in their closures must match the closure hashes that both legs agreed on.
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee; do
+          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee kbs-check kbs-launcher; do
             awk -v p="$p" '$1 == p {print $3}' verified/nar-hashes.txt
           done | xargs nix path-info -r | sort -u > "$RUNNER_TEMP/imported-closure.txt"
           while read -r path; do
@@ -1073,7 +1190,7 @@ jobs:
           done < "$RUNNER_TEMP/imported-closure.txt"
           wc -l "$RUNNER_TEMP/imported-closure.txt"
           # max-jobs 0 fails if any of them would still need a local build.
-          nix build --no-update-lock-file --no-link --max-jobs 0 .#kbs-image .#kbs-diag-image .#kbs-diag-matrix .#kbs-trustee .#kbs-kata
+          nix build --no-update-lock-file --no-link --max-jobs 0 .#kbs-image .#kbs-diag-image .#kbs-diag-matrix .#kbs-trustee .#kbs-kata .#kbs-check .#kbs-launcher
 
       - name: Build the image
         run: |
@@ -1083,7 +1200,7 @@ jobs:
           runner=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-snp-check-runner)
           # A file, so grep -q cannot close the pipe on nix path-info under pipefail.
           nix path-info -r "$runner" > runner-closure.txt
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-kata; do
+          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-kata kbs-check kbs-launcher; do
             path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
             want=$(awk -v p="$p" '$1 == p {print $2 " " $3}' verified/nar-hashes.txt)
             test "$(nix hash path "$path") $path" = "$want"
@@ -1139,4 +1256,85 @@ jobs:
             echo '| Firmware/kernel/cmdline | Predicted MEASUREMENT |'
             echo '|---|---|'
             jq -r 'to_entries[] | "| \(.key) | `\(.value)` |"' verified/matrix/measurements.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  vm-image:
+    name: VM image
+    # Pushes the KBS VM image on main after both build legs agreed on its NAR hash. It is not a release;
+    # kbs-release.yml pushes the image of a kbs-v* tag.
+    needs: reproducible
+    if: ${{ !cancelled() && needs.reproducible.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IMAGE: ${{ vars.KBS_VM_IMAGE }}
+      WIF_PROVIDER: ${{ vars.KBS_WIF_PROVIDER }}
+      WIF_SERVICE_ACCOUNT: ${{ vars.KBS_WIF_SERVICE_ACCOUNT }}
+      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.KBS_VM_IMAGE != '' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-vm
+          path: vm
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-image-a
+          path: verified
+
+      - name: Check the image against the hash both legs agreed on
+        run: |
+          set -euo pipefail
+          want=$(awk '$1 == "kbs-vm" {print $2}' verified/nar-hashes.txt)
+          test -n "$want"
+          test "$(nix hash path vm/kbs-vm.tar.gz)" = "$want"
+          echo "kbs-vm $want"
+
+      - name: Authenticate to the registry
+        if: env.PUSH == 'true'
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+
+      - name: Push the image
+        if: env.PUSH == 'true'
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          REGISTRY_AUTH_FILE: ${{ runner.temp }}/containers-auth.json
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$XDG_RUNTIME_DIR"
+          skopeo() { nix shell --inputs-from . nixpkgs#skopeo -c skopeo "$@"; }
+          printf '%s' "$TOKEN" | skopeo login --authfile "$REGISTRY_AUTH_FILE" "${IMAGE%%/*}" -u oauth2accesstoken --password-stdin
+          skopeo copy --authfile "$REGISTRY_AUTH_FILE" --digestfile digest "docker-archive:vm/kbs-vm.tar.gz" "docker://$IMAGE:vm-$GITHUB_SHA"
+          echo "image $IMAGE@$(cat digest)"
+
+      - name: Remove registry credentials
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/containers-auth.json" "$RUNNER_TEMP/xdg-runtime"
+
+      - name: Summary
+        run: |
+          set -euo pipefail
+          {
+            echo '### KBS VM image'
+            echo
+            if [ -f digest ]; then
+              echo "\`$IMAGE@$(cat digest)\` (tag \`vm-$GITHUB_SHA\`)"
+            else
+              echo 'Built, not pushed (pushes run on main when KBS_VM_IMAGE is set).'
+            fi
+            echo
+            echo "Image files: \`$(sha256sum < verified/SHA256SUMS | cut -d' ' -f1)\` (sha256 of SHA256SUMS)"
           } >> "$GITHUB_STEP_SUMMARY"
