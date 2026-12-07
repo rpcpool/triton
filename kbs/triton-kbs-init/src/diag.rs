@@ -3,14 +3,15 @@
 //! key or CHIP_ID. The release image never enables the feature; CI checks its init for [`MARKER`].
 
 use hkdf::Hkdf;
-use sev::firmware::guest::Firmware;
-use sev::firmware::host::CertType;
 use sha2::{Digest as _, Sha256, Sha512};
-use triton_attest::{Report, Tcb, Vcek};
+use triton_attest::{CertTable, Report, Roots, Tcb};
 
 use crate::Error;
+use crate::endorse;
 use crate::sev_guest::SevGuest;
-use crate::snp::{DerivedKeySource as _, KeyRequest, ROOT_KEY_VCEK, SEAL_FIELDS, field};
+use crate::snp::{
+    DerivedKeySource as _, KeyRequest, ROOT_KEY_VCEK, ReportSource as _, SEAL_FIELDS, field,
+};
 
 const _: () = assert!(
     option_env!("TRITON_KBS_RELEASE").is_none(),
@@ -49,18 +50,15 @@ pub fn run() -> Error {
 
 fn diagnose() -> crate::Result<()> {
     let report_data: [u8; 64] = Sha512::digest(REPORT_DATA_LABEL).into();
-    let mut fw = Firmware::open().map_err(|e| Error::Io("/dev/sev-guest".into(), e))?;
-    let raw = fw
-        .get_report(Some(1), Some(report_data), Some(0))
-        .map_err(|e| Error::Firmware(format!("SNP_GET_REPORT: {e}")))?;
+    let guest = SevGuest::open()?;
+    let raw = guest.report(&report_data)?.report;
     print_report(&raw, &report_data)?;
-    check_vcek(&mut fw, &report_data);
+    check_vcek(&raw);
 
     let committed: [u8; 8] = raw[0x1e0..0x1e8].try_into().expect("8 bytes");
     let turin = Report::from_bytes(&raw)
         .map(|r| r.turin_tcb_layout())
         .unwrap_or(false);
-    let guest = SevGuest::open()?;
     for (id, request) in key_requests(committed, turin) {
         match guest.derived_key(&request) {
             Ok(key) => {
@@ -206,32 +204,20 @@ fn print_report(raw: &[u8], report_data: &[u8; 64]) -> crate::Result<()> {
     Ok(())
 }
 
-/// Reports whether the host certificate table serves a VCEK, and checks the report against it.
-fn check_vcek(fw: &mut Firmware, report_data: &[u8; 64]) {
-    let (raw, certs) = match fw.get_ext_report(Some(1), Some(*report_data), Some(0)) {
-        Ok(out) => out,
-        Err(e) => return say(format_args!("vcek ext_report error {e}")),
-    };
-    let Some(der) = certs
-        .into_iter()
-        .flatten()
-        .find(|c| c.cert_type == CertType::VCEK)
-        .map(|c| c.data)
-    else {
-        return say(format_args!("vcek host_table=none"));
+/// Reports whether fw_cfg carries a certificate table, and checks the report against it.
+fn check_vcek(raw: &[u8]) {
+    let table = match endorse::read_fw_cfg(endorse::FW_CFG_CERTS) {
+        Ok(Some(table)) => table,
+        Ok(None) => return say(format_args!("vcek fw_cfg=none")),
+        Err(e) => return say(format_args!("vcek fw_cfg error {e}")),
     };
     let checked = (|| {
-        let vcek = Vcek::from_der(&der)?;
-        let product = vcek.chain_to_pinned_root()?;
-        let report = Report::from_bytes(&raw)?;
-        report.verify_signature(&vcek)?;
-        report.check_matches_vcek(&vcek, product)?;
+        let report = Report::from_bytes(raw)?;
+        let (_, product) = CertTable::parse(&table)?.verify(&report, &Roots::pinned()?)?;
         Ok::<_, triton_attest::Error>(product)
     })();
     match checked {
-        Ok(product) => say(format_args!(
-            "vcek host_table=yes chain={product} signature=ok"
-        )),
-        Err(e) => say(format_args!("vcek host_table=yes error {e}")),
+        Ok(product) => say(format_args!("vcek fw_cfg=yes chain={product} signature=ok")),
+        Err(e) => say(format_args!("vcek fw_cfg=yes error {e}")),
     }
 }
