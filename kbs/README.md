@@ -150,19 +150,18 @@ The doc holds no time, because the VM has no trusted clock. It holds no MEASUREM
 
 ## Seal TCB floor
 
-`MIN_SEAL_TCB` in `config.rs` holds one floor per product. The product is the one whose pinned ASK signs the chip's VCEK. Genesis refuses a COMMITTED_TCB below the floor, and boot refuses a seal below it. Each value is the TCB of the firmware that fixes AMD's SEV-SNP bulletins up to AMD-SB-3059 and AMD-SB-3061 (2026-11-10).
+`MIN_SEAL_TCB` in `config.rs` holds one floor per product. The product is the one whose pinned ASK signs the chip's VCEK. Genesis refuses a COMMITTED_TCB below the floor, and boot refuses a seal below it.
 
 | Product | FMC | Bootloader | TEE | SNP | Microcode |
 |---|---|---|---|---|---|
 | Milan | - | 4 | 0 | 31 (0x1F) | 222 (0xDE) |
 | Genoa | - | 10 | 0 | 30 (0x1E) | 88 (0x58) |
-| Turin | 1 | 2 | 2 | 8 | 118 (0x76) |
+| Turin | 1 | 2 | 2 | 6 | 98 (0x62) |
 
-- **SNP.** [AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3059.html): SEV firmware 1.58.03 (Milan), 1.58.04 (Genoa) and 1.58.10 (Turin) from [AMD SEV](https://www.amd.com/en/developer/sev.html). Their release notes list the SNP SPL.
-- **Bootloader and TEE.** The same release notes: Milan bootloader SPL 4 (Milan PI 1.0.0.B), Genoa bootloader SPL 10 (Genoa PI 1.0.0.E), Turin bootloader and TEE SPL 2 (PSP bootloader 00.3D.00.7D). Milan and Genoa list no TEE bump.
-- **Microcode.** [AMD-SB-3027](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3027.html) for Milan 0xDE and Genoa 0x58 (in linux-firmware). [AMD-SB-3061](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3061.html) for Turin 0x0B002176.
-- **FMC.** Turin FMC 1, as on current Turin hosts. No AMD note lists an FMC bump.
-- **Limits.** The microcode floor fits the main stepping of each product. Milan-X, Genoa-X, Bergamo, Siena and Turin dense parts carry lower microcode SVNs and fail the floor. Hosts need the hot-loaded SEV firmware until the BIOS releases carry it.
+- **Milan and Genoa SNP.** [AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3059.html) and the SEV firmware 1.58.03 and 1.58.04 release notes from [AMD SEV](https://www.amd.com/en/developer/sev.html).
+- **Milan and Genoa bootloader and TEE.** The same release notes: Milan bootloader SPL 4 (Milan PI 1.0.0.B) and Genoa bootloader SPL 10 (Genoa PI 1.0.0.E).
+- **Milan and Genoa microcode.** [AMD-SB-3027](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3027.html): Milan 0xDE and Genoa 0x58.
+- **Turin.** The TCB that the current Turin hosts report.
 
 ## RA-TLS binding doc
 

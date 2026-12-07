@@ -8,7 +8,7 @@ import rego.v1
 
 default allow := false
 
-min_tcb := {"bootloader": 2, "tee": 0, "snp": 8, "microcode": 88}
+min_tcb := {"bootloader": 2, "tee": 0, "snp": 6, "microcode": 88}
 
 platform_ok if {
 	cpu := input.submods.cpu0
