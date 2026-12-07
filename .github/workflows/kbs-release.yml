@@ -144,6 +144,20 @@ jobs:
           mkdir -p vm
           cp "$(build kbs-vm)" vm/kbs-vm.tar.gz
 
+      - name: Build and check the SNP check image
+        # The SNP hardware check image runs the runner, which boots this build's release image. It is released for operators.
+        run: |
+          set -euo pipefail
+          build() { nix build -L --no-update-lock-file --no-link --print-out-paths ".#$1"; }
+          oci=$(build kbs-snp-check-oci)
+          runner=$(build kbs-snp-check-runner)
+          nix path-info -r "$runner" > "$RUNNER_TEMP/runner-closure.txt"
+          grep -qxF "$(build kbs-image)" "$RUNNER_TEMP/runner-closure.txt"
+          grep -qxF "$(build kbs-launcher)" "$RUNNER_TEMP/runner-closure.txt"
+          config=$(tar -xzOf "$oci" manifest.json | jq -r '.[0].Config')
+          tar -xzOf "$oci" "$config" | jq -e --arg r "$runner/bin/kbs-snp-check" '.config.Entrypoint == [$r]'
+          cp "$oci" vm/kbs-snp-check.tar.gz
+
       - name: Package with GoReleaser
         env:
           GORELEASER_CURRENT_TAG: ${{ env.TAG }}
@@ -192,7 +206,7 @@ jobs:
         # The NAR hash of each KBS output and of every path in their runtime closures, as the KBS workflow records them.
         run: |
           set -euo pipefail
-          for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image kbs-launcher kbs-vm; do
+          for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image kbs-launcher kbs-vm kbs-check kbs-kata kbs-kernel-earlycon kbs-diag-image kbs-diag-matrix kbs-snp-check-runner kbs-snp-check-oci; do
             path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
             echo "$p $(nix hash path "$path") $path"
           done > out/nar-hashes.txt
@@ -211,7 +225,7 @@ jobs:
           retention-days: 30
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        # compare checks its NAR hash against leg b's, and vm-image pushes it.
+        # compare checks their NAR hashes against leg b's, and images pushes them.
         if: matrix.leg == 'a'
         with:
           name: kbs-vm-build
@@ -253,6 +267,7 @@ jobs:
       - name: Write VERIFY.md and the release notes
         env:
           KBS_VM_IMAGE: ${{ vars.KBS_RELEASE_IMAGE_REPO && format('{0}/triton-kbs-vm', vars.KBS_RELEASE_IMAGE_REPO) || '' }}
+          KBS_SNP_CHECK_IMAGE: ${{ vars.KBS_RELEASE_IMAGE_REPO && format('{0}/triton-kbs-snp-check', vars.KBS_RELEASE_IMAGE_REPO) || '' }}
         run: |
           set -euo pipefail
           mkdir -p release/notes
@@ -268,9 +283,10 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  vm-image:
-    name: Push, sign and attest the VM image
-    # Tag runs only. Pushes the KBS VM image that both builds agreed on to the release repository, then signs and attests it by digest.
+  images:
+    name: Push, sign and attest the images
+    # Tag runs only. Pushes the KBS VM image and the SNP check image that both builds agreed on to the release repository,
+    # then signs and attests each by digest.
     # The release service account accepts only this workflow on a kbs-v* tag.
     needs: [validate, compare]
     if: needs.validate.outputs.publish == 'true'
@@ -286,8 +302,8 @@ jobs:
       WIF_PROVIDER: ${{ vars.KBS_WIF_PROVIDER }}
       WIF_SERVICE_ACCOUNT: ${{ vars.KBS_RELEASE_WIF_SERVICE_ACCOUNT }}
     outputs:
-      image: ${{ steps.push.outputs.image }}
-      digest: ${{ steps.push.outputs.digest }}
+      vm: ${{ steps.push.outputs.vm }}
+      snp-check: ${{ steps.push.outputs.snp-check }}
     steps:
       - name: Check the release variables
         run: |
@@ -312,12 +328,15 @@ jobs:
           name: kbs-release-build-a
           path: build
 
-      - name: Check the image against the hash both builds agreed on
+      - name: Check the images against the hashes both builds agreed on
         run: |
           set -euo pipefail
-          want=$(awk '$1 == "kbs-vm" {print $2}' build/nar-hashes.txt)
-          test -n "$want"
-          test "$(nix hash path vm/kbs-vm.tar.gz)" = "$want"
+          for p in kbs-vm kbs-snp-check-oci; do
+            want=$(awk -v p="$p" '$1 == p {print $2}' build/nar-hashes.txt)
+            test -n "$want"
+            case $p in kbs-vm) f=vm/kbs-vm.tar.gz ;; *) f=vm/kbs-snp-check.tar.gz ;; esac
+            test "$(nix hash path "$f")" = "$want"
+          done
 
       - name: Authenticate to the registry
         id: auth
@@ -327,7 +346,7 @@ jobs:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
 
-      - name: Push the image
+      - name: Push the images
         # skopeo, cosign and the attestation action all read the registry login from ~/.docker/config.json.
         id: push
         env:
@@ -336,42 +355,65 @@ jobs:
         run: |
           set -euo pipefail
           install -d -m 0700 "$XDG_RUNTIME_DIR"
-          image=$RELEASE_IMAGE_REPO/triton-kbs-vm
-          printf '%s' "$TOKEN" | docker login "${image%%/*}" -u oauth2accesstoken --password-stdin
+          printf '%s' "$TOKEN" | docker login "${RELEASE_IMAGE_REPO%%/*}" -u oauth2accesstoken --password-stdin
           skopeo() { nix shell --inputs-from . nixpkgs#skopeo -c skopeo "$@"; }
-          skopeo copy --authfile "$HOME/.docker/config.json" --digestfile digest "docker-archive:vm/kbs-vm.tar.gz" "docker://$image:$TAG"
           mkdir -p out
-          cp digest out/kbs-vm-image.txt
-          echo >> out/kbs-vm-image.txt
-          grep -xE 'sha256:[0-9a-f]{64}' out/kbs-vm-image.txt
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
-          echo "### KBS VM image" >> "$GITHUB_STEP_SUMMARY"
-          echo "\`$image@$(cat digest)\` (tag \`$TAG\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Images" >> "$GITHUB_STEP_SUMMARY"
+          for kind in vm snp-check; do
+            image=$RELEASE_IMAGE_REPO/triton-kbs-$kind
+            skopeo copy --authfile "$HOME/.docker/config.json" --digestfile "$RUNNER_TEMP/digest" "docker-archive:vm/kbs-$kind.tar.gz" "docker://$image:$TAG"
+            digest=$(cat "$RUNNER_TEMP/digest")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$digest" > "out/kbs-$kind-image.txt"
+            echo "$kind=$image@$digest" >> "$GITHUB_OUTPUT"
+            echo "- \`$image@$digest\` (tag \`$TAG\`)" >> "$GITHUB_STEP_SUMMARY"
+          done
 
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:
           cosign-release: v3.1.4
 
-      - name: Sign the image by digest
-        # The same keyless identity as the checksum signatures. Rekor records the signature.
+      - name: Sign the images by digest
+        # The same keyless identity as the checksum signatures. Rekor records each signature.
         env:
-          REF: ${{ steps.push.outputs.image }}@${{ steps.push.outputs.digest }}
+          REFS: ${{ steps.push.outputs.vm }} ${{ steps.push.outputs.snp-check }}
         run: |
           set -euo pipefail
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/kbs-release.yml@refs/tags/$TAG"
           test "https://github.com/$GITHUB_WORKFLOW_REF" = "$identity"
-          cosign sign --yes "$REF"
-          cosign verify "$REF" \
-            --certificate-identity "$identity" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            --certificate-github-workflow-trigger push > /dev/null
+          for ref in $REFS; do
+            cosign sign --yes "$ref"
+            cosign verify "$ref" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-github-workflow-trigger push > /dev/null
+          done
 
-      - name: Attest the image provenance
+      - name: Split the image references
+        id: refs
+        env:
+          VM: ${{ steps.push.outputs.vm }}
+          SNP_CHECK: ${{ steps.push.outputs.snp-check }}
+        run: |
+          {
+            echo "vm-name=${VM%@*}"
+            echo "vm-digest=${VM#*@}"
+            echo "snp-check-name=${SNP_CHECK%@*}"
+            echo "snp-check-digest=${SNP_CHECK#*@}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest the VM image provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ${{ steps.push.outputs.image }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-name: ${{ steps.refs.outputs.vm-name }}
+          subject-digest: ${{ steps.refs.outputs.vm-digest }}
+          push-to-registry: true
+
+      - name: Attest the SNP check image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.refs.outputs.snp-check-name }}
+          subject-digest: ${{ steps.refs.outputs.snp-check-digest }}
           push-to-registry: true
 
       - name: Remove registry credentials
@@ -382,15 +424,15 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: kbs-vm-image
-          path: out/kbs-vm-image.txt
+          name: kbs-images
+          path: out/
           if-no-files-found: error
           retention-days: 30
 
   sign:
     name: Sign and attest
     # Tag runs only. cosign signs with a short-lived certificate for this workflow's GitHub OIDC identity.
-    needs: [validate, compare, vm-image]
+    needs: [validate, compare, images]
     if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -406,7 +448,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: kbs-vm-image
+          name: kbs-images
           path: vm
 
       - name: Check the assets
@@ -416,19 +458,28 @@ jobs:
           sha256sum -c SHA256SUMS
           sha256sum -c triton-kbs-checksums.txt
 
-      - name: Add the VM image digest
-        # The provenance attestation below covers kbs-vm-image.txt with the other assets.
+      - name: Add the image digests
+        # The provenance attestation below covers kbs-vm-image.txt and kbs-snp-check-image.txt with the other assets.
         env:
-          IMAGE: ${{ needs.vm-image.outputs.image }}
+          VM: ${{ needs.images.outputs.vm }}
+          SNP_CHECK: ${{ needs.images.outputs.snp-check }}
         run: |
           set -euo pipefail
-          grep -xE 'sha256:[0-9a-f]{64}' vm/kbs-vm-image.txt
-          cp vm/kbs-vm-image.txt release/assets/kbs-vm-image.txt
+          for kind in vm snp-check; do
+            grep -xE 'sha256:[0-9a-f]{64}' "vm/kbs-$kind-image.txt"
+            cp "vm/kbs-$kind-image.txt" release/assets/
+          done
+          test "${VM#*@}" = "$(cat vm/kbs-vm-image.txt)"
+          test "${SNP_CHECK#*@}" = "$(cat vm/kbs-snp-check-image.txt)"
           {
             echo
-            echo '## VM image'
+            echo '## Images'
             echo
-            echo "The KBS VM image of this release is \`$IMAGE@$(cat vm/kbs-vm-image.txt)\`. It holds the launcher, QEMU and the image files above. Its entrypoint checks those files against \`SHA256SUMS\` before QEMU starts. \`kbs-vm-image.txt\` holds the digest. The image has a cosign signature and a provenance attestation for this workflow and tag. \`VERIFY.md\` shows how to check both."
+            echo "The KBS VM image of this release is \`$VM\`. It holds the launcher, QEMU and the image files above. Its entrypoint checks those files against \`SHA256SUMS\` before QEMU starts. \`kbs-vm-image.txt\` holds its digest."
+            echo
+            echo "The SNP hardware check image of this release is \`$SNP_CHECK\`. It boots the release image and a diagnostic image on an SNP host and checks the measurement, the sealing key, genesis and the evidence endpoint. It is a diagnostic tool, not a KBS. \`kbs-snp-check-image.txt\` holds its digest."
+            echo
+            echo "Both images have a cosign signature and a provenance attestation for this workflow and tag. \`VERIFY.md\` shows how to check them."
           } >> release/notes/release-notes.md
 
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3

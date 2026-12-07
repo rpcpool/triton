@@ -272,7 +272,7 @@ No CLI release workflow exists. `.goreleaser.yaml` describes the CLI build, and 
 
 The `KBS release` workflow (`.github/workflows/kbs-release.yml`) publishes the KBS image. A maintainer pushes a signed annotated `kbs-vMAJOR.MINOR.PATCH` tag on the commit at the tip of `main`. The workflow rejects a tag on any other commit, including an older commit of `main`. If `main` moves before the workflow starts, tag the new tip with the next version. A tag with a suffix, such as `kbs-v0.1.0-rc1`, gives a pre-release.
 
-The workflow builds the image and the VM image twice on clean runners, with no build cache, and stops if the two builds differ. It pushes the VM image to the release registry and signs and attests it by digest. It signs the checksum files with cosign keyless signing, attests the build provenance of every asset, and creates the GitHub release. A manual run of the workflow and a pull request that changes it run the same builds as a dry run. A dry run uploads the assets as a workflow artifact and signs, pushes and publishes nothing.
+The workflow builds the image and the VM image twice on clean runners, with no build cache, and stops if the two builds differ. It pushes the VM image and the SNP hardware check image to the release registry and signs and attests each by digest. It signs the checksum files with cosign keyless signing, attests the build provenance of every asset, and creates the GitHub release. A manual run of the workflow and a pull request that changes it run the same builds as a dry run. A dry run uploads the assets as a workflow artifact and signs, pushes and publishes nothing.
 
 The `KBS` workflow on pull requests and `main` builds and tests the same outputs, with cached kernel and OVMF builds. It pushes no image.
 
@@ -290,10 +290,11 @@ Each `kbs-v*` release holds the files that a client needs to check a running KBS
 | `SHA256SUMS` | The checksums of the image files: `OVMF.fd`, `bzImage`, `initrd.cpio`, `cmdline`, `launch.json`, `measurements.json` and `kernel.config`. |
 | `triton-kbs-checksums.txt` | The checksums of the image files, `triton-kbs-init` and `SHA256SUMS`. |
 | `kbs-vm-image.txt` | The manifest digest of the KBS VM image. The release notes name the image. |
+| `kbs-snp-check-image.txt` | The manifest digest of the SNP hardware check image. The release notes name the image. |
 | `*.sigstore.json` | The cosign signature bundles of the checksum files and the provenance attestation bundle. |
 | `VERIFY.md` | The verification commands for this release. |
 
-The provenance attestation covers every asset, `VERIFY.md` and `kbs-vm-image.txt` included. The checksum files do not list those two.
+The provenance attestation covers every asset, `VERIFY.md` and both image digest files included. The checksum files do not list those three.
 
 To verify a release:
 

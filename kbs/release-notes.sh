@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Writes VERIFY.md into the release assets folder and the release notes for a kbs-v* tag.
-# Usage: kbs/release-notes.sh <tag> <assets-dir> <notes-file>. KBS_VM_IMAGE names the release VM image.
+# Usage: kbs/release-notes.sh <tag> <assets-dir> <notes-file>. KBS_VM_IMAGE and KBS_SNP_CHECK_IMAGE name the release images.
 set -euo pipefail
 
 tag=$1 assets=$2 notes=$3
 repo=${GITHUB_REPOSITORY:-rpcpool/triton}
 vm_image=${KBS_VM_IMAGE:-<release image repository>/triton-kbs-vm}
+snp_image=${KBS_SNP_CHECK_IMAGE:-<release image repository>/triton-kbs-snp-check}
 nix_file=$(dirname "$0")/image/default.nix
 workflow=.github/workflows/kbs-release.yml
 identity="https://github.com/$repo/$workflow@refs/tags/$tag"
@@ -47,7 +48,7 @@ Run these steps in a folder that holds the downloaded release assets.
 
 ## 1. Check the checksums
 
-\`SHA256SUMS\` covers the image files: \`OVMF.fd\`, \`bzImage\`, \`initrd.cpio\`, \`cmdline\`, \`kernel.config\`, \`launch.json\` and \`measurements.json\`. \`triton-kbs-checksums.txt\` covers those files, \`triton-kbs-init\` and \`SHA256SUMS\`. Neither file covers \`VERIFY.md\`, \`kbs-vm-image.txt\` or the \`*.sigstore.json\` bundles. The build provenance in step 3 covers \`VERIFY.md\` and \`kbs-vm-image.txt\`.
+\`SHA256SUMS\` covers the image files: \`OVMF.fd\`, \`bzImage\`, \`initrd.cpio\`, \`cmdline\`, \`kernel.config\`, \`launch.json\` and \`measurements.json\`. \`triton-kbs-checksums.txt\` covers those files, \`triton-kbs-init\` and \`SHA256SUMS\`. Neither file covers \`VERIFY.md\`, \`kbs-vm-image.txt\`, \`kbs-snp-check-image.txt\` or the \`*.sigstore.json\` bundles. The build provenance in step 3 covers \`VERIFY.md\` and both image digest files.
 
 \`\`\`bash
 sha256sum -c SHA256SUMS
@@ -163,6 +164,22 @@ nix --extra-experimental-features 'nix-command flakes' build .#kbs-vm -o kbs-vm.
 config=\$(tar -xzOf kbs-vm.tar.gz manifest.json | jq -r '.[0].Config')
 diff <(tar -xzOf kbs-vm.tar.gz "\$config" | jq -S '{config, rootfs}') <(crane config "\$ref" | jq -S '{config, rootfs}')
 \`\`\`
+
+## Verify the SNP check image
+
+The SNP hardware check image \`$snp_image\` boots the release image and a diagnostic image on an SNP host. It checks the measurement, the sealing key, genesis and the evidence endpoint. It is a diagnostic tool, not a KBS. \`kbs-snp-check-image.txt\` holds its manifest digest. The release workflow builds it from scratch on both build legs, from the same commit as the release, and signs and attests it like the VM image.
+
+\`\`\`bash
+ref='$snp_image'@\$(cat kbs-snp-check-image.txt)
+cosign verify "\$ref" \\
+  --certificate-identity '$identity' \\
+  --certificate-oidc-issuer '$issuer' \\
+  --certificate-github-workflow-trigger push
+gh attestation verify "oci://\$ref" --repo $repo \\
+  --signer-workflow $repo/$workflow --source-ref refs/tags/$tag
+\`\`\`
+
+A rebuild of \`.#kbs-snp-check-oci\` at the tag gives the same config and layers, as for the VM image.
 EOF
 
 cat > "$notes" <<EOF
