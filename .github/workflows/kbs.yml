@@ -26,6 +26,9 @@ on:
       - .goreleaser.kbs.yaml
       - kbs/**
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -35,6 +38,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
@@ -127,6 +132,8 @@ jobs:
       build: ${{ steps.build.outputs.build }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
@@ -206,6 +213,8 @@ jobs:
       PART_PATH: ${{ fromJSON(needs.plan.outputs.parts)[matrix.part].path }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
@@ -339,6 +348,8 @@ jobs:
       PARTS: ${{ needs.plan.outputs.parts }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - name: Free runner disk space
         # Two Trustee builds and the image need more than the default free space on the runner.
@@ -561,7 +572,7 @@ jobs:
           if-no-files-found: error
 
       - name: Export the VM images
-        # vm-smoke boots them; vm-image pushes kbs-vm after it checks the NAR hash that both legs agreed on.
+        # vm-smoke boots them; vm-image checks kbs-vm against the NAR hash that both legs agreed on.
         if: matrix.leg == 'a'
         run: |
           set -euo pipefail
@@ -610,6 +621,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
@@ -902,6 +915,8 @@ jobs:
       KATA_PATH: ${{ fromJSON(needs.plan.outputs.parts).kata.path }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
@@ -1000,6 +1015,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -1107,25 +1124,18 @@ jobs:
 
   snp-check-image:
     name: SNP hardware check image
-    # Builds the SNP hardware check OCI image from the verified parts. On main it pushes it to the
-    # operator's registry. The image is a diagnostic, not a KBS release.
+    # Builds the SNP hardware check OCI image from the verified parts and checks its contents. It pushes nothing.
     # It imports leg a's images and Trustee and checks them against the hashes both legs agreed on.
     needs: [plan, reproducible]
     if: ${{ !cancelled() && needs.reproducible.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
     env:
       PARTS: ${{ needs.plan.outputs.parts }}
-      IMAGE: ${{ vars.KBS_DIAG_IMAGE }}
-      # The WIF provider accepts only this repository on refs/heads/main.
-      WIF_PROVIDER: ${{ vars.KBS_WIF_PROVIDER }}
-      WIF_SERVICE_ACCOUNT: ${{ vars.KBS_WIF_SERVICE_ACCOUNT }}
-      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - name: Free runner disk space
         # Two Trustee builds and the image need more than the default free space on the runner.
@@ -1208,40 +1218,11 @@ jobs:
           tar -xzOf result "$config" | jq -e --arg r "$runner/bin/kbs-snp-check" '.config.Entrypoint == [$r]'
           ls -l "$(readlink -f result)"
 
-      - name: Authenticate to the registry
-        if: env.PUSH == 'true'
-        id: auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          token_format: access_token
-          workload_identity_provider: ${{ env.WIF_PROVIDER }}
-          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
-
-      - name: Push the image
-        if: env.PUSH == 'true'
-        env:
-          TOKEN: ${{ steps.auth.outputs.access_token }}
-          REGISTRY_AUTH_FILE: ${{ runner.temp }}/containers-auth.json
-          XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
-        run: |
-          set -euo pipefail
-          install -d -m 0700 "$XDG_RUNTIME_DIR"
-          skopeo() { nix shell --inputs-from . nixpkgs#skopeo -c skopeo "$@"; }
-          printf '%s' "$TOKEN" | skopeo login --authfile "$REGISTRY_AUTH_FILE" "${IMAGE%%/*}" -u oauth2accesstoken --password-stdin
-          skopeo copy --authfile "$REGISTRY_AUTH_FILE" --digestfile digest "docker-archive:$(readlink -f result)" "docker://$IMAGE:snp-check-$GITHUB_SHA"
-          echo "image $IMAGE@$(cat digest)"
-
-      - name: Remove registry credentials
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/containers-auth.json" "$RUNNER_TEMP/xdg-runtime"
-
       - name: Summary
         run: |
           set -euo pipefail
           {
             echo '### SNP hardware check image'
-            echo
-            if [ -f digest ]; then echo "\`$IMAGE@$(cat digest)\` (tag \`snp-check-$GITHUB_SHA\`)"; else echo 'Built, not pushed (pushes run on main only).'; fi
             echo
             echo '| Variant | vCPU type | Predicted MEASUREMENT |'
             echo '|---|---|---|'
@@ -1258,22 +1239,16 @@ jobs:
 
   vm-image:
     name: VM image
-    # Pushes the KBS VM image on main after both build legs agreed on its NAR hash. It is not a release;
-    # kbs-release.yml pushes the image of a kbs-v* tag.
+    # Checks the KBS VM image against the NAR hash that both build legs agreed on. It pushes nothing.
+    # Only kbs-release.yml pushes a VM image, built from scratch for a kbs-v* tag.
     needs: reproducible
     if: ${{ !cancelled() && needs.reproducible.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      IMAGE: ${{ vars.KBS_VM_IMAGE }}
-      WIF_PROVIDER: ${{ vars.KBS_WIF_PROVIDER }}
-      WIF_SERVICE_ACCOUNT: ${{ vars.KBS_WIF_SERVICE_ACCOUNT }}
-      PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.KBS_VM_IMAGE != '' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
@@ -1295,44 +1270,11 @@ jobs:
           test "$(nix hash path vm/kbs-vm.tar.gz)" = "$want"
           echo "kbs-vm $want"
 
-      - name: Authenticate to the registry
-        if: env.PUSH == 'true'
-        id: auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          token_format: access_token
-          workload_identity_provider: ${{ env.WIF_PROVIDER }}
-          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
-
-      - name: Push the image
-        if: env.PUSH == 'true'
-        env:
-          TOKEN: ${{ steps.auth.outputs.access_token }}
-          REGISTRY_AUTH_FILE: ${{ runner.temp }}/containers-auth.json
-          XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
-        run: |
-          set -euo pipefail
-          install -d -m 0700 "$XDG_RUNTIME_DIR"
-          skopeo() { nix shell --inputs-from . nixpkgs#skopeo -c skopeo "$@"; }
-          printf '%s' "$TOKEN" | skopeo login --authfile "$REGISTRY_AUTH_FILE" "${IMAGE%%/*}" -u oauth2accesstoken --password-stdin
-          skopeo copy --authfile "$REGISTRY_AUTH_FILE" --digestfile digest "docker-archive:vm/kbs-vm.tar.gz" "docker://$IMAGE:vm-$GITHUB_SHA"
-          echo "image $IMAGE@$(cat digest)"
-
-      - name: Remove registry credentials
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/containers-auth.json" "$RUNNER_TEMP/xdg-runtime"
-
       - name: Summary
         run: |
           set -euo pipefail
           {
             echo '### KBS VM image'
-            echo
-            if [ -f digest ]; then
-              echo "\`$IMAGE@$(cat digest)\` (tag \`vm-$GITHUB_SHA\`)"
-            else
-              echo 'Built, not pushed (pushes run on main when KBS_VM_IMAGE is set).'
-            fi
             echo
             echo "Image files: \`$(sha256sum < verified/SHA256SUMS | cut -d' ' -f1)\` (sha256 of SHA256SUMS)"
           } >> "$GITHUB_STEP_SUMMARY"
