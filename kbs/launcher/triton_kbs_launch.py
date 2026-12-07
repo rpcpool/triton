@@ -295,31 +295,41 @@ def network_of(address, prefix):
     return ".".join(str(b) for b in struct.pack(">I", a & mask))
 
 
-def supervise(argv, read_tcb, initial, interval):
-    """Runs QEMU and returns its exit code. It stops QEMU and returns EXIT_TCB_CHANGED when the
-    reported TCB moves, so the pod restarts with a matching VCEK."""
+def stop(child, grace=30):
+    """Terminates `child` if it still runs and reaps it, killing it after `grace` seconds."""
+    if child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+
+
+def supervise(argv, read_tcb, initial, interval, grace=30):
+    """Runs QEMU and returns its exit code, or EXIT_TCB_CHANGED after it stops QEMU for a moved
+    TCB. Any error, such as a failed TCB read, also stops and reaps QEMU before it propagates."""
     child = subprocess.Popen(argv)
 
     def forward(signum, _frame):
         child.send_signal(signum)
 
-    signal.signal(signal.SIGTERM, forward)
-    signal.signal(signal.SIGINT, forward)
-    while True:
-        try:
-            return child.wait(timeout=interval)
-        except subprocess.TimeoutExpired:
-            pass
-        now = read_tcb()
-        if now != initial:
-            log(f"reported TCB changed from {initial.hex()} to {now.hex()}; stopping QEMU")
-            child.terminate()
+    previous = {s: signal.signal(s, forward) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        while True:
             try:
-                child.wait(timeout=30)
+                return child.wait(timeout=interval)
             except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-            return EXIT_TCB_CHANGED
+                pass
+            now = read_tcb()
+            if now != initial:
+                log(f"reported TCB changed from {initial.hex()} to {now.hex()}; stopping QEMU")
+                return EXIT_TCB_CHANGED
+    finally:
+        stop(child, grace)
+        for s, handler in previous.items():
+            signal.signal(s, handler)
 
 
 def main(argv=None):

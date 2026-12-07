@@ -3,6 +3,7 @@
 import json
 import os
 import struct
+import sys
 import tempfile
 import unittest
 
@@ -157,6 +158,37 @@ class Qemu(unittest.TestCase):
     def test_network_of(self):
         self.assertEqual(L.network_of("10.0.2.15", 24), "10.0.2.0")
         self.assertEqual(L.network_of("192.168.7.9", 28), "192.168.7.0")
+
+
+class Supervise(unittest.TestCase):
+    CHILD = [sys.executable, "-c", "import time; time.sleep(60)"]
+
+    def test_a_failed_tcb_read_stops_and_reaps_qemu(self):
+        children = []
+        real = L.subprocess.Popen
+
+        def popen(argv):
+            children.append(real(argv))
+            return children[-1]
+
+        def fail():
+            raise OSError("read /dev/sev")
+
+        L.subprocess.Popen = popen
+        try:
+            with self.assertRaises(OSError):
+                L.supervise(self.CHILD, fail, b"\0" * 8, 0.1, grace=5)
+        finally:
+            L.subprocess.Popen = real
+        self.assertIsNotNone(children[0].returncode)
+
+    def test_a_moved_tcb_stops_qemu(self):
+        code = L.supervise(self.CHILD, lambda: b"\1" * 8, b"\0" * 8, 0.1, grace=5)
+        self.assertEqual(code, L.EXIT_TCB_CHANGED)
+
+    def test_the_qemu_exit_code_is_returned(self):
+        code = L.supervise([sys.executable, "-c", "raise SystemExit(3)"], lambda: b"", b"", 30)
+        self.assertEqual(code, 3)
 
 
 if __name__ == "__main__":
