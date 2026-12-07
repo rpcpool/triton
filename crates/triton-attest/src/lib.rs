@@ -5,6 +5,7 @@
 
 pub mod allowlist;
 pub mod binding;
+pub mod certtable;
 pub mod genesis;
 pub mod policy;
 pub mod ratls;
@@ -18,9 +19,10 @@ pub mod verify;
 
 pub use allowlist::{Allowlist, AllowlistEntry, Revocations};
 pub use binding::{BindingDoc, evidence_report_data, spki_sha256};
+pub use certtable::CertTable;
 pub use genesis::{GenesisDoc, GenesisRecord, verify_leaf_for_genesis};
 pub use policy::GuestPolicy;
-pub use ratls::{RaTlsEvidence, verify_evidence, verify_leaf};
+pub use ratls::{RaTlsEvidence, check_server_name, verify_evidence, verify_leaf};
 pub use report::Report;
 pub use roots::{Product, Roots};
 pub use tcb::Tcb;
@@ -64,6 +66,10 @@ pub enum Error {
     Binding(String),
     #[error("genesis record: {0}")]
     Genesis(String),
+    #[error("host certificate table: {0}")]
+    CertTable(String),
+    #[error("the RA-TLS certificate does not name {0}")]
+    ServerName(String),
     #[error("RA-TLS CMW: {0}")]
     Cmw(String),
     #[error("allowlist: {0}")]

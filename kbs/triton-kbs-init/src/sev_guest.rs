@@ -117,12 +117,13 @@ impl ReportSource for SevGuest {
         let (report, certs) = fw
             .get_ext_report(Some(1), Some(*report_data), Some(0))
             .map_err(|e| Error::Firmware(format!("SNP_GET_EXT_REPORT: {e}")))?;
+        // An empty table gives an empty VCEK; `endorse` then reads the fw_cfg copy.
         let vcek = certs
             .into_iter()
             .flatten()
             .find(|c| c.cert_type == CertType::VCEK)
             .map(|c| c.data)
-            .ok_or_else(|| Error::Firmware("the host certificate table holds no VCEK".into()))?;
+            .unwrap_or_default();
         Ok(Evidence { report, vcek })
     }
 }

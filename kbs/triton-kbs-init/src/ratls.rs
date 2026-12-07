@@ -166,11 +166,63 @@ impl Criticality for CmwExtension {
     }
 }
 
-/// The names the leaf serves: the public host and the guest Service address.
+/// The names in the leaf's subjectAltName.
 #[derive(Debug, Clone)]
 pub struct ServerNames {
     pub dns: Vec<String>,
     pub ips: Vec<IpAddr>,
+}
+
+impl ServerNames {
+    /// Parses IP addresses and lowercase DNS names separated by commas or whitespace. It
+    /// rejects an empty list, duplicates, wildcards and names that are not plain LDH labels.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let bad = |item: &str, why: &str| Error::Config(format!("server name {item:?}: {why}"));
+        let mut names = Self {
+            dns: Vec::new(),
+            ips: Vec::new(),
+        };
+        for item in spec.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            if item.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = item.parse::<IpAddr>() {
+                if names.ips.contains(&ip) {
+                    return Err(bad(item, "duplicate"));
+                }
+                names.ips.push(ip);
+                continue;
+            }
+            if item.len() > 253 {
+                return Err(bad(item, "longer than 253 bytes"));
+            }
+            let label_ok = |l: &str| {
+                (1..=63).contains(&l.len())
+                    && !l.starts_with('-')
+                    && !l.ends_with('-')
+                    && l.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            };
+            if !item.split('.').all(label_ok) {
+                return Err(bad(item, "not a lowercase DNS name or an IP address"));
+            }
+            if item
+                .split('.')
+                .next_back()
+                .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(bad(item, "a numeric top label"));
+            }
+            if names.dns.iter().any(|d| d == item) {
+                return Err(bad(item, "duplicate"));
+            }
+            names.dns.push(item.to_owned());
+        }
+        if names.dns.is_empty() && names.ips.is_empty() {
+            return Err(Error::Config("no server names".into()));
+        }
+        Ok(names)
+    }
 }
 
 /// One boot of one instance: its ephemeral keys, binding doc, report and certificates.

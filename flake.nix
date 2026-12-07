@@ -86,6 +86,9 @@
         inherit (image) image diagImage diagMatrix;
       };
 
+      # The DNS names and IP addresses in the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
+      serverNames = "kbs.ontriton.io 10.43.0.51";
+
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
       target = "x86_64-unknown-linux-musl";
 
@@ -115,6 +118,7 @@
           TRITON_KBS_DATA_FSTYPE = "ext4";
           # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
           TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml";
+          TRITON_KBS_SERVER_NAMES = serverNames;
         };
         configurePhase = ''
           runHook preConfigure
