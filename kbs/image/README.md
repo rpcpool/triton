@@ -21,6 +21,7 @@ The `kbs` build sets `TRITON_KBS_DATA_DEVICE=/dev/vda` and `TRITON_KBS_DATA_FSTY
 | `initramfs.list` | The initrd layout for `gen_init_cpio`. |
 | `measure.py` | Runs `sev-snp-measure` for each vCPU type and writes `measurements.json`. |
 | `snp-check.nix`, `snp-check.sh` | The SNP hardware check image. See [SNP hardware check](#snp-hardware-check). |
+| `vm.nix`, `check-vm-image.sh` | The KBS VM image (`kbs-vm`) and its test variant, and the CI check of their contents. See "VM image" in `kbs/README.md`. |
 | `../trustee/` | The Trustee derivation, `kbs.toml`, `as.json`, the token signer placeholder and the resource policy. |
 
 ## Pinned inputs
@@ -42,7 +43,7 @@ ls result/
 # OVMF.fd  SHA256SUMS  bzImage  cmdline  initrd.cpio  kernel.config  launch.json  measurements.json
 ```
 
-Single parts: `.#kbs` (the init), `.#kbs-trustee`, `.#kbs-dmsetup`, `.#kbs-mke2fs`, `.#kbs-ovmf`, `.#kbs-kernel`, `.#kbs-initrd`, `.#kbs-measurements` and `.#sev-snp-measure`. `.#kbs-test-initrd` holds the INSECURE test init (`.#kbs-test`) for the boot smoke only. It is not released or measured. `.#kbs-diag`, `.#kbs-diag-initrd`, `.#kbs-diag-image`, `.#kbs-snp-check-runner` and `.#kbs-snp-check-oci` are the SNP hardware check. They are not released either.
+Single parts: `.#kbs` (the init), `.#kbs-trustee`, `.#kbs-dmsetup`, `.#kbs-mke2fs`, `.#kbs-ovmf`, `.#kbs-kernel`, `.#kbs-initrd`, `.#kbs-measurements` and `.#sev-snp-measure`. `.#kbs-test-initrd` holds the INSECURE test init (`.#kbs-test`) for the boot smoke only. It is not released or measured. `.#kbs-diag`, `.#kbs-diag-initrd`, `.#kbs-diag-image`, `.#kbs-check`, `.#kbs-snp-check-runner` and `.#kbs-snp-check-oci` are the SNP hardware check. They are not released either. `.#kbs-vm` is the OCI image that runs the VM with the launcher, and `.#kbs-vm-test` is its TCG test variant.
 
 The build is reproducible. The `KBS` workflow checks it in two stages:
 
@@ -122,13 +123,30 @@ The kernel config starts from Kata 4.2.0's confidential guest config, because th
 
 ## SNP hardware check
 
-The SNP hardware check tests the measurement and the sealing key on real SNP hardware. The release init cannot do that: it powers off on a blank disk before it opens `/dev/sev-guest`. So the check uses a separate SNP DIAGNOSTIC build:
+The SNP hardware check tests the measurement and the sealing key on real SNP hardware. The release init prints no report fields and no key fingerprints. So the check uses a separate SNP DIAGNOSTIC build for those items, and boots the release image for genesis, the VCEK and the evidence endpoint:
 
 - `.#kbs-diag` is `triton-kbs-init` with the `snp-diag` feature. It mounts `/proc`, `/sys` and `/dev`, reads an SNP report and twelve derived keys, and prints the public report fields and an HMAC-SHA256 fingerprint of each key over a fixed public label. It never prints a key, CHIP_ID or REPORT_ID. Then it powers off. It never opens the data disk.
 - `.#kbs-diag-image` holds the release OVMF and kernel with the diagnostic initrd. Variant `a` uses the release command line. Variant `b` adds `triton.diag=b`, which the kernel ignores, so only its `MEASUREMENT` differs. `measurements-a.json` and `measurements-b.json` hold the predictions for `EPYC-Turin` and `EPYC-v4`.
 - `.#kbs-diag-matrix` finds the layer where an SNP boot stops. It holds two firmwares: `ours` (release) and `kata`. It holds three kernels: `ours` (release), `earlycon` (`.#kbs-kernel-earlycon`, adds `kernel-earlycon.config`) and `kata`. It also holds the diagnostic initrd and the command lines `a`, `b`, `e` and `f`. `e` adds `earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 ignore_loglevel`, and `f` is `e` with `triton.diag=b`. `measurements.json` predicts EPYC-Turin for every `firmware/kernel/cmdline`.
 - `.#kbs-kata` (`kata.nix`) extracts `AMDSEV.fd`, `vmlinuz-6.18.35-202` and the static `qemu-system-x86_64` from the Kata Containers 4.2.0 release tarball. Kata's `kata-qemu-snp` uses these parts.
-- `.#kbs-snp-check-oci` is an OCI image with QEMU from the pinned nixpkgs (`qemu_test`), the release image, the diagnostic image, the matrix and the Kata parts. Its entrypoint `snp-check.sh` boots each run under SEV-SNP for at most 120 s. It always runs `base` (release OVMF and kernel, diagnostic initrd), `kata-kernel` (Kata's kernel as a control) and `release-blank` (the release image on a blank disk, with a user-mode NIC and no fw_cfg certificate table; it passes when the init configures its network and then either powers off for a missing VCEK with the disk still blank or finds the VCEK in the host's certificate table). When `base` reaches the report, it boots `base-2` and `base-b` and stops. Otherwise it first runs `dbg-early` (release OVMF, earlycon kernel), `kata-fw` and `kata-qemu` to find the layer where the boot stops. The worst case is eight runs. It prints the QEMU argv, the console, the debug console log and matching host `/dev/kmsg` lines for each run. Then it prints one `RESULT` line per check item, one `MATRIX <run> <reached> <exit>` line per run and a `VERDICT`. The operator runs it once on an SNP host.
+- `.#kbs-check` builds `triton-kbs-check`, the verifier of the check, from `triton-kbs-init` with the `snp-check` feature. It verifies a genesis record, the live RA-TLS leaf and an evidence answer against the release `measurements.json`, with the pinned AMD roots, as `triton kbs verify` does. The release `kbs` output never holds it.
+- `.#kbs-snp-check-oci` is an OCI image with the VM image's QEMU (`qemu_test` 10.2.4 from the pinned nixpkgs), the release launcher, `triton-kbs-check`, the release image, the diagnostic image, the matrix and the Kata parts. Its entrypoint `snp-check.sh` boots each run under SEV-SNP for at most 120 s (`KBS_CHECK_RUN_TIMEOUT`), and the release run for at most 300 s (`KBS_CHECK_RELEASE_TIMEOUT`).
+
+Every run with our firmware goes through the launcher, so it gets the fw_cfg certificate table for the real chip from AMD KDS. The table is cached in `KBS_CHECK_CERT_CACHE` (default `/work/kds-cache`). A diagnostic run gets an image folder with its own `launch.json` and `SHA256SUMS`, and a 1 MiB placeholder disk that the diagnostic init never opens. Runs with Kata's firmware boot QEMU directly with the debug console. Kata's QEMU runs through a wrapper that adds its data folder.
+
+The check always runs `base` (release OVMF and kernel, diagnostic initrd), `kata-kernel` (Kata's kernel as a control) and `release-blank`. `release-blank` is the release image as built, on a 128 MiB scratch disk, through the launcher. While it runs, the check fetches the genesis record, the live leaf and an evidence answer for a fresh nonce through the forwarded port. Then it stops the VM, runs `triton-kbs-check` and deletes the scratch disk. When `base` reaches the report, the check boots `base-2` and `base-b` and stops. Otherwise it first runs `dbg-early` (release OVMF, earlycon kernel), `kata-fw` and `kata-qemu` to find the layer where the boot stops. The worst case is eight runs. It prints the launcher or QEMU argv, the console, the debug console log and matching host `/dev/kmsg` lines for each run. Then it prints one `RESULT` line per check item, one `MATRIX <run> <reached> <exit>` line per run and a `VERDICT`. The operator runs it once on an SNP host.
+
+| Item | Passes when |
+|---|---|
+| `item1-measurement` | Two boots of the first run that reached the report, and its `triton.diag=b` variant, give the predicted `MEASUREMENT`s. |
+| `item1-release-boot` | The launcher verified the release image files, and the release init booted under SNP and configured its network. |
+| `item2-report` | The report has policy `0x30000`, VMPL 0 and zero `HOST_DATA`, and its `REPORT_DATA` matches. |
+| `item3-derived-key` | The sealing key fingerprint is the same across two boots of one image and differs for the `b` image. |
+| `item4-vcek-fw-cfg` | The launcher got the certificate table from AMD KDS or its cache, and the release init logged `VCEK from fw_cfg`. |
+| `item5-genesis` | The blank scratch disk ran genesis, the disk has a header, and the served genesis record verifies against the image's `measurements.json` with the live leaf. Its hash equals the hash that the init logged. |
+| `item6-evidence` | The evidence endpoint answered for the nonce, and the answer verifies for the same chip and `MEASUREMENT`. |
+
+The pod needs `/dev/kvm`, `/dev/sev` (read-write for QEMU) and HTTPS egress to `kdsintf.amd.com` unless the cache volume already holds the table. The forwarded port (`KBS_CHECK_PORT`, default 18443) binds to 127.0.0.1 in the pod.
 
 CI keeps the diagnostic out of the release. The release init must not contain the `SNP DIAGNOSTIC BUILD` marker, the diagnostic init must contain it, and no released file may hold it. No matrix firmware or kernel other than `ours` may equal a release file, and the release command line and kernel config hold no early-console option. The `SNP check matrix smoke` job boots each matrix kernel and firmware under TCG. The diagnostic image builds twice and must match byte for byte. On `main` only, the `SNP hardware check image` job pushes the image, tagged `snp-check-<commit>`, to the operator's registry after both legs agree. It authenticates through workload identity federation that accepts only this repository on `refs/heads/main`. The repository variables `KBS_DIAG_IMAGE`, `KBS_WIF_PROVIDER` and `KBS_WIF_SERVICE_ACCOUNT` hold the image path and the identity.
 
