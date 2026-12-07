@@ -681,7 +681,7 @@ jobs:
             grep -Fx 'triton-kbs-init: test: request over the forwarded port' console.log
             grep -Fx 'triton-kbs-init: test: outbound connection to the host blocked' console.log
             grep -F 'DNS:kbs.ontriton.io' fwd-san.txt
-            grep -F 'IP Address:10.43.0.51' fwd-san.txt
+            grep -F 'IP Address:10.43.0.52' fwd-san.txt
             hash=$(python3 -c 'import hashlib, json, sys; print(hashlib.sha512(json.load(open(sys.argv[1]))["doc"].encode()).hexdigest())' fwd-genesis.json)
             grep -Fx "triton-kbs-init: genesis $hash" console.log
           }

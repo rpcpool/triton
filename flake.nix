@@ -101,7 +101,7 @@
       };
 
       # The DNS names and IP addresses in the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
-      serverNames = "kbs.ontriton.io 10.43.0.51";
+      serverNames = "kbs.ontriton.io 10.43.0.52";
 
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
       target = "x86_64-unknown-linux-musl";

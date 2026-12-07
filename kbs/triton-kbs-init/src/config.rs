@@ -51,7 +51,7 @@ pub const MIN_SEAL_TCB: Tcb = Tcb {
 /// separated by commas or whitespace. The default is the public host and the guest Service address.
 pub const SERVER_NAMES: &str = match option_env!("TRITON_KBS_SERVER_NAMES") {
     Some(names) => names,
-    None => "kbs.ontriton.io 10.43.0.51",
+    None => "kbs.ontriton.io 10.43.0.52",
 };
 
 /// [`SERVER_NAMES`], parsed. A bad entry is a build configuration error.
@@ -135,9 +135,9 @@ mod tests {
 
     #[test]
     fn the_default_names_are_the_public_host_and_the_service_address() {
-        let names = ServerNames::parse("kbs.ontriton.io 10.43.0.51").unwrap();
+        let names = ServerNames::parse("kbs.ontriton.io 10.43.0.52").unwrap();
         assert_eq!(names.dns, ["kbs.ontriton.io"]);
-        assert_eq!(names.ips, [std::net::IpAddr::from([10, 43, 0, 51])]);
+        assert_eq!(names.ips, [std::net::IpAddr::from([10, 43, 0, 52])]);
         server_names().unwrap();
     }
 

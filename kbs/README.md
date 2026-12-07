@@ -182,7 +182,7 @@ These build-time variables go into the measured binary:
 | `TRITON_KBS_RELEASE` | The release tag in the binding doc. |
 | `TRITON_KBS_DATA_DEVICE` | The data disk device. The image build sets `/dev/vda`. Unset makes every boot power off. |
 | `TRITON_KBS_DATA_FSTYPE` | The filesystem on the encrypted data area. The default is `ext4`. |
-| `TRITON_KBS_SERVER_NAMES` | The DNS names and IP addresses in the RA-TLS leaf's subjectAltName, separated by commas or whitespace. The flake sets `serverNames`, by default `kbs.ontriton.io 10.43.0.51`: the public host and the in-cluster Service address. A bad entry powers the VM off. |
+| `TRITON_KBS_SERVER_NAMES` | The DNS names and IP addresses in the RA-TLS leaf's subjectAltName, separated by commas or whitespace. The flake sets `serverNames`, by default `kbs.ontriton.io 10.43.0.52`: the public host and the in-cluster Service address. A bad entry powers the VM off. |
 | `TRITON_KBS_CHILD` | The supervised services, separated by `;`. Each is a whitespace-separated argv with an absolute path. Unset runs none. The flake sets `grpc-as` and `kbs`. Each service restarts with backoff from 1 s to 30 s; the sixth failure in a row powers the VM off. |
 
 ## Build inputs
