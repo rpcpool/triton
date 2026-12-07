@@ -121,6 +121,15 @@ jobs:
           nix build -L --no-update-lock-file .#kbs-image .#kbs
           (cd result && sha256sum -c SHA256SUMS)
 
+      - name: Build and check the VM image
+        # The VM image holds the release launcher and this build's image files, and no test or diagnostic marker.
+        run: |
+          set -euo pipefail
+          build() { nix build -L --no-update-lock-file --no-link --print-out-paths ".#$1"; }
+          kbs/image/check-vm-image.sh "$(build kbs-vm)" "$(readlink -f result)" "$(build kbs-launcher)"
+          mkdir -p vm
+          cp "$(build kbs-vm)" vm/kbs-vm.tar.gz
+
       - name: Package with GoReleaser
         env:
           GORELEASER_CURRENT_TAG: ${{ env.TAG }}
@@ -166,7 +175,7 @@ jobs:
         # The NAR hash of each KBS output and of every path in their runtime closures, as the KBS workflow records them.
         run: |
           set -euo pipefail
-          for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image; do
+          for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image kbs-launcher kbs-vm; do
             path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
             echo "$p $(nix hash path "$path") $path"
           done > out/nar-hashes.txt
@@ -183,6 +192,16 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 30
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        # compare checks its NAR hash against leg b's, and vm-image pushes it.
+        if: matrix.leg == 'a'
+        with:
+          name: kbs-vm-build
+          path: vm/
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
 
   compare:
     name: Compare the builds
@@ -230,10 +249,88 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  vm-image:
+    name: Push the VM image
+    # Tag runs only. Pushes the KBS VM image that both builds agreed on and records its digest.
+    # The registry login uses workload identity federation, which must accept refs/tags/kbs-v*.
+    needs: [validate, compare]
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      IMAGE: ${{ vars.KBS_VM_IMAGE }}
+      WIF_PROVIDER: ${{ vars.KBS_WIF_PROVIDER }}
+      WIF_SERVICE_ACCOUNT: ${{ vars.KBS_WIF_SERVICE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-vm-build
+          path: vm
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-release-build-a
+          path: build
+
+      - name: Check the image against the hash both builds agreed on
+        run: |
+          set -euo pipefail
+          test -n "$IMAGE" || { echo "::error::the repository variable KBS_VM_IMAGE is not set"; exit 1; }
+          want=$(awk '$1 == "kbs-vm" {print $2}' build/nar-hashes.txt)
+          test -n "$want"
+          test "$(nix hash path vm/kbs-vm.tar.gz)" = "$want"
+
+      - name: Authenticate to the registry
+        id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
+
+      - name: Push the image
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          REGISTRY_AUTH_FILE: ${{ runner.temp }}/containers-auth.json
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$XDG_RUNTIME_DIR"
+          skopeo() { nix shell --inputs-from . nixpkgs#skopeo -c skopeo "$@"; }
+          printf '%s' "$TOKEN" | skopeo login --authfile "$REGISTRY_AUTH_FILE" "${IMAGE%%/*}" -u oauth2accesstoken --password-stdin
+          skopeo copy --authfile "$REGISTRY_AUTH_FILE" --digestfile digest "docker-archive:vm/kbs-vm.tar.gz" "docker://$IMAGE:$TAG"
+          mkdir -p out
+          cp digest out/kbs-vm-image.txt
+          echo >> out/kbs-vm-image.txt
+          grep -xE 'sha256:[0-9a-f]{64}' out/kbs-vm-image.txt
+          echo "### KBS VM image" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$IMAGE@$(cat digest)\` (tag \`$TAG\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove registry credentials
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/containers-auth.json" "$RUNNER_TEMP/xdg-runtime"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kbs-vm-image
+          path: out/kbs-vm-image.txt
+          if-no-files-found: error
+          retention-days: 30
+
   sign:
     name: Sign and attest
     # Tag runs only. cosign signs with a short-lived certificate for this workflow's GitHub OIDC identity.
-    needs: [validate, compare]
+    needs: [validate, compare, vm-image]
     if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -247,12 +344,30 @@ jobs:
           name: kbs-release
           path: release
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-vm-image
+          path: vm
+
       - name: Check the assets
         working-directory: release/assets
         run: |
           set -euo pipefail
           sha256sum -c SHA256SUMS
           sha256sum -c triton-kbs-checksums.txt
+
+      - name: Add the VM image digest
+        # The provenance attestation below covers kbs-vm-image.txt with the other assets.
+        run: |
+          set -euo pipefail
+          grep -xE 'sha256:[0-9a-f]{64}' vm/kbs-vm-image.txt
+          cp vm/kbs-vm-image.txt release/assets/kbs-vm-image.txt
+          {
+            echo
+            echo '## VM image'
+            echo
+            echo "The KBS VM image of this release has the OCI manifest digest \`$(cat vm/kbs-vm-image.txt)\`. It holds the launcher, QEMU and the image files above. Its entrypoint checks those files against \`SHA256SUMS\` before QEMU starts. \`kbs-vm-image.txt\` holds the same digest."
+          } >> release/notes/release-notes.md
 
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         with:

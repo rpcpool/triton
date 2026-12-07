@@ -1358,12 +1358,12 @@ fn write_cli_fixtures() {
 
 #[test]
 fn server_names_parse_strictly() {
-    let names = ServerNames::parse("kbs.ontriton.io, kbs.example.org\n10.43.0.51 ::1").unwrap();
+    let names = ServerNames::parse("kbs.ontriton.io, kbs.example.org\n10.43.0.52 ::1").unwrap();
     assert_eq!(names.dns, ["kbs.ontriton.io", "kbs.example.org"]);
     assert_eq!(
         names.ips,
         [
-            IpAddr::V4(Ipv4Addr::new(10, 43, 0, 51)),
+            IpAddr::V4(Ipv4Addr::new(10, 43, 0, 52)),
             IpAddr::from(std::net::Ipv6Addr::LOCALHOST)
         ]
     );
@@ -1388,7 +1388,7 @@ fn server_names_parse_strictly() {
 #[test]
 fn the_leaf_names_every_configured_server_name_and_nothing_else() {
     let reports = FakeReports::new(ReportFields::default());
-    let names = ServerNames::parse("kbs.ontriton.io kbs.example.org 10.43.0.51").unwrap();
+    let names = ServerNames::parse("kbs.ontriton.io kbs.example.org 10.43.0.52").unwrap();
     let keys = DerivedKeys::derive(&[3; 32], 0);
     let leaf = Instance::new(&keys, RELEASE, &names, &reports, &testing::roots())
         .unwrap()
@@ -1397,14 +1397,14 @@ fn the_leaf_names_every_configured_server_name_and_nothing_else() {
         "kbs.ontriton.io",
         "KBS.ontriton.io.",
         "kbs.example.org",
-        "10.43.0.51",
+        "10.43.0.52",
     ] {
         triton_attest::check_server_name(&leaf, host).unwrap();
     }
     for host in [
         "ontriton.io",
         "x.kbs.ontriton.io",
-        "10.43.0.52",
+        "10.43.0.51",
         "[::1]",
         "",
     ] {
