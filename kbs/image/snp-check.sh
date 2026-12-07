@@ -227,7 +227,8 @@ launched() {
   local args=(run --image "$dir" --disk "$disk" --cache "$cert_cache" --memory 2048 --host-port "$port" --bind 127.0.0.1 --qemu "$q")
   say "run $name start launcher qemu=$qemu image=$image cpu=$cpu measurement-key=${mkey[$name]:-none}"
   say "run $name argv $(printf '%q ' "$launcher" "${args[@]}")"
-  rm -f "$work/genesis.json" "$work/leaf.der" "$work/evidence.json" "$work/nonce"
+  # Only the release run fetches these files; the verification after the later runs reads them.
+  if [ "$image" = release ]; then rm -f "$work/genesis.json" "$work/leaf.der" "$work/evidence.json" "$work/nonce"; fi
   kmsg_mark
   timeout "$t" "$launcher" "${args[@]}" > "$work/$name.serial" 2> "$work/$name.qemu" &
   lpid=$!
