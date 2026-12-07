@@ -1,0 +1,317 @@
+name: KBS release
+# A kbs-v* tag builds the KBS image twice from source, compares the builds, then signs, attests and publishes them.
+# workflow_dispatch and pull requests run the same builds as a dry run. They never sign or publish.
+on:
+  push:
+    tags: ["kbs-v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/kbs-release.yml
+      - kbs/release-notes.sh
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag name for the dry run, such as kbs-v0.1.0. The run builds the selected branch and publishes nothing.
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      publish: ${{ steps.tag.outputs.publish }}
+    steps:
+      - name: Check the tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case $EVENT in
+            push) tag=$REF_NAME publish=true ;;
+            workflow_dispatch) tag=$INPUT_TAG publish=false ;;
+            *) tag=kbs-v0.0.0-dryrun publish=false ;;
+          esac
+          re='^kbs-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+          if [[ ! $tag =~ $re ]]; then
+            echo "::error::$tag is not kbs-vMAJOR.MINOR.PATCH with an optional -suffix"
+            exit 1
+          fi
+          prerelease=false
+          if [ -n "${BASH_REMATCH[4]}" ]; then prerelease=true; fi
+          if [ "$publish" = true ]; then
+            # A release tag is an annotated tag with a signature that GitHub verifies, on a commit in main.
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
+            if [ "$(jq -r .object.type <<<"$ref")" != tag ]; then
+              echo "::error::$tag is a lightweight tag; push a signed annotated tag"
+              exit 1
+            fi
+            tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$(jq -r .object.sha <<<"$ref")")
+            if [ "$(jq -r .verification.verified <<<"$tag_object")" != true ]; then
+              echo "::error::GitHub does not verify the signature of $tag: $(jq -r .verification.reason <<<"$tag_object")"
+              exit 1
+            fi
+            test "$(jq -r .object.sha <<<"$tag_object")" = "$GITHUB_SHA"
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+            if [ "$status" != identical ] && [ "$status" != behind ]; then
+              echo "::error::$tag points at $GITHUB_SHA, which is not on main ($status)"
+              exit 1
+            fi
+          fi
+          echo "tag $tag, prerelease $prerelease, publish $publish, commit $GITHUB_SHA"
+          {
+            echo "tag=$tag"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.leg }}
+    # Two clean runners build every KBS part from source. They use no GitHub Actions cache and no artifact of the KBS workflow.
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [a, b]
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Free runner disk space
+        # The kernel, OVMF and Trustee builds need more than the default free space on the runner.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Check the substituters
+        # Only the public nixpkgs cache may supply store paths. It holds no KBS part.
+        run: |
+          set -euo pipefail
+          nix config show | grep -E '^(substituters|trusted-substituters|extra-substituters) '
+          test "$(nix config show | sed -n 's/^substituters = //p')" = "https://cache.nixos.org/"
+
+      - name: Build the image
+        run: |
+          set -euo pipefail
+          nix build -L --no-update-lock-file .#kbs-image .#kbs
+          (cd result && sha256sum -c SHA256SUMS)
+
+      - name: Package with GoReleaser
+        env:
+          GORELEASER_CURRENT_TAG: ${{ env.TAG }}
+        run: |
+          set -euo pipefail
+          nix develop --no-update-lock-file -c goreleaser release --clean --skip=publish,validate --config .goreleaser.kbs.yaml
+          jq -e --arg t "$TAG" '.tag == $t' dist/metadata.json
+
+      - name: Check that the initrd holds the released init and no test or diagnostic build
+        run: |
+          set -euo pipefail
+          cpio() { nix shell --inputs-from . nixpkgs#cpio -c cpio "$@"; }
+          cpio -i --quiet --to-stdout sbin/triton-kbs-init < result/initrd.cpio > "$RUNNER_TEMP/init.bin"
+          test -s "$RUNNER_TEMP/init.bin"
+          init_initrd=$(sha256sum < "$RUNNER_TEMP/init.bin" | cut -d' ' -f1)
+          init_built=$(sha256sum < target/kbs/bin/triton-kbs-init | cut -d' ' -f1)
+          init_measured=$(jq -r '.initrd_files["/sbin/triton-kbs-init"]' result/measurements.json)
+          released=$(awk '$2 == "triton-kbs-init" {print $1}' dist/triton-kbs-checksums.txt)
+          echo "init initrd $init_initrd built $init_built measured $init_measured released $released"
+          test "$init_built" = "$init_initrd"
+          test "$init_measured" = "$init_initrd"
+          test "$released" = "$init_initrd"
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /etc/trustee/no-token-signer.pem /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-init"
+          for f in target/kbs/bin/triton-kbs-init target/kbs/image/*; do
+            if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' "$f"; then echo "$f holds a test or diagnostic init"; exit 1; fi
+          done
+          if grep -E 'earlycon|earlyprintk|ignore_loglevel|triton.diag' result/cmdline; then echo "the command line has a diagnostic option"; exit 1; fi
+
+      - name: Collect the release assets
+        run: |
+          set -euo pipefail
+          mkdir -p out/assets
+          cp target/kbs/bin/triton-kbs-init out/assets/
+          cp target/kbs/image/* dist/triton-kbs-checksums.txt out/assets/
+          cd out/assets
+          sha256sum -c SHA256SUMS
+          sha256sum -c triton-kbs-checksums.txt
+          # triton-kbs-checksums.txt lists every asset, and every asset is in it.
+          diff -u <(ls | grep -vxF triton-kbs-checksums.txt) <(awk '{print $2}' triton-kbs-checksums.txt | sort)
+          cmp launch.json ../../kbs/image/launch.json
+
+      - name: Record output hashes
+        # The NAR hash of each KBS output and of every path in their runtime closures, as the KBS workflow records them.
+        run: |
+          set -euo pipefail
+          for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image; do
+            path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
+            echo "$p $(nix hash path "$path") $path"
+          done > out/nar-hashes.txt
+          nix path-info -r $(awk '{print $3}' out/nar-hashes.txt) | sort -u > "$RUNNER_TEMP/closure.txt"
+          while read -r path; do
+            echo "$path $(nix hash path "$path")"
+          done < "$RUNNER_TEMP/closure.txt" > out/closure-hashes.txt
+          wc -l out/closure-hashes.txt
+          cat out/nar-hashes.txt out/assets/SHA256SUMS out/assets/triton-kbs-checksums.txt out/assets/measurements.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kbs-release-build-${{ matrix.leg }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  compare:
+    name: Compare the builds
+    # Any difference between the two builds fails the release.
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: kbs-release-build-*
+          path: builds
+
+      - name: Compare the two builds
+        run: |
+          set -euo pipefail
+          a=builds/kbs-release-build-a b=builds/kbs-release-build-b
+          diff -u "$a/nar-hashes.txt" "$b/nar-hashes.txt"
+          diff -u "$a/closure-hashes.txt" "$b/closure-hashes.txt"
+          diff -u "$a/assets/SHA256SUMS" "$b/assets/SHA256SUMS"
+          diff -u "$a/assets/triton-kbs-checksums.txt" "$b/assets/triton-kbs-checksums.txt"
+          diff -r "$a" "$b"
+          (cd "$a/assets" && sha256sum -c SHA256SUMS && sha256sum -c triton-kbs-checksums.txt)
+
+      - name: Write VERIFY.md and the release notes
+        run: |
+          set -euo pipefail
+          mkdir -p release/notes
+          cp -r builds/kbs-release-build-a/assets release/assets
+          kbs/release-notes.sh "$TAG" release/assets release/notes/release-notes.md
+          ls -l release/assets
+          cat release/notes/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kbs-release
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+
+  sign:
+    name: Sign and attest
+    # Tag runs only. cosign signs with a short-lived certificate for this workflow's GitHub OIDC identity.
+    needs: [validate, compare]
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-release
+          path: release
+
+      - name: Check the assets
+        working-directory: release/assets
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          sha256sum -c triton-kbs-checksums.txt
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        with:
+          cosign-release: v3.1.4
+
+      - name: Sign the checksum files
+        # Rekor records each signature. The bundle holds the certificate, the signature and the Rekor entry.
+        working-directory: release/assets
+        run: |
+          set -euo pipefail
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/kbs-release.yml@refs/tags/$TAG"
+          test "https://github.com/$GITHUB_WORKFLOW_REF" = "$identity"
+          for f in SHA256SUMS triton-kbs-checksums.txt; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+            cosign verify-blob "$f" --bundle "$f.sigstore.json" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          done
+
+      - name: Attest build provenance
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/assets/*
+
+      - name: Add the provenance bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" release/assets/triton-kbs-provenance.sigstore.json
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kbs-release-signed
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish the release
+    needs: [validate, sign]
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-release-signed
+          path: release
+
+      - name: Create the GitHub release
+        # --latest=false keeps the CLI release as the latest release of the repository.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=(--verify-tag --latest=false --title "$TAG" --notes-file release/notes/release-notes.md)
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" release/assets/*
