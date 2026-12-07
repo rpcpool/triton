@@ -5,7 +5,7 @@
 
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::convert::Infallible> {
-    use triton_kbs_init::{Error, config, disk, fatal, mounts, supervise};
+    use triton_kbs_init::{Error, config, disk, fatal, mounts, net, supervise};
 
     fatal::harden()?;
     // The watcher runs on a worker thread, so a signal powers off even if boot below stalls.
@@ -25,6 +25,12 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::conver
     let disk = disk::Dm::new(device, config::DATA_FSTYPE, config::STATE_DIR)?;
     mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
     mounts::wait_for(device, &mounts::System)?;
+    let n = &config::GUEST_NET;
+    net::configure(n)?;
+    eprintln!(
+        "triton-kbs-init: network {} {}/{} via {}",
+        n.interface, n.address, n.prefix, n.gateway
+    );
     let services = supervise::parse_commands(config::CHILD_COMMAND)?;
 
     if cfg!(feature = "insecure-test-boot") {
@@ -72,16 +78,30 @@ fn serve(
     use std::sync::Arc;
 
     use triton_kbs_init::boot::{self, Origin};
+    use triton_kbs_init::endorse::{self, Endorsed};
     use triton_kbs_init::sev_guest::SevGuest;
     use triton_kbs_init::{
-        Error, config, evidence, genesis, keys, net, proxy, ratls, supervise, tls, trustee,
+        Error, config, evidence, genesis, keys, proxy, ratls, supervise, tls, trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
     // before the firmware is touched.
     let header = boot::read_header(disk)?;
+    let names = config::server_names()?;
     let guest = Arc::new(SevGuest::open()?);
-    let me = boot::identity(guest.as_ref())?;
+    let roots = triton_attest::Roots::pinned()?;
+    // No verified VCEK, no boot: genesis, the leaf and the evidence all carry it.
+    let reports = Arc::new(Endorsed::new(guest.clone(), &roots, &|| {
+        endorse::read_fw_cfg(endorse::FW_CFG_CERTS)
+    })?);
+    eprintln!(
+        "triton-kbs-init: VCEK from {}: {} chip {} tcb {}",
+        reports.source,
+        reports.product(),
+        hex::encode(reports.vcek().hw_id()),
+        reports.vcek().tcb()
+    );
+    let me = boot::identity(reports.as_ref())?;
     let boot::Booted { state, origin, .. } = boot::start(
         disk,
         &header,
@@ -93,37 +113,34 @@ fn serve(
     eprintln!("triton-kbs-init: {} TMK: {origin:?}", config::RELEASE);
 
     let dir = disk.state_dir();
-    let roots = triton_attest::Roots::pinned()?;
     if origin == Origin::Genesis {
         let path =
-            boot::write_genesis_record(dir, &state.tmk, config::RELEASE, guest.as_ref(), &roots)?;
+            boot::write_genesis_record(dir, &state.tmk, config::RELEASE, reports.as_ref(), &roots)?;
         eprintln!("triton-kbs-init: wrote {}", path.display());
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
     eprintln!("triton-kbs-init: genesis {}", hex::encode(record.hash()?));
     let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
-    let instance = ratls::Instance::new(
-        &keys,
-        config::RELEASE,
-        &config::server_names(),
-        guest.as_ref(),
-        &roots,
-    )?;
+    let instance = ratls::Instance::new(&keys, config::RELEASE, &names, reports.as_ref(), &roots)?;
     eprintln!(
         "triton-kbs-init: binding {}",
         String::from_utf8_lossy(&instance.binding_json)
     );
 
     let router = evidence::router(
-        guest.clone(),
+        reports.clone(),
         &instance.binding_json,
         config::MAX_REPORT_JOBS,
     )?
     .merge(genesis::router(&record)?)
     .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
     let config = tls::server_config(&instance)?;
-    net::loopback_up()?;
     trustee::prepare(dir)?;
+    trustee::stage_vcek(
+        std::path::Path::new(config::KDS_STORE),
+        reports.vcek(),
+        reports.vcek_der(),
+    )?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(config::LISTEN)
             .await

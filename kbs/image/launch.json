@@ -3,6 +3,7 @@
   "guest_features": "0x1",
   "host_data": "0000000000000000000000000000000000000000000000000000000000000000",
   "mode": "snp",
+  "net": {"address": "10.0.2.15", "gateway": "10.0.2.2", "interface": "eth0", "port": 443, "prefix": 24},
   "policy": "0x30000",
   "vcpu_types": ["EPYC-Milan", "EPYC-Genoa", "EPYC-Turin"],
   "vcpus": 4,

@@ -66,6 +66,9 @@ jobs:
           cargo clippy --locked -p triton-kbs-init --features triton-kbs-init/snp-diag --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-init --features triton-kbs-init/snp-diag
 
+      - name: Test the launcher
+        run: python3 -m unittest discover -v -s kbs/launcher
+
       - name: Build for musl
         # The image ships the musl build, so a musl-only compile error fails here before the Nix legs.
         env:
@@ -582,15 +585,45 @@ jobs:
         run: |
           set -euo pipefail
           forbidden='Kernel panic|Attempted to kill init|panicked at|triton-kbs-init: fatal: panic at'
+          # The launcher's user-mode network: outbound blocked, the guest listener forwarded to a local port.
+          fwd=18443
+          read -r -a nic <<< "-netdev user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$fwd-10.0.2.15:443 -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile="
+          # The test chain as the launcher's fw_cfg certificate table, and a truncated copy.
+          d=crates/triton-attest/tests/data
+          python3 -I kbs/launcher/triton_kbs_launch.py blob --vcek $d/test-vcek.der --ask $d/test-ask.pem --ark $d/test-ark.pem -o certs.bin
+          cmp certs.bin $d/test-cert-table.bin
+          head -c -1 certs.bin > certs-truncated.bin
+          certs() { echo "-fw_cfg name=opt/one.triton/snp-certs,file=$1"; }
+          # Polls the forwarded port while QEMU runs. When the guest answers, it saves the genesis
+          # record and the leaf, then requests the test-only path that ends the probe's wait.
+          client() {
+            local url="https://kbs.ontriton.io:$fwd/.well-known/triton-kbs"
+            for _ in $(seq 900); do
+              if curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-genesis.json "$url/genesis"; then
+                openssl s_client -connect "127.0.0.1:$fwd" -servername kbs.ontriton.io < /dev/null 2> /dev/null |
+                  openssl x509 -noout -ext subjectAltName > fwd-san.txt
+                curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o /dev/null "$url/test-forwarded"
+                return 0
+              fi
+              sleep 1
+            done
+          }
           # Boots with an initrd and extra QEMU args and writes console.log without timestamps or CRs.
+          # NONIC=1 leaves out the network device.
           boot() {
-            local initrd=$1 status=0
+            local initrd=$1 status=0 cpid
             shift
+            rm -f fwd-genesis.json fwd-san.txt
+            client & cpid=$!
+            local net=("${nic[@]}")
+            if [ "${NONIC:-0}" = 1 ]; then net=(); fi
             nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 600 qemu-system-x86_64 \
               -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
               -nodefaults -display none -monitor none -no-reboot \
               -kernel image/bzImage -initrd "$initrd" -append "$(cat image/cmdline)" \
-              "$@" -serial file:raw.log || status=$?
+              "${net[@]}" "$@" -serial file:raw.log || status=$?
+            kill "$cpid" 2> /dev/null || true
+            wait "$cpid" 2> /dev/null || true
             tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
             cat console.log
             # timeout exits 124 when QEMU hangs; a clean power-off exits 0.
@@ -603,6 +636,16 @@ jobs:
             echo "-drive file=$1,if=none,format=raw,id=data0 -device virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on"
           }
           fatal() { grep -Fx "triton-kbs-init: fatal: $1; powering off" console.log; }
+          network() { grep -Fx 'triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2' console.log; }
+          # The genesis record and leaf that the runner fetched through the forwarded port.
+          forwarded() {
+            grep -Fx 'triton-kbs-init: test: request over the forwarded port' console.log
+            grep -Fx 'triton-kbs-init: test: outbound connection to the host blocked' console.log
+            grep -F 'DNS:kbs.ontriton.io' fwd-san.txt
+            grep -F 'IP Address:10.43.0.51' fwd-san.txt
+            hash=$(python3 -c 'import hashlib, json, sys; print(hashlib.sha512(json.load(open(sys.argv[1]))["doc"].encode()).hexdigest())' fwd-genesis.json)
+            grep -Fx "triton-kbs-init: genesis $hash" console.log
+          }
           uuid() { grep -oE 'EXT4-fs \(dm-[0-9]+\): mounted filesystem [0-9a-f-]{36}' console.log | awk '{print $NF}'; }
           trustee='Welcome to Confidential Containers Key Broker Service'
           # The test init starts Trustee after the disk opens and probes it through the TLS proxy.
@@ -623,6 +666,9 @@ jobs:
             grep -Fx 'triton-kbs-init: test: stored resource policy matches the image' console.log
             grep -Fx 'triton-kbs-init: test: tampered with the stored resource policy' console.log
             grep -Fx 'triton-kbs-init: test: kbs probes passed' console.log
+            grep -Fx 'triton-kbs-init: test: staged the VCEK for Trustee' console.log
+            network
+            forwarded
           }
           no_trustee() { if grep -F "$trustee" console.log; then exit 1; fi; }
           # The genesis hash line that every test boot prints after it loads the record.
@@ -635,8 +681,18 @@ jobs:
           truncate -s 128M blank.img
           # shellcheck disable=SC2046
           boot $release $(disk blank.img)
+          network
           fatal '/dev/sev-guest: No such file or directory (os error 2)'
           if grep -E 'INSECURE|EXT4-fs|device-mapper: (integrity|crypt)|genesis|TMK' console.log; then exit 1; fi
+          no_trustee
+          cmp blank.img <(head -c 128M /dev/zero)
+          echo '::endgroup::'
+
+          echo '::group::Release initrd, no network device'
+          # shellcheck disable=SC2046
+          NONIC=1 boot $release $(disk blank.img)
+          fatal 'network: interface eth0 is missing'
+          if grep -E 'INSECURE|EXT4-fs|genesis|TMK|/dev/sev-guest' console.log; then exit 1; fi
           no_trustee
           cmp blank.img <(head -c 128M /dev/zero)
           echo '::endgroup::'
@@ -664,11 +720,23 @@ jobs:
           if grep -E "$forbidden|INSECURE|EXT4-fs" console.log; then exit 1; fi
           echo '::endgroup::'
 
+          echo '::group::Test initrd, a malformed fw_cfg certificate table'
+          # The VCEK check runs before genesis, so a bad table leaves the disk blank.
+          truncate -s 128M badcerts.img
+          # shellcheck disable=SC2046
+          boot $test $(disk badcerts.img) $(certs certs-truncated.bin)
+          fatal 'attestation: host certificate table: certificate past the end'
+          if grep -E 'EXT4-fs|test: (genesis|boot count)|header is blank' console.log; then exit 1; fi
+          no_trustee
+          cmp badcerts.img <(head -c 128M /dev/zero)
+          echo '::endgroup::'
+
           echo '::group::Test initrd, genesis on a blank disk'
           truncate -s 128M data.img
           # shellcheck disable=SC2046
-          boot $test $(disk data.img)
+          boot $test $(disk data.img) $(certs certs.bin)
           grep -F 'triton-kbs-init: INSECURE TEST BUILD' console.log
+          grep -xE 'triton-kbs-init: test: VCEK from fw_cfg: Milan chip [0-9a-f]{128} tcb bl=3 tee=0 snp=8 ucode=115' console.log
           grep -Fx 'triton-kbs-init: data disk header is blank: genesis' console.log
           grep -Fx 'triton-kbs-init: test: genesis formatted the data disk' console.log
           grep -Fx 'triton-kbs-init: test: wrote the genesis record' console.log
@@ -685,6 +753,7 @@ jobs:
           echo '::group::Test initrd, reopen'
           # shellcheck disable=SC2046
           boot $test $(disk data.img)
+          grep -xE 'triton-kbs-init: test: VCEK from the host certificate table: Milan chip [0-9a-f]{128} tcb .*' console.log
           grep -Fx 'triton-kbs-init: data disk slot A generation 1' console.log
           grep -Fx 'triton-kbs-init: test: unsealed TMK and opened the data disk (Unsealed { resealed: false })' console.log
           grep -Fx 'triton-kbs-init: test: resealed into slot B generation 2' console.log

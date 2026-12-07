@@ -17,7 +17,7 @@ use triton_attest::allowlist::check_release_tag;
 use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, kds_vcek_urls, parse_pin};
 use triton_attest::{
     Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Revocations, Roots, Tcb,
-    verify_leaf_for_genesis,
+    check_server_name, verify_leaf_for_genesis,
 };
 
 use crate::machine::{attest, config};
@@ -83,6 +83,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     let url = args.url.trim_end_matches('/').to_owned();
     let (body, leaves) = fetch(&url).await?;
+    check_host(&url, &leaves)?;
     let record = GenesisRecord::from_json(&body).context("parse the genesis record")?;
     let kds = match record.vcek {
         Some(_) => None,
@@ -242,6 +243,19 @@ pub fn check(
         live,
         pin: String::new(),
     })
+}
+
+/// Checks that every leaf names the host in `url`, as a DNS or IP subjectAltName. The attested
+/// leaf replaces WebPKI, so this check replaces its host name match.
+pub fn check_host(url: &str, leaves: &[Vec<u8>]) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("parse {url}"))?;
+    let host = parsed
+        .host_str()
+        .with_context(|| format!("the KBS URL {url:?} names no host"))?;
+    for leaf in leaves {
+        check_server_name(leaf, host).with_context(|| format!("the KBS certificate for {url}"))?;
+    }
+    Ok(())
 }
 
 /// What to do with the pin after the record verified.
@@ -520,6 +534,23 @@ mod tests {
         assert_eq!(c.live[0].release, RELEASE);
         let text = render(&c);
         assert!(text.contains(&format!("genesis      {}\n", c.genesis)));
+    }
+
+    #[test]
+    fn the_leaf_must_name_the_host_of_the_url() {
+        let leaves = [LEAF.to_vec()];
+        check_host("https://kbs.ontriton.io", &leaves).unwrap();
+        check_host("https://KBS.ontriton.io:443/", &leaves).unwrap();
+        check_host("https://10.43.0.51:8443", &leaves).unwrap();
+        for url in [
+            "https://other.ontriton.io",
+            "https://10.43.0.52",
+            "https://[::1]",
+        ] {
+            let err = check_host(url, &leaves).unwrap_err();
+            assert!(format!("{err:#}").contains("does not name"), "{err:#}");
+        }
+        check_host("https://kbs.example.org", &[]).unwrap();
     }
 
     #[test]
