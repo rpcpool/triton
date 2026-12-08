@@ -1,0 +1,330 @@
+//! The QEMU command line for the measured launch in `launch.json`.
+
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+use serde::Deserialize;
+use triton_attest::Product;
+
+use crate::{Result, err};
+
+/// The fw_cfg file that the init reads the certificate table from.
+pub const FW_CFG_NAME: &str = "opt/one.triton/snp-certs";
+
+/// `launch.json`: the launch parameters that the measurement assumes.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Launch {
+    pub cmdline: String,
+    pub guest_features: String,
+    pub host_data: String,
+    pub mode: String,
+    pub net: Net,
+    pub policy: String,
+    pub vcpu_types: Vec<String>,
+    pub vcpus: u32,
+    pub vmm_type: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Net {
+    pub address: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+    pub port: u16,
+    pub prefix: u8,
+}
+
+impl Launch {
+    pub fn read(image: &Path) -> Result<Self> {
+        let path = image.join("launch.json");
+        let raw = std::fs::read(&path).map_err(|e| err!("read {}: {e}", path.display()))?;
+        serde_json::from_slice(&raw).map_err(|e| err!("{}: {e}", path.display()))
+    }
+}
+
+/// The host-side choices: memory, the forwarded port and the QEMU binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    pub memory: u32,
+    pub host_port: u16,
+    pub bind: Option<Ipv4Addr>,
+    pub qemu: String,
+}
+
+/// The vCPU model for each product. `launch.json` lists the measured ones.
+pub fn cpu_model(product: Product) -> &'static str {
+    match product {
+        Product::Milan => "EPYC-Milan",
+        Product::Genoa => "EPYC-Genoa",
+        Product::Turin => "EPYC-Turin",
+    }
+}
+
+/// An operator-supplied path that goes into a QEMU argument. QEMU splits option values on
+/// commas, so a comma or a control character could add an option; both fail.
+pub fn check_path<'a>(what: &str, path: &'a Path) -> Result<&'a str> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| err!("{what} {}: not UTF-8", path.display()))?;
+    if s.is_empty() || s.contains(',') || s.chars().any(char::is_control) {
+        return Err(err!(
+            "{what} {s:?}: a path for QEMU must be non-empty, with no comma or control character"
+        ));
+    }
+    Ok(s)
+}
+
+/// The QEMU command line for the measured launch, with the data disk, the user-mode network and
+/// the certificate table. `restrict=on` blocks outbound guest traffic.
+pub fn argv(
+    launch: &Launch,
+    image: &Path,
+    product: Product,
+    certs: &Path,
+    disk: &Path,
+    opts: &Options,
+) -> Result<Vec<String>> {
+    let cpu = cpu_model(product);
+    if !launch.vcpu_types.iter().any(|t| t == cpu) {
+        return Err(err!("{cpu} is not a measured vCPU type"));
+    }
+    if launch.guest_features != "0x1" || launch.mode != "snp" || launch.vmm_type != "QEMU" {
+        return Err(err!(
+            "launch.json asks for a launch this tool does not make"
+        ));
+    }
+    if launch.host_data.len() != 64 || launch.host_data.bytes().any(|b| b != b'0') {
+        return Err(err!(
+            "launch.json sets HOST_DATA, which this tool does not pass"
+        ));
+    }
+    let policy_ok = launch
+        .policy
+        .strip_prefix("0x")
+        .is_some_and(|h| (1..=16).contains(&h.len()) && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !policy_ok {
+        return Err(err!(
+            "launch.json policy {:?} is not a hex number",
+            launch.policy
+        ));
+    }
+    let net = &launch.net;
+    if net.prefix > 30 || launch.vcpus == 0 || launch.vcpus > 512 {
+        return Err(err!("launch.json has a bad vCPU count or network prefix"));
+    }
+    if opts.memory < 128 || opts.host_port == 0 {
+        return Err(err!(
+            "--memory must be at least 128 and --host-port nonzero"
+        ));
+    }
+    let image_dir = check_path("image", image)?;
+    let certs = check_path("certificate table", certs)?;
+    let disk = check_path("disk", disk)?;
+    let cmdline_path = image.join("cmdline");
+    let cmdline = std::fs::read_to_string(&cmdline_path)
+        .map_err(|e| err!("read {}: {e}", cmdline_path.display()))?;
+    if cmdline != launch.cmdline {
+        return Err(err!("the image cmdline is not the launch.json cmdline"));
+    }
+    let mask = u32::MAX
+        .checked_shl(32 - u32::from(net.prefix))
+        .unwrap_or(0);
+    let subnet = Ipv4Addr::from(u32::from(net.address) & mask);
+    let bind = opts.bind.map(|a| a.to_string()).unwrap_or_default();
+    let (vcpus, memory) = (launch.vcpus, opts.memory);
+    let file = |n: &str| Path::new(image_dir).join(n).to_string_lossy().into_owned();
+    Ok([
+        opts.qemu.as_str(),
+        "-enable-kvm",
+        "-nodefaults",
+        "-display",
+        "none",
+        "-monitor",
+        "none",
+        "-no-reboot",
+        "-machine",
+        "q35,confidential-guest-support=sev0,memory-backend=ram0",
+        "-cpu",
+        cpu,
+        "-smp",
+        &format!("{vcpus},maxcpus={vcpus}"),
+        "-m",
+        &memory.to_string(),
+        "-object",
+        &format!("memory-backend-memfd,id=ram0,size={memory}M,share=true,prealloc=false"),
+        "-object",
+        &format!(
+            "sev-snp-guest,id=sev0,cbitpos=51,reduced-phys-bits=1,policy={},kernel-hashes=on",
+            launch.policy
+        ),
+        "-bios",
+        &file("OVMF.fd"),
+        "-kernel",
+        &file("bzImage"),
+        "-initrd",
+        &file("initrd.cpio"),
+        "-append",
+        &cmdline,
+        "-drive",
+        &format!("file={disk},if=none,format=raw,id=data0"),
+        "-device",
+        "virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on",
+        "-netdev",
+        &format!(
+            "user,id=n0,restrict=on,net={subnet}/{},host={},hostfwd=tcp:{bind}:{}-{}:{}",
+            net.prefix, net.gateway, opts.host_port, net.address, net.port
+        ),
+        "-device",
+        "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=",
+        "-fw_cfg",
+        &format!("name={FW_CFG_NAME},file={certs}"),
+        "-serial",
+        "stdio",
+    ]
+    .map(String::from)
+    .to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const LAUNCH: &str = include_str!("../../image/launch.json");
+
+    struct Fixture {
+        launch: Launch,
+        image: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let launch: Launch = serde_json::from_str(LAUNCH).unwrap();
+            let image = crate::image::tests::folder(&format!("qemu-{tag}"));
+            fs::write(image.join("cmdline"), &launch.cmdline).unwrap();
+            Self { launch, image }
+        }
+
+        fn argv_with(&self, opts: &Options) -> Result<Vec<String>> {
+            argv(
+                &self.launch,
+                &self.image,
+                Product::Turin,
+                Path::new("/c/snp-certs.bin"),
+                Path::new("/d/data.img"),
+                opts,
+            )
+        }
+
+        fn argv(&self) -> Vec<String> {
+            self.argv_with(&opts()).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.image);
+        }
+    }
+
+    fn opts() -> Options {
+        Options {
+            memory: 2048,
+            host_port: 443,
+            bind: None,
+            qemu: "qemu-system-x86_64".into(),
+        }
+    }
+
+    fn after<'a>(argv: &'a [String], flag: &str) -> &'a str {
+        &argv[argv.iter().position(|a| a == flag).unwrap() + 1]
+    }
+
+    #[test]
+    fn network_is_user_mode_with_outbound_blocked() {
+        let f = Fixture::new("net");
+        let argv = f.argv();
+        assert_eq!(
+            after(&argv, "-netdev"),
+            "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp::443-10.0.2.15:443"
+        );
+        assert!(argv.contains(
+            &"virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=".into()
+        ));
+        let mut o = opts();
+        o.host_port = 8443;
+        o.bind = Some(Ipv4Addr::LOCALHOST);
+        let argv = f.argv_with(&o).unwrap();
+        assert!(after(&argv, "-netdev").contains("hostfwd=tcp:127.0.0.1:8443-10.0.2.15:443"));
+    }
+
+    #[test]
+    fn measured_parameters_come_from_launch_json() {
+        let f = Fixture::new("measured");
+        let argv = f.argv();
+        assert_eq!(argv[0], "qemu-system-x86_64");
+        assert_eq!(after(&argv, "-cpu"), "EPYC-Turin");
+        assert_eq!(after(&argv, "-smp"), "4,maxcpus=4");
+        assert_eq!(after(&argv, "-append"), f.launch.cmdline);
+        assert!(argv.contains(
+            &"sev-snp-guest,id=sev0,cbitpos=51,reduced-phys-bits=1,policy=0x30000,kernel-hashes=on".into()
+        ));
+        assert_eq!(
+            after(&argv, "-fw_cfg"),
+            "name=opt/one.triton/snp-certs,file=/c/snp-certs.bin"
+        );
+        assert_eq!(
+            after(&argv, "-drive"),
+            "file=/d/data.img,if=none,format=raw,id=data0"
+        );
+        assert_eq!(
+            after(&argv, "-bios"),
+            format!("{}/OVMF.fd", f.image.display())
+        );
+        assert_eq!(after(&argv, "-serial"), "stdio");
+        assert!(argv.contains(&"-no-reboot".into()));
+    }
+
+    #[test]
+    fn a_changed_cmdline_host_data_or_policy_fails() {
+        let mut f = Fixture::new("changed");
+        fs::write(f.image.join("cmdline"), format!("{} x", f.launch.cmdline)).unwrap();
+        assert!(f.argv_with(&opts()).is_err());
+        fs::write(f.image.join("cmdline"), &f.launch.cmdline).unwrap();
+        let good = f.launch.clone();
+        f.launch.host_data = format!("01{}", &good.host_data[2..]);
+        assert!(f.argv_with(&opts()).is_err());
+        f.launch = good.clone();
+        f.launch.policy = "0x30000,kernel-hashes=off".into();
+        assert!(f.argv_with(&opts()).is_err());
+        f.launch = good.clone();
+        f.launch.vcpu_types = vec!["EPYC-Milan".into()];
+        assert!(f.argv_with(&opts()).is_err());
+        f.launch = good;
+        f.argv();
+    }
+
+    #[test]
+    fn paths_with_qemu_metacharacters_fail() {
+        let f = Fixture::new("paths");
+        for (certs, disk) in [
+            ("/c/a,b.bin", "/d/data.img"),
+            ("/c/snp-certs.bin", "/d/data.img,if=floppy"),
+            ("/c/snp-certs.bin", "/d/data\n.img"),
+            ("/c/snp-certs.bin", ""),
+        ] {
+            let e = argv(
+                &f.launch,
+                &f.image,
+                Product::Turin,
+                Path::new(certs),
+                Path::new(disk),
+                &opts(),
+            )
+            .unwrap_err();
+            assert!(e.0.contains("no comma"), "{e}");
+        }
+        assert!(check_path("image", Path::new("/nix/store/x,y")).is_err());
+        assert!(check_path("image", Path::new("/nix/store/x-y")).is_ok());
+    }
+}

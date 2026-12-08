@@ -1,6 +1,6 @@
 # Body of kbs-snp-check (snp-check.nix sets $release, $diag, $matrix, $kata, $launcher, $verifier,
-# $kata_qemu_wrapper and $kbs_host). Boots SNP launches that each change one layer, prints every
-# console log, one RESULT line per check item, a MATRIX summary and a VERDICT. See kbs/image/README.md.
+# $kata_qemu_wrapper and $kbs_host). Boots SNP launches that each change one layer and prints every
+# console log. $verifier (triton-kbs-check) makes every pass/fail decision. See kbs/image/README.md.
 work=${KBS_CHECK_WORK:-/work}
 run_timeout=${KBS_CHECK_RUN_TIMEOUT:-120}
 release_timeout=${KBS_CHECK_RELEASE_TIMEOUT:-300}
@@ -8,13 +8,10 @@ debug_lines=${KBS_CHECK_DEBUGCON_LINES:-200}
 cert_cache=${KBS_CHECK_CERT_CACHE:-$work/kds-cache}
 port=${KBS_CHECK_PORT:-18443}
 mkdir -p "$work" "$cert_cache"
+rm -f "$work/runs.jsonl"
+touch "$work/runs.jsonl"
 
 say() { printf 'kbs-snp-check: %s\n' "$*"; }
-fail=0
-result() {
-  say "RESULT $1 $2 ${*:3}"
-  if [ "$2" != PASS ]; then fail=1; fi
-}
 # prefix PREFIX [FILE]: print FILE or stdin with PREFIX on every line.
 prefix() { awk -v p="$1" '{print p $0}' "${@:2}"; }
 # bounded FILE HEAD TAIL PREFIX: print FILE, or its first HEAD and last TAIL lines when it is longer.
@@ -80,20 +77,9 @@ kmsg_show() {
     { grep -E 'kvm|kvm_amd|sev|snp|rmp|ccp|psp|SEV|SNP' || true; } | tail -n 200 | prefix "kbs-snp-check: run $1 host kmsg: "
 }
 
-# classify NAME: the last layer the run reached, from its console and debug console log.
+# classify NAME: the last layer the run reached (none, ovmf, kernel, init, report), as triton-kbs-check reads it.
 classify() {
-  local log=$work/$1.log
-  if grep -qF 'triton-kbs-diag: report parse ok' "$log"; then
-    echo report
-  elif grep -qE 'Run /sbin/tini as init process|^triton-kbs-(diag|init):' "$log"; then
-    echo init
-  elif grep -qE 'Linux version|Decompressing Linux|Booting the kernel|earlycon: |bootconsole \[' "$log"; then
-    echo kernel
-  elif [ -s "$work/$1.dbg" ] || [ -s "$work/$1.serial" ]; then
-    echo ovmf
-  else
-    echo none
-  fi
+  "$verifier" classify --log "$work/$1.log" --dbg "$work/$1.dbg" --serial "$work/$1.serial" | jq -r .reached || echo error
 }
 
 # release_client PID: while the launcher PID runs, fetches the genesis record, the live leaf and an
@@ -244,7 +230,7 @@ launched() {
   finish "$name" "$status"
 }
 
-# finish NAME STATUS: prints the logs of a run and classifies it.
+# finish NAME STATUS: prints the logs of a run, classifies it and records its files for the verdict.
 finish() {
   local name=$1 status=$2
   prefix "kbs-snp-check: run $name qemu: " "$work/$name.qemu"
@@ -260,12 +246,10 @@ finish() {
   reached[$name]=$(classify "$name")
   code[$name]=$status
   say "run $name exit $status reached ${reached[$name]}"
+  jq -cn --arg n "$name" --arg k "${mkey[$name]}" --arg w "$work" \
+    '{name: $n, mkey: (if $k == "" then null else $k end), log: "\($w)/\($n).log", dbg: "\($w)/\($n).dbg", serial: "\($w)/\($n).serial", qemu: "\($w)/\($n).qemu"}' \
+    >> "$work/runs.jsonl"
 }
-
-# field RUN PATTERN: the value after PATTERN on the first matching diagnostic line.
-field() { grep -m1 -oE "$2[^ ]*" "$work/$1.log" | sed "s/^$2//" || true; }
-fp() { grep -m1 -E "^triton-kbs-diag: key $2 " "$work/$1.log" | grep -oE 'fp=[0-9a-f]+|error .*' || true; }
-expected() { if [ -n "$1" ]; then jq -r --arg k "$1" '.[$k] // empty' "$matrix/measurements.json"; fi; }
 
 # base is the release OVMF and kernel with the diagnostic initrd. kata-kernel is Kata's kernel as a control.
 boot base
@@ -301,113 +285,26 @@ else
   say "items: no run with a predicted measurement reached the report"
 fi
 
-# Informational: every run that reached the report, against its prediction.
-for r in "${runs[@]}"; do
-  if [ "${reached[$r]}" = report ]; then
-    say "measurement $r $(field "$r" 'report measurement=') expected $(expected "${mkey[$r]}")"
-  fi
-done
-
-# Item 1: the launch MEASUREMENT equals the Nix prediction for the same parameters.
-if [ -n "$p" ]; then
-  m_1=$(field "$p" 'report measurement=')
-  m_2=$(field "$p-2" 'report measurement=')
-  m_b=$(field "$p-b" 'report measurement=')
-  e_a=$(expected "${mkey[$p]}")
-  e_b=$(expected "${mkey[$p-b]}")
-  say "measurement item1 $p $m_1 $p-2 $m_2 expected $e_a; $p-b $m_b expected $e_b"
-  if [ -n "$m_1" ] && [ "$m_1" = "$e_a" ] && [ "$m_2" = "$e_a" ] && [ -n "$e_b" ] && [ "$m_b" = "$e_b" ] && [ "$e_a" != "$e_b" ]; then
-    result item1-measurement PASS "$p: two boots and $p-b match the prediction"
-  else
-    result item1-measurement FAIL "$p: see the measurement lines"
-  fi
-else
-  result item1-measurement FAIL "no run reached the report"
-fi
-# The release run: the launcher checked the image, OVMF accepted its hashes and the init configured its network.
-rlog=$work/release-blank.log
-rqemu=$work/release-blank.qemu
-if grep -qE '^triton-kbs-launch: image .* matches SHA256SUMS [0-9a-f]{64}$' "$rqemu" &&
-  grep -qxF 'triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2' "$rlog"; then
-  result item1-release-boot PASS "the launcher verified the release image, which booted under SNP and configured its network"
-else
-  result item1-release-boot FAIL "the release image did not boot through the launcher"
-fi
-
-# Item 4: the launcher put this chip's certificate table from AMD KDS in fw_cfg, and the init verified the VCEK from it.
-if grep -qE '^triton-kbs-launch: certificates from (AMD KDS into|the cache) ' "$rqemu" &&
-  grep -qE '^triton-kbs-init: VCEK from fw_cfg: [A-Za-z]+ chip [0-9a-f]+ tcb ' "$rlog"; then
-  result item4-vcek-fw-cfg PASS "$(grep -m1 -oE 'VCEK from fw_cfg: [A-Za-z]+ chip [0-9a-f]{16}' "$rlog")..."
-else
-  result item4-vcek-fw-cfg FAIL "$(grep -m1 -E '^triton-kbs-init: (VCEK|fatal)' "$rlog" || echo 'no VCEK line')"
-fi
-
-# Item 5: a blank disk runs genesis; the served record verifies against the image's measurements.json
-# and its hash is the one the init logged. Item 6: the evidence endpoint answers for a fresh nonce.
-verified=0
-if [ -s "$work/genesis.json" ] && [ -s "$work/leaf.der" ] && [ -s "$work/evidence.json" ]; then
-  if "$verifier" --measurements "$release/measurements.json" --genesis "$work/genesis.json" --leaf "$work/leaf.der" \
-    --evidence "$work/evidence.json" --nonce "$(cat "$work/nonce")" --host "$kbs_host" > "$work/verify.log" 2>&1; then
-    verified=1
-  fi
-  prefix 'kbs-snp-check: verify: ' "$work/verify.log"
-fi
-served=$(grep -m1 -oE '^triton-kbs-check: genesis [0-9a-f]{128} verified' "$work/verify.log" 2> /dev/null | awk '{print $3}' || true)
-logged=$(grep -m1 -oE '^triton-kbs-init: genesis [0-9a-f]{128}$' "$rlog" | awk '{print $3}' || true)
-if grep -qxF 'triton-kbs-init: data disk header is blank: genesis' "$rlog" &&
-  grep -qE '^triton-kbs-init: [^ ]+ TMK: Genesis$' "$rlog" &&
-  [ "$(head -c 8 "$work/scratch.img")" = TKBSDISK ] &&
-  [ -n "$served" ] && [ "$served" = "$logged" ] &&
-  grep -qE '^triton-kbs-check: leaf names ' "$work/verify.log"; then
-  result item5-genesis PASS "genesis on the scratch disk; record $served verified with the live leaf"
-else
-  result item5-genesis FAIL "served '$served' logged '$logged'"
-fi
-if [ "$verified" = 1 ] && grep -qE '^triton-kbs-check: evidence verified ' "$work/verify.log"; then
-  result item6-evidence PASS "$(grep -m1 -oE 'evidence verified .*' "$work/verify.log")"
-else
-  result item6-evidence FAIL "$(grep -m1 -E '^triton-kbs-check: FAIL' "$work/verify.log" 2> /dev/null || echo 'no evidence answer')"
-fi
+# triton-kbs-check decides every item from the run files: one JSON line per item, informational
+# lines and a verdict. The verdict passes only when the tool exits 0 and every item passes.
+jq -n --slurpfile runs "$work/runs.jsonl" --arg p "$p" --arg m "$matrix/measurements.json" --arg r "$release" \
+  --arg w "$work" --arg h "$kbs_host" '{
+    p: (if $p == "" then null else $p end), runs: $runs, matrix_measurements: $m, host: $h,
+    release: {run: "release-blank", image: $r, genesis: "\($w)/genesis.json", leaf: "\($w)/leaf.der",
+      evidence: "\($w)/evidence.json", nonce: "\($w)/nonce", scratch: "\($w)/scratch.img"}
+  }' > "$work/verdict-input.json"
+status=0
+"$verifier" verdict --input "$work/verdict-input.json" > "$work/verdict.jsonl" || status=$?
 rm -f "$work/scratch.img"
-
-# Item 2: /dev/sev-guest returns a report with the launch policy and no host data.
-if [ -n "$p" ]; then
-  policy=$(field "$p" 'policy=')
-  vmpl=$(field "$p" 'vmpl=')
-  host_data=$(field "$p" 'report host_data=')
-  if grep -qF 'triton-kbs-diag: report parse ok' "$work/$p.log" &&
-    grep -qF 'report_data_matches=true' "$work/$p.log" &&
-    [ "$policy" = 0x30000 ] && [ "$vmpl" = 0 ] && [ "$host_data" = "$(printf '0%.0s' {1..64})" ]; then
-    result item2-report PASS "$p: policy $policy vmpl $vmpl host_data zero"
-  else
-    result item2-report FAIL "$p: policy '$policy' vmpl '$vmpl' host_data '$host_data'"
-  fi
-  say "vcek $(grep -m1 -oE '^triton-kbs-diag: vcek .*' "$work/$p.log" | sed 's/^triton-kbs-diag: vcek //') (informational)"
-else
-  result item2-report FAIL "no run reached the report"
-fi
-
-# Item 3: the sealing key is the same across boots of one image and differs for another image.
-if [ -n "$p" ]; then
-  s_1=$(fp "$p" seal)
-  s_1b=$(fp "$p" seal-again)
-  s_2=$(fp "$p-2" seal)
-  s_b=$(fp "$p-b" seal)
-  for id in seal seal-again default-root vlek vmrk chip-only policy-only measurement-only tcb-zero tcb-above mit-vector vmpl1; do
-    say "key $id $p $(fp "$p" "$id") $p-2 $(fp "$p-2" "$id") $p-b $(fp "$p-b" "$id")"
-  done
-  if [[ $s_1 == fp=* ]] && [ "$s_1" = "$s_1b" ] && [ "$s_1" = "$s_2" ] && [[ $s_b == fp=* ]] && [ "$s_b" != "$s_1" ]; then
-    result item3-derived-key PASS "$p: same across two boots, different for $p-b"
-  else
-    result item3-derived-key FAIL "$p '$s_1' again '$s_1b' $p-2 '$s_2' $p-b '$s_b'"
-  fi
-else
-  result item3-derived-key FAIL "no run reached the report"
-fi
+jq -r 'if .item then "RESULT \(.item) \(.result) \(.detail)" elif .info then .info else empty end' "$work/verdict.jsonl" | prefix 'kbs-snp-check: '
 
 # One line per run: the last layer reached (none, ovmf, kernel, init, report) and the QEMU exit code.
 for r in "${runs[@]}"; do
   say "MATRIX $r ${reached[$r]} ${code[$r]}"
 done
-if [ "$fail" = 0 ]; then say "VERDICT PASS"; else say "VERDICT FAIL"; fi
-exit "$fail"
+if [ "$status" = 0 ] && jq -se '[.[] | select(has("verdict"))] == [{"verdict": "PASS"}]' "$work/verdict.jsonl" > /dev/null; then
+  say "VERDICT PASS"
+  exit 0
+fi
+say "VERDICT FAIL"
+exit 1
