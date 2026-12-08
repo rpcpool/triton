@@ -1,5 +1,5 @@
 //! The GHCB certificate table with the test AMD chain. `test-cert-table.bin` comes from the KBS
-//! launcher (`kbs/launcher`), so this test also checks that both sides agree on the layout.
+//! launcher (`kbs/triton-kbs-launch`), so this test also checks that both sides agree on the layout.
 
 use triton_attest::testing::{self, ReportFields};
 use triton_attest::{CertTable, Error, Product, Report, Roots, Tcb};

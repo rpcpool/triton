@@ -21,7 +21,8 @@ This README and the files below describe the design.
 |---|---|
 | `crates/triton-attest` | SNP report parsing, the VCEK chain to pinned AMD ARK and ASK (Milan, Genoa, Turin), TCB minimums, guest policy, the MEASUREMENT allowlist and revocations, the RA-TLS binding doc and the genesis record. The CLI and the KBS both use it. |
 | `kbs/triton-kbs-init` | The KBS VM core. tini runs it as the only child of PID 1. It mounts the VM filesystems, unseals TMK from a data disk header slot with `SNP_GET_DERIVED_KEY` (VCEK root, POLICY, MEASUREMENT and TCB_VERSION), opens the encrypted data area, derives the CA, token, registry and storage keys from TMK, serves the RA-TLS leaf, `/.well-known/triton-kbs/evidence` and `/.well-known/triton-kbs/genesis`, forwards the KBS protocol paths to Trustee, and supervises Trustee. On a blank data disk it runs genesis. Tests use deterministic doubles for the PSP, the report source and the disk. |
-| `kbs/launcher` | `triton_kbs_launch.py`, the host-side launcher that the deployment image runs. It fetches the VCEK chain and starts QEMU. See [Launcher](#launcher). |
+| `kbs/triton-kbs-launch` | `triton-kbs-launch`, the static host-side launcher that the [VM image](#vm-image) runs. It fetches and verifies the VCEK chain and supervises QEMU. See [Launcher](#launcher). |
+| `kbs/triton-kbs-check` | `triton-kbs-check`, the verdict of the SNP hardware check. It is never released. See `kbs/image/README.md`. |
 | `kbs/trustee` | The Trustee pin, its configs, the token signer placeholder and the resource policy. `default.nix` builds the static `kbs` and `grpc-as` binaries. |
 | `kbs/workspace.toml` | The KBS-only Cargo workspace. The flake installs it as the root `Cargo.toml`. |
 | `kbs/Cargo.lock` | The root `Cargo.lock`, pruned to the KBS workspace. |
@@ -60,22 +61,25 @@ The init logs `VCEK from <source>: <product> chip <hwID> tcb <TCB>`.
 
 ## Launcher
 
-`kbs/launcher/triton_kbs_launch.py` runs on the host side, in the [VM image](#vm-image) next to QEMU. It needs Python 3 and has no other dependencies.
+`triton-kbs-launch` (`kbs/triton-kbs-launch`) runs on the host side, in the [VM image](#vm-image) next to QEMU. It is one static musl binary with no runtime dependencies.
 
 - **Image files.** `run` first checks every file in the image folder's `SHA256SUMS`. `SHA256SUMS` must list `OVMF.fd`, `bzImage`, `initrd.cpio`, `cmdline` and `launch.json`. A missing or changed file stops the launcher before it reads `/dev/sev`. It logs `image <folder> matches SHA256SUMS <sha256 of SHA256SUMS>`.
-- **Chip and TCB.** `SEV_GET_ID2` and `SNP_PLATFORM_STATUS` on `/dev/sev` give the chip ID and REPORTED_TCB. Both commands work on a read-only descriptor and need no guest. The product comes from the CPU family and model in `/proc/cpuinfo`, or from `--product`. A masked chip ID fails.
-- **Certificates.** It fetches the VCEK from AMD KDS at `/vcek/v1/<product>/<hwid>?blSPL=..&teeSPL=..&snpSPL=..&ucodeSPL=..`, with `&fmcSPL=..` on Turin, where `hwid` is the first 8 bytes of the chip ID. It fetches the ASK and ARK from `/vcek/v1/<product>/cert_chain`. It caches the files and the certificate table under `<cache>/<product>/<hwid>/<tcb>/`.
-- **QEMU.** It builds the QEMU command from `launch.json` and the image folder: the measured launch, the data disk, the user-mode NIC with `restrict=on` and `hostfwd`, and `-fw_cfg name=opt/one.triton/snp-certs,file=<table>`. `--dry-run` prints the command. `--host-port` and `--bind` set the forwarded host port.
-- **TCB change.** It runs QEMU as a child and reads REPORTED_TCB every `--tcb-interval` seconds. When the TCB changes it stops QEMU and exits with code 75, so the pod restarts and fetches a matching VCEK. A failed TCB read also stops and reaps QEMU, and the launcher exits with code 1.
-- **Certificates only.** `certs` fetches or reads the certificate table for this chip and prints its path. The SNP hardware check uses it for its diagnostic runs.
-- **Test helper.** `blob --vcek --ask --ark -o` writes a certificate table from DER or PEM files. The boot smoke uses it with the test chain.
+- **Chip and TCB.** `SEV_GET_ID2` and `SNP_PLATFORM_STATUS` on a read-only `/dev/sev` descriptor give the chip ID and REPORTED_TCB. Both need no guest. The product comes from the CPUID family and model, or from `--product`: family 19h models 00h-0Fh are Milan, 10h-1Fh and A0h-AFh are Genoa, and family 1Ah models 00h-1Fh are Turin. Any other model fails. A masked chip ID fails.
+- **Certificates.** It fetches the VCEK from AMD KDS at `/vcek/v1/<product>/<hwid>?blSPL=..&teeSPL=..&snpSPL=..&ucodeSPL=..`, with `&fmcSPL=..` on Turin, where `hwid` is the first 8 bytes of the chip ID. It fetches the ASK and ARK from `/vcek/v1/<product>/cert_chain`. The HTTPS client uses the CA bundle in `SSL_CERT_FILE`, refuses every redirect and non-HTTPS URL, reads at most 64 KiB, and retries connection errors, 429 and 5xx answers with exponential backoff. It honours `Retry-After`.
+- **Verification.** Before it writes the cache, it checks the table: the VCEK chains to the pinned ASK of the product (`triton_attest::Roots`), the ASK and ARK equal the pinned ones, and the VCEK names the chip ID and the reported TCB. It checks a cached table the same way on every read and fetches again when the check fails. Cache files are written to a temporary file, synced and renamed, and the folder is synced. The cache layout is `<cache>/<product>/<hwid>/<tcb>/`. `triton_attest::CertTable` writes the GHCB table.
+- **QEMU.** It builds the QEMU command from `launch.json` and the image folder: the measured launch, the data disk, the user-mode NIC with `restrict=on` and `hostfwd`, and `-fw_cfg name=opt/one.triton/snp-certs,file=<table>`. A path with a comma or a control character fails, because QEMU splits option values on commas. `--dry-run` prints the command. `--host-port` and `--bind` set the forwarded host port.
+- **Supervision.** The SIGTERM and SIGINT handlers exist before QEMU starts. The launcher forwards both signals to QEMU, gives it 30 seconds and then kills it. It always reaps QEMU. The guest console passes through to stdout, and the launcher reads it. QEMU exits 0 after a guest panic under `-no-reboot`, so an exit 0 counts only when the console shows `reboot: Power down` and no panic, reboot or `triton-kbs-init: fatal:` line.
+- **TCB change.** It reads REPORTED_TCB every `--tcb-interval` seconds. When the TCB changes, it fetches and verifies the VCEK for the new TCB while QEMU still runs, then stops QEMU and exits 75. The next start finds the new table in the cache. A failed fetch leaves QEMU running until the next check. A TCB read is tried four times before the launcher stops QEMU and exits 1.
+- **Exit codes.** 0 is a clean guest power-off. 1 is a launcher error. 2 is a usage error. 70 is a guest failure after QEMU exit 0. 75 is a TCB change. 128+N means signal N stopped QEMU. Other values are QEMU's own exit code.
+- **Certificates only.** `certs` prints the path of the verified table for this chip and TCB.
+- **Test helper.** `blob --vcek --ask --ark -o` writes a certificate table from DER or PEM files. Its unit test checks the bytes against `crates/triton-attest/tests/data/test-cert-table.bin`, which the boot smoke uses.
 - **Environment.** `TRITON_KBS_DISK` sets the default `--disk`. `TRITON_KBS_CACHE` sets the default `--cache`.
 
-The launcher checks only the certificate format. The guest does the trust checks.
+The guest still does its own trust checks on the table.
 
 ```bash
-triton_kbs_launch.py run --image /opt/kbs-image --disk /data/kbs.img --cache /var/cache/triton-kbs
-python3 -m unittest discover -s kbs/launcher
+triton-kbs-launch run --image /opt/kbs-image --disk /data/kbs.img --cache /var/cache/triton-kbs
+cargo test -p triton-kbs-launch
 ```
 
 A port below 1024 needs `CAP_NET_BIND_SERVICE` or a lower `net.ipv4.ip_unprivileged_port_start` in the pod. On a fatal error, a panic, SIGTERM or SIGINT it logs the reason, syncs and powers the VM off. If the power-off fails it aborts, tini exits and the kernel panics.
@@ -84,8 +88,8 @@ A port below 1024 needs `CAP_NET_BIND_SERVICE` or a lower `net.ipv4.ip_unprivile
 
 The flake output `kbs-vm` is an OCI image (a `dockerTools.buildLayeredImage` tarball) that runs the KBS VM. It holds:
 
-- the launcher (`kbs-launcher`) with Python 3 from the pinned nixpkgs,
-- QEMU 10.2.4 (`qemu_test` from the pinned nixpkgs), the same QEMU as the SNP hardware check,
+- the static launcher (`kbs-launcher`), a binary with no store references,
+- QEMU 10.2.4 (`qemu_test` from the pinned nixpkgs), the same QEMU as the SNP hardware check. `kbs/image/qemu.nix` keeps only `qemu-system-x86_64`, its data and libfdt, so no shell enters the closure,
 - the CA bundle for the HTTPS requests to AMD KDS,
 - the `kbs-image` folder of the same build: `OVMF.fd`, `bzImage`, `initrd.cpio`, `cmdline`, `kernel.config`, `launch.json`, `measurements.json` and `SHA256SUMS`.
 
@@ -98,7 +102,9 @@ The entrypoint is `triton-kbs-launch run --image <kbs-image> --qemu <qemu>`. No 
 
 The guest console goes to the container's stdout. The launcher logs go to stderr.
 
-`kbs-vm-test` is the same image with an INSECURE test launcher as entrypoint. That launcher boots the image files under QEMU TCG without SEV-SNP and passes a given certificate table to fw_cfg. The `VM image smoke` CI job uses it. The release image never holds it: `kbs/image/check-vm-image.sh` fails if any file in `kbs-vm` holds the `INSECURE TEST LAUNCHER`, `INSECURE TEST BUILD` or `SNP DIAGNOSTIC BUILD` marker, or if the release launcher has a test option. Both build legs record the NAR hash of both images, and the `reproducible` job compares them.
+The image holds no shell, Python or Perl. `kbs/image/check-vm-image.sh` checks this, and checks that the launcher has no store references.
+
+`kbs-vm-test` is the same image with an INSECURE test launcher as entrypoint. `triton-kbs-launch-test` exists only with the `insecure-tcg` feature of `triton-kbs-launch`, which does not compile when `TRITON_KBS_RELEASE` is set. It boots the image files under QEMU TCG without SEV-SNP and passes a given certificate table to fw_cfg. The `VM image smoke` CI job uses it. The release image never holds it: `kbs/image/check-vm-image.sh` fails if any file in `kbs-vm` holds the `INSECURE TEST LAUNCHER`, `INSECURE TEST BUILD` or `SNP DIAGNOSTIC BUILD` marker, or if the release launcher has a test option. Both build legs record the NAR hash of both images, and the `reproducible` job compares them.
 
 On `main`, the `VM image` job pushes `kbs-vm` to the image path in the repository variable `KBS_VM_IMAGE` with the tag `vm-<commit>` and prints the digest. For a `kbs-v*` tag, the `KBS release` workflow pushes the image of that release with the tag name, adds its digest to the release notes and publishes the digest as `kbs-vm-image.txt`. Both use the same workload identity login as the SNP hardware check image. The release push needs a workload identity condition that accepts `refs/tags/kbs-v*`.
 
