@@ -227,14 +227,9 @@ pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Vec<Measured>> {
         let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
         assets.push(super::http::get_bounded(&client, &url, MAX_ASSET_LEN).await?);
     }
-    let measured = verify_assets(
-        tag,
-        &assets[0],
-        &assets[1],
-        &assets[2],
-        &sigstore::trusted_root()?,
-    )?;
-    save(dir, tag, &assets)?;
+    let root = sigstore::trusted_root()?;
+    let measured = verify_assets(tag, &assets[0], &assets[1], &assets[2], &root)?;
+    save(dir, tag, &assets, |f| verifies(f, tag, &root))?;
     Ok(measured.into_iter().map(|(m, _)| m).collect())
 }
 
@@ -243,32 +238,60 @@ pub fn complete(folder: &Path) -> bool {
     ASSETS.iter().all(|name| folder.join(name).is_file())
 }
 
-/// Writes the assets to a private folder, then renames it to `dir/<tag>` in one step. If another
-/// run saved the tag first, its copy stays; a partial folder from an older run is replaced.
-pub fn save(dir: &Path, tag: &str, assets: &[Vec<u8>]) -> anyhow::Result<()> {
+/// Writes the assets to a private folder, then renames it to `dir/<tag>` under a per-tag lock.
+/// An existing copy stays only if it is complete and `valid`; otherwise the new one replaces it.
+pub fn save(
+    dir: &Path,
+    tag: &str,
+    assets: &[Vec<u8>],
+    valid: impl Fn(&Path) -> bool,
+) -> anyhow::Result<()> {
     check_release_tag(tag)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let tmp = tempfile::Builder::new()
-        .prefix(&format!(".{tag}."))
+        .prefix(&format!(".{tag}.new."))
         .tempdir_in(dir)
         .with_context(|| format!("create a folder in {}", dir.display()))?;
     for (name, bytes) in ASSETS.iter().zip(assets) {
         let path = tmp.path().join(name);
         std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
     }
+    let lock_path = dir.join(format!(".{tag}.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("lock {}", lock_path.display()))?;
     let folder = dir.join(tag);
-    if std::fs::rename(tmp.path(), &folder).is_ok() {
-        let _ = tmp.keep();
+    if complete(&folder) && valid(&folder) {
         return Ok(());
     }
-    if complete(&folder) {
-        return Ok(());
+    // The old copy moves into a private folder that is deleted on drop.
+    let old = tempfile::Builder::new()
+        .prefix(&format!(".{tag}.old."))
+        .tempdir_in(dir)
+        .with_context(|| format!("create a folder in {}", dir.display()))?;
+    if folder.exists() {
+        std::fs::rename(&folder, old.path().join(tag))
+            .with_context(|| format!("move the old {} aside", folder.display()))?;
     }
-    std::fs::remove_dir_all(&folder)
-        .with_context(|| format!("remove the partial {}", folder.display()))?;
     std::fs::rename(tmp.path(), &folder).with_context(|| format!("save {}", folder.display()))?;
     let _ = tmp.keep();
     Ok(())
+}
+
+/// Whether the saved assets in `folder` verify for `tag`.
+fn verifies(folder: &Path, tag: &str, root: &TrustedRoot) -> bool {
+    let read = |name: &str| std::fs::read(folder.join(name)).ok();
+    match (read(ASSETS[0]), read(ASSETS[1]), read(ASSETS[2])) {
+        (Some(sums), Some(bundle), Some(json)) => {
+            verify_assets(tag, &sums, &bundle, &json, root).is_ok()
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -337,43 +360,71 @@ mod tests {
         );
     }
 
+    /// The entries of `dir` other than lock files.
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| !n.ends_with(".lock"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A save whose validity check accepts only assets that are all `byte`.
+    fn save_valid(dir: &Path, byte: u8, valid_byte: u8) -> anyhow::Result<()> {
+        save(dir, TAG, &vec![vec![byte]; 3], move |f| {
+            ASSETS
+                .iter()
+                .all(|n| std::fs::read(f.join(n)).is_ok_and(|b| b == [valid_byte]))
+        })
+    }
+
+    fn read_all(folder: &Path) -> Vec<Vec<u8>> {
+        ASSETS
+            .iter()
+            .map(|n| std::fs::read(folder.join(n)).unwrap())
+            .collect()
+    }
+
     #[test]
-    fn saves_are_whole_or_absent() {
+    fn saves_are_whole_and_replace_partial_or_bad_copies() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join(TAG);
-        let assets = |b: u8| vec![vec![b]; 3];
         assert!(!complete(&folder));
         // A partial folder from an interrupted older run is a miss, and a save replaces it.
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(ASSETS[0]), b"old").unwrap();
         assert!(!complete(&folder));
-        save(dir.path(), TAG, &assets(1)).unwrap();
+        save_valid(dir.path(), 1, 1).unwrap();
+        assert_eq!(read_all(&folder), vec![vec![1u8]; 3]);
+        // A complete copy that still verifies stays.
+        save_valid(dir.path(), 2, 1).unwrap();
+        assert_eq!(read_all(&folder), vec![vec![1u8]; 3]);
+        // A complete copy that no longer verifies is replaced by the verified download.
+        std::fs::write(folder.join(ASSETS[2]), b"corrupt").unwrap();
         assert!(complete(&folder));
-        assert_eq!(std::fs::read(folder.join(ASSETS[2])).unwrap(), [1]);
-        // A later save keeps the complete copy, and no private folder is left behind.
-        save(dir.path(), TAG, &assets(2)).unwrap();
-        assert_eq!(std::fs::read(folder.join(ASSETS[2])).unwrap(), [1]);
-        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert_eq!(names.len(), 1);
-        assert!(save(dir.path(), "../x", &assets(1)).is_err());
+        save_valid(dir.path(), 1, 1).unwrap();
+        assert_eq!(read_all(&folder), vec![vec![1u8]; 3]);
+        // No private folder is left behind.
+        assert_eq!(entries(dir.path()), [TAG]);
+        assert!(save(dir.path(), "../x", &[], |_| true).is_err());
     }
 
     #[test]
-    fn concurrent_saves_leave_one_complete_copy() {
+    fn concurrent_repairs_of_a_partial_copy_leave_one_complete_copy() {
         let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(TAG);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(ASSETS[1]), b"partial").unwrap();
         std::thread::scope(|scope| {
-            for i in 0..8u8 {
+            for _ in 0..8 {
                 let dir = dir.path();
-                scope.spawn(move || save(dir, TAG, &vec![vec![i]; 3]).unwrap());
+                scope.spawn(move || save_valid(dir, 7, 7).unwrap());
             }
         });
-        let folder = dir.path().join(TAG);
-        assert!(complete(&folder));
-        let first = std::fs::read(folder.join(ASSETS[0])).unwrap();
-        for name in ASSETS {
-            assert_eq!(std::fs::read(folder.join(name)).unwrap(), first, "{name}");
-        }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(read_all(&folder), vec![vec![7u8]; 3]);
+        assert_eq!(entries(dir.path()), [TAG]);
     }
 
     #[test]
