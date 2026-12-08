@@ -1,6 +1,6 @@
-//! The VCEK that signs this VM's reports. It comes from the host's SNP certificate table, or,
-//! when that table is empty, from the GHCB certificate table that the launcher puts in fw_cfg.
-//! Both are host input: the init checks the VCEK against the pinned roots and a fresh report.
+//! The VCEK that signs this VM's reports. The release takes it from the GHCB certificate table
+//! that the launcher puts in fw_cfg; test sources may carry one with each report. Both are host
+//! input: the init checks the VCEK against the pinned roots and a fresh report.
 
 use std::io::Read as _;
 use std::sync::Arc;
@@ -55,7 +55,7 @@ pub struct Endorsed {
 }
 
 impl Endorsed {
-    /// Finds the VCEK of a report from `inner`: the host table's, else the `fw_cfg` table's. It
+    /// Finds the VCEK of a report from `inner`: the source's, else the `fw_cfg` table's. It
     /// fails unless the VCEK chains to `roots`, names the report's chip and TCB and signs it.
     pub fn new(
         inner: Arc<dyn ReportSource>,
@@ -65,12 +65,8 @@ impl Endorsed {
         let evidence = inner.report(&[0; 64])?;
         let report = Report::from_bytes(&evidence.report)?;
         let (der, vcek, product, source) = if evidence.vcek.is_empty() {
-            let raw = fw_cfg()?.ok_or_else(|| {
-                Error::Vcek(
-                    "the host certificate table is empty and fw_cfg opt/one.triton/snp-certs is missing"
-                        .into(),
-                )
-            })?;
+            let raw = fw_cfg()?
+                .ok_or_else(|| Error::Vcek("fw_cfg opt/one.triton/snp-certs is missing".into()))?;
             let table = CertTable::parse(&raw)?;
             let (vcek, product) = table.verify(&report, roots)?;
             (table.vcek, vcek, product, Source::FwCfg)
@@ -179,7 +175,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             err.to_string(),
-            "VCEK: the host certificate table is empty and fw_cfg opt/one.triton/snp-certs is missing"
+            "VCEK: fw_cfg opt/one.triton/snp-certs is missing"
         );
     }
 

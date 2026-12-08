@@ -157,9 +157,42 @@ fn firmware_update_reseals_under_the_new_tcb() {
     let resealed = seal::seal(&psp, &new, &out.state, 2).unwrap();
     let again = seal::unseal(&psp, &new, &ZERO_TCB, &resealed).unwrap();
     assert_eq!((again.generation, again.tcb_moved), (2, false));
-    // Firmware at the old TCB cannot open the new seal.
-    let err = seal::unseal(&FakePsp::new(CHIP, &old), &old, &ZERO_TCB, &resealed).unwrap_err();
-    assert!(matches!(err, Error::Unseal), "{err}");
+    // Firmware at the old TCB cannot open the new seal, and the PSP is never asked.
+    let err = seal::unseal(&FailingPsp, &old, &ZERO_TCB, &resealed).unwrap_err();
+    assert!(
+        matches!(&err, Error::Seal(m) if m.contains("above the committed TCB")),
+        "{err}"
+    );
+}
+
+/// A PSP whose every request fails, as a broken or busy firmware would.
+struct FailingPsp;
+
+impl crate::snp::DerivedKeySource for FailingPsp {
+    fn derived_key(
+        &self,
+        _: &crate::snp::KeyRequest,
+    ) -> crate::Result<zeroize::Zeroizing<[u8; 32]>> {
+        Err(Error::Firmware("SNP_GET_DERIVED_KEY status 0x16".into()))
+    }
+}
+
+#[test]
+fn firmware_errors_during_unseal_are_fatal_and_never_skip_a_slot() {
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    let blob = seal::seal(&psp, &me, &state(), 1).unwrap();
+    let err = seal::unseal(&FailingPsp, &me, &ZERO_TCB, &blob).unwrap_err();
+    assert!(matches!(err, Error::Firmware(_)), "{err}");
+
+    // Two good slots: a firmware error on the newest stops the boot instead of trying the older.
+    let d = disk();
+    let (a, b) = (sealed_slot(&psp, &me, 1, 1), sealed_slot(&psp, &me, 2, 2));
+    set_slot(&d, Slot::A, a);
+    set_slot(&d, Slot::B, b);
+    let err = boot::boot(&d, &sealed(&d).unwrap(), &FailingPsp, &me, &ZERO_TCB).unwrap_err();
+    assert!(matches!(err, Error::Firmware(_)), "{err}");
+    assert_eq!((slot(&d, Slot::A), slot(&d, Slot::B)), (a, b));
 }
 
 #[test]
@@ -764,7 +797,7 @@ fn tempdir() -> std::path::PathBuf {
 fn names() -> ServerNames {
     ServerNames {
         dns: vec!["kbs.ontriton.io".into()],
-        ips: vec![IpAddr::V4(Ipv4Addr::new(10, 43, 0, 51))],
+        ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 51))],
     }
 }
 
@@ -774,7 +807,7 @@ fn instance(reports: &FakeReports, tmk: &[u8; 32]) -> Instance {
 
 fn instance_for(reports: &FakeReports, tmk: &[u8; 32], release: &str) -> Instance {
     let keys = DerivedKeys::derive(tmk, 0);
-    Instance::new(&keys, release, &names(), reports, &testing::roots()).unwrap()
+    Instance::new(&keys, 0, release, &names(), reports, &testing::roots()).unwrap()
 }
 
 fn allowlist(fields: &ReportFields) -> Allowlist {
@@ -1040,7 +1073,7 @@ async fn evidence_over_tls_round_trips() {
     let nonce = [0x6e; 32];
     for name in [
         ServerName::try_from("kbs.ontriton.io").unwrap(),
-        ServerName::IpAddress(Ipv4Addr::new(10, 43, 0, 51).into()),
+        ServerName::IpAddress(Ipv4Addr::new(192, 0, 2, 51).into()),
     ] {
         let path = format!("{}?nonce={}", evidence::PATH, hex::encode(nonce));
         let (leaf, response) = fetch(port, &inst.ca_der, name, &path).await;
@@ -1336,6 +1369,133 @@ async fn the_proxy_bounds_bodies_and_time_and_fails_closed() {
     server.abort();
 }
 
+/// A TLS session to the test listener, trusting the instance CA.
+async fn tls_connect(
+    port: u16,
+    ca_der: &[u8],
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+    let config = rustls::ClientConfig::builder_with_provider(tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    TlsConnector::from(Arc::new(config))
+        .connect(kbs_name(), tcp)
+        .await
+        .unwrap()
+}
+
+/// Reads until the server closes the connection, which must happen within five seconds.
+async fn read_until_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
+    let mut out = Vec::new();
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut out),
+    )
+    .await;
+    assert!(read.is_ok(), "the server kept the connection open");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[tokio::test]
+async fn slow_heads_and_idle_keep_alive_connections_time_out() {
+    let reports = Arc::new(FakeReports::new(ReportFields::default()));
+    let inst = instance(&reports, &[3; 32]);
+    let limits = tls::Limits {
+        header_timeout: std::time::Duration::from_millis(300),
+        ..tls::Limits::default()
+    };
+    let (port, server) = start(reports, &inst, 4, limits).await;
+
+    // A head that never ends.
+    let mut partial = tls_connect(port, &inst.ca_der).await;
+    partial
+        .write_all(b"GET / HTTP/1.1\r\nHost: kbs.ontriton.io\r\n")
+        .await
+        .unwrap();
+    let answer = read_until_closed(&mut partial).await;
+    assert!(!answer.contains(" 200 "), "{answer}");
+
+    // A keep-alive client that goes quiet after one answer.
+    let mut idle = tls_connect(port, &inst.ca_der).await;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: kbs.ontriton.io\r\n\r\n",
+        evidence_path()
+    );
+    idle.write_all(request.as_bytes()).await.unwrap();
+    let answer = read_until_closed(&mut idle).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_slow_body_gets_408_and_holds_no_trustee_slot() {
+    let reports = FakeReports::new(ReportFields::default());
+    let inst = instance(&reports, &[3; 32]);
+    let limits = proxy::Limits {
+        max_in_flight: 1,
+        body_timeout: std::time::Duration::from_millis(500),
+        ..proxy::Limits::default()
+    };
+    let (upstream, hits) = fake_trustee(std::time::Duration::ZERO).await;
+    let (port, server) = start_proxy(&inst, upstream, limits).await;
+
+    let mut slow = tls_connect(port, &inst.ca_der).await;
+    slow.write_all(
+        b"POST /kbs/v0/auth HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 10\r\n\r\n{}",
+    )
+    .await
+    .unwrap();
+    // The only slot is free while the slow body is still arriving.
+    let fast = send_raw(port, &inst.ca_der, &post("/kbs/v0/auth", "", "{}")).await;
+    assert!(fast.starts_with("HTTP/1.1 200"), "{fast}");
+    let late = read_until_closed(&mut slow).await;
+    assert!(late.starts_with("HTTP/1.1 408"), "{late}");
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[test]
+fn the_genesis_ca_check_needs_ecdsa_sha256_in_both_algorithm_fields() {
+    use triton_attest::genesis::check_issued_by;
+    let reports = FakeReports::new(ReportFields::default());
+    let inst = instance(&reports, &[3; 32]);
+    let ca_pub = crate::ratls::spki_b64(&DerivedKeys::derive(&[3; 32], 0).ca).unwrap();
+    check_issued_by(&inst.leaf_der, &ca_pub).unwrap();
+    let other = crate::ratls::spki_b64(&DerivedKeys::derive(&[4; 32], 0).ca).unwrap();
+    assert!(check_issued_by(&inst.leaf_der, &other).is_err());
+
+    // The same TBS values in another encoding: the signature covers the received bytes only.
+    let reencoded = testing::with_explicit_default(&inst.leaf_der, &[0x55, 0x1d, 0x11]);
+    let cert = x509_cert::Certificate::from_der(&reencoded).unwrap();
+    assert_eq!(cert.to_der().unwrap(), inst.leaf_der);
+    let err = check_issued_by(&reencoded, &ca_pub)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("did not sign"), "{err}");
+
+    // ecdsa-with-SHA256 is 1.2.840.10045.4.3.2; the TBS field comes first, the outer field last.
+    let oid = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    let first = inst.leaf_der.windows(8).position(|w| w == oid).unwrap();
+    let last = inst.leaf_der.windows(8).rposition(|w| w == oid).unwrap();
+    assert_ne!(first, last);
+    for (at, name) in [(first, "TBS"), (last, "outer")] {
+        let mut der = inst.leaf_der.clone();
+        // ecdsa-with-SHA384.
+        der[at + 7] = 0x03;
+        let err = check_issued_by(&der, &ca_pub).unwrap_err().to_string();
+        assert!(
+            err.contains(&format!("the {name} signature algorithm")),
+            "{err}"
+        );
+    }
+}
+
 /// Writes the CLI's genesis fixtures. Run it by hand after a format change:
 /// `TRITON_KBS_FIXTURES=crates/triton/src/kbs/testdata cargo test -p triton-kbs-init write_cli_fixtures -- --ignored`
 #[test]
@@ -1358,12 +1518,12 @@ fn write_cli_fixtures() {
 
 #[test]
 fn server_names_parse_strictly() {
-    let names = ServerNames::parse("kbs.ontriton.io, kbs.example.org\n10.43.0.52 ::1").unwrap();
+    let names = ServerNames::parse("kbs.ontriton.io, kbs.example.org\n192.0.2.52 ::1").unwrap();
     assert_eq!(names.dns, ["kbs.ontriton.io", "kbs.example.org"]);
     assert_eq!(
         names.ips,
         [
-            IpAddr::V4(Ipv4Addr::new(10, 43, 0, 52)),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 52)),
             IpAddr::from(std::net::Ipv6Addr::LOCALHOST)
         ]
     );
@@ -1388,23 +1548,23 @@ fn server_names_parse_strictly() {
 #[test]
 fn the_leaf_names_every_configured_server_name_and_nothing_else() {
     let reports = FakeReports::new(ReportFields::default());
-    let names = ServerNames::parse("kbs.ontriton.io kbs.example.org 10.43.0.52").unwrap();
+    let names = ServerNames::parse("kbs.ontriton.io kbs.example.org 192.0.2.52").unwrap();
     let keys = DerivedKeys::derive(&[3; 32], 0);
-    let leaf = Instance::new(&keys, RELEASE, &names, &reports, &testing::roots())
+    let leaf = Instance::new(&keys, 0, RELEASE, &names, &reports, &testing::roots())
         .unwrap()
         .leaf_der;
     for host in [
         "kbs.ontriton.io",
         "KBS.ontriton.io.",
         "kbs.example.org",
-        "10.43.0.52",
+        "192.0.2.52",
     ] {
         triton_attest::check_server_name(&leaf, host).unwrap();
     }
     for host in [
         "ontriton.io",
         "x.kbs.ontriton.io",
-        "10.43.0.51",
+        "192.0.2.51",
         "[::1]",
         "",
     ] {

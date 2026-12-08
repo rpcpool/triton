@@ -11,9 +11,13 @@ use crate::{Error, Result};
 
 /// Domain separator hashed before the canonical binding doc.
 pub const DOMAIN: &[u8] = b"triton-kbs/v1";
+/// Domain separator hashed before the evidence nonce and binding hash.
+pub const EVIDENCE_DOMAIN: &[u8] = b"triton-kbs/v1 evidence";
 
-/// `{v:1, tls_spki_sha256, hpke_pub, token_pub, reg_pub, ca_pub, release, host_data:0}`.
-/// Public keys are base64url without padding; this crate does not interpret them.
+/// `{v:1, tls_spki_sha256, hpke_pub, token_pub, reg_pub, ca_pub, release, host_data:0,
+/// state_version, ca_epoch}`. Public keys are base64url without padding; this crate does not
+/// interpret them. `state_version` and `ca_epoch` come from the sealed state, so a client can
+/// require that they never go down.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindingDoc {
@@ -25,6 +29,8 @@ pub struct BindingDoc {
     pub ca_pub: String,
     pub release: String,
     pub host_data: u32,
+    pub state_version: u64,
+    pub ca_epoch: u32,
 }
 
 impl BindingDoc {
@@ -68,12 +74,14 @@ impl BindingDoc {
         self.validate()?;
         // Keys in byte order; values are validated above, so none needs escaping.
         let json = format!(
-            r#"{{"ca_pub":"{}","host_data":{},"hpke_pub":"{}","reg_pub":"{}","release":"{}","tls_spki_sha256":"{}","token_pub":"{}","v":{}}}"#,
+            r#"{{"ca_epoch":{},"ca_pub":"{}","host_data":{},"hpke_pub":"{}","reg_pub":"{}","release":"{}","state_version":{},"tls_spki_sha256":"{}","token_pub":"{}","v":{}}}"#,
+            self.ca_epoch,
             self.ca_pub,
             self.host_data,
             self.hpke_pub,
             self.reg_pub,
             self.release,
+            self.state_version,
             self.tls_spki_sha256,
             self.token_pub,
             self.v,
@@ -108,9 +116,11 @@ impl BindingDoc {
     }
 }
 
-/// `SHA-512(nonce || binding hash)`: the REPORT_DATA from the evidence endpoint.
+/// `SHA-512("triton-kbs/v1 evidence" || nonce || binding hash)`: the REPORT_DATA from the
+/// evidence endpoint.
 pub fn evidence_report_data(nonce: &[u8; 32], binding_report_data: &[u8; 64]) -> [u8; 64] {
-    let mut h = Sha512::new_with_prefix(nonce);
+    let mut h = Sha512::new_with_prefix(EVIDENCE_DOMAIN);
+    h.update(nonce);
     h.update(binding_report_data);
     h.finalize().into()
 }
@@ -143,6 +153,8 @@ mod tests {
             ca_pub: "Y2E-_w".into(),
             release: "kbs-v0.1.0".into(),
             host_data: 0,
+            state_version: 7,
+            ca_epoch: 2,
         }
     }
 
@@ -152,8 +164,8 @@ mod tests {
         assert_eq!(
             json,
             concat!(
-                r#"{"ca_pub":"Y2E-_w","host_data":0,"hpke_pub":"aHBrZQ","reg_pub":"cmVn","#,
-                r#""release":"kbs-v0.1.0","tls_spki_sha256":"abababababababababababababababababababababababababababababababab","#,
+                r#"{"ca_epoch":2,"ca_pub":"Y2E-_w","host_data":0,"hpke_pub":"aHBrZQ","reg_pub":"cmVn","#,
+                r#""release":"kbs-v0.1.0","state_version":7,"tls_spki_sha256":"abababababababababababababababababababababababababababababababab","#,
                 r#""token_pub":"dG9rZW4","v":1}"#
             )
         );
@@ -176,6 +188,8 @@ mod tests {
             ("ca_pub", d.ca_pub.clone().into()),
             ("release", d.release.clone().into()),
             ("host_data", d.host_data.into()),
+            ("state_version", d.state_version.into()),
+            ("ca_epoch", d.ca_epoch.into()),
         ]
         .into_iter()
         .collect();
@@ -193,11 +207,22 @@ mod tests {
         h.update(d.canonical_json().unwrap());
         let expected: [u8; 64] = h.finalize().into();
         assert_eq!(d.report_data().unwrap(), expected);
-        let other = BindingDoc {
-            release: "kbs-v0.1.1".into(),
-            ..d.clone()
-        };
-        assert_ne!(other.report_data().unwrap(), expected);
+        for other in [
+            BindingDoc {
+                release: "kbs-v0.1.1".into(),
+                ..d.clone()
+            },
+            BindingDoc {
+                state_version: 8,
+                ..d.clone()
+            },
+            BindingDoc {
+                ca_epoch: 3,
+                ..d.clone()
+            },
+        ] {
+            assert_ne!(other.report_data().unwrap(), expected, "{other:?}");
+        }
     }
 
     #[test]
@@ -206,9 +231,15 @@ mod tests {
         let a = evidence_report_data(&[1; 32], &binding);
         assert_ne!(a, evidence_report_data(&[2; 32], &binding));
         let mut h = Sha512::new();
+        h.update(b"triton-kbs/v1 evidence");
         h.update([1u8; 32]);
         h.update(binding);
         assert_eq!(a, <[u8; 64]>::from(h.finalize()));
+        // The prefix separates it from a plain hash of the same bytes.
+        let mut plain = Sha512::new();
+        plain.update([1u8; 32]);
+        plain.update(binding);
+        assert_ne!(a, <[u8; 64]>::from(plain.finalize()));
     }
 
     #[test]

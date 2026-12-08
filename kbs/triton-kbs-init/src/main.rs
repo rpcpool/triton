@@ -102,13 +102,15 @@ fn serve(
         reports.vcek().tcb()
     );
     let me = boot::identity(reports.as_ref())?;
+    // The product comes from the VCEK that chains to a pinned ASK.
+    let min_tcb = config::min_seal_tcb(reports.product());
     let boot::Booted { state, origin, .. } = boot::start(
         disk,
         &header,
         guest.as_ref(),
         &me,
         config::RELEASE,
-        &config::MIN_SEAL_TCB,
+        &min_tcb,
     )?;
     eprintln!("triton-kbs-init: {} TMK: {origin:?}", config::RELEASE);
 
@@ -121,7 +123,19 @@ fn serve(
     let record = boot::load_genesis_record(dir, &state.tmk)?;
     eprintln!("triton-kbs-init: genesis {}", hex::encode(record.hash()?));
     let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
-    let instance = ratls::Instance::new(&keys, config::RELEASE, &names, reports.as_ref(), &roots)?;
+    // Nothing below needs TMK. Dropping the Zeroizing copy wipes it.
+    let triton_kbs_init::seal::State {
+        tmk, state_version, ..
+    } = state;
+    drop(tmk);
+    let instance = ratls::Instance::new(
+        &keys,
+        state_version,
+        config::RELEASE,
+        &names,
+        reports.as_ref(),
+        &roots,
+    )?;
     eprintln!(
         "triton-kbs-init: binding {}",
         String::from_utf8_lossy(&instance.binding_json)
