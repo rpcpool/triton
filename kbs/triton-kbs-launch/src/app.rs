@@ -60,24 +60,70 @@ async fn platform_certs(common: &Common) -> Result<(Want, [u8; 8], PathBuf)> {
         Some(p) => p,
         None => platform::detect_product()?,
     };
-    let dev = Platform::open(&common.device)?;
-    let chip_id = dev.chip_id()?;
-    let raw = dev.reported_tcb()?;
-    drop(dev);
-    let want = Want {
-        product,
-        hw_id: platform::hw_id(product, &chip_id)?,
-        tcb: platform::parse_tcb(raw, product)?,
-    };
-    log(format!(
-        "{product} chip {} reported TCB {}",
-        hex::encode(&want.hw_id),
-        platform::tcb_prefix(&want.tcb)
-    ));
+    let chip_id = Platform::open(&common.device)?.chip_id()?;
+    let hw_id = platform::hw_id(product, &chip_id)?;
     let roots = Roots::pinned().map_err(|e| err!("{e}"))?;
     let client = Client::new()?;
-    let path = cache::certificates(&common.cache, &roots, &want, kds::KDS, &client).await?;
-    Ok((want, raw, path))
+    let want_for = |raw: [u8; 8]| -> Result<Want> {
+        Ok(Want {
+            product,
+            hw_id: hw_id.clone(),
+            tcb: platform::parse_tcb(raw, product)?,
+        })
+    };
+    let (raw, path) = stable_certs(
+        || Platform::open(&common.device)?.reported_tcb(),
+        |raw| {
+            let want = want_for(raw);
+            let (roots, client) = (&roots, &client);
+            async move {
+                let want = want?;
+                log(format!(
+                    "{product} chip {} reported TCB {}",
+                    hex::encode(&want.hw_id),
+                    platform::tcb_prefix(&want.tcb)
+                ));
+                cache::certificates(&common.cache, roots, &want, kds::KDS, client).await
+            }
+        },
+        TCB_SETTLE_TRIES,
+    )
+    .await?;
+    Ok((want_for(raw)?, raw, path))
+}
+
+/// Certificate fetches per start when REPORTED_TCB moves during a fetch.
+pub const TCB_SETTLE_TRIES: u32 = 3;
+
+/// Acquires a table for the current REPORTED_TCB and reads the TCB again afterwards. A fetch
+/// with retries can take minutes; if the TCB moved meanwhile, it acquires again for the new one.
+pub async fn stable_certs<R, A, Fut>(
+    mut read: R,
+    mut acquire: A,
+    tries: u32,
+) -> Result<([u8; 8], PathBuf)>
+where
+    R: FnMut() -> Result<[u8; 8]>,
+    A: FnMut([u8; 8]) -> Fut,
+    Fut: Future<Output = Result<PathBuf>>,
+{
+    let mut raw = read()?;
+    for _ in 0..tries {
+        let path = acquire(raw).await?;
+        let now = read()?;
+        if now == raw {
+            return Ok((raw, path));
+        }
+        log(format!(
+            "reported TCB changed from {} to {} during the certificate fetch; fetching again",
+            hex::encode(raw),
+            hex::encode(now)
+        ));
+        raw = now;
+    }
+    Err(err!(
+        "REPORTED_TCB changed during each of {tries} certificate fetches"
+    ))
 }
 
 async fn launch(run: Run) -> Result<u8> {
@@ -111,4 +157,54 @@ async fn launch(run: Run) -> Result<u8> {
         read_wait: Duration::from_secs(2),
     };
     supervise::supervise(&argv, Some((run.tcb_interval, watch)), GRACE).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    type Outcome = (Result<([u8; 8], PathBuf)>, Vec<[u8; 8]>);
+
+    fn run(reads: &[[u8; 8]], tries: u32) -> Outcome {
+        let reads = RefCell::new(reads.iter().copied().collect::<VecDeque<_>>());
+        let fetched = RefCell::new(Vec::new());
+        let out = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(stable_certs(
+                || {
+                    reads
+                        .borrow_mut()
+                        .pop_front()
+                        .ok_or_else(|| err!("no read"))
+                },
+                |raw| {
+                    fetched.borrow_mut().push(raw);
+                    async move { Ok(PathBuf::from(hex::encode(raw))) }
+                },
+                tries,
+            ));
+        (out, fetched.into_inner())
+    }
+
+    #[test]
+    fn a_stable_tcb_fetches_once() {
+        let (out, fetched) = run(&[[1; 8], [1; 8]], 3);
+        assert_eq!(out.unwrap(), ([1; 8], PathBuf::from(hex::encode([1u8; 8]))));
+        assert_eq!(fetched, vec![[1; 8]]);
+    }
+
+    #[test]
+    fn a_tcb_that_moves_during_the_fetch_is_fetched_again() {
+        let (out, fetched) = run(&[[1; 8], [2; 8], [2; 8]], 3);
+        assert_eq!(out.unwrap().0, [2; 8]);
+        assert_eq!(fetched, vec![[1; 8], [2; 8]]);
+        let (out, fetched) = run(&[[1; 8], [2; 8], [3; 8], [4; 8]], 3);
+        assert!(out.unwrap_err().0.contains("each of 3"));
+        assert_eq!(fetched.len(), 3);
+        // A failed read after the fetch fails the start.
+        assert!(run(&[[1; 8]], 3).0.is_err());
+    }
 }

@@ -179,18 +179,28 @@ pub async fn supervise<M: Monitor>(
                 forward(pid, libc::SIGTERM, "SIGTERM");
                 forwarded.get_or_insert(libc::SIGTERM);
                 kill_at.get_or_insert(Instant::now() + grace);
+                // A signal-driven stop wins: monitor results no longer change the exit code.
+                if let Some(w) = &watcher {
+                    w.abort();
+                }
+                watching = false;
             }
             _ = int.recv() => {
                 forward(pid, libc::SIGINT, "SIGINT");
                 forwarded.get_or_insert(libc::SIGINT);
                 kill_at.get_or_insert(Instant::now() + grace);
+                // A signal-driven stop wins: monitor results no longer change the exit code.
+                if let Some(w) = &watcher {
+                    w.abort();
+                }
+                watching = false;
             }
             _ = tokio::time::sleep_until(kill_at.unwrap_or_else(Instant::now)), if kill_at.is_some() => {
                 log("QEMU outlived the grace period; killing it");
                 let _ = child.start_kill();
                 kill_at = None;
             }
-            msg = rx.recv(), if watching => match msg {
+            msg = rx.recv(), if watching && forwarded.is_none() => match msg {
                 Some(Ok(Check::Stop(code))) => break End::Stop(code),
                 Some(Err(e)) => break End::Failed(e),
                 Some(Ok(Check::Continue)) | None => watching = false,

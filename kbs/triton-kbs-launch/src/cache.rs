@@ -3,12 +3,12 @@
 //! when it is read, so the cache never hands QEMU a table that the guest would reject.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use triton_attest::certtable::MAX_CERT_LEN;
+use triton_attest::certtable::{MAX_CERT_LEN, MAX_TABLE_LEN};
 use triton_attest::{CertTable, Product, Roots, Tcb, Vcek};
 
 use crate::kds::{self, Fetch};
@@ -65,7 +65,13 @@ pub fn check(table: &CertTable, roots: &Roots, want: &Want) -> Result<()> {
 
 /// Reads and verifies a cached table. A missing file gives `None`; an invalid one logs why.
 pub fn read_cached(path: &Path, roots: &Roots, want: &Want) -> Option<CertTable> {
-    let raw = fs::read(path).ok()?;
+    // Bounded: an oversized file reaches the parser's length check without a large allocation.
+    let mut raw = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_TABLE_LEN as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
     let checked = CertTable::parse(&raw)
         .map_err(|e| err!("{e}"))
         .and_then(|t| check(&t, roots, want).map(|()| t));
@@ -311,6 +317,14 @@ mod tests {
                 + "/bl03_tee00_snp08_ucode115/snp-certs.bin"
         ));
 
+        // An oversized cached file is rejected and replaced.
+        fs::write(&first, vec![0u8; 1 << 20]).unwrap();
+        certificates(&cache, &roots, &want(), kds::KDS, &fake)
+            .await
+            .unwrap();
+        assert_eq!(fake.calls(), 4);
+        assert_eq!(fs::read(&first).unwrap(), data("test-cert-table.bin"));
+
         // A tampered cached table is fetched again and replaced.
         let mut raw = fs::read(&first).unwrap();
         let last = raw.len() - 1;
@@ -319,7 +333,7 @@ mod tests {
         certificates(&cache, &roots, &want(), kds::KDS, &fake)
             .await
             .unwrap();
-        assert_eq!(fake.calls(), 4);
+        assert_eq!(fake.calls(), 6);
         assert_eq!(fs::read(&first).unwrap(), data("test-cert-table.bin"));
         let leftovers: Vec<_> = fs::read_dir(first.parent().unwrap())
             .unwrap()
