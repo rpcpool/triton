@@ -119,7 +119,7 @@ The host attaches one raw block device. The host is untrusted, so the guest trea
 - **Slot format.** Magic `TKBSDISK`, version 2, a zero reserved field, a nonzero u64 generation, the blob length, the sealed TMK blob from `seal.rs` and zero padding, in one 512-byte sector. The seal header, which is the AES-GCM AAD, holds the same generation, so the host cannot change a slot's generation without breaking the seal.
 - **Boot.** The init parses both slots before it opens `/dev/sev-guest`. Two slots that read back as all zeros are a blank header, and boot runs genesis after it opens `/dev/sev-guest`. A slot that cannot be read counts as unusable, so the other slot is still tried, and it also blocks genesis. Otherwise boot unseals the slot with the highest generation that opens, matches its sealed generation and meets the [seal TCB floor](#seal-tcb-floor). A firmware error from `SNP_GET_DERIVED_KEY` powers off at once and never makes boot try the other slot. A seal under a TCB above COMMITTED_TCB is skipped before the firmware is asked. It logs every non-blank slot that it skips as `data disk slot X ignored: <reason>`. If no slot qualifies, it logs each one as `unusable` and powers off with `no data disk header slot holds a usable sealed TMK; a handoff or recovery is required`. Boot writes a slot only to reseal.
 - **Reseal.** When the committed TCB moved, the init seals TMK at generation + 1 into the other slot, writes it with `pwrite` and waits for `fsync`. On a block device, `fsync` writes the page cache and flushes the device write cache. The active slot is never written in place, so a torn write leaves the old slot in use.
-- **Rollback (known limit).** The init cannot detect a host that rolls back storage. The host can corrupt the newest slot so that the init falls back to the older one. It can also replace both slots or any data block with an older copy that it saved, because each copy still carries a valid seal and valid tags. Every rollback returns the KBS to a state that it really held before. The binding doc therefore carries `state_version` and `ca_epoch` from the sealed state, so clients can later refuse a value lower than one they saw. A generation counter checked against peers is the planned fix.
+- **Rollback.** The host can serve an older copy of the disk or of single data blocks. Peer-checked state counters, planned with handoff, will detect this.
 - **Genesis.** Boot runs genesis only on a blank header. An unreadable, malformed or unopenable slot powers off, even when the other slot is blank. Genesis reads a new 256-bit TMK from the kernel RNG with `getrandom(GRND_NONBLOCK)`, and fails closed if the RNG is not seeded. It seals TMK, wipes the data area through dm-crypt so every tag is valid, creates ext4, writes `genesis-pending`, zeroes slot B and writes slot A at generation 1 last. A failure before the slot A write leaves a blank header, so the next boot runs genesis again. The same boot then writes the genesis record and removes `genesis-pending`. A boot that finds `genesis-pending` on a sealed disk writes the record again.
 - **Tools.** Static `dmsetup` (lvm2 2.03.39, `make device-mapper`) and `mke2fs` (e2fsprogs 1.47.4, no fuse and no libarchive) from the pinned nixpkgs. They are in the initrd and in `measurements.json`.
 
@@ -158,10 +158,9 @@ The doc holds no time, because the VM has no trusted clock. It holds no MEASUREM
 | Genoa | - | 10 | 0 | 30 (0x1E) | 88 (0x58) |
 | Turin | 1 | 2 | 2 | 6 | 98 (0x62) |
 
-- **Milan and Genoa SNP.** [AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3059.html) and the SEV firmware 1.58.03 and 1.58.04 release notes from [AMD SEV](https://www.amd.com/en/developer/sev.html).
-- **Milan and Genoa bootloader and TEE.** The same release notes: Milan bootloader SPL 4 (Milan PI 1.0.0.B) and Genoa bootloader SPL 10 (Genoa PI 1.0.0.E).
-- **Milan and Genoa microcode.** [AMD-SB-3027](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3027.html): Milan 0xDE and Genoa 0x58.
-- **Turin.** The TCB that the current Turin hosts report.
+- **Milan.** SEV firmware 1.58.03 ([AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3059.html), [release notes](https://www.amd.com/en/developer/sev.html)), microcode from [AMD-SB-3027](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3027.html).
+- **Genoa.** SEV firmware 1.58.04 ([AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3059.html), [release notes](https://www.amd.com/en/developer/sev.html)), microcode from [AMD-SB-3027](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3027.html).
+- **Turin.** The TCB of the current Turin hosts.
 
 ## RA-TLS binding doc
 
@@ -180,7 +179,7 @@ Each boot makes a TLS key and an HPKE key and binds them to the KBS identity in 
 
 - **Leaf.** REPORT_DATA is SHA-512 of `triton-kbs/v1` followed by the canonical doc. The leaf carries the report, the VCEK and the doc in its CMW extension.
 - **Evidence.** `GET /.well-known/triton-kbs/evidence?nonce=<64 hex>` returns a fresh report whose REPORT_DATA is SHA-512 of `triton-kbs/v1 evidence`, the nonce and the leaf's REPORT_DATA.
-- **Monotonic fields.** `state_version` and `ca_epoch` only rise. A client that stores the highest values it saw can refuse a rolled-back KBS. The CLI does not enforce this yet.
+- **Monotonic fields.** `state_version` and `ca_epoch` only rise, so a client can refuse values lower than ones it saw.
 
 ## Trustee
 
