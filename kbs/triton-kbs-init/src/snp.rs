@@ -52,15 +52,15 @@ pub trait DerivedKeySource {
     fn derived_key(&self, request: &KeyRequest) -> Result<Zeroizing<[u8; 32]>>;
 }
 
-/// A raw report and the DER VCEK that signs it. The VCEK is empty when the host's
-/// certificate table holds none.
+/// A raw report and the DER VCEK that signs it. The VCEK is empty when the source has none,
+/// as with the SEV guest device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
     pub report: Vec<u8>,
     pub vcek: Vec<u8>,
 }
 
-/// SNP_GET_EXT_REPORT at VMPL 0. The VCEK comes from the host's certificate table.
+/// A VMPL 0 report. The SEV guest device uses SNP_GET_REPORT and returns no VCEK.
 pub trait ReportSource: Send + Sync {
     fn report(&self, report_data: &[u8; 64]) -> Result<Evidence>;
 }

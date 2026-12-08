@@ -12,7 +12,7 @@ use triton_attest::{
     Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Revocations, Roots,
     check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
-use triton_kbs_init::config::{MIN_SEAL_TCB, RELEASE};
+use triton_kbs_init::config::{RELEASE, min_seal_tcb, resource_policy_min_tcb};
 use triton_kbs_init::evidence::EvidenceResponse;
 use x509_cert::der::{DecodePem as _, Encode as _};
 
@@ -108,7 +108,7 @@ fn check(args: &Args) -> Result<(), String> {
     let allow = allowlist(&read(&args.measurements)?)?;
     let none = Revocations::default();
     let expect = Expectations {
-        min_tcb: MIN_SEAL_TCB,
+        min_tcb: resource_policy_min_tcb(),
         allowlist: &allow,
         revocations: &none,
         report_data: [0; 64],
@@ -122,6 +122,13 @@ fn check(args: &Args) -> Result<(), String> {
     let genesis = record
         .verify(&expect, &roots)
         .map_err(|e| format!("genesis record: {e}"))?;
+    let floor = min_seal_tcb(genesis.product);
+    if !genesis.tcb.meets(&floor) {
+        return Err(format!(
+            "genesis record: TCB {} is below the {} seal floor {floor}",
+            genesis.tcb, genesis.product
+        ));
+    }
     let hash = record.hash().map_err(|e| e.to_string())?;
     println!(
         "triton-kbs-check: genesis {} verified: release {} {} measurement {} tcb {}",

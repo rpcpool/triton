@@ -241,9 +241,11 @@ pub struct Instance {
 
 impl Instance {
     /// Makes the per-boot keys, gets a report that binds them, and issues the RA-TLS leaf.
+    /// The binding doc carries `state_version` and the CA epoch of `keys`.
     /// `roots` must accept this chip's VCEK; production passes [`Roots::pinned`].
     pub fn new(
         keys: &DerivedKeys,
+        state_version: u64,
         release: &str,
         names: &ServerNames,
         reports: &dyn ReportSource,
@@ -262,6 +264,8 @@ impl Instance {
             ca_pub: spki_b64(&keys.ca)?,
             release: release.to_owned(),
             host_data: 0,
+            state_version,
+            ca_epoch: keys.epoch,
         };
         let binding_json = binding.canonical_json()?;
         let evidence = reports.report(&binding.report_data()?)?;

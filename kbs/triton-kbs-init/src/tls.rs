@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 use hyper::server::conn::http1;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use p256::pkcs8::EncodePrivateKey as _;
 use rustls::ServerConfig;
@@ -47,13 +47,18 @@ pub fn server_config(instance: &Instance) -> Result<ServerConfig> {
         .map_err(|e| Error::Tls(e.to_string()))
 }
 
-/// Bounds on the clients of the public listener.
+/// Bounds on the clients of the public listener. Every client reaches the guest through the
+/// host's user-mode NAT with one source address, so there is no per-address cap.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// Open connections. The listener stops accepting while all are in use.
     pub max_connections: usize,
     /// Time from accept to a finished TLS handshake.
     pub handshake_timeout: Duration,
+    /// Time to receive a full request head. It also ends an idle keep-alive connection.
+    pub header_timeout: Duration,
+    /// The largest request head and read buffer.
+    pub max_head: usize,
     /// Lifetime of a connection after the handshake.
     pub connection_timeout: Duration,
 }
@@ -63,9 +68,22 @@ impl Default for Limits {
         Self {
             max_connections: 256,
             handshake_timeout: Duration::from_secs(10),
+            header_timeout: Duration::from_secs(5),
+            max_head: 16 * 1024,
             connection_timeout: Duration::from_secs(60),
         }
     }
+}
+
+/// The HTTP/1.1 settings for one connection: bounded heads and a head and idle timeout.
+fn http(limits: &Limits) -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_timeout)
+        .max_buf_size(limits.max_head)
+        .max_headers(32);
+    builder
 }
 
 /// A source of accepted connections: a [`TcpListener`] in production, a fake in tests.
@@ -145,6 +163,7 @@ pub async fn serve<I: Incoming>(
             }
         };
         let acceptor = acceptor.clone();
+        let http = http(&limits);
         let service = TowerToHyperService::new(router.clone());
         tokio::spawn(async move {
             // A failed or slow handshake or connection affects only that client.
@@ -152,7 +171,7 @@ pub async fn serve<I: Incoming>(
             let Ok(Ok(tls)) = timeout(limits.handshake_timeout, acceptor.accept(tcp)).await else {
                 return;
             };
-            let conn = http1::Builder::new().serve_connection(TokioIo::new(tls), service);
+            let conn = http.serve_connection(TokioIo::new(tls), service);
             let _ = timeout(limits.connection_timeout, conn).await;
         });
     }

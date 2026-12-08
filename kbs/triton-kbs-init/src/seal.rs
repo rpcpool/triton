@@ -242,9 +242,15 @@ pub fn unseal(
             "seal TCB {seal_tcb} is below the minimum {min_tcb}"
         )));
     }
-    let key = psp
-        .derived_key(&KeyRequest::seal(header.tcb))
-        .map_err(|_| Error::Unseal)?;
+    // The firmware refuses a TCB above COMMITTED_TCB. Check it here, so a firmware error is
+    // never an expected answer and always stops the boot.
+    let committed = Tcb::from_raw(me.committed_tcb, me.turin)?;
+    if !committed.meets(&seal_tcb) {
+        return Err(Error::Seal(format!(
+            "seal TCB {seal_tcb} is above the committed TCB {committed}"
+        )));
+    }
+    let key = psp.derived_key(&KeyRequest::seal(header.tcb))?;
     let plaintext = Zeroizing::new(
         Aes256Gcm::new(key.as_ref().into())
             .decrypt(
