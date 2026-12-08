@@ -4,6 +4,27 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::roots::Product;
+
+/// The lowest TCB each product may report: the KBS seal floor and the CLI's default minimum.
+/// kbs/README.md gives the source of each row.
+#[rustfmt::skip]
+pub const FLOORS: [(Product, Tcb); 3] = [
+    //                                fmc        bootloader  tee      snp       microcode
+    (Product::Milan, Tcb { fmc: None,    bootloader: 4,  tee: 0, snp: 31, microcode: 222 }),
+    (Product::Genoa, Tcb { fmc: None,    bootloader: 10, tee: 0, snp: 30, microcode: 88 }),
+    (Product::Turin, Tcb { fmc: Some(1), bootloader: 2,  tee: 2, snp: 6,  microcode: 98 }),
+];
+
+/// The floor for `product`, the product whose pinned ASK signs the chip's VCEK.
+pub fn floor(product: Product) -> Tcb {
+    FLOORS
+        .iter()
+        .find(|(p, _)| *p == product)
+        .map(|(_, tcb)| *tcb)
+        .expect("FLOORS has a row for every product")
+}
+
 /// The SVNs in a TCB_VERSION. `fmc` exists on Turin only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Tcb {
@@ -115,6 +136,15 @@ impl fmt::Display for Tcb {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_product_has_one_floor_in_its_layout() {
+        for product in Product::ALL {
+            let rows = FLOORS.iter().filter(|(p, _)| *p == product).count();
+            assert_eq!(rows, 1, "{product}");
+            assert_eq!(floor(product).fmc.is_some(), product.has_fmc(), "{product}");
+        }
+    }
+
     use super::*;
 
     const BASE: Tcb = Tcb {

@@ -69,7 +69,7 @@ pub struct TrustArgs {
     /// Accept every listed release without a revocation list.
     #[arg(long)]
     pub no_revocations: bool,
-    /// Lowest acceptable reported TCB for every CPU product, such as `bl=3,tee=2,snp=24,ucode=219`.
+    /// Lowest acceptable reported TCB for every CPU product, such as `bl=4,tee=0,snp=31,ucode=222`.
     /// Without it each product has its own default.
     #[arg(long, value_parser = attest::parse_min_tcb, verbatim_doc_comment)]
     pub min_tcb: Option<Tcb>,
@@ -102,28 +102,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The per-product TCB minimum: the higher of the earlier default and the AMD SB-3019 fix level.
-/// `triton-kbs-init` keeps its own seal floor.
-pub fn default_min_tcb(product: Product) -> Tcb {
-    let tcb = |snp, microcode| Tcb {
-        bootloader: 3,
-        tee: 2,
-        snp,
-        microcode,
-        fmc: None,
-    };
-    match product {
-        Product::Milan => tcb(0x18, 0xdb),
-        Product::Genoa => tcb(0x17, 0x62),
-        Product::Turin => tcb(6, 0x62),
-    }
-}
-
 /// What a report must meet beyond `triton-attest`'s checks.
 pub struct Policy<'a> {
     pub releases: &'a Releases,
     pub revocations: &'a Revocations,
-    /// One minimum for every product, or None for [`default_min_tcb`].
+    /// One minimum for every product, or None for each product's `triton_attest::tcb::floor`.
     pub min_tcb: Option<Tcb>,
 }
 
@@ -146,11 +129,17 @@ impl Policy<'_> {
         }
     }
 
+    /// The TCB minimum for `product`: `--min-tcb`, or the shared per-product floor.
+    fn min_for(&self, product: Product) -> Tcb {
+        self.min_tcb
+            .unwrap_or_else(|| triton_attest::tcb::floor(product))
+    }
+
     /// Checks the product binding of the MEASUREMENT and the product's TCB minimum.
     fn check(&self, v: &Verified) -> anyhow::Result<()> {
         self.releases
             .check_product(&v.release, &v.measurement, v.product)?;
-        let min = self.min_tcb.unwrap_or_else(|| default_min_tcb(v.product));
+        let min = self.min_for(v.product);
         ensure!(
             v.tcb.meets(&min),
             "the {} TCB {} is below the minimum {min}",
@@ -192,7 +181,7 @@ pub struct Live {
 #[derive(Debug, Serialize)]
 pub struct Checked {
     pub url: String,
-    /// The genesis hash: SHA-512 of the genesis doc, and the genesis report's REPORT_DATA.
+    /// The genesis hash: `triton-attest` hashes the doc with the genesis domain prefix.
     pub genesis: String,
     pub genesis_id: String,
     pub genesis_release: String,
@@ -839,8 +828,15 @@ pub(crate) mod tests {
             ..testing::TCB
         };
         assert!(run_with(&session(GENESIS, &[LEAF]), &good_releases(), Some(high)).is_err());
+        let r = good_releases();
+        let none = Revocations::default();
+        let policy = Policy {
+            releases: &r,
+            revocations: &none,
+            min_tcb: None,
+        };
         for p in Product::ALL {
-            assert!(default_min_tcb(p).meets(&attest::DEFAULT_MIN_TCB), "{p}");
+            assert_eq!(policy.min_for(p), triton_attest::tcb::floor(p), "{p}");
         }
     }
 
