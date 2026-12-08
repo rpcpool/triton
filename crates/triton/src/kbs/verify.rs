@@ -26,7 +26,7 @@ use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, p
 
 use super::http;
 use super::release::{self, Releases};
-use crate::machine::{attest, config};
+use crate::machine::config;
 
 /// The public KBS endpoint.
 pub const DEFAULT_URL: &str = "https://kbs.ontriton.io";
@@ -69,10 +69,10 @@ pub struct TrustArgs {
     /// Accept every listed release without a revocation list.
     #[arg(long)]
     pub no_revocations: bool,
-    /// Lowest acceptable reported TCB for every CPU product, such as `bl=4,tee=0,snp=31,ucode=222`.
-    /// Without it each product has its own default.
-    #[arg(long, value_parser = attest::parse_min_tcb, verbatim_doc_comment)]
-    pub min_tcb: Option<Tcb>,
+    /// Raise the per-product TCB floor, such as `ucode=230` or `fmc=2`. Keys: bl, tee, snp, ucode,
+    /// fmc. It never lowers a floor; `fmc` applies to products that report it (Turin).
+    #[arg(long, value_parser = parse_tcb_raise, verbatim_doc_comment)]
+    pub min_tcb: Option<TcbRaise>,
     /// The pinned genesis hash, 128 hex characters. It overrides `kbs_genesis` in the config file.
     #[arg(long, env = "TRITON_KBS_GENESIS")]
     pub genesis: Option<String>,
@@ -102,12 +102,68 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// TCB components that `--min-tcb` raises above the per-product floor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcbRaise {
+    pub bootloader: Option<u8>,
+    pub tee: Option<u8>,
+    pub snp: Option<u8>,
+    pub microcode: Option<u8>,
+    pub fmc: Option<u8>,
+}
+
+impl TcbRaise {
+    /// The floor with each given component raised. A component below the floor keeps the floor.
+    pub fn apply(&self, floor: Tcb, product: Product) -> Tcb {
+        let up = |f: u8, r: Option<u8>| r.map_or(f, |r| r.max(f));
+        let fmc = match (product.has_fmc(), floor.fmc, self.fmc) {
+            (false, f, _) => f,
+            (true, f, r) => Some(up(f.unwrap_or(0), r)),
+        };
+        Tcb {
+            bootloader: up(floor.bootloader, self.bootloader),
+            tee: up(floor.tee, self.tee),
+            snp: up(floor.snp, self.snp),
+            microcode: up(floor.microcode, self.microcode),
+            fmc,
+        }
+    }
+}
+
+/// Parses `snp=32,ucode=230,fmc=2`; spaces also separate keys. Each key may appear once.
+pub fn parse_tcb_raise(s: &str) -> Result<TcbRaise, String> {
+    let mut r = TcbRaise::default();
+    for kv in s.split([',', ' ']).filter(|kv| !kv.is_empty()) {
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("{kv}: want key=value"))?;
+        let v: u8 = v.parse().map_err(|_| format!("{kv}: not a number 0-255"))?;
+        let slot = match k.trim() {
+            "bl" | "bootloader" => &mut r.bootloader,
+            "tee" => &mut r.tee,
+            "snp" => &mut r.snp,
+            "ucode" | "microcode" => &mut r.microcode,
+            "fmc" => &mut r.fmc,
+            k => return Err(format!("unknown TCB component {k}")),
+        };
+        if slot.replace(v).is_some() {
+            return Err(format!("{kv}: the component appears twice"));
+        }
+    }
+    if r == TcbRaise::default() {
+        return Err("name at least one component, such as ucode=230".into());
+    }
+    Ok(r)
+}
+
 /// What a report must meet beyond `triton-attest`'s checks.
 pub struct Policy<'a> {
     pub releases: &'a Releases,
     pub revocations: &'a Revocations,
-    /// One minimum for every product, or None for each product's `triton_attest::tcb::floor`.
-    pub min_tcb: Option<Tcb>,
+    /// The per-product floor: `triton_attest::tcb::floor` outside tests.
+    pub floor: fn(Product) -> Tcb,
+    /// `--min-tcb`, which only raises the floor.
+    pub raise: TcbRaise,
 }
 
 impl Policy<'_> {
@@ -129,10 +185,9 @@ impl Policy<'_> {
         }
     }
 
-    /// The TCB minimum for `product`: `--min-tcb`, or the shared per-product floor.
+    /// The TCB minimum for `product`: the shared floor, raised by `--min-tcb`.
     fn min_for(&self, product: Product) -> Tcb {
-        self.min_tcb
-            .unwrap_or_else(|| triton_attest::tcb::floor(product))
+        self.raise.apply((self.floor)(product), product)
     }
 
     /// Checks the product binding of the MEASUREMENT and the product's TCB minimum.
@@ -230,7 +285,7 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
     };
     for tag in &args.releases {
         triton_attest::allowlist::check_release_tag(tag)?;
-        if !dir.join(tag).join(release::ASSETS[0]).exists() {
+        if !release::complete(&dir.join(tag)) {
             eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
             release::fetch(&dir, tag).await?;
         }
@@ -239,7 +294,8 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
     let policy = Policy {
         releases: &releases,
         revocations: &revocations,
-        min_tcb: args.min_tcb,
+        floor: triton_attest::tcb::floor,
+        raise: args.min_tcb.unwrap_or_default(),
     };
 
     let session = fetch(&url).await?;
@@ -743,18 +799,23 @@ pub(crate) mod tests {
         }
     }
 
-    fn run_with(s: &Session, r: &Releases, min_tcb: Option<Tcb>) -> anyhow::Result<Checked> {
+    fn test_floor(_: Product) -> Tcb {
+        testing::TCB
+    }
+
+    fn run_with(s: &Session, r: &Releases, floor: fn(Product) -> Tcb) -> anyhow::Result<Checked> {
         let none = Revocations::default();
         let policy = Policy {
             releases: r,
             revocations: &none,
-            min_tcb,
+            floor,
+            raise: TcbRaise::default(),
         };
         check(s, None, &policy, &testing::roots())
     }
 
     fn run_check(record: &[u8], leaves: &[&[u8]], r: &Releases) -> anyhow::Result<Checked> {
-        run_with(&session(record, leaves), r, Some(testing::TCB))
+        run_with(&session(record, leaves), r, test_floor)
     }
 
     /// The fixture record with one JSON field changed by `f`.
@@ -792,22 +853,22 @@ pub(crate) mod tests {
         }
         let mut s = session(GENESIS, &[LEAF]);
         s.chain.clear();
-        assert!(run_with(&s, &good_releases(), Some(testing::TCB)).is_err());
+        assert!(run_with(&s, &good_releases(), test_floor).is_err());
     }
 
     #[test]
     fn the_evidence_must_answer_this_nonce() {
         let mut s = session(GENESIS, &[LEAF]);
         s.nonce = [0x5b; 32];
-        let err = run_with(&s, &good_releases(), Some(testing::TCB)).unwrap_err();
+        let err = run_with(&s, &good_releases(), test_floor).unwrap_err();
         assert!(format!("{err:#}").contains("fresh nonce"), "{err:#}");
         // Evidence from another instance's binding doc does not match this session's leaf.
         let mut s = session(GENESIS, &[LEAF]);
         s.evidence = evidence(OTHER_LEAF, NONCE);
-        assert!(run_with(&s, &good_releases(), Some(testing::TCB)).is_err());
+        assert!(run_with(&s, &good_releases(), test_floor).is_err());
         let mut s = session(GENESIS, &[LEAF]);
         s.evidence = b"{}".to_vec();
-        assert!(run_with(&s, &good_releases(), Some(testing::TCB)).is_err());
+        assert!(run_with(&s, &good_releases(), test_floor).is_err());
     }
 
     #[test]
@@ -820,24 +881,55 @@ pub(crate) mod tests {
 
     #[test]
     fn each_product_has_its_tcb_minimum() {
-        // The test chain's Milan TCB is below the Milan default.
-        let err = run_with(&session(GENESIS, &[LEAF]), &good_releases(), None).unwrap_err();
+        // The test chain's Milan TCB is below the shared Milan floor.
+        let s = session(GENESIS, &[LEAF]);
+        let err = run_with(&s, &good_releases(), triton_attest::tcb::floor).unwrap_err();
         assert!(format!("{err:#}").contains("below the minimum"), "{err:#}");
-        let high = Tcb {
-            microcode: testing::TCB.microcode + 1,
-            ..testing::TCB
-        };
-        assert!(run_with(&session(GENESIS, &[LEAF]), &good_releases(), Some(high)).is_err());
         let r = good_releases();
         let none = Revocations::default();
-        let policy = Policy {
+        let mut policy = Policy {
             releases: &r,
             revocations: &none,
-            min_tcb: None,
+            floor: test_floor,
+            raise: TcbRaise::default(),
         };
+        check(&s, None, &policy, &testing::roots()).unwrap();
+        policy.raise = parse_tcb_raise(&format!("ucode={}", testing::TCB.microcode + 1)).unwrap();
+        assert!(check(&s, None, &policy, &testing::roots()).is_err());
+        policy.floor = triton_attest::tcb::floor;
+        policy.raise = TcbRaise::default();
         for p in Product::ALL {
             assert_eq!(policy.min_for(p), triton_attest::tcb::floor(p), "{p}");
         }
+    }
+
+    #[test]
+    fn min_tcb_only_raises_the_floor_and_keeps_fmc() {
+        let turin = triton_attest::tcb::floor(Product::Turin);
+        let milan = triton_attest::tcb::floor(Product::Milan);
+        // Raising one component keeps the rest of the floor, FMC included.
+        let r = parse_tcb_raise("ucode=99").unwrap();
+        let t = r.apply(turin, Product::Turin);
+        assert_eq!((t.microcode, t.fmc, t.snp), (99, turin.fmc, turin.snp));
+        // A value below the floor keeps the floor.
+        let r = parse_tcb_raise("bl=0 snp=0 ucode=0 fmc=0").unwrap();
+        assert_eq!(r.apply(turin, Product::Turin), turin);
+        assert_eq!(r.apply(milan, Product::Milan), milan);
+        // FMC raises Turin and leaves products without FMC alone.
+        let r = parse_tcb_raise("fmc=3").unwrap();
+        assert_eq!(r.apply(turin, Product::Turin).fmc, Some(3));
+        assert_eq!(r.apply(milan, Product::Milan), milan);
+        for bad in ["", "ucode", "ucode=256", "x=1", "snp=1,snp=2"] {
+            assert!(parse_tcb_raise(bad).is_err(), "{bad}");
+        }
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            trust: TrustArgs,
+        }
+        let cli = Cli::try_parse_from(["t", "--min-tcb", "fmc=2,ucode=100"]).unwrap();
+        assert_eq!(cli.trust.min_tcb.unwrap().fmc, Some(2));
     }
 
     #[test]
@@ -876,7 +968,8 @@ pub(crate) mod tests {
         let policy = Policy {
             releases: &r,
             revocations: &none,
-            min_tcb: Some(testing::TCB),
+            floor: test_floor,
+            raise: TcbRaise::default(),
         };
         let err = check(
             &session(GENESIS, &[LEAF]),
@@ -908,7 +1001,8 @@ pub(crate) mod tests {
         let policy = Policy {
             releases: &r,
             revocations: &revoked,
-            min_tcb: Some(testing::TCB),
+            floor: test_floor,
+            raise: TcbRaise::default(),
         };
         let s = session(GENESIS, &[LEAF]);
         let err = check(&s, None, &policy, &testing::roots()).unwrap_err();
@@ -1035,7 +1129,8 @@ pub(crate) mod tests {
         let policy = Policy {
             releases: &r,
             revocations: &none,
-            min_tcb: Some(testing::TCB),
+            floor: test_floor,
+            raise: TcbRaise::default(),
         };
         let roots = testing::roots();
         let s = session(&record, &[LEAF]);
