@@ -124,7 +124,7 @@ where
         let after = headers
             .get(RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
-            .and_then(parse_retry_after);
+            .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()));
         if status.is_redirection() {
             let to = headers
                 .get(LOCATION)
@@ -180,17 +180,65 @@ fn retry(why: String, after: Option<Duration>) -> Outcome {
     Outcome::Retry { why, after }
 }
 
-/// `Retry-After` in seconds. The HTTP-date form falls back to the client's own backoff.
-pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+/// `Retry-After` as delta-seconds or as an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+/// A date in the past gives zero. Other forms give `None`.
+pub fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = http_date(value)?;
+    let now = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some(Duration::from_secs(at.saturating_sub(now)))
 }
 
-/// Retry timing: `attempts` requests in all, exponential from `base`, every wait at most `max`.
+/// Seconds since the epoch for an IMF-fixdate.
+fn http_date(s: &str) -> Option<u64> {
+    let w: Vec<&str> = s.split(' ').collect();
+    if w.len() != 6 || !w[0].ends_with(',') || w[5] != "GMT" {
+        return None;
+    }
+    let day: u64 = w[1].parse().ok()?;
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = months.iter().position(|m| *m == w[2])? as u64 + 1;
+    let year: u64 = w[3].parse().ok()?;
+    let t: Vec<u64> = w[4]
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    if t.len() != 3
+        || !(1..=31).contains(&day)
+        || year < 1970
+        || t[0] > 23
+        || t[1] > 59
+        || t[2] > 60
+    {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm), March-based years.
+    let (y, m) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + t[0] * 3600 + t[1] * 60 + t[2])
+}
+
+/// Retry timing: `attempts` requests in all, exponential from `base` and at most `max`. A
+/// server-directed wait is honoured in full up to `max_server`; a longer one fails the fetch.
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
     pub attempts: u32,
     pub base: Duration,
     pub max: Duration,
+    pub max_server: Duration,
 }
 
 impl Backoff {
@@ -198,12 +246,17 @@ impl Backoff {
         attempts: 4,
         base: Duration::from_secs(2),
         max: Duration::from_secs(120),
+        max_server: Duration::from_secs(900),
     };
 
     /// The wait after failed attempt `n` (from 1). `Retry-After` replaces the exponential wait.
-    pub fn delay(&self, n: u32, after: Option<Duration>) -> Duration {
-        let exp = self.base.saturating_mul(1 << (n - 1).min(16));
-        after.unwrap_or(exp).min(self.max)
+    /// `Err` carries a server-directed wait longer than `max_server`.
+    pub fn delay(&self, n: u32, after: Option<Duration>) -> Result<Duration, Duration> {
+        match after {
+            Some(wait) if wait > self.max_server => Err(wait),
+            Some(wait) => Ok(wait),
+            None => Ok(self.base.saturating_mul(1 << (n - 1).min(16)).min(self.max)),
+        }
     }
 }
 
@@ -221,7 +274,13 @@ where
                 if n == backoff.attempts {
                     return Err(err!("GET {what}: {why}, after {n} attempts"));
                 }
-                let wait = backoff.delay(n, after);
+                let wait = backoff.delay(n, after).map_err(|w| {
+                    err!(
+                        "GET {what}: {why}; the server asks to wait {}s, more than {}s",
+                        w.as_secs(),
+                        backoff.max_server.as_secs()
+                    )
+                })?;
                 log(format!(
                     "GET {what}: {why}; retry in {}s",
                     wait.as_secs_f32()
@@ -500,20 +559,70 @@ mod tests {
             attempts: 4,
             base: Duration::from_secs(2),
             max: Duration::from_secs(60),
+            max_server: Duration::from_secs(600),
         };
-        assert_eq!(b.delay(1, None), Duration::from_secs(2));
-        assert_eq!(b.delay(3, None), Duration::from_secs(8));
+        let s = Duration::from_secs;
+        assert_eq!(b.delay(1, None), Ok(s(2)));
+        assert_eq!(b.delay(3, None), Ok(s(8)));
+        assert_eq!(b.delay(40, None), Ok(s(60)));
+        // A server-directed wait is not capped to the local maximum.
+        assert_eq!(b.delay(1, Some(s(30))), Ok(s(30)));
+        assert_eq!(b.delay(1, Some(s(300))), Ok(s(300)));
+        assert_eq!(b.delay(1, Some(s(3600))), Err(s(3600)));
+    }
+
+    #[test]
+    fn retry_after_takes_seconds_and_dates() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_445_412_480); // Wed, 21 Oct 2015 07:28:00 GMT
+        let s = Duration::from_secs;
+        assert_eq!(parse_retry_after(" 12 ", now), Some(s(12)));
         assert_eq!(
-            b.delay(1, Some(Duration::from_secs(30))),
-            Duration::from_secs(30)
+            parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now),
+            Some(s(0))
         );
         assert_eq!(
-            b.delay(1, Some(Duration::from_secs(3600))),
-            Duration::from_secs(60)
+            parse_retry_after("Wed, 21 Oct 2015 07:30:30 GMT", now),
+            Some(s(150))
         );
-        assert_eq!(b.delay(40, None), Duration::from_secs(60));
-        assert_eq!(parse_retry_after(" 12 "), Some(Duration::from_secs(12)));
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        assert_eq!(
+            parse_retry_after("Thu, 22 Oct 2015 07:28:00 GMT", now),
+            Some(s(86_400))
+        );
+        assert_eq!(
+            parse_retry_after("Tue, 20 Oct 2015 07:28:00 GMT", now),
+            Some(s(0))
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 29 Feb 2032 00:00:00 GMT", std::time::UNIX_EPOCH),
+            Some(s(1_961_625_600))
+        );
+        for bad in [
+            "soon",
+            "Wed, 21 Oct 2015 07:28:00 UTC",
+            "Wed, 21 Foo 2015 07:28:00 GMT",
+            "-5",
+        ] {
+            assert_eq!(parse_retry_after(bad, now), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_server_wait_fails_instead_of_retrying_early() {
+        let b = Backoff {
+            attempts: 3,
+            base: Duration::from_millis(1),
+            max: Duration::from_millis(5),
+            max_server: Duration::from_secs(1),
+        };
+        let calls = Mutex::new(0);
+        let e = retrying("x", b, || async {
+            *calls.lock().unwrap() += 1;
+            retry("HTTP 429".into(), Some(Duration::from_secs(3600)))
+        })
+        .await
+        .unwrap_err();
+        assert!(e.0.contains("asks to wait 3600s"), "{e}");
+        assert_eq!(*calls.lock().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -522,6 +631,7 @@ mod tests {
             attempts: 3,
             base: Duration::from_millis(1),
             max: Duration::from_millis(5),
+            max_server: Duration::from_secs(1),
         };
         let calls = Mutex::new(0);
         let body = retrying("x", b, || async {

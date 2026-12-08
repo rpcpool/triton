@@ -6,6 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use triton_attest::certtable::MAX_CERT_LEN;
 use triton_attest::{CertTable, Product, Roots, Tcb, Vcek};
@@ -151,8 +152,10 @@ pub fn der(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Writes `data` to `path` through a new temporary file in the same folder, fsyncs the file,
-/// renames it over `path` and fsyncs the folder.
+/// renames it over `path` and fsyncs the folder. Each write creates its own temporary file with
+/// `O_EXCL`, so launchers that share a cache volume never touch each other's files.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -160,26 +163,56 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| err!("{}: no file name", path.display()))?;
-    let mut tmp_name = name.to_owned();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp = dir.join(tmp_name);
-    let _ = fs::remove_file(&tmp);
     let io = |e: std::io::Error| err!("write {}: {e}", path.display());
-    let result = (|| {
-        let mut f = OpenOptions::new()
+    let (tmp, mut f) = loop {
+        let mut nonce = [0u8; 8];
+        getrandom(&mut nonce);
+        let mut tmp_name = name.to_owned();
+        tmp_name.push(format!(
+            ".tmp.{}.{}.{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            hex::encode(nonce)
+        ));
+        let tmp = dir.join(tmp_name);
+        match OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o644)
-            .open(&tmp)?;
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(e)),
+        }
+    };
+    let result = (|| {
         f.write_all(data)?;
         f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)?;
         File::open(dir)?.sync_all()
     })();
     if result.is_err() {
+        // Only this write's own temporary file, never another writer's.
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(io)
+}
+
+/// Fills `buf` from the kernel's random source; the time is the fallback.
+fn getrandom(buf: &mut [u8]) {
+    // SAFETY: `buf` is valid for `buf.len()` bytes.
+    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+    if n != buf.len() as isize {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        for (b, x) in buf.iter_mut().zip(t.to_le_bytes()) {
+            *b = x;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -376,6 +409,22 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert!(write_atomic(&dir.join("missing/f"), b"x").is_err());
+        // Concurrent writers each use their own temporary file, and one complete copy wins.
+        let threads: Vec<_> = (0..8u8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        write_atomic(&path, &[i; 4096]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let got = fs::read(&path).unwrap();
+        assert_eq!(got.len(), 4096);
+        assert!(got.iter().all(|&b| b == got[0]));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }
 }

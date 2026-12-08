@@ -6,7 +6,9 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use std::io::Write as _;
+
+use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
@@ -237,9 +239,27 @@ async fn stop(child: &mut Child, pid: libc::pid_t, grace: Duration) {
     }
 }
 
+/// Reads the console from QEMU and parses it. A detached thread forwards it to stdout through a
+/// bounded queue, so a stalled stdout drops output instead of blocking the parse, QEMU or exit.
 async fn pump(mut out: ChildStdout) -> Console {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        let mut stdout = std::io::stdout();
+        for chunk in rx {
+            if stdout
+                .write_all(&chunk)
+                .and_then(|()| stdout.flush())
+                .is_err()
+            {
+                // A closed stdout: keep draining so the sender never blocks.
+                continue;
+            }
+        }
+        let _ = done_tx.send(());
+    });
     let mut console = Console::default();
-    let mut stdout = tokio::io::stdout();
+    let mut dropped = 0usize;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         let n = match out.read(&mut buf).await {
@@ -247,12 +267,19 @@ async fn pump(mut out: ChildStdout) -> Console {
             Ok(n) => n,
         };
         console.feed(&buf[..n]);
-        // A closed stdout must not stop the reads, or QEMU would block on the pipe.
-        if stdout.write_all(&buf[..n]).await.is_ok() {
-            let _ = stdout.flush().await;
+        if tx.try_send(buf[..n].to_vec()).is_err() {
+            dropped += n;
         }
     }
     console.finish();
+    drop(tx);
+    if dropped > 0 {
+        log(format!(
+            "stdout stalled; {dropped} console bytes not forwarded"
+        ));
+    }
+    // Lets the writer drain, but never waits on a blocked stdout for long.
+    let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
     console
 }
 
