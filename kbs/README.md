@@ -50,8 +50,8 @@ The guest needs no outbound traffic. The host fetches the VCEK chain and passes 
 
 The genesis record, the RA-TLS leaf and the evidence endpoint each carry the VCEK that signs the report. Before genesis or unsealing, the init finds that VCEK and checks it. Without a verified VCEK it powers off.
 
-1. It takes a report with `SNP_GET_EXT_REPORT`. If the host's certificate table holds a VCEK, the init uses it.
-2. If that table is empty, the init reads `/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/snp-certs/raw` (`CONFIG_FW_CFG_SYSFS=y`). Without the file it powers off with `VCEK: the host certificate table is empty and fw_cfg opt/one.triton/snp-certs is missing`.
+1. It takes a report with `SNP_GET_REPORT`. The init never asks the host for its SNP certificate table, so no host-supplied table reaches a parser outside `triton_attest::certtable`.
+2. It reads `/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/snp-certs/raw` (`CONFIG_FW_CFG_SYSFS=y`). Without the file it powers off with `VCEK: fw_cfg opt/one.triton/snp-certs is missing`.
 3. The fw_cfg file is a GHCB certificate table: 24-byte entries of GUID, little-endian u32 offset and u32 length, then a 24-byte zero entry, then the DER certificates. The GUIDs are the VCEK, ASK and ARK GUIDs from the GHCB specification. `triton_attest::certtable` parses it strictly: exactly one VCEK, ASK and ARK, each 1 to 4096 bytes, back to back after the terminator in entry order, with no trailing bytes.
 4. The fw_cfg table is host input, so the init trusts none of it before these checks: the VCEK chains to the pinned ASK, the table's ASK and ARK equal the pinned ones, the VCEK's hwID and TCB equal the report's CHIP_ID and REPORTED_TCB, and the VCEK signs the report. Any failure powers the VM off.
 5. Every later report must match the same VCEK and verify with it. A report after a host TCB change does not, so the evidence endpoint answers 503 until the VM restarts with a new VCEK.
@@ -117,9 +117,9 @@ The host attaches one raw block device. The host is untrusted, so the guest trea
 - **Tamper detection.** dm-crypt authenticates each 4 KiB block with its sector number and a random IV. A block that the host changed, moved or wrote reads as an I/O error, never as plaintext.
 - **Journal.** dm-integrity writes data and tag through its journal, so a crash or power loss leaves each block either old or new. Without it a torn write leaves a block whose tag does not match, which reads as an I/O error, and ext4 cannot recover from that. Bitmap mode cannot recompute AEAD tags. The journal doubles the write volume, which is small for the KBS.
 - **Slot format.** Magic `TKBSDISK`, version 2, a zero reserved field, a nonzero u64 generation, the blob length, the sealed TMK blob from `seal.rs` and zero padding, in one 512-byte sector. The seal header, which is the AES-GCM AAD, holds the same generation, so the host cannot change a slot's generation without breaking the seal.
-- **Boot.** The init parses both slots before it opens `/dev/sev-guest`. Two slots that read back as all zeros are a blank header, and boot runs genesis after it opens `/dev/sev-guest`. A slot that cannot be read counts as unusable, so the other slot is still tried, and it also blocks genesis. Otherwise boot unseals the slot with the highest generation that opens, matches its sealed generation and meets `MIN_SEAL_TCB`. It logs every non-blank slot that it skips as `data disk slot X ignored: <reason>`. If no slot qualifies, it logs each one as `unusable` and powers off with `no data disk header slot holds a usable sealed TMK; a handoff or recovery is required`. Boot writes a slot only to reseal.
+- **Boot.** The init parses both slots before it opens `/dev/sev-guest`. Two slots that read back as all zeros are a blank header, and boot runs genesis after it opens `/dev/sev-guest`. A slot that cannot be read counts as unusable, so the other slot is still tried, and it also blocks genesis. Otherwise boot unseals the slot with the highest generation that opens, matches its sealed generation and meets the [seal TCB floor](#seal-tcb-floor). A firmware error from `SNP_GET_DERIVED_KEY` powers off at once and never makes boot try the other slot. A seal under a TCB above COMMITTED_TCB is skipped before the firmware is asked. It logs every non-blank slot that it skips as `data disk slot X ignored: <reason>`. If no slot qualifies, it logs each one as `unusable` and powers off with `no data disk header slot holds a usable sealed TMK; a handoff or recovery is required`. Boot writes a slot only to reseal.
 - **Reseal.** When the committed TCB moved, the init seals TMK at generation + 1 into the other slot, writes it with `pwrite` and waits for `fsync`. On a block device, `fsync` writes the page cache and flushes the device write cache. The active slot is never written in place, so a torn write leaves the old slot in use.
-- **Rollback.** The host can corrupt the newest slot to make the init fall back to the older one. This is the same rollback as replacing the whole disk with an older copy. A generation counter checked against peers is the planned fix.
+- **Rollback.** The host can serve an older copy of the disk or of single data blocks. Peer-checked state counters, planned with handoff, will detect this.
 - **Genesis.** Boot runs genesis only on a blank header. An unreadable, malformed or unopenable slot powers off, even when the other slot is blank. Genesis reads a new 256-bit TMK from the kernel RNG with `getrandom(GRND_NONBLOCK)`, and fails closed if the RNG is not seeded. It seals TMK, wipes the data area through dm-crypt so every tag is valid, creates ext4, writes `genesis-pending`, zeroes slot B and writes slot A at generation 1 last. A failure before the slot A write leaves a blank header, so the next boot runs genesis again. The same boot then writes the genesis record and removes `genesis-pending`. A boot that finds `genesis-pending` on a sealed disk writes the record again.
 - **Tools.** Static `dmsetup` (lvm2 2.03.39, `make device-mapper`) and `mke2fs` (e2fsprogs 1.47.4, no fuse and no libarchive) from the pinned nixpkgs. They are in the initrd and in `measurements.json`.
 
@@ -143,10 +143,43 @@ The genesis doc is canonical JSON (RFC 8785: sorted keys, no whitespace, no esca
 
 The doc holds no time, because the VM has no trusted clock. It holds no MEASUREMENT or TCB: the report carries both, signed by the chip. The doc is a function of TMK and the release, so a rewrite after an interrupted boot gives the same doc.
 
-- **Report.** REPORT_DATA is SHA-512 of the canonical doc. This value is the genesis hash, and clients pin it. The init gets the report and the VCEK from `SNP_GET_EXT_REPORT` and checks the VCEK chain, the signature and REPORT_DATA before it stores anything.
+- **Report.** REPORT_DATA is SHA-512 of `triton-kbs/v1 genesis` followed by the canonical doc. This value is the genesis hash, and clients pin it. The init gets the report from `SNP_GET_REPORT`, takes the VCEK from [VCEK](#vcek), and checks the VCEK chain, the signature and REPORT_DATA before it stores anything.
 - **Record.** `{"doc": "<canonical doc>", "report": "<base64url raw report>", "v": 1, "vcek": "<base64url DER VCEK>"}`, at most 16 KiB. `vcek` is optional in the format. The init always fills it with the verified VCEK from [VCEK](#vcek). A verifier fetches the VCEK from AMD KDS when a record has none. It is `genesis.json` on the encrypted data area. Every boot loads it and checks that it names the keys of the unsealed TMK, and powers off if it does not. The init then logs `genesis <hash>`.
 - **Endpoint.** The init serves the stored bytes at `GET /.well-known/triton-kbs/genesis` on its own TLS listener. The proxy never forwards the path to Trustee.
 - **Client.** `triton kbs verify` parses the record strictly, verifies the report against the pinned AMD roots, a MEASUREMENT allowlist, the guest policy and a TCB minimum, and requires the doc release to be the allowlisted release. It checks that the live TLS leaf names the host of `--url` in its subjectAltName. It then checks that the genesis CA key signs the live TLS leaf and that the leaf's binding doc names the genesis keys. Last it compares the genesis hash with the pin. Trust on first use needs `--tofu`. See the root `README.md`.
+
+## Seal TCB floor
+
+`MIN_SEAL_TCB` in `config.rs` holds one floor per product. The product is the one whose pinned ASK signs the chip's VCEK. Genesis refuses a COMMITTED_TCB below the floor, and boot refuses a seal below it.
+
+| Product | FMC | Bootloader | TEE | SNP | Microcode |
+|---|---|---|---|---|---|
+| Milan | - | 4 | 0 | 31 (0x1F) | 222 (0xDE) |
+| Genoa | - | 10 | 0 | 30 (0x1E) | 88 (0x58) |
+| Turin | 1 | 2 | 2 | 6 | 98 (0x62) |
+
+- **Milan.** SEV firmware 1.58.03 ([AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3059.html), [release notes](https://www.amd.com/en/developer/sev.html)), microcode from [AMD-SB-3027](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3027.html).
+- **Genoa.** SEV firmware 1.58.04 ([AMD-SB-3059](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3059.html), [release notes](https://www.amd.com/en/developer/sev.html)), microcode from [AMD-SB-3027](https://www.amd.com/en/resources/product-security/bulletin/AMD-SB-3027.html).
+- **Turin.** The TCB of the current Turin hosts.
+
+## RA-TLS binding doc
+
+Each boot makes a TLS key and an HPKE key and binds them to the KBS identity in a binding doc. The doc is canonical JSON like the genesis doc.
+
+| Field | Content |
+|---|---|
+| `v` | The format version, 1. |
+| `tls_spki_sha256` | SHA-256 of the leaf's DER SubjectPublicKeyInfo, as hex. |
+| `hpke_pub` | The per-boot HPKE key. |
+| `ca_pub`, `token_pub`, `reg_pub` | The keys derived from TMK for `ca_epoch`. |
+| `release` | This build's release tag. |
+| `host_data` | 0. |
+| `state_version` | The sealed state version. |
+| `ca_epoch` | The sealed CA epoch. |
+
+- **Leaf.** REPORT_DATA is SHA-512 of `triton-kbs/v1` followed by the canonical doc. The leaf carries the report, the VCEK and the doc in its CMW extension.
+- **Evidence.** `GET /.well-known/triton-kbs/evidence?nonce=<64 hex>` returns a fresh report whose REPORT_DATA is SHA-512 of `triton-kbs/v1 evidence`, the nonce and the leaf's REPORT_DATA.
+- **Monotonic fields.** `state_version` and `ca_epoch` only rise, so a client can refuse values lower than ones it saw.
 
 ## Trustee
 
@@ -157,13 +190,13 @@ The image runs vanilla Trustee: `kbs` and the gRPC attestation service `grpc-as`
 - **Processes.** `TRITON_KBS_CHILD` starts `grpc-as` on `127.0.0.1:50004` and `kbs` on `127.0.0.1:8080`. The supervisor restarts each one on its own, and a sixth failure in a row of either powers the VM off.
 - **Config.** `kbs.toml`, `as.json` and `no-token-signer.pem` are in the initrd under `/etc/trustee`, so the measurement covers them. Nothing comes from the host. `kbs` serves plain HTTP on loopback. `[admin]` is `DenyAll`, so every admin path answers 401 on loopback, and the proxy never forwards one. Trustee trusts one attestation token signer, `no-token-signer.pem`, whose private key was destroyed when it was made. It is a temporary placeholder: no token verifies, so every resource request fails before the policy runs, until the triton plugin brings a token key derived from TMK.
 - **Storage.** The KBS resource policy and resources are under `/var/lib/triton-kbs/trustee` on the encrypted data disk (LocalFs). RCAR sessions, the AS policies and reference values stay in memory, so each AS start loads Trustee's built-in policies.
-- **Policy.** The resource policy denies every request until the triton plugin exists. Its `platform_ok` rule holds the platform rules for later allow rules: an affirming SNP EAR, no debug, no migration agent, and a reported TCB at or above `MIN_SEAL_TCB`. A unit test keeps `min_tcb` equal to `MIN_SEAL_TCB`. Trustee keeps a stored policy and never replaces it, so before each start the init writes the image's `resource-policy.rego` over the stored copy.
+- **Policy.** The resource policy denies every request until the triton plugin exists. Its `platform_ok` rule holds the platform rules for later allow rules: an affirming SNP EAR, no debug, no migration agent, and a reported TCB at or above `min_tcb`. Trustee's claims name no product and no policy may read `fmc`, so `min_tcb` is the lowest value of each component of the [seal TCB floor](#seal-tcb-floor). A unit test keeps them in sync. Trustee keeps a stored policy and never replaces it, so before each start the init writes the image's `resource-policy.rego` over the stored copy.
 - **VCEKs.** The VM has no outbound network, so the AS cannot reach AMD KDS. `as.json` sets the SNP verifier's `vcek_sources` to one `OfflineStore` at `/run/triton-kbs/kds-store`. Before Trustee starts, the init writes its own verified VCEK there as `vcek/<hwid>/<tcb>_vcek.der` and `vcek/<hwid>/vcek.der`, the names Trustee v0.23.0 looks up. Trustee then verifies guests on the same chip and TCB. A guest on another chip must send its certificate chain in its evidence, which Trustee checks against its own AMD roots. A shared store for other chips is a follow-up.
 - **Start.** The init starts Trustee only after it has unsealed TMK, opened the data disk, written the policy and the VCEK, and bound port 443. It configures the network at boot.
 
 ### One TLS listener
 
-The init terminates TLS on port 443 and forwards the KBS protocol paths to Trustee on loopback. Trustee never holds the RA-TLS key. A Trustee bug in actix, OpenSSL, regorus or a plugin therefore cannot leak the key that the binding doc names, and Trustee's own TLS stack stays off. The init alone serves the evidence path, and it keeps the connection limits and timeouts from `tls.rs`. The alternative was to give Trustee the leaf. That needs the key in a file, a second listener or SNI routing for the evidence path, and a second TLS configuration to audit.
+The init terminates TLS on port 443 and forwards the KBS protocol paths to Trustee on loopback. A client must send a full request head within 5 seconds, and an idle keep-alive connection closes after the same time. The proxy reads the whole request body, at most 256 KiB within 5 seconds, before the request takes one of the 64 Trustee slots. A slow client therefore holds only its own connection. Every client reaches the guest from the host's user-mode NAT address, so the listener has no per-address cap. Trustee never holds the RA-TLS key. A Trustee bug in actix, OpenSSL, regorus or a plugin therefore cannot leak the key that the binding doc names, and Trustee's own TLS stack stays off. The init alone serves the evidence path, and it keeps the connection limits and timeouts from `tls.rs`. The alternative was to give Trustee the leaf. That needs the key in a file, a second listener or SNI routing for the evidence path, and a second TLS configuration to audit.
 
 The proxy forwards only `POST /kbs/v0/auth`, `POST /kbs/v0/attest` and `GET /kbs/v0/resource/<repo>/<type>/<tag>`. A query string, any other path and any other method get 404 from the init. It forwards the `Accept`, `Authorization`, `Content-Type` and `Cookie` request headers and returns `Content-Type`, `Set-Cookie` and `WWW-Authenticate`. Bodies are capped at 256 KiB in and 1 MiB out, 64 requests may be in flight, and Trustee has 2 s to accept and 30 s to answer. Otherwise the client gets 413, 502, 503 or 504.
 
@@ -182,7 +215,7 @@ These build-time variables go into the measured binary:
 | `TRITON_KBS_RELEASE` | The release tag in the binding doc. |
 | `TRITON_KBS_DATA_DEVICE` | The data disk device. The image build sets `/dev/vda`. Unset makes every boot power off. |
 | `TRITON_KBS_DATA_FSTYPE` | The filesystem on the encrypted data area. The default is `ext4`. |
-| `TRITON_KBS_SERVER_NAMES` | The DNS names and IP addresses in the RA-TLS leaf's subjectAltName, separated by commas or whitespace. The flake sets `serverNames`, by default `kbs.ontriton.io 10.43.0.52`: the public host and the in-cluster Service address. A bad entry powers the VM off. |
+| `TRITON_KBS_SERVER_NAMES` | The DNS names and IP addresses in the RA-TLS leaf's subjectAltName, separated by commas or whitespace. The flake sets `serverNames` to `kbs.ontriton.io`, the public host. The leaf names no IP address, so clients in the cluster also connect by name. A bad entry powers the VM off. |
 | `TRITON_KBS_CHILD` | The supervised services, separated by `;`. Each is a whitespace-separated argv with an absolute path. Unset runs none. The flake sets `grpc-as` and `kbs`. Each service restarts with backoff from 1 s to 30 s; the sixth failure in a row powers the VM off. |
 
 ## Build inputs

@@ -849,9 +849,10 @@ pub(crate) mod tests {
         let leaves = [LEAF.to_vec()];
         check_host("https://kbs.ontriton.io", &leaves).unwrap();
         check_host("https://KBS.ontriton.io:443/", &leaves).unwrap();
+        check_host("https://192.0.2.51:8443", &leaves).unwrap();
         for url in [
             "https://other.ontriton.io",
-            "https://192.0.2.1",
+            "https://192.0.2.52",
             "https://[::1]",
         ] {
             let err = check_host(url, &leaves).unwrap_err();

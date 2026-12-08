@@ -2,8 +2,8 @@
 //! pinned ARK. Extension OIDs follow the AMD VCEK certificate specification (57230).
 
 use sev::certs::snp::{Certificate, Verifiable as _};
-use x509_cert::der::Decode as _;
 use x509_cert::der::asn1::{Ia5StringRef, ObjectIdentifier};
+use x509_cert::der::{Decode as _, Encode as _};
 
 use crate::roots::{Product, Roots};
 use crate::tcb::Tcb;
@@ -29,6 +29,17 @@ pub struct Vcek {
 impl Vcek {
     pub fn from_der(der: &[u8]) -> Result<Self> {
         let x509 = x509_cert::Certificate::from_der(der).map_err(|e| Error::Vcek(e.to_string()))?;
+        // The ASK signature check re-encodes the TBS, so the input must be its own encoding.
+        if x509.to_der().ok().as_deref() != Some(der) {
+            return Err(Error::Vcek(
+                "the certificate is not in canonical DER".into(),
+            ));
+        }
+        if x509.tbs_certificate().signature() != x509.signature_algorithm() {
+            return Err(Error::Vcek(
+                "the TBS and outer signature algorithms differ".into(),
+            ));
+        }
         let ext = |oid: ObjectIdentifier| -> Option<&[u8]> {
             x509.tbs_certificate()
                 .extensions()?
@@ -62,8 +73,14 @@ impl Vcek {
         let hw_id = ext(OID_HW_ID)
             .ok_or_else(|| Error::Vcek("missing hwID extension".into()))?
             .to_vec();
+        let cert = Certificate::from_der(der).map_err(|e| Error::Vcek(e.to_string()))?;
+        if cert.to_der().ok().as_deref() != Some(der) {
+            return Err(Error::Vcek(
+                "the certificate is not in canonical DER".into(),
+            ));
+        }
         Ok(Self {
-            cert: Certificate::from_der(der).map_err(|e| Error::Vcek(e.to_string()))?,
+            cert,
             product_name,
             tcb,
             hw_id,
@@ -154,13 +171,41 @@ mod tests {
     #[test]
     fn tampered_vcek_does_not_chain() {
         let mut der = MILAN_VCEK.to_vec();
-        // Byte 40 sits inside the TBS issuer name, so the ASK signature no longer covers it.
-        der[40] ^= 0xff;
+        // The first "SEV-Milan" is the issuer CN, so the ASK signature no longer covers it.
+        let at = der.windows(9).position(|w| w == b"SEV-Milan").unwrap();
+        der[at + 4] = b'X';
         let vcek = Vcek::from_der(&der).unwrap();
         assert!(matches!(
             vcek.chain_to_pinned_root(),
             Err(Error::UntrustedVcek)
         ));
+    }
+
+    #[test]
+    fn mismatched_signature_algorithms_are_rejected() {
+        // RSASSA-PSS with SHA-384 (`...01 0a`): change the outer OID to RSA SHA-384 (`...01 0c`).
+        let pss = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
+        let last = MILAN_VCEK
+            .windows(pss.len())
+            .rposition(|w| w == pss)
+            .unwrap();
+        let mut outer = MILAN_VCEK.to_vec();
+        outer[last + 8] = 0x0c;
+        let err = Vcek::from_der(&outer).unwrap_err().to_string();
+        assert!(err.contains("signature algorithms differ"), "{err}");
+    }
+
+    #[test]
+    fn non_canonical_der_is_rejected() {
+        // blSPL, 1.3.6.1.4.1.3704.1.3.1, with an explicit `critical FALSE`.
+        let oid = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x01];
+        let der = crate::testing::with_explicit_default(MILAN_VCEK, &oid);
+        assert_ne!(der, MILAN_VCEK);
+        // The decoder accepts it and re-encodes the signed bytes, so only the guard rejects it.
+        let x509 = x509_cert::Certificate::from_der(&der).unwrap();
+        assert_eq!(x509.to_der().unwrap(), MILAN_VCEK);
+        let err = Vcek::from_der(&der).unwrap_err().to_string();
+        assert!(err.contains("not in canonical DER"), "{err}");
     }
 
     #[test]

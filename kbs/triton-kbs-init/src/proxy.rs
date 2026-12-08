@@ -37,8 +37,11 @@ pub struct Limits {
     pub max_request_body: usize,
     /// The largest Trustee response body. Larger bodies get 502.
     pub max_response_body: usize,
-    /// Requests in flight to Trustee. The rest get 503.
+    /// Requests in flight to Trustee. The rest get 503. A request takes a slot only after its
+    /// body has arrived.
     pub max_in_flight: usize,
+    /// Time to receive the request body. Slower clients get 408.
+    pub body_timeout: Duration,
     /// Time to connect to Trustee.
     pub connect_timeout: Duration,
     /// Time from connect to the full Trustee response. Slower answers get 504.
@@ -51,6 +54,7 @@ impl Default for Limits {
             max_request_body: 256 * 1024,
             max_response_body: 1024 * 1024,
             max_in_flight: 64,
+            body_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(2),
             response_timeout: Duration::from_secs(30),
         }
@@ -113,12 +117,19 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
     if !allowed(request.method(), request.uri()) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let (parts, body) = request.into_parts();
+    let body = match timeout(
+        proxy.limits.body_timeout,
+        to_bytes(body, proxy.limits.max_request_body),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
     let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let (parts, body) = request.into_parts();
-    let Ok(body) = to_bytes(body, proxy.limits.max_request_body).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Ok(uri) = Uri::builder().path_and_query(parts.uri.path()).build() else {
         return StatusCode::BAD_REQUEST.into_response();

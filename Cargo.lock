@@ -3832,7 +3832,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sev",
  "sha2 0.11.1",
  "thiserror",
  "tokio",
