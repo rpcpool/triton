@@ -40,7 +40,6 @@ zeroize = "1"
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "mount", "process", "rand", "system"] }
-sev = { version = "9", default-features = false, features = ["snp", "crypto_nossl"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

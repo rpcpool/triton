@@ -1,6 +1,6 @@
 //! The genesis record: the KBS identity that genesis created, bound to an SNP report.
 //! The genesis doc names the TMK-derived public keys. REPORT_DATA is SHA-512 of its canonical
-//! JSON, and that hash is the value clients pin. The record adds the raw report and, when the
+//! JSON with a domain prefix, and that hash is the value clients pin. The record adds the raw report and, when the
 //! host supplies one, the VCEK.
 
 use base64::Engine as _;
@@ -11,7 +11,7 @@ use p256::pkcs8::DecodePublicKey as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha512};
 use x509_cert::der::asn1::ObjectIdentifier;
-use x509_cert::der::{Decode as _, Encode as _};
+use x509_cert::der::{Decode as _, Reader as _, SliceReader};
 
 use crate::allowlist::check_release_tag;
 use crate::binding::BindingDoc;
@@ -31,6 +31,8 @@ pub const MAX_VCEK_LEN: usize = 4 * 1024;
 pub const MAX_DOC_LEN: usize = 2 * 1024;
 /// The largest base64url public key in the doc.
 const MAX_KEY_LEN: usize = 256;
+/// Domain separator hashed before the canonical genesis doc.
+pub const DOMAIN: &[u8] = b"triton-kbs/v1 genesis";
 /// `ecdsa-with-SHA256`, the only signature the KBS CA makes.
 const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 
@@ -109,9 +111,12 @@ impl GenesisDoc {
         Ok(doc)
     }
 
-    /// `SHA-512(canonical JSON)`: the REPORT_DATA of the genesis report and the pinned value.
+    /// `SHA-512("triton-kbs/v1 genesis" || canonical JSON)`: the REPORT_DATA of the genesis
+    /// report and the pinned value.
     pub fn hash(&self) -> Result<[u8; 64]> {
-        Ok(Sha512::digest(self.canonical_json()?).into())
+        let mut h = Sha512::new_with_prefix(DOMAIN);
+        h.update(self.canonical_json()?);
+        Ok(h.finalize().into())
     }
 }
 
@@ -307,7 +312,8 @@ pub fn verify_leaf_for_genesis(
     Ok((verified, binding))
 }
 
-/// Checks that the P-256 key in `ca_pub` (base64url SPKI) signed the DER certificate.
+/// Checks that the P-256 key in `ca_pub` (base64url SPKI) signed the DER certificate. The
+/// signature covers the TBS bytes as received, and both algorithm fields are ECDSA SHA-256.
 pub fn check_issued_by(cert_der: &[u8], ca_pub: &str) -> Result<()> {
     let err = |m: String| Error::Genesis(m);
     let spki = URL_SAFE_NO_PAD
@@ -317,23 +323,38 @@ pub fn check_issued_by(cert_der: &[u8], ca_pub: &str) -> Result<()> {
         .map_err(|e| err(format!("ca_pub is not a P-256 key: {e}")))?;
     let cert =
         x509_cert::Certificate::from_der(cert_der).map_err(|e| err(format!("certificate: {e}")))?;
-    if cert.signature_algorithm().oid != ECDSA_SHA256 {
-        return Err(err(
-            "the certificate is not signed with ECDSA SHA-256".into()
-        ));
+    for (name, alg) in [
+        ("outer", cert.signature_algorithm()),
+        ("TBS", cert.tbs_certificate().signature()),
+    ] {
+        if alg.oid != ECDSA_SHA256 || alg.parameters.is_some() {
+            return Err(err(format!(
+                "the {name} signature algorithm is not ECDSA SHA-256"
+            )));
+        }
     }
-    let tbs = cert
-        .tbs_certificate()
-        .to_der()
-        .map_err(|e| err(format!("certificate: {e}")))?;
+    let tbs = raw_tbs(cert_der).map_err(|e| err(format!("certificate: {e}")))?;
     let sig = cert
         .signature()
         .as_bytes()
         .ok_or_else(|| err("the certificate signature has unused bits".into()))?;
     let sig = DerSignature::try_from(sig)
         .map_err(|_| err("the certificate signature is not DER ECDSA".into()))?;
-    key.verify(&tbs, &sig)
+    key.verify(tbs, &sig)
         .map_err(|_| err("the genesis CA key did not sign the certificate".into()))
+}
+
+/// The TBSCertificate TLV of a DER certificate, as its raw bytes.
+pub(crate) fn raw_tbs(cert_der: &[u8]) -> x509_cert::der::Result<&[u8]> {
+    let mut reader = SliceReader::new(cert_der)?;
+    let tbs = reader.sequence(|inner| {
+        let tbs = inner.tlv_bytes()?;
+        inner.tlv_bytes()?;
+        inner.tlv_bytes()?;
+        Ok::<_, x509_cert::der::Error>(tbs)
+    })?;
+    reader.finish()?;
+    Ok(tbs)
 }
 
 #[cfg(test)]
@@ -365,7 +386,10 @@ mod tests {
         assert_eq!(GenesisDoc::from_canonical_json(&json).unwrap(), doc());
         let map: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(serde_json::to_vec(&map).unwrap(), json);
-        assert_eq!(
+        let mut h = Sha512::new_with_prefix(b"triton-kbs/v1 genesis");
+        h.update(&json);
+        assert_eq!(doc().hash().unwrap(), <[u8; 64]>::from(h.finalize()));
+        assert_ne!(
             doc().hash().unwrap(),
             <[u8; 64]>::from(Sha512::digest(&json))
         );

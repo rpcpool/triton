@@ -96,7 +96,7 @@ qemu-system-x86_64 \
   -serial stdio
 ```
 
-`data.img` is the data disk, a raw block device of at least 32 MiB. Do not format it. A blank disk runs genesis. `snp-certs.bin` is the GHCB certificate table with this chip's VCEK, ASK and ARK. The guest needs it when the host's SNP certificate table is empty. `restrict=on` blocks every guest connection to the host and the internet. The `hostfwd` rule still forwards the host's port 443 to the guest. `romfile=` keeps the NIC option ROM out of the guest firmware. `-no-reboot` turns the guest power-off and the `panic=-1` reboot into a QEMU exit.
+`data.img` is the data disk, a raw block device of at least 32 MiB. Do not format it. A blank disk runs genesis. `snp-certs.bin` is the GHCB certificate table with this chip's VCEK, ASK and ARK. The guest takes its VCEK only from this file. `restrict=on` blocks every guest connection to the host and the internet. The `hostfwd` rule still forwards the host's port 443 to the guest. `romfile=` keeps the NIC option ROM out of the guest firmware. `-no-reboot` turns the guest power-off and the `panic=-1` reboot into a QEMU exit.
 
 | Parameter | Value | Part of `MEASUREMENT` |
 |---|---|---|

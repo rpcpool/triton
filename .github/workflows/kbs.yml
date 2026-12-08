@@ -680,8 +680,8 @@ jobs:
             grep -Fx 'triton-kbs-init: test: request over the forwarded port' console.log
             grep -Fx 'triton-kbs-init: test: outbound connection to the host blocked' console.log
             grep -F 'DNS:kbs.ontriton.io' fwd-san.txt
-            grep -F 'IP Address:10.43.0.52' fwd-san.txt
-            hash=$(python3 -c 'import hashlib, json, sys; print(hashlib.sha512(json.load(open(sys.argv[1]))["doc"].encode()).hexdigest())' fwd-genesis.json)
+            if grep -F 'IP Address' fwd-san.txt; then exit 1; fi
+            hash=$(python3 -c 'import hashlib, json, sys; print(hashlib.sha512(b"triton-kbs/v1 genesis" + json.load(open(sys.argv[1]))["doc"].encode()).hexdigest())' fwd-genesis.json)
             grep -Fx "triton-kbs-init: genesis $hash" console.log
           }
           uuid() { grep -oE 'EXT4-fs \(dm-[0-9]+\): mounted filesystem [0-9a-f-]{36}' console.log | awk '{print $NF}'; }
