@@ -234,13 +234,41 @@ pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Vec<Measured>> {
         &assets[2],
         &sigstore::trusted_root()?,
     )?;
-    let folder = dir.join(tag);
-    std::fs::create_dir_all(&folder).with_context(|| format!("create {}", folder.display()))?;
-    for (name, bytes) in ASSETS.iter().zip(&assets) {
-        let path = folder.join(name);
+    save(dir, tag, &assets)?;
+    Ok(measured.into_iter().map(|(m, _)| m).collect())
+}
+
+/// Whether `folder` holds every release asset. A partial folder is a cache miss.
+pub fn complete(folder: &Path) -> bool {
+    ASSETS.iter().all(|name| folder.join(name).is_file())
+}
+
+/// Writes the assets to a private folder, then renames it to `dir/<tag>` in one step. If another
+/// run saved the tag first, its copy stays; a partial folder from an older run is replaced.
+pub fn save(dir: &Path, tag: &str, assets: &[Vec<u8>]) -> anyhow::Result<()> {
+    check_release_tag(tag)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let tmp = tempfile::Builder::new()
+        .prefix(&format!(".{tag}."))
+        .tempdir_in(dir)
+        .with_context(|| format!("create a folder in {}", dir.display()))?;
+    for (name, bytes) in ASSETS.iter().zip(assets) {
+        let path = tmp.path().join(name);
         std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
     }
-    Ok(measured.into_iter().map(|(m, _)| m).collect())
+    let folder = dir.join(tag);
+    if std::fs::rename(tmp.path(), &folder).is_ok() {
+        let _ = tmp.keep();
+        return Ok(());
+    }
+    if complete(&folder) {
+        return Ok(());
+    }
+    std::fs::remove_dir_all(&folder)
+        .with_context(|| format!("remove the partial {}", folder.display()))?;
+    std::fs::rename(tmp.path(), &folder).with_context(|| format!("save {}", folder.display()))?;
+    let _ = tmp.keep();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -307,6 +335,45 @@ mod tests {
             signer(TAG).san(),
             "https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/kbs-v0.1.0"
         );
+    }
+
+    #[test]
+    fn saves_are_whole_or_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(TAG);
+        let assets = |b: u8| vec![vec![b]; 3];
+        assert!(!complete(&folder));
+        // A partial folder from an interrupted older run is a miss, and a save replaces it.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(ASSETS[0]), b"old").unwrap();
+        assert!(!complete(&folder));
+        save(dir.path(), TAG, &assets(1)).unwrap();
+        assert!(complete(&folder));
+        assert_eq!(std::fs::read(folder.join(ASSETS[2])).unwrap(), [1]);
+        // A later save keeps the complete copy, and no private folder is left behind.
+        save(dir.path(), TAG, &assets(2)).unwrap();
+        assert_eq!(std::fs::read(folder.join(ASSETS[2])).unwrap(), [1]);
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+        assert!(save(dir.path(), "../x", &assets(1)).is_err());
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_complete_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..8u8 {
+                let dir = dir.path();
+                scope.spawn(move || save(dir, TAG, &vec![vec![i]; 3]).unwrap());
+            }
+        });
+        let folder = dir.path().join(TAG);
+        assert!(complete(&folder));
+        let first = std::fs::read(folder.join(ASSETS[0])).unwrap();
+        for name in ASSETS {
+            assert_eq!(std::fs::read(folder.join(name)).unwrap(), first, "{name}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
