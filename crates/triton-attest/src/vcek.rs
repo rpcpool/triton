@@ -196,6 +196,19 @@ mod tests {
     }
 
     #[test]
+    fn non_canonical_der_is_rejected() {
+        // blSPL, 1.3.6.1.4.1.3704.1.3.1, with an explicit `critical FALSE`.
+        let oid = [0x2b, 0x06, 0x01, 0x04, 0x01, 0x9c, 0x78, 0x01, 0x03, 0x01];
+        let der = crate::testing::with_explicit_default(MILAN_VCEK, &oid);
+        assert_ne!(der, MILAN_VCEK);
+        // The decoder accepts it and re-encodes the signed bytes, so only the guard rejects it.
+        let x509 = x509_cert::Certificate::from_der(&der).unwrap();
+        assert_eq!(x509.to_der().unwrap(), MILAN_VCEK);
+        let err = Vcek::from_der(&der).unwrap_err().to_string();
+        assert!(err.contains("not in canonical DER"), "{err}");
+    }
+
+    #[test]
     fn der_round_trips() {
         let vcek = Vcek::from_der(MILAN_VCEK).unwrap();
         assert_eq!(vcek.to_der().unwrap(), MILAN_VCEK);

@@ -1470,6 +1470,15 @@ fn the_genesis_ca_check_needs_ecdsa_sha256_in_both_algorithm_fields() {
     let other = crate::ratls::spki_b64(&DerivedKeys::derive(&[4; 32], 0).ca).unwrap();
     assert!(check_issued_by(&inst.leaf_der, &other).is_err());
 
+    // The same TBS values in another encoding: the signature covers the received bytes only.
+    let reencoded = testing::with_explicit_default(&inst.leaf_der, &[0x55, 0x1d, 0x11]);
+    let cert = x509_cert::Certificate::from_der(&reencoded).unwrap();
+    assert_eq!(cert.to_der().unwrap(), inst.leaf_der);
+    let err = check_issued_by(&reencoded, &ca_pub)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("did not sign"), "{err}");
+
     // ecdsa-with-SHA256 is 1.2.840.10045.4.3.2; the TBS field comes first, the outer field last.
     let oid = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
     let first = inst.leaf_der.windows(8).position(|w| w == oid).unwrap();
