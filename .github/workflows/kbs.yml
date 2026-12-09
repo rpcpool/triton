@@ -645,6 +645,10 @@ jobs:
           cp $d/test-cert-table.bin certs.bin
           head -c -1 certs.bin > certs-truncated.bin
           certs() { echo "-fw_cfg name=opt/one.triton/snp-certs,file=$1"; }
+          # The test VCEK as a guest VCEK list, and a truncated copy. The init stages each entry for Trustee.
+          cp $d/test-guest-vceks.bin guests.bin
+          head -c -1 guests.bin > guests-truncated.bin
+          guests() { echo "-fw_cfg name=opt/one.triton/guest-vceks,file=$1"; }
           # Polls the forwarded port while QEMU runs. When the guest answers, it saves the genesis
           # record and the leaf, then requests the test-only path that ends the probe's wait.
           client() {
@@ -785,8 +789,9 @@ jobs:
           echo '::group::Test initrd, genesis on a blank disk'
           truncate -s 128M data.img
           # shellcheck disable=SC2046
-          boot $test $(disk data.img) $(certs certs.bin)
+          boot $test $(disk data.img) $(certs certs.bin) $(guests guests.bin)
           grep -F 'triton-kbs-init: INSECURE TEST BUILD' console.log
+          grep -Fx 'triton-kbs-init: test: staged 1 guest VCEKs for Trustee' console.log
           grep -xE 'triton-kbs-init: test: VCEK from fw_cfg: Milan chip [0-9a-f]{128} tcb bl=3 tee=0 snp=8 ucode=115' console.log
           grep -Fx 'triton-kbs-init: data disk header is blank: genesis' console.log
           grep -Fx 'triton-kbs-init: test: genesis formatted the data disk' console.log
@@ -809,6 +814,7 @@ jobs:
           grep -Fx 'triton-kbs-init: test: unsealed TMK and opened the data disk (Unsealed { resealed: false })' console.log
           grep -Fx 'triton-kbs-init: test: resealed into slot B generation 2' console.log
           grep -Fx 'triton-kbs-init: test: boot count 2' console.log
+          grep -Fx 'triton-kbs-init: test: staged 0 guest VCEKs for Trustee' console.log
           # A sealed disk keeps its genesis record and hash.
           test "$(genesis)" = "$first_genesis"
           # The genesis boot tampered with the stored policy. The init restores it before Trustee starts.
@@ -857,6 +863,17 @@ jobs:
           grep -Fx 'triton-kbs-init: test: resealed into slot A generation 3' console.log
           grep -Fx 'triton-kbs-init: test: boot count 3' console.log
           if grep -E 'ignored|unusable' console.log; then exit 1; fi
+          echo '::endgroup::'
+
+          echo '::group::Test initrd, a malformed guest VCEK list'
+          # The guest list check runs before the disk opens, so a bad list leaves the disk as it was.
+          cp data.img guests.img
+          # shellcheck disable=SC2046
+          boot $test $(disk guests.img) $(guests guests-truncated.bin)
+          fatal 'attestation: guest VCEK list: truncated'
+          if grep -E 'EXT4-fs|device-mapper: (integrity|crypt)|data disk slot|test: (genesis|unsealed|resealed|boot count)|header is blank' console.log; then exit 1; fi
+          no_trustee
+          cmp guests.img data.img
           echo '::endgroup::'
 
           echo '::group::Test initrd, both slots corrupted'
@@ -1067,11 +1084,12 @@ jobs:
         run: |
           set -euo pipefail
           cp crates/triton-attest/tests/data/test-cert-table.bin certs.bin
+          cp crates/triton-attest/tests/data/test-guest-vceks.bin guests.bin
           mkdir -p data
           truncate -s 128M data/tcg.img
           status=0
-          timeout 600 docker run --rm -v "$PWD/data:/data" -v "$PWD/certs.bin:/certs.bin:ro" triton-kbs-vm-test:test \
-            --disk /data/tcg.img --certs /certs.bin > raw.log 2> err.log || status=$?
+          timeout 600 docker run --rm -v "$PWD/data:/data" -v "$PWD/certs.bin:/certs.bin:ro" -v "$PWD/guests.bin:/guests.bin:ro" triton-kbs-vm-test:test \
+            --disk /data/tcg.img --certs /certs.bin --guest-vceks /guests.bin > raw.log 2> err.log || status=$?
           cat err.log
           tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
           cat console.log
@@ -1080,6 +1098,7 @@ jobs:
           grep -F 'triton-kbs-launch: INSECURE TEST LAUNCHER: TCG, no SEV-SNP, certificate table /certs.bin' err.log
           grep -E '^triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS [0-9a-f]{64}$' err.log
           grep -F 'name=opt/one.triton/snp-certs,file=/certs.bin' err.log
+          grep -F 'name=opt/one.triton/guest-vceks,file=/guests.bin' err.log
           grep -Fx 'Run /sbin/tini as init process' console.log
           grep -Fx 'triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2' console.log
           grep -Fx 'triton-kbs-init: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off' console.log

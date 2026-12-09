@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use triton_attest::{Product, Vcek, tcb};
+use triton_attest::{Product, Roots, Vcek, guestvceks, tcb};
 
 use crate::{Error, Result};
 
@@ -141,6 +141,30 @@ pub fn stage_vcek(store: &Path, vcek: &Vcek, der: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Verifies the guest VCEK list from fw_cfg against `roots`. No list gives no VCEKs.
+pub fn guest_vceks(raw: Option<&[u8]>, roots: &Roots) -> Result<Vec<(Vcek, Vec<u8>)>> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(raw) => Ok(guestvceks::parse_and_verify(raw, roots)?),
+    }
+}
+
+/// Writes verified guest VCEKs under their TCB file names only. The flat `vcek.der` of each
+/// chip stays the KBS's own, so a guest entry never replaces it.
+pub fn stage_guest_vceks(store: &Path, vceks: &[(Vcek, Vec<u8>)]) -> Result<()> {
+    for (vcek, der) in vceks {
+        let [path, _] = vcek_paths(store, vcek);
+        let io = |e| Error::Io(path.display().to_string(), e);
+        fs::create_dir_all(
+            path.parent()
+                .ok_or_else(|| Error::Config("vcek path".into()))?,
+        )
+        .map_err(io)?;
+        fs::write(&path, der).map_err(io)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +256,42 @@ mod tests {
             assert!(set.contains(&format!("\"{m}\"")), "{m}");
         }
         assert!(policy.lines().all(|l| l.len() <= 1024));
+    }
+
+    #[test]
+    fn guest_vceks_are_verified_and_staged_by_tcb_name() {
+        let roots = Roots::pinned().unwrap();
+        assert!(guest_vceks(None, &roots).unwrap().is_empty());
+        let milan = include_bytes!("../../../crates/triton-attest/tests/data/vcek_milan.der");
+        let turin = include_bytes!("../../../crates/triton-attest/tests/data/vcek_turin.der");
+        let entry = |product, der: &[u8]| guestvceks::Entry {
+            product,
+            der: der.to_vec(),
+        };
+        let raw = guestvceks::encode(&[
+            entry(Product::Milan, milan),
+            entry(Product::Turin, turin),
+        ])
+        .unwrap();
+        let vceks = guest_vceks(Some(&raw), &roots).unwrap();
+        let dir = std::env::temp_dir().join(format!("trustee-guest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        stage_guest_vceks(&dir, &vceks).unwrap();
+        for (vcek, der) in &vceks {
+            let [tcb, flat] = vcek_paths(&dir, vcek);
+            assert_eq!(&fs::read(tcb).unwrap(), der);
+            assert!(!flat.exists());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        // The test chain is not AMD's, and the host cannot relabel a VCEK.
+        let golden =
+            include_bytes!("../../../crates/triton-attest/tests/data/test-guest-vceks.bin");
+        assert!(guest_vceks(Some(golden), &roots).is_err());
+        let relabelled =
+            guestvceks::encode(&[entry(Product::Genoa, milan)]).unwrap();
+        assert!(guest_vceks(Some(&relabelled), &roots).is_err());
+        assert!(guest_vceks(Some(&raw[..raw.len() - 1]), &roots).is_err());
     }
 
     /// The shipped policies must not read claims that the SNP signature does not cover.
