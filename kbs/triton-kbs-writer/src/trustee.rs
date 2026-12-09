@@ -1,11 +1,14 @@
 //! The client for Trustee's admin resource API on loopback. It writes, deletes and lists names.
 //! It has no call that reads a resource value: Trustee serves values only to attested guests.
 
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use hyper::body::Body as _;
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -13,8 +16,10 @@ use tokio::time::timeout;
 use crate::admin::AdminKey;
 use crate::api::Resource;
 
-/// The largest name list that the writer reads from Trustee.
-const MAX_LIST: usize = 4 * 1024 * 1024;
+/// The largest answer to a write or a delete. Trustee answers both with an empty body.
+const MAX_REPLY: usize = 64 * 1024;
+/// The longest stored name that can be a writer resource: owner, type and tag with two `/`.
+const MAX_NAME: usize = 36 + 1 + 8 + 1 + 63;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -43,33 +48,47 @@ impl Trustee {
 
     /// Stores `value` under `resource`, replacing any stored value.
     pub async fn put(&self, resource: &Resource, value: Bytes, now: i64) -> Result<(), StoreError> {
-        self.call(Method::POST, &resource.trustee_path(), value, now)
+        self.call(Method::POST, &resource.trustee_path(), value, now, None)
             .await
-            .map(drop)
     }
 
     /// Deletes `resource`. Trustee treats a missing resource as deleted.
     pub async fn delete(&self, resource: &Resource, now: i64) -> Result<(), StoreError> {
-        self.call(Method::DELETE, &resource.trustee_path(), Bytes::new(), now)
-            .await
-            .map(drop)
+        self.call(
+            Method::DELETE,
+            &resource.trustee_path(),
+            Bytes::new(),
+            now,
+            None,
+        )
+        .await
     }
 
-    /// Every stored resource name, as `<repo>/<type>/<tag>`.
-    pub async fn list(&self, now: i64) -> Result<Vec<String>, StoreError> {
-        let body = self
-            .call(Method::GET, "/kbs/v0/resource", Bytes::new(), now)
-            .await?;
-        serde_json::from_slice(&body).map_err(|_| StoreError::BadList)
+    /// The stored names of `owner`, as `<owner>/<type>/<tag>`. The writer reads Trustee's list
+    /// of every name as a stream and keeps only this owner's names, so its size has no limit.
+    pub async fn list(&self, owner: &str, now: i64) -> Result<Vec<String>, StoreError> {
+        let mut names = NameFilter::new(owner);
+        self.call(
+            Method::GET,
+            "/kbs/v0/resource",
+            Bytes::new(),
+            now,
+            Some(&mut names),
+        )
+        .await?;
+        names.finish()
     }
 
+    /// Sends one admin request. With `names` the answer goes through the filter; without, it
+    /// is at most `MAX_REPLY` bytes and dropped.
     async fn call(
         &self,
         method: Method,
         path: &str,
         body: Bytes,
         now: i64,
-    ) -> Result<Bytes, StoreError> {
+        names: Option<&mut NameFilter>,
+    ) -> Result<(), StoreError> {
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -81,16 +100,16 @@ impl Trustee {
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(Body::from(body))
             .map_err(|e| StoreError::Unreachable(e.to_string()))?;
-        let (status, body) = timeout(self.timeout, self.send(request))
+        timeout(self.timeout, self.send(request, names))
             .await
-            .map_err(|_| StoreError::Unreachable("timeout".into()))??;
-        if status != StatusCode::OK {
-            return Err(StoreError::Status(status));
-        }
-        Ok(body)
+            .map_err(|_| StoreError::Unreachable("timeout".into()))?
     }
 
-    async fn send(&self, request: Request<Body>) -> Result<(StatusCode, Bytes), StoreError> {
+    async fn send(
+        &self,
+        request: Request<Body>,
+        names: Option<&mut NameFilter>,
+    ) -> Result<(), StoreError> {
         let err = |e: &dyn std::fmt::Display| StoreError::Unreachable(e.to_string());
         let tcp = TcpStream::connect(self.addr).await.map_err(|e| err(&e))?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
@@ -99,14 +118,182 @@ impl Trustee {
         let conn = tokio::spawn(conn);
         let result = async {
             let response = sender.send_request(request).await.map_err(|e| err(&e))?;
-            let status = response.status();
-            let body = to_bytes(Body::new(response.into_body()), MAX_LIST)
-                .await
-                .map_err(|e| err(&e))?;
-            Ok((status, body))
+            if response.status() != StatusCode::OK {
+                return Err(StoreError::Status(response.status()));
+            }
+            let mut body = response.into_body();
+            let Some(names) = names else {
+                return to_bytes(Body::new(body), MAX_REPLY)
+                    .await
+                    .map(drop)
+                    .map_err(|e| err(&e));
+            };
+            while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
+                    names.feed(data)?;
+                }
+            }
+            Ok(())
         }
         .await;
         conn.abort();
         result
+    }
+}
+
+/// Reads a JSON array of strings in pieces and keeps the strings that start with `<owner>/`.
+/// It holds one name at a time, so the memory it uses does not grow with the list.
+pub(crate) struct NameFilter {
+    prefix: String,
+    kept: Vec<String>,
+    /// The bytes of the string being read. `None` between strings.
+    name: Option<Vec<u8>>,
+    /// The string being read cannot be a resource name: it has an escape or is too long.
+    skip: bool,
+    escape: bool,
+    opened: bool,
+    closed: bool,
+}
+
+impl NameFilter {
+    pub(crate) fn new(owner: &str) -> Self {
+        Self {
+            prefix: format!("{owner}/"),
+            kept: Vec::new(),
+            name: None,
+            skip: false,
+            escape: false,
+            opened: false,
+            closed: false,
+        }
+    }
+
+    pub(crate) fn feed(&mut self, data: &[u8]) -> Result<(), StoreError> {
+        for &b in data {
+            let Some(name) = &mut self.name else {
+                match b {
+                    b'[' if !self.opened => self.opened = true,
+                    b']' if self.opened && !self.closed => self.closed = true,
+                    b'"' if self.opened && !self.closed => {
+                        self.name = Some(Vec::new());
+                        self.skip = false;
+                    }
+                    b',' if self.opened && !self.closed => {}
+                    b' ' | b'\t' | b'\r' | b'\n' => {}
+                    _ => return Err(StoreError::BadList),
+                }
+                continue;
+            };
+            if self.escape {
+                self.escape = false;
+            } else if b == b'\\' {
+                self.escape = true;
+                self.skip = true;
+            } else if b == b'"' {
+                if !self.skip && name.starts_with(self.prefix.as_bytes()) {
+                    let name = String::from_utf8(std::mem::take(name));
+                    self.kept.push(name.map_err(|_| StoreError::BadList)?);
+                }
+                self.name = None;
+            } else if !self.skip {
+                name.push(b);
+                if name.len() > MAX_NAME {
+                    self.skip = true;
+                    name.clear();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<String>, StoreError> {
+        if self.closed && self.name.is_none() {
+            Ok(self.kept)
+        } else {
+            Err(StoreError::BadList)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWNER: &str = "00000000-0000-4000-8000-000000000001";
+
+    fn filter(pieces: &[&[u8]]) -> Result<Vec<String>, StoreError> {
+        let mut f = NameFilter::new(OWNER);
+        for p in pieces {
+            f.feed(p)?;
+        }
+        f.finish()
+    }
+
+    #[test]
+    fn the_filter_keeps_one_owner_from_a_list_in_pieces() {
+        let other = "00000000-0000-4000-8000-000000000002";
+        let list = serde_json::to_vec(&[
+            format!("{other}/secret/a"),
+            format!("{OWNER}/secret/a"),
+            "default/key/1".to_string(),
+            format!("{OWNER}/secret/q\"uote"),
+            format!("{OWNER}/secret/{}", "x".repeat(200)),
+            format!("{OWNER}/registry/auth"),
+            format!("{OWNER}0/secret/b"),
+        ])
+        .unwrap();
+        let want = vec![
+            format!("{OWNER}/secret/a"),
+            format!("{OWNER}/registry/auth"),
+        ];
+        assert_eq!(filter(&[&list]).unwrap(), want);
+        // Every split point gives the same names.
+        for at in 0..list.len() {
+            assert_eq!(filter(&[&list[..at], &list[at..]]).unwrap(), want, "{at}");
+        }
+        let bytes: Vec<&[u8]> = list.chunks(1).collect();
+        assert_eq!(filter(&bytes).unwrap(), want);
+        assert_eq!(filter(&[b" [ ]\n"]).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_filter_refuses_what_is_not_a_whole_array_of_strings() {
+        for bad in [
+            &b""[..],
+            b"[",
+            b"[\"a\"",
+            b"[\"a",
+            b"{\"a\":1}",
+            b"[1]",
+            b"[null]",
+            b"[\"a\"]]",
+            b"[\"a\"][",
+            b"\"a\"",
+            b"[\"a\"] x",
+        ] {
+            assert!(
+                matches!(filter(&[bad]), Err(StoreError::BadList)),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn the_filter_holds_only_the_owner_names_of_a_list_over_4_mib() {
+        let mut f = NameFilter::new(OWNER);
+        f.feed(b"[").unwrap();
+        let other = format!(
+            "\"00000000-0000-4000-8000-000000000002/secret/{}\",",
+            "t".repeat(63)
+        );
+        let mut fed = 1;
+        while fed < 5 * 1024 * 1024 {
+            f.feed(other.as_bytes()).unwrap();
+            fed += other.len();
+        }
+        f.feed(format!("\"{OWNER}/secret/mine\"]").as_bytes())
+            .unwrap();
+        assert_eq!(f.finish().unwrap(), vec![format!("{OWNER}/secret/mine")]);
     }
 }

@@ -119,6 +119,7 @@ pub fn router(app: Arc<App>) -> Router {
             audit("-", "-", None, 0, "-", None, s);
             s.into_response()
         })
+        .layer(axum::middleware::from_fn(with_request_id))
         .with_state(app)
 }
 
@@ -130,22 +131,53 @@ fn unknown(op: &str) -> Response {
 }
 
 /// The audit line of one request: the operation, the names, the size, the ticket ID, the
-/// error as `reason=` when there is one, and the status. Names that are not checked yet are `-`.
+/// proxy's request ID, the error as `reason=` when there is one, and the status. Names that are not checked yet are `-`.
 fn audit_line(
     op: &str,
     owner: &str,
     r: Option<&Resource>,
     size: usize,
-    jti: &str,
+    (jti, rid): (&str, &str),
     error: Option<&dyn std::fmt::Display>,
     s: StatusCode,
 ) -> String {
     let (kind, tag) = r.map_or(("-", "-"), |r| (r.kind.as_str(), r.tag.as_str()));
     let reason = error.map_or(String::new(), |e| format!(" reason={}", reason(e)));
     format!(
-        "triton-kbs-writer: op={op} owner={owner} type={kind} tag={tag} size={size} jti={jti}{reason} status={}",
+        "triton-kbs-writer: op={op} owner={owner} type={kind} tag={tag} size={size} jti={jti} rid={rid}{reason} status={}",
         s.as_u16()
     )
+}
+
+/// The header in which the proxy names a request. The audit line repeats it as `rid=`, so a
+/// proxy line about a failed request points at the writer's line, or shows that there is none.
+pub const REQUEST_ID_HEADER: &str = "x-triton-request-id";
+
+tokio::task_local! {
+    static REQUEST_ID: String;
+}
+
+/// A request ID from the proxy: 1 to 16 lowercase hex digits.
+pub fn request_id_ok(id: &str) -> bool {
+    (1..=16).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Keeps the proxy's request ID for the audit line of this request. Any other value is `-`.
+async fn with_request_id(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let id = request
+        .headers()
+        .get(REQUEST_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| request_id_ok(v))
+        .unwrap_or("-")
+        .to_owned();
+    REQUEST_ID.scope(id, next.run(request)).await
 }
 
 /// Logs exactly one line per request, in one write. Never a value or a ticket.
@@ -159,7 +191,10 @@ fn audit(
     s: StatusCode,
 ) {
     use std::io::Write as _;
-    let line = audit_line(op, owner, r, size, jti, error, s) + "\n";
+    let rid = REQUEST_ID
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "-".into());
+    let line = audit_line(op, owner, r, size, (jti, &rid), error, s) + "\n";
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
@@ -240,7 +275,7 @@ async fn list(
         Ok(t) => t,
         Err(denied) => return denied.respond("list", &owner, None),
     };
-    match app.trustee.list((app.clock)()).await {
+    match app.trustee.list(&owner, (app.clock)()).await {
         Ok(stored) => {
             let resources = names_of(&owner, &stored);
             audit(
@@ -300,15 +335,16 @@ async fn store(
         }
     };
     let size = value.len();
-    let now = (app.clock)();
     let name = Name {
         kind: resource.kind.clone(),
         tag: resource.tag.clone(),
     };
     let _puts = app.puts.lock().await;
+    // Read after the wait for the lock, so the admin tokens of this put are fresh.
+    let now = (app.clock)();
     // A put needs the name list for the owner limit. It fails when Trustee cannot list.
     let (status, error): (_, Option<Box<dyn std::fmt::Display + Send>>) =
-        match app.trustee.list(now).await {
+        match app.trustee.list(&owner, now).await {
             Ok(stored) => {
                 let names = names_of(&owner, &stored);
                 if names.len() >= MAX_RESOURCES_PER_OWNER && !names.contains(&name) {
@@ -351,7 +387,7 @@ async fn remove(
     };
     // The list only tells a missing resource apart. The delete still runs when Trustee cannot list.
     let missing = matches!(
-        app.trustee.list(now).await,
+        app.trustee.list(&owner, now).await,
         Ok(stored) if !names_of(&owner, &stored).contains(&name)
     );
     let (status, error) = if missing {
