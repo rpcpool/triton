@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -108,15 +109,28 @@ pub fn router(app: Arc<App>) -> Router {
             "/triton/v1/resource/{owner}/{kind}/{tag}",
             put(store).delete(remove),
         )
-        .fallback(|| async { StatusCode::NOT_FOUND })
+        .fallback(|| async { unknown("-") })
+        .method_not_allowed_fallback(|| async {
+            let s = StatusCode::METHOD_NOT_ALLOWED;
+            audit("-", "-", None, 0, "-", s);
+            s.into_response()
+        })
         .with_state(app)
 }
 
-/// One audit line: the operation, the names, the size and the ticket ID. Never a value.
+/// A path that does not exist. Its names are not logged, so a client cannot write the log.
+fn unknown(op: &str) -> Response {
+    let s = StatusCode::NOT_FOUND;
+    audit(op, "-", None, 0, "-", s);
+    s.into_response()
+}
+
+/// One line per request: the operation, the names, the size, the ticket ID and the status.
+/// Never a value or a ticket. Names that are not checked yet are `-`.
 fn audit(op: &str, owner: &str, r: Option<&Resource>, size: usize, jti: &str, s: StatusCode) {
     let (kind, tag) = r.map_or(("-", "-"), |r| (r.kind.as_str(), r.tag.as_str()));
     eprintln!(
-        "triton-kbs-writer: audit op={op} owner={owner} type={kind} tag={tag} size={size} jti={jti} status={}",
+        "triton-kbs-writer: op={op} owner={owner} type={kind} tag={tag} size={size} jti={jti} status={}",
         s.as_u16()
     );
 }
@@ -157,11 +171,14 @@ fn deny(status: StatusCode) -> Response {
 
 async fn list(
     State(app): State<Arc<App>>,
-    Path(owner): Path<String>,
+    owner: Result<Path<String>, PathRejection>,
     headers: HeaderMap,
 ) -> Response {
+    let Ok(Path(owner)) = owner else {
+        return unknown("list");
+    };
     if !owner_ok(&owner) {
-        return StatusCode::NOT_FOUND.into_response();
+        return unknown("list");
     }
     let ticket = match authorize(&app, &headers, &owner) {
         Ok(t) => t,
@@ -200,12 +217,15 @@ async fn list(
 
 async fn store(
     State(app): State<Arc<App>>,
-    Path((owner, kind, tag)): Path<(String, String, String)>,
+    names: Result<Path<(String, String, String)>, PathRejection>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let Ok(Path((owner, kind, tag))) = names else {
+        return unknown("put");
+    };
     let Some(resource) = Resource::parse(&owner, &kind, &tag) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return unknown("put");
     };
     let ticket = match authorize(&app, &headers, &owner) {
         Ok(t) => t,
@@ -254,11 +274,14 @@ async fn store(
 
 async fn remove(
     State(app): State<Arc<App>>,
-    Path((owner, kind, tag)): Path<(String, String, String)>,
+    names: Result<Path<(String, String, String)>, PathRejection>,
     headers: HeaderMap,
 ) -> Response {
+    let Ok(Path((owner, kind, tag))) = names else {
+        return unknown("delete");
+    };
     let Some(resource) = Resource::parse(&owner, &kind, &tag) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return unknown("delete");
     };
     let ticket = match authorize(&app, &headers, &owner) {
         Ok(t) => t,

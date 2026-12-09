@@ -720,7 +720,7 @@ jobs:
             done
             grep -Fx 'triton-kbs-init: test: admin token GET /kbs/v0/resource: trustee 200' console.log
             test "$(grep -cE '^triton-kbs-init: test: admin token [A-Z]+ /kbs/v0/[a-z0-9/_.-]+: trustee 401$' console.log)" -eq 5
-            grep -E '^triton-kbs-writer: audit op=put owner=00000000-0000-4000-8000-000000000001 type=secret tag=probe size=11 jti=[0-9a-f]{32} status=204$' console.log
+            grep -E '^triton-kbs-writer: op=put owner=00000000-0000-4000-8000-000000000001 type=secret tag=probe size=11 jti=[0-9a-f]{32} status=204$' console.log
             if grep -F 'probe value' console.log; then echo "a value reached the log"; exit 1; fi
             grep -Fx 'triton-kbs-init: test: writer probes passed' console.log
             grep -Fx 'triton-kbs-init: test: stored resource policy matches the image' console.log
