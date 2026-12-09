@@ -1,5 +1,4 @@
 # Owners of the confidential KBS and the attestation code it shares with the CLI.
-# TODO: owner team. Add a GitHub team here once one owns the KBS.
 /kbs/                   @ananthb
 /crates/triton-attest/  @ananthb
 /flake.nix              @ananthb
