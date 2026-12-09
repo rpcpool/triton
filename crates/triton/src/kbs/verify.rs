@@ -685,12 +685,21 @@ async fn fetch(url: &str) -> anyhow::Result<Session> {
     })
 }
 
+/// The only handshake signature the KBS makes: ECDSA P-384 with SHA-384.
+static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::ring::ECDSA_P384_SHA384],
+    mapping: &[(
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        &[webpki::ring::ECDSA_P384_SHA384],
+    )],
+};
+
 /// The leaves and the other certificates of every handshake.
 type Seen = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 /// Accepts any server certificate for the handshake and records it. The caller then verifies
 /// each recorded leaf against the attested genesis identity before it trusts the answer.
-/// Handshake signatures are still checked against the presented key.
+/// Handshake signatures are still checked against the presented key, which must be P-384.
 #[derive(Debug)]
 struct CaptureLeaves {
     seen: Mutex<Seen>,
@@ -701,7 +710,7 @@ impl CaptureLeaves {
     fn new() -> Self {
         Self {
             seen: Mutex::new((Vec::new(), Vec::new())),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: SIGNATURES,
         }
     }
 
@@ -1200,6 +1209,14 @@ pub(crate) mod tests {
         for (pin, ok) in pins.iter().zip(results) {
             assert_eq!(ok, *pin == saved, "{pin}");
         }
+    }
+
+    #[test]
+    fn the_handshake_accepts_only_ecdsa_p384_sha384() {
+        assert_eq!(
+            CaptureLeaves::new().supported_verify_schemes(),
+            [SignatureScheme::ECDSA_NISTP384_SHA384]
+        );
     }
 
     #[tokio::test]

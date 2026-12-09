@@ -9,9 +9,10 @@ use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
-use p256::pkcs8::EncodePrivateKey as _;
-use rustls::ServerConfig;
+use p384::pkcs8::EncodePrivateKey as _;
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -20,26 +21,38 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::{Error, Result};
 
-/// The rustls provider for every TLS context in the KBS.
+/// The only certificate and handshake signature in the KBS: ECDSA P-384 with SHA-384.
+pub static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::ring::ECDSA_P384_SHA384],
+    mapping: &[(
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        &[webpki::ring::ECDSA_P384_SHA384],
+    )],
+};
+
+/// The rustls provider for every TLS context in the KBS. It verifies [`SIGNATURES`] only.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::CryptoProvider {
+        signature_verification_algorithms: SIGNATURES,
+        ..rustls::crypto::ring::default_provider()
+    })
 }
 
 /// The TLS leaf key of this process. It is made here and never leaves the front.
-pub struct LeafKey(p256::SecretKey);
+pub struct LeafKey(p384::SecretKey);
 
 impl LeafKey {
-    /// A fresh random P-256 key from the system RNG.
+    /// A fresh random P-384 key from the system RNG.
     pub fn generate() -> Result<Self> {
-        use p256::elliptic_curve::Generate as _;
-        p256::SecretKey::try_generate()
+        use p384::elliptic_curve::Generate as _;
+        p384::SecretKey::try_generate()
             .map(Self)
             .map_err(|e| Error::Key(e.to_string()))
     }
 
     /// The public key as the uncompressed SEC1 point that the key holder takes.
     pub fn public_sec1(&self) -> Result<[u8; triton_kbs_ipc::PUBLIC_KEY_LEN]> {
-        use p256::elliptic_curve::sec1::ToSec1Point as _;
+        use p384::elliptic_curve::sec1::ToSec1Point as _;
         self.0
             .public_key()
             .to_sec1_point(false)
@@ -49,25 +62,38 @@ impl LeafKey {
     }
 }
 
-/// A TLS 1.3 server config that presents the leaf and the CA.
+/// A TLS 1.3 server config that presents the leaf and the CA. The handshake signature is
+/// `ecdsa_secp384r1_sha384`, the one scheme of a P-384 key.
 pub fn server_config(key: &LeafKey, leaf_der: &[u8], ca_der: &[u8]) -> Result<ServerConfig> {
     let key = key
         .0
         .to_pkcs8_der()
         .map_err(|e| Error::Tls(e.to_string()))?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.as_bytes().to_vec()));
+    let provider = provider();
+    let signer = provider
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| Error::Tls(e.to_string()))?;
+    if signer
+        .choose_scheme(&[SignatureScheme::ECDSA_NISTP384_SHA384])
+        .is_none()
+    {
+        return Err(Error::Tls("the leaf key does not sign ES384".into()));
+    }
     let chain = vec![
         CertificateDer::from(leaf_der.to_vec()),
         CertificateDer::from(ca_der.to_vec()),
     ];
-    ServerConfig::builder_with_provider(provider())
+    let certified = rustls::sign::CertifiedKey::new(chain, signer);
+    certified
+        .keys_match()
+        .map_err(|e| Error::Tls(e.to_string()))?;
+    Ok(ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| Error::Tls(e.to_string()))?
         .with_no_client_auth()
-        .with_single_cert(
-            chain,
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.as_bytes().to_vec())),
-        )
-        .map_err(|e| Error::Tls(e.to_string()))
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified))))
 }
 
 /// Bounds on the clients of the public listener. Every client reaches the guest through the

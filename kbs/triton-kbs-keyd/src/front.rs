@@ -167,7 +167,7 @@ impl Session {
                     return Response::Refused(Refusal::AlreadyIssued);
                 }
                 // Only a point on the curve becomes a certificate subject.
-                let Ok(leaf) = p256::PublicKey::from_sec1_bytes(&public_key) else {
+                let Ok(leaf) = p384::PublicKey::from_sec1_bytes(&public_key) else {
                     return Response::Refused(Refusal::BadKey);
                 };
                 match context

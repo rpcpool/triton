@@ -1,6 +1,6 @@
 //! The SNP attestation report. The `sev` crate parses it; this type keeps the raw bytes too.
 
-use p384::ecdsa::signature::DigestVerifier as _;
+use p384::ecdsa::signature::hazmat::PrehashVerifier as _;
 use sev::firmware::guest::AttestationReport;
 use sev::firmware::host::TcbVersion;
 use sev::parser::ByteParser as _;
@@ -134,11 +134,17 @@ impl Report {
     /// Checks the ECDSA P-384 signature over the raw bytes 0x0..0x2a0 with the VCEK's key.
     /// It hashes the input bytes, not a re-encoding, so no signed byte escapes the check.
     pub fn verify_signature(&self, vcek: &Vcek) -> Result<()> {
-        let sig = p384::ecdsa::Signature::try_from(&self.parsed.signature)
-            .map_err(|_| Error::BadSignature)?;
+        // R and S are little-endian in the report, each in the low 48 of 72 bytes.
+        let mut rs = [0u8; 96];
+        let (r, s) = rs.split_at_mut(48);
+        r.copy_from_slice(&self.parsed.signature.r()[..48]);
+        s.copy_from_slice(&self.parsed.signature.s()[..48]);
+        r.reverse();
+        s.reverse();
+        let sig = p384::ecdsa::Signature::from_slice(&rs).map_err(|_| Error::BadSignature)?;
         let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(vcek.certificate().public_key_sec1())
             .map_err(|_| Error::BadSignature)?;
-        key.verify_digest(Sha384::new_with_prefix(&self.raw[..SIGNED_LEN]), &sig)
+        key.verify_prehash(&Sha384::digest(&self.raw[..SIGNED_LEN]), &sig)
             .map_err(|_| Error::BadSignature)
     }
 

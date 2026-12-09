@@ -2,7 +2,7 @@
 //! and carry the epoch, so a TMK and epoch always give the same CA, token, registry and storage keys.
 
 use hkdf::Hkdf;
-use p256::SecretKey;
+use p384::SecretKey;
 #[cfg(not(target_os = "linux"))]
 use rand_core::{OsRng, RngCore as _};
 use sha2::Sha256;
@@ -68,11 +68,11 @@ pub fn disk_key(tmk: &[u8; 32]) -> Zeroizing<[u8; DISK_KEY_LEN]> {
 
 /// The long-lived keys derived from TMK.
 pub struct DerivedKeys {
-    /// The KBS CA key (P-256). Guests pin its certificate.
+    /// The KBS CA key (P-384). Guests pin its certificate.
     pub ca: SecretKey,
-    /// The attestation-token signing key (P-256).
+    /// The attestation-token signing key (ES384).
     pub token: SecretKey,
-    /// The registry pull-token key (ES256, `kid` `triton-kbs-e<epoch>`).
+    /// The registry pull-token key (ES384, `kid` `triton-kbs-e<epoch>`).
     pub registry: SecretKey,
     /// The storage MAC and index key.
     pub storage: Zeroizing<[u8; 32]>,
@@ -87,9 +87,9 @@ impl DerivedKeys {
         hk.expand(format!("store e{epoch}").as_bytes(), storage.as_mut())
             .expect("32 bytes is a valid HKDF length");
         Self {
-            ca: p256_key(&hk, &format!("ca e{epoch}")),
-            token: p256_key(&hk, &format!("token e{epoch}")),
-            registry: p256_key(&hk, &format!("reg e{epoch}")),
+            ca: p384_key(&hk, &format!("ca e{epoch}")),
+            token: p384_key(&hk, &format!("token e{epoch}")),
+            registry: p384_key(&hk, &format!("reg e{epoch}")),
             storage,
             epoch,
         }
@@ -101,14 +101,14 @@ impl DerivedKeys {
     }
 }
 
-/// A P-256 key from HKDF output, by rejection sampling: retry with a counter until the
-/// 32 bytes are a valid nonzero scalar below the group order.
-fn p256_key(hk: &Hkdf<Sha256>, label: &str) -> SecretKey {
+/// A P-384 key from HKDF output, by rejection sampling: retry with a counter until the
+/// 48 bytes are a valid nonzero scalar below the group order.
+fn p384_key(hk: &Hkdf<Sha256>, label: &str) -> SecretKey {
     for counter in 0u32.. {
-        let mut bytes = Zeroizing::new([0u8; 32]);
+        let mut bytes = Zeroizing::new([0u8; 48]);
         let info = [label.as_bytes(), b"/", &counter.to_be_bytes()].concat();
         hk.expand(&info, bytes.as_mut())
-            .expect("32 bytes is a valid HKDF length");
+            .expect("48 bytes is a valid HKDF length");
         if let Ok(key) = SecretKey::from_slice(bytes.as_ref()) {
             return key;
         }
@@ -185,20 +185,20 @@ mod tests {
         assert_eq!(genesis_id(&tmk), "b5cb669e45025362c3c5c5c65813e726");
         assert_eq!(
             spki_b64(&keys.ca).unwrap(),
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYjq-RGKjXeG-W-gwAHikm12vAeEyVzV4f8bIZZxyZfQo2yUfKkbfNtAIjHEcnqYGfNlaReOQNtgftJ7-b-8pcQ"
+            "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE9lrcfPmbTF5aJBfFgB3dygVypYkPu9I9GohScxf9bYO40b1mTWk7gHJJDzJyBhJWjuYpMfHbvOKz1hNkl3EKpfz_vUKxZGab5cpkC3LME4uZG-piVnaeHEk2bzEzkyqM"
         );
         assert_eq!(
             spki_b64(&keys.token).unwrap(),
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEngijS5QjinWyL5sKXm6FW4xqFmQhUqbcJ0zK05kAYYDIqayItxIIb-1QuPpBjWINs5dKTmOtYNhhBi_lxW8fwA"
+            "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEWK9t93vQ4v0ifb5luvYppTR5v-dEBo9Zoduc4OCqLD1ostzEzck-RrIq6bKUtYNdAMnCxxNmtfhL8usDUzT2Ak07G6YDnFMF3qupWbLdln9-5u3zlx6oQcB4sJ8GGx3E"
         );
         assert_eq!(
             spki_b64(&keys.registry).unwrap(),
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEL_qcq7UXP2Z7YhsvCqYslcaLgGoagL3coNqt0BEZGmCo6fW9mA9zrbxDyeybsfoxji6OrJzNSRCwCvwpPaFOrQ"
+            "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEQAxUUNjQC2Jt-Z9nqDgCb8JhTECKlMHJKcpMQhNeprPEtDmV8-IInsZQgFxyosTcLmSdN7nM2Q6fUv0R-dbnaJenm6i3U8Ap7Wlp7QlehiEKO1EBdW9gStlmRnuekkLA"
         );
         let cert = ca_certificate(&keys).unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(&cert)),
-            "5c7f991794254c888a1f6b0e46808bab7e49aeeac8bf989c15e8c4f0a1b08ab6"
+            "ec810a6ff9156feac642ea4dd050570611ded56d4eb25ac880955fee40fddefc"
         );
         // The genesis doc publishes the same three keys.
         let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test").unwrap();

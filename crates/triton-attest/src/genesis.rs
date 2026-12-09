@@ -5,13 +5,13 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::signature::Verifier as _;
-use p256::ecdsa::{DerSignature, VerifyingKey};
-use p256::pkcs8::DecodePublicKey as _;
+use p384::ecdsa::signature::Verifier as _;
+use p384::ecdsa::{DerSignature, VerifyingKey};
+use p384::pkcs8::DecodePublicKey as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha512};
 use x509_cert::der::asn1::ObjectIdentifier;
-use x509_cert::der::{Decode as _, Reader as _, SliceReader};
+use x509_cert::der::{Decode as _, Encode as _, Reader as _, SliceReader};
 
 use crate::allowlist::check_release_tag;
 use crate::binding::BindingDoc;
@@ -33,12 +33,13 @@ pub const MAX_DOC_LEN: usize = 2 * 1024;
 const MAX_KEY_LEN: usize = 256;
 /// Domain separator hashed before the canonical genesis doc.
 pub const DOMAIN: &[u8] = b"triton-kbs/v1 genesis";
-/// `ecdsa-with-SHA256`, the only signature the KBS CA makes.
-const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+/// `ecdsa-with-SHA384`, the only signature the KBS CA makes.
+const ECDSA_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 
 /// `{v:1, genesis_id, release, ca_epoch:0, ca_pub, token_pub, reg_pub, handoff_authority}`.
-/// Public keys are unpadded base64url of DER SubjectPublicKeyInfo. The doc holds no time: the VM
-/// has no trusted clock. The MEASUREMENT and TCB come from the report, not from the doc.
+/// Public keys are unpadded base64url of DER SubjectPublicKeyInfo, each a P-384 key. The doc
+/// holds no time: the VM has no trusted clock. The MEASUREMENT and TCB come from the report,
+/// not from the doc.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisDoc {
@@ -296,7 +297,8 @@ pub fn kds_vcek_urls(report: &[u8]) -> Result<Vec<String>> {
 pub const KDS: &str = "https://kdsintf.amd.com";
 
 /// Verifies a live RA-TLS leaf as [`verify_leaf`] does, then requires the genesis identity:
-/// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys.
+/// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys. Every
+/// key of the identity and the leaf key are P-384.
 pub fn verify_leaf_for_genesis(
     leaf_der: &[u8],
     doc: &GenesisDoc,
@@ -316,28 +318,53 @@ pub fn verify_leaf_for_genesis(
             )));
         }
     }
+    for (name, key) in [
+        ("token_pub", &binding.token_pub),
+        ("reg_pub", &binding.reg_pub),
+        ("hpke_pub", &binding.hpke_pub),
+    ] {
+        let spki = URL_SAFE_NO_PAD
+            .decode(key)
+            .map_err(|_| Error::Genesis(format!("{name} is not unpadded base64url")))?;
+        check_p384_spki(name, &spki)?;
+    }
+    let leaf = x509_cert::Certificate::from_der(leaf_der)
+        .map_err(|e| Error::Genesis(format!("certificate: {e}")))?;
+    let spki = leaf
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+        .map_err(|e| Error::Genesis(format!("certificate: {e}")))?;
+    check_p384_spki("the leaf key", &spki)?;
     binding.check_chain_start(&doc.hash()?)?;
     Ok((verified, binding))
 }
 
-/// Checks that the P-256 key in `ca_pub` (base64url SPKI) signed the DER certificate. The
-/// signature covers the TBS bytes as received, and both algorithm fields are ECDSA SHA-256.
+/// Requires a DER SubjectPublicKeyInfo with a P-384 point.
+fn check_p384_spki(name: &str, spki: &[u8]) -> Result<()> {
+    p384::PublicKey::from_public_key_der(spki)
+        .map(|_| ())
+        .map_err(|e| Error::Genesis(format!("{name} is not a P-384 key: {e}")))
+}
+
+/// Checks that the P-384 key in `ca_pub` (base64url SPKI) signed the DER certificate. The
+/// signature covers the TBS bytes as received, and both algorithm fields are ECDSA SHA-384.
 pub fn check_issued_by(cert_der: &[u8], ca_pub: &str) -> Result<()> {
     let err = |m: String| Error::Genesis(m);
     let spki = URL_SAFE_NO_PAD
         .decode(ca_pub)
         .map_err(|_| err("ca_pub is not unpadded base64url".into()))?;
     let key = VerifyingKey::from_public_key_der(&spki)
-        .map_err(|e| err(format!("ca_pub is not a P-256 key: {e}")))?;
+        .map_err(|e| err(format!("ca_pub is not a P-384 key: {e}")))?;
     let cert =
         x509_cert::Certificate::from_der(cert_der).map_err(|e| err(format!("certificate: {e}")))?;
     for (name, alg) in [
         ("outer", cert.signature_algorithm()),
         ("TBS", cert.tbs_certificate().signature()),
     ] {
-        if alg.oid != ECDSA_SHA256 || alg.parameters.is_some() {
+        if alg.oid != ECDSA_SHA384 || alg.parameters.is_some() {
             return Err(err(format!(
-                "the {name} signature algorithm is not ECDSA SHA-256"
+                "the {name} signature algorithm is not ECDSA SHA-384"
             )));
         }
     }

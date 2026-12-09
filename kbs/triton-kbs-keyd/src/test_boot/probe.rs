@@ -295,6 +295,7 @@ async fn probe(
             )));
         }
     }
+    signer(keys).await?;
     tokens(&client, keys).await?;
     writer(&client, state_dir).await?;
     writer_index(&client, state_dir).await?;
@@ -335,8 +336,56 @@ async fn probe(
     Ok(())
 }
 
+/// Asks the AS for the signer it loaded. It holds the P-384 token key for ES384 with the token
+/// certificate, and no other key.
+async fn signer(keys: &DerivedKeys) -> Result<()> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use p384::elliptic_curve::sec1::ToSec1Point as _;
+
+    let io = |e| Error::Io("test probe".into(), e);
+    let bad = |why: &str| Error::Supervise(format!("test probe: AS signer: {why}"));
+    let path = "/.well-known/jwks.json";
+    let exchange = async {
+        let tcp = TcpStream::connect(("127.0.0.1", config::AS_PORT))
+            .await
+            .map_err(io)?;
+        exchange(tcp, "GET", path, &[], "").await
+    };
+    let answer = timeout(REQUEST_TIMEOUT, exchange)
+        .await
+        .map_err(|_| bad("timed out"))??;
+    if answer.status != 200 {
+        return Err(failed("AS signer", &answer));
+    }
+    let set: serde_json::Value =
+        serde_json::from_str(&answer.body).map_err(|_| bad("the key set is not JSON"))?;
+    let [jwk] = set["keys"].as_array().map(Vec::as_slice).unwrap_or(&[]) else {
+        return Err(bad("not exactly one key"));
+    };
+    let point = keys.token.public_key().to_sec1_point(false);
+    let (x, y) = point.x().zip(point.y()).ok_or_else(|| bad("key point"))?;
+    let want = serde_json::json!({
+        "kty": "EC", "crv": "P-384", "alg": "ES384",
+        "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y),
+        "x5c": [STANDARD.encode(token::certificate(keys)?)],
+    });
+    if *jwk != want || x.len() != 48 {
+        return Err(bad(&format!("the AS holds {jwk}")));
+    }
+    eprintln!("triton-kbs-keyd: test: the AS signs ES384 with the P-384 token key alone");
+    Ok(())
+}
+
+/// The curve of a guest's TEE key. p256-ok: the guest picks it, and Trustee encrypts to it.
+const GUEST_TEE_CURVE: &str = "P-256";
+
+/// A token from a P-256 key with its own certificate. p256-ok: the KBS must refuse it.
+const OTHER_CURVE_TOKEN: &str = include_str!("p256-token.jwt");
+
 /// Reads a resource with tokens shaped as the AS issues them. Only the token key verifies, and
-/// then the policy decides: 401 for a foreign key, 403 for a denied claim, 404 once allowed.
+/// only under ES384. Then the policy decides: 401 for a foreign key or another algorithm, 403
+/// for a denied claim, 404 once allowed.
 async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let owner = "00000000-0000-4000-8000-000000000000";
     let path = format!("/kbs/v0/resource/{owner}/secret/probe");
@@ -344,12 +393,26 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let forged_key = crate::ratls::random_key()?;
     let forged = token::self_signed(&forged_key, keys.epoch)?;
     let other = "00000000-0000-4000-8000-000000000001";
-    for (what, key, cert, claim_owner, want) in [
-        ("a foreign signer", &forged_key, &forged, owner, 401),
-        ("another owner", &keys.token, &trusted, other, 403),
-        ("the owner", &keys.token, &trusted, owner, 404),
+    let ours = |alg, claim_owner| mint(&keys.token, &trusted, &ear(claim_owner)?, alg);
+    for (what, jwt, want) in [
+        (
+            "a foreign signer",
+            mint(&forged_key, &forged, &ear(owner)?, "ES384")?,
+            401,
+        ),
+        (
+            "a signer on another curve",
+            OTHER_CURVE_TOKEN.trim().to_owned(),
+            401,
+        ),
+        (
+            "the token key under another algorithm",
+            ours(OTHER_ALG, owner)?,
+            401,
+        ),
+        ("another owner", ours("ES384", other)?, 403),
+        ("the owner", ours("ES384", owner)?, 404),
     ] {
-        let jwt = mint(key, cert, &ear(claim_owner)?)?;
         let bearer = format!("Bearer {jwt}");
         let answer = client
             .tls("GET", &path, &[("authorization", &bearer)], "")
@@ -371,26 +434,18 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
 /// Reads the secret that the writer stored, with tokens shaped as the AS issues them: the owner's
 /// guest gets the value as a JWE, another owner's guest 403, a missing tag 404, a bad token 401.
 async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use p256::elliptic_curve::sec1::ToSec1Point as _;
-
     let owner = writer_testing::TEST_OWNER;
     let stored = format!("/kbs/v0/resource/{owner}/secret/probe");
     let missing = format!("/kbs/v0/resource/{owner}/secret/absent");
     let trusted = token::certificate(keys)?;
     let forged_key = crate::ratls::random_key()?;
     let forged = token::self_signed(&forged_key, keys.epoch)?;
-    // The guest's key from its attestation. Trustee encrypts the value to it.
-    let tee = crate::ratls::random_key()?;
-    let point = tee.public_key().to_sec1_point(false);
-    let (x, y) = point
-        .x()
-        .zip(point.y())
-        .ok_or_else(|| Error::Certificate("guest key point".into()))?;
+    // The guest's key from its attestation. Trustee encrypts the value to it. The guest picks
+    // the key type, and Kata guests send this one. The point is the public RFC 7515 A.3 key.
     let tee_pubkey = serde_json::json!({
-        "kty": "EC", "crv": "P-256", "alg": "ECDH-ES+A256KW",
-        "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y),
+        "kty": "EC", "crv": GUEST_TEE_CURVE, "alg": "ECDH-ES+A256KW",
+        "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+        "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
     });
     for (what, key, cert, claim_owner, path, want) in [
         ("its owner", &keys.token, &trusted, owner, &stored, 200),
@@ -422,7 +477,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
         let mut claims = ear(claim_owner)?;
         claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] =
             serde_json::json!({"tee-pubkey": tee_pubkey});
-        let bearer = format!("Bearer {}", mint(key, cert, &claims)?);
+        let bearer = format!("Bearer {}", mint(key, cert, &claims, "ES384")?);
         let answer = client
             .tls("GET", path, &[("authorization", &bearer)], "")
             .await?;
@@ -488,13 +543,22 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
     }))
 }
 
-/// An ES256 JWT with the AS's header: the public key as `jwk` with the certificate as `x5c`.
-fn mint(key: &p256::SecretKey, cert: &[u8], claims: &serde_json::Value) -> Result<String> {
+/// The JWS algorithm of a P-256 key. p256-ok: the KBS must refuse it for the token key.
+const OTHER_ALG: &str = "ES256";
+
+/// A JWT with the AS's header: the public key as `jwk` with the certificate as `x5c`. The AS
+/// names `ES384`. The signature is always ECDSA P-384 with SHA-384.
+fn mint(
+    key: &p384::SecretKey,
+    cert: &[u8],
+    claims: &serde_json::Value,
+    alg: &str,
+) -> Result<String> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-    use p256::ecdsa::signature::Signer as _;
-    use p256::ecdsa::{Signature, SigningKey};
-    use p256::elliptic_curve::sec1::ToSec1Point as _;
+    use p384::ecdsa::signature::Signer as _;
+    use p384::ecdsa::{Signature, SigningKey};
+    use p384::elliptic_curve::sec1::ToSec1Point as _;
 
     let point = key.public_key().to_sec1_point(false);
     let (x, y) = point
@@ -502,10 +566,10 @@ fn mint(key: &p256::SecretKey, cert: &[u8], claims: &serde_json::Value) -> Resul
         .zip(point.y())
         .ok_or_else(|| Error::Certificate("token key point".into()))?;
     let header = serde_json::json!({
-        "alg": "ES256",
+        "alg": alg,
         "typ": "JWT",
         "jwk": {
-            "kty": "EC", "crv": "P-256", "alg": "ES256",
+            "kty": "EC", "crv": "P-384", "alg": alg,
             "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y),
             "x5c": [STANDARD.encode(cert)],
         },
@@ -1022,4 +1086,49 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         body: body.to_owned(),
         leaf: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use p256::ecdsa::signature::Signer as _;
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
+
+    /// The boot smoke's P-256 token: a valid ES256 JWT with the AS's header shape, from a P-256
+    /// key with its own token certificate. Write it after a format change:
+    /// `TRITON_KBS_FIXTURES=kbs/triton-kbs-keyd/src/test_boot cargo test -p triton-kbs-keyd --features insecure-test-boot the_p256_token`
+    #[test]
+    fn the_p256_token_fixture_is_current() {
+        let (cert, _, key) = crate::tests::p256_certificate();
+        let point = key.public_key().to_sec1_point(false);
+        let (x, y) = point.x().zip(point.y()).unwrap();
+        let header = serde_json::json!({
+            "alg": super::OTHER_ALG,
+            "typ": "JWT",
+            "jwk": {
+                "kty": "EC", "crv": super::GUEST_TEE_CURVE, "alg": super::OTHER_ALG,
+                "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y),
+                "x5c": [STANDARD.encode(cert)],
+            },
+        });
+        let claims = serde_json::json!({
+            "eat_profile": "tag:github.com,2023:veraison/ear",
+            "iat": 0,
+            "exp": 253_402_300_799u64,
+            "submods": {},
+        });
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let sig: p256::ecdsa::Signature =
+            p256::ecdsa::SigningKey::from(&key).sign(input.as_bytes());
+        let token = format!("{input}.{}\n", URL_SAFE_NO_PAD.encode(sig.to_bytes()));
+        if let Ok(dir) = std::env::var("TRITON_KBS_FIXTURES") {
+            std::fs::write(std::path::Path::new(&dir).join("p256-token.jwt"), &token).unwrap();
+        }
+        assert_eq!(super::OTHER_CURVE_TOKEN, token);
+    }
 }

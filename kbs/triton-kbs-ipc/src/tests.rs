@@ -5,7 +5,7 @@ use super::*;
 fn requests() -> Vec<Request> {
     let mut key = [0u8; PUBLIC_KEY_LEN];
     key[0] = 4;
-    key[64] = 0xfe;
+    key[PUBLIC_KEY_LEN - 1] = 0xfe;
     vec![
         Request::IssueLeaf { public_key: key },
         Request::Evidence {
@@ -91,7 +91,7 @@ fn every_message_round_trips_with_its_id() {
 #[test]
 fn the_frame_sizes_are_fixed_for_requests() {
     let sizes: Vec<usize> = requests().iter().map(|r| r.encode(0).len()).collect();
-    assert_eq!(sizes, [HEAD_LEN + 65, HEAD_LEN + 32, HEAD_LEN]);
+    assert_eq!(sizes, [HEAD_LEN + 97, HEAD_LEN + 32, HEAD_LEN]);
 }
 
 #[test]
@@ -198,7 +198,8 @@ fn only_the_defined_kinds_and_version_decode() {
     }
     for k in 0..=u8::MAX {
         // Each body length that some kind accepts, so only the kind decides.
-        for body in [0, 1, NONCE_LEN, PUBLIC_KEY_LEN] {
+        // 65 bytes is a P-256 point, which no kind accepts.
+        for body in [0, 1, NONCE_LEN, 65, PUBLIC_KEY_LEN] {
             let mut frame = vec![VERSION, k, 0, 0, 0, 0];
             frame.resize(HEAD_LEN + body, 0);
             let request = Request::decode(&frame);

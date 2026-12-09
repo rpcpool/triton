@@ -1476,17 +1476,18 @@ fn derived_keys_and_ca_match_known_answers() {
     let keys = DerivedKeys::derive(&[7; 32], 3);
     let ca = crate::ratls::ca_certificate(&keys).unwrap();
     let hex32 = |b: &[u8]| hex::encode(b);
+    // Each P-384 scalar is 48 bytes.
     assert_eq!(
         hex32(&keys.ca.to_bytes()),
-        "141b7bb40f7df00975e44bfbfa2fa13194b135870afb3dbf39d1649695752ecb"
+        "141b7bb40f7df00975e44bfbfa2fa13194b135870afb3dbf39d1649695752ecbc82b907ca8f77b063974a14bd0bb4021"
     );
     assert_eq!(
         hex32(&keys.token.to_bytes()),
-        "e7d6b8a7cb71e92b14f2bf1bc2751032795c5f68214b2f1cd295009ccf3e18ec"
+        "e7d6b8a7cb71e92b14f2bf1bc2751032795c5f68214b2f1cd295009ccf3e18ec5760d8907f5bfe7d5b815b0a228d65de"
     );
     assert_eq!(
         hex32(&keys.registry.to_bytes()),
-        "a9f4c48a62c841d78afea38110571461b4cacaebf53b1e4fc664cbc8eea2da80"
+        "a9f4c48a62c841d78afea38110571461b4cacaebf53b1e4fc664cbc8eea2da80c6debd7eec1562a3341db022a0b3f9f4"
     );
     assert_eq!(
         hex32(keys.storage.as_ref()),
@@ -1495,7 +1496,7 @@ fn derived_keys_and_ca_match_known_answers() {
     // The CA certificate is deterministic, so its bytes are pinned too.
     assert_eq!(
         hex32(&sha2::Sha256::digest(&ca)),
-        "c570836ea8c88e23f44a981b2b94feaf3c09deed434e0c87fbc9020ed2f15e6c"
+        "8c6d6f9b5a738edbd219915dd6ac4e92dec45abb222c891cda10cf93cf4aa093"
     );
 }
 
@@ -1755,7 +1756,7 @@ async fn a_slow_body_gets_408_and_holds_no_trustee_slot() {
 }
 
 #[test]
-fn the_genesis_ca_check_needs_ecdsa_sha256_in_both_algorithm_fields() {
+fn the_genesis_ca_check_needs_ecdsa_sha384_in_both_algorithm_fields() {
     use triton_attest::genesis::check_issued_by;
     let reports = FakeReports::new(ReportFields::default());
     let inst = instance(&reports, &[3; 32]);
@@ -1773,21 +1774,160 @@ fn the_genesis_ca_check_needs_ecdsa_sha256_in_both_algorithm_fields() {
         .to_string();
     assert!(err.contains("did not sign"), "{err}");
 
-    // ecdsa-with-SHA256 is 1.2.840.10045.4.3.2; the TBS field comes first, the outer field last.
-    let oid = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    // ecdsa-with-SHA384 is 1.2.840.10045.4.3.3; the TBS field comes first, the outer field last.
+    let oid = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
     let first = inst.leaf_der.windows(8).position(|w| w == oid).unwrap();
     let last = inst.leaf_der.windows(8).rposition(|w| w == oid).unwrap();
     assert_ne!(first, last);
     for (at, name) in [(first, "TBS"), (last, "outer")] {
         let mut der = inst.leaf_der.clone();
-        // ecdsa-with-SHA384.
-        der[at + 7] = 0x03;
+        // ecdsa-with-SHA256.
+        der[at + 7] = 0x02;
         let err = check_issued_by(&der, &ca_pub).unwrap_err().to_string();
         assert!(
             err.contains(&format!("the {name} signature algorithm")),
             "{err}"
         );
     }
+}
+
+/// A token certificate for a P-256 key with an ECDSA SHA-256 signature, its key as base64url
+/// SubjectPublicKeyInfo, and the key.
+pub(crate) fn p256_certificate() -> (Vec<u8>, String, p256::SecretKey) {
+    use base64::Engine as _;
+    use p256::pkcs8::EncodePublicKey as _;
+    use x509_cert::builder::{Builder as _, CertificateBuilder};
+    use x509_cert::spki::SubjectPublicKeyInfoOwned;
+
+    let key = p256::SecretKey::from_slice(&[7; 32]).unwrap();
+    let spki = key.public_key().to_public_key_der().unwrap();
+    let der = CertificateBuilder::new(
+        crate::token::subject(0).unwrap(),
+        x509_cert::serial_number::SerialNumber::from(1u64),
+        crate::token::validity().unwrap(),
+        SubjectPublicKeyInfoOwned::from_key(&key.public_key()).unwrap(),
+    )
+    .unwrap()
+    .build::<_, p256::ecdsa::DerSignature>(&p256::ecdsa::SigningKey::from(&key))
+    .unwrap()
+    .to_der()
+    .unwrap();
+    let public = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(spki.as_bytes());
+    (der, public, key)
+}
+
+/// A P-256 CA is no genesis CA: its key is no `ca_pub`, and its ECDSA SHA-256 signature is
+/// refused before any key checks it.
+#[test]
+fn a_p256_ca_and_its_signature_are_refused() {
+    use triton_attest::genesis::check_issued_by;
+    let (cert, p256_pub, _) = p256_certificate();
+    let err = check_issued_by(&cert, &p256_pub).unwrap_err().to_string();
+    assert!(err.contains("ca_pub is not a P-384 key"), "{err}");
+    let ca_pub = crate::ratls::spki_b64(&DerivedKeys::derive(&[3; 32], 0).ca).unwrap();
+    let err = check_issued_by(&cert, &ca_pub).unwrap_err().to_string();
+    assert!(
+        err.contains("signature algorithm is not ECDSA SHA-384"),
+        "{err}"
+    );
+
+    // A genesis doc that names the P-256 key fails for a leaf of the real CA too.
+    let fields = ReportFields::default();
+    let reports = FakeReports::new(fields.clone());
+    let tmk = [3; 32];
+    let inst = instance(&reports, &tmk);
+    let mut doc = boot::genesis_doc(&tmk, RELEASE).unwrap();
+    doc.ca_pub = p256_pub;
+    let allow = allowlist(&fields);
+    let none = Revocations::default();
+    let err = triton_attest::verify_leaf_for_genesis(
+        &inst.leaf_der,
+        &doc,
+        &expect(&allow, &none),
+        &testing::roots(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("ca_pub is not a P-384 key"), "{err}");
+}
+
+/// A TLS client of the KBS offers `ecdsa_secp384r1_sha384` alone, so a server with a P-256
+/// key finds no signature scheme and ends the handshake.
+#[tokio::test]
+async fn a_tls_client_refuses_a_p256_server() {
+    use p256::pkcs8::EncodePrivateKey as _;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    assert_eq!(
+        tls::provider()
+            .signature_verification_algorithms
+            .supported_schemes(),
+        [rustls::SignatureScheme::ECDSA_NISTP384_SHA384]
+    );
+    let (cert, _, key) = p256_certificate();
+    let key = PrivatePkcs8KeyDer::from(key.to_pkcs8_der().unwrap().as_bytes().to_vec());
+    let any = Arc::new(rustls::crypto::ring::default_provider());
+    let signer = any
+        .key_provider
+        .load_private_key(PrivateKeyDer::Pkcs8(key))
+        .unwrap();
+    let certified = rustls::sign::CertifiedKey::new(vec![CertificateDer::from(cert)], signer);
+    let server = rustls::ServerConfig::builder_with_provider(any)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
+    let ca = crate::ratls::ca_certificate(&DerivedKeys::derive(&[3; 32], 0)).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca)).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let accept = tokio::spawn(tokio_rustls::TlsAcceptor::from(Arc::new(server)).accept(far));
+    let name = ServerName::try_from("kbs.ontriton.io").unwrap();
+    let connect = TlsConnector::from(Arc::new(client)).connect(name, near);
+    assert!(connect.await.is_err());
+    let err = accept.await.unwrap().unwrap_err().to_string();
+    assert!(err.contains("NoSignatureSchemesInCommon"), "{err}");
+}
+
+/// A leaf for a P-256 key fails the genesis check, with a true report, binding doc and CA
+/// signature.
+#[test]
+fn a_p256_leaf_key_is_refused() {
+    use p256::pkcs8::EncodePublicKey as _;
+    use x509_cert::spki::SubjectPublicKeyInfoOwned;
+
+    let fields = ReportFields::default();
+    let reports = FakeReports::new(fields.clone());
+    let tmk = [3; 32];
+    let keys = DerivedKeys::derive(&tmk, 0);
+    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let issuer = Issuer::new(&keys, 0, &genesis_hash(&tmk), RELEASE, &names).unwrap();
+    let key = p256::SecretKey::from_slice(&[7; 32]).unwrap().public_key();
+    let spki =
+        SubjectPublicKeyInfoOwned::try_from(key.to_public_key_der().unwrap().as_bytes()).unwrap();
+    let leaf = issuer
+        .issue_for(spki, &reports, &testing::roots())
+        .unwrap()
+        .leaf_der;
+    let allow = allowlist(&fields);
+    let none = Revocations::default();
+    // The evidence and the binding hold for this leaf. Only its key type is wrong.
+    verify_leaf(&leaf, &expect(&allow, &none), &testing::roots()).unwrap();
+    let doc = boot::genesis_doc(&tmk, RELEASE).unwrap();
+    let err = triton_attest::verify_leaf_for_genesis(
+        &leaf,
+        &doc,
+        &expect(&allow, &none),
+        &testing::roots(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("the leaf key is not a P-384 key"), "{err}");
 }
 
 /// Writes the CLI's genesis fixtures. Run it by hand after a format change:

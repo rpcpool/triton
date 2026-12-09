@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use p256::elliptic_curve::sec1::ToSec1Point as _;
-use p256::pkcs8::EncodePublicKey as _;
+use p384::elliptic_curve::sec1::ToSec1Point as _;
+use p384::pkcs8::EncodePublicKey as _;
 use sha2::{Digest as _, Sha256};
 use triton_attest::testing::{self, ReportFields};
 use triton_attest::{Allowlist, Expectations, Revocations, verify_evidence, verify_leaf};
@@ -41,7 +41,7 @@ fn context() -> Arc<Context> {
     )
 }
 
-fn sec1(key: &p256::SecretKey) -> [u8; PUBLIC_KEY_LEN] {
+fn sec1(key: &p384::SecretKey) -> [u8; PUBLIC_KEY_LEN] {
     key.public_key()
         .to_sec1_point(false)
         .as_bytes()
@@ -58,7 +58,7 @@ fn ask(session: &mut Session, request: &Request, now: Instant) -> Response {
     response
 }
 
-fn issue(session: &mut Session, key: &p256::SecretKey) -> Response {
+fn issue(session: &mut Session, key: &p384::SecretKey) -> Response {
     let request = Request::IssueLeaf {
         public_key: sec1(key),
     };
@@ -207,11 +207,30 @@ fn a_channel_gets_one_leaf_and_evidence_only_for_it() {
 fn only_a_point_on_the_curve_gets_a_leaf() {
     let good = sec1(&random_key().unwrap());
     let mut off_curve = good;
-    off_curve[64] ^= 1;
+    off_curve[PUBLIC_KEY_LEN - 1] ^= 1;
     let mut compressed = good;
     compressed[0] = 2;
     let mut identity = [0u8; PUBLIC_KEY_LEN];
-    for public_key in [off_curve, compressed, identity, [0xff; PUBLIC_KEY_LEN]] {
+    // A P-256 point is no P-384 point, with any padding.
+    let p256 = {
+        use p256::elliptic_curve::sec1::ToSec1Point as _;
+        let key = p256::SecretKey::from_slice(&[7; 32]).unwrap().public_key();
+        key.to_sec1_point(false).as_bytes().to_vec()
+    };
+    let mut p256_front = [0u8; PUBLIC_KEY_LEN];
+    p256_front[..65].copy_from_slice(&p256);
+    let mut p256_coordinates = [0u8; PUBLIC_KEY_LEN];
+    p256_coordinates[0] = 4;
+    p256_coordinates[17..49].copy_from_slice(&p256[1..33]);
+    p256_coordinates[65..].copy_from_slice(&p256[33..]);
+    for public_key in [
+        off_curve,
+        compressed,
+        identity,
+        [0xff; PUBLIC_KEY_LEN],
+        p256_front,
+        p256_coordinates,
+    ] {
         let mut session = Session::new(context());
         let request = Request::IssueLeaf { public_key };
         assert_eq!(
