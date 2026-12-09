@@ -1,16 +1,83 @@
 //! Trustee's state on the data disk. Before each start the init writes the measured resource
 //! policy into Trustee's policy storage, so a stored copy never outlives a restart.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use triton_attest::Vcek;
+use triton_attest::{Product, Vcek, tcb};
 
 use crate::{Error, Result};
 
+/// The policy rules. [`resource_policy`] appends the data they read.
+pub const POLICY_RULES: &str = include_str!("../../trustee/resource-policy.rego");
+/// CHIP_IDs as the SNP claims carry them (128 hex characters), by generation.
+pub const GUEST_CHIPS: &str = include_str!("../../trustee/guest-chips.json");
+/// Kata 4.2.0 SNP launch MEASUREMENTs by vCPU count.
+pub const GUEST_MEASUREMENTS: &str = include_str!("../../trustee/snp-measurements-kata-4.2.0.json");
+
 /// The KBS resource policy from the image. Trustee keeps a stored policy and never replaces it.
-pub const RESOURCE_POLICY: &str = include_str!("../../trustee/resource-policy.rego");
+pub static RESOURCE_POLICY: LazyLock<String> =
+    LazyLock::new(|| resource_policy().expect("the built-in policy data is valid"));
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The policy rules followed by `chips`, `min_tcb` and `measurements` as Rego literals.
+pub fn resource_policy() -> Result<String> {
+    let bad = |why: String| Error::Config(format!("resource policy data: {why}"));
+    let chips: BTreeMap<String, Vec<String>> =
+        serde_json::from_str(GUEST_CHIPS).map_err(|e| bad(e.to_string()))?;
+    let measurements: BTreeMap<String, String> =
+        serde_json::from_str(GUEST_MEASUREMENTS).map_err(|e| bad(e.to_string()))?;
+    let mut by_chip = BTreeMap::new();
+    let mut floors = BTreeMap::new();
+    for (generation, ids) in &chips {
+        let product = Product::ALL
+            .into_iter()
+            .find(|p| p.to_string().to_lowercase() == *generation)
+            .ok_or_else(|| bad(format!("unknown generation {generation:?}")))?;
+        let f = tcb::guest_floor(product);
+        floors.insert(
+            generation,
+            serde_json::json!({"bootloader": f.bootloader, "tee": f.tee, "snp": f.snp, "microcode": f.microcode}),
+        );
+        for id in ids {
+            if !is_hex(id, 128) || by_chip.insert(id, generation).is_some() {
+                return Err(bad(format!("bad or repeated CHIP_ID {id:?}")));
+            }
+        }
+    }
+    let mut launches = BTreeSet::new();
+    for m in measurements.values() {
+        if !is_hex(m, 96) || !launches.insert(m) {
+            return Err(bad(format!("bad or repeated MEASUREMENT {m:?}")));
+        }
+    }
+    if by_chip.is_empty() || launches.is_empty() {
+        return Err(bad("no chips or no MEASUREMENTs".into()));
+    }
+    let mut policy = POLICY_RULES.to_owned();
+    // Regorus rejects lines over 1024 columns, so each entry gets its own line.
+    let set: Vec<_> = launches.iter().map(|m| format!("\t\"{m}\",\n")).collect();
+    let _ = write!(
+        policy,
+        "\nchips := {}\n\nmin_tcb := {}\n\nmeasurements := {{\n{}}}\n",
+        json(&by_chip),
+        json(&floors),
+        set.concat()
+    );
+    Ok(policy)
+}
+
+/// A JSON value as a Rego literal. Maps of strings and numbers always serialize.
+fn json(v: &impl serde::Serialize) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
 
 /// Claims that the SNP signature check does not cover. No shipped policy may read them.
 pub const UNSIGNED_CLAIMS: [&str; 4] =
@@ -85,7 +152,7 @@ mod tests {
         prepare(&dir).unwrap();
         assert_eq!(
             fs::read_to_string(resource_policy_path(&dir)).unwrap(),
-            RESOURCE_POLICY
+            *RESOURCE_POLICY
         );
         fs::write(
             resource_policy_path(&dir),
@@ -95,7 +162,7 @@ mod tests {
         prepare(&dir).unwrap();
         assert_eq!(
             fs::read_to_string(resource_policy_path(&dir)).unwrap(),
-            RESOURCE_POLICY
+            *RESOURCE_POLICY
         );
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -128,10 +195,49 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn the_policy_data_comes_from_the_shared_tables() {
+        let policy = resource_policy().unwrap();
+        assert!(policy.starts_with(POLICY_RULES));
+        assert!(policy.lines().any(|l| l == "default allow := false"));
+        let chips: BTreeMap<String, Vec<String>> = serde_json::from_str(GUEST_CHIPS).unwrap();
+        assert!(chips.keys().eq(["genoa", "turin"]));
+        for id in &chips["turin"] {
+            // A Turin CHIP_ID has 8 bytes; the report pads it with zeros.
+            assert!(id[16..].bytes().all(|b| b == b'0'), "{id}");
+        }
+        // Each literal runs from `<name> := ` to the next blank line.
+        let line = |name: &str| {
+            let start = policy.find(&format!("\n{name} := ")).unwrap() + name.len() + 5;
+            let rest = &policy[start..];
+            rest[..rest.find("\n\n").unwrap_or(rest.len())]
+                .trim()
+                .to_owned()
+        };
+        let floors: serde_json::Value = serde_json::from_str(&line("min_tcb")).unwrap();
+        for (name, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
+            let f = tcb::guest_floor(product);
+            assert_eq!(
+                floors[name],
+                serde_json::json!({"bootloader": f.bootloader, "tee": f.tee, "snp": f.snp, "microcode": f.microcode})
+            );
+        }
+        let by_chip: BTreeMap<String, String> = serde_json::from_str(&line("chips")).unwrap();
+        assert_eq!(by_chip.len(), 2);
+        let measurements: BTreeMap<String, String> =
+            serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
+        assert_eq!(measurements.len(), 16);
+        let set = line("measurements");
+        for m in measurements.values() {
+            assert!(set.contains(&format!("\"{m}\"")), "{m}");
+        }
+        assert!(policy.lines().all(|l| l.len() <= 1024));
+    }
+
     /// The shipped policies must not read claims that the SNP signature does not cover.
     #[test]
     fn shipped_policies_read_only_signed_claims() {
-        for (name, text) in [("resource-policy.rego", RESOURCE_POLICY)] {
+        for (name, text) in [("resource-policy.rego", RESOURCE_POLICY.as_str())] {
             for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
                 for claim in UNSIGNED_CLAIMS {
                     assert!(!line.contains(claim), "{name} reads {claim}: {line}");

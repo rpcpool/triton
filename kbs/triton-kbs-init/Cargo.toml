@@ -42,5 +42,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "mount", "process", "rand", "system"] }
 
 [dev-dependencies]
+# Trustee v0.23.0's policy engine, to test the resource policy as Trustee evaluates it.
+regorus = { version = "0.13", default-features = false, features = ["regex", "std"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 triton-attest = { path = "../../crates/triton-attest", features = ["testing"] }

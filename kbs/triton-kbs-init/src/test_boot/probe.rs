@@ -23,7 +23,7 @@ use crate::keys::DerivedKeys;
 use crate::ratls::Instance;
 use crate::seal::State;
 use crate::snp::ReportSource;
-use crate::{Error, Result, config, genesis, proxy, supervise, tls, trustee};
+use crate::{Error, Result, config, genesis, proxy, supervise, tls, token, trustee};
 
 /// A test-only path. The boot smoke runner requests it through the forwarded port.
 const EXTERNAL_PATH: &str = "/.well-known/triton-kbs/test-forwarded";
@@ -70,6 +70,7 @@ pub fn serve_and_probe(
     }
     eprintln!("triton-kbs-init: test: staged the VCEK for Trustee");
     let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
+    token::write(Path::new(config::TOKEN_DIR), &keys)?;
     let instance = Instance::new(
         &keys,
         state.state_version,
@@ -106,7 +107,7 @@ pub fn serve_and_probe(
         tokio::select! {
             stopped = supervise::serve(listener, server, router, services) => Err(stopped),
             probed = async {
-                probe(port, &ca, &leaf, state_dir).await?;
+                probe(port, &ca, &leaf, state_dir, &keys).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => eprintln!("triton-kbs-init: test: request over the forwarded port"),
                     Err(_) => eprintln!("triton-kbs-init: test: no request over the forwarded port"),
@@ -132,7 +133,13 @@ fn failed(what: &str, response: &Response) -> Error {
     Error::Supervise(format!("test probe {what}: status {}", response.status))
 }
 
-async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()> {
+async fn probe(
+    port: u16,
+    ca: &[u8],
+    leaf: &[u8],
+    state_dir: &Path,
+    keys: &DerivedKeys,
+) -> Result<()> {
     let client = Client::new(port, ca)?;
     let started = Instant::now();
     let auth = loop {
@@ -215,6 +222,7 @@ async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()
             )));
         }
     }
+    tokens(&client, keys).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -236,7 +244,7 @@ async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()
     }
     let policy = trustee::resource_policy_path(state_dir);
     let io = |e| Error::Io(policy.display().to_string(), e);
-    if std::fs::read_to_string(&policy).map_err(io)? != trustee::RESOURCE_POLICY {
+    if std::fs::read_to_string(&policy).map_err(io)? != *trustee::RESOURCE_POLICY {
         return Err(Error::Supervise(
             "test probe: stored resource policy differs".into(),
         ));
@@ -247,6 +255,111 @@ async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()
     eprintln!("triton-kbs-init: test: tampered with the stored resource policy");
     eprintln!("triton-kbs-init: test: kbs probes passed");
     Ok(())
+}
+
+/// Reads a resource with tokens shaped as the AS issues them. Only the token key verifies, and
+/// then the policy decides: 401 for a foreign key, 403 for a denied claim, 404 once allowed.
+async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
+    let owner = "00000000-0000-4000-8000-000000000000";
+    let path = format!("/kbs/v0/resource/{owner}/secret/probe");
+    let trusted = token::certificate(keys)?;
+    let forged_key = crate::ratls::random_key()?;
+    let forged = token::self_signed(&forged_key, keys.epoch)?;
+    let other = "00000000-0000-4000-8000-000000000001";
+    for (what, key, cert, claim_owner, want) in [
+        ("a foreign signer", &forged_key, &forged, owner, 401),
+        ("another owner", &keys.token, &trusted, other, 403),
+        ("the owner", &keys.token, &trusted, owner, 404),
+    ] {
+        let jwt = mint(key, cert, &ear(claim_owner)?)?;
+        let bearer = format!("Bearer {jwt}");
+        let answer = client
+            .tls("GET", &path, &[("authorization", &bearer)], "")
+            .await?;
+        eprintln!(
+            "triton-kbs-init: test: resource with a token from {what}: {}",
+            answer.status
+        );
+        if answer.status != want {
+            return Err(Error::Supervise(format!(
+                "test probe: token from {what}: status {}, want {want}: {}",
+                answer.status, answer.body
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// EAR claims as Trustee v0.23.0's AS issues them, for a listed chip at its floor.
+fn ear(owner: &str) -> Result<serde_json::Value> {
+    let bad = |e: serde_json::Error| Error::Config(e.to_string());
+    let chips: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_str(trustee::GUEST_CHIPS).map_err(bad)?;
+    let launches: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(trustee::GUEST_MEASUREMENTS).map_err(bad)?;
+    let (chip, measurement) = chips
+        .get("genoa")
+        .and_then(|ids| ids.first())
+        .zip(launches.values().next())
+        .ok_or_else(|| Error::Config("no chip or measurement".into()))?;
+    let f = triton_attest::tcb::guest_floor(triton_attest::Product::Genoa);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(serde_json::json!({
+        "eat_profile": "tag:github.com,2023:veraison/ear",
+        "iat": now,
+        "exp": now + 300,
+        "submods": {"cpu0": {
+            "ear_status": "contraindicated",
+            "ear_attester_claims": {"tee": "snp", "claims": {
+                "chip_id": chip,
+                "measurement": measurement,
+                "policy_debug_allowed": false,
+                "policy_migrate_ma": false,
+                "reported_tcb_bootloader": f.bootloader,
+                "reported_tcb_tee": f.tee,
+                "reported_tcb_snp": f.snp,
+                "reported_tcb_microcode": f.microcode,
+            }},
+            "ear_verifier_claims": {"init_data": {"triton.owner": owner}},
+        }},
+    }))
+}
+
+/// An ES256 JWT with the AS's header: the public key as `jwk` with the certificate as `x5c`.
+fn mint(key: &p256::SecretKey, cert: &[u8], claims: &serde_json::Value) -> Result<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use p256::ecdsa::signature::Signer as _;
+    use p256::ecdsa::{Signature, SigningKey};
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
+
+    let point = key.public_key().to_sec1_point(false);
+    let (x, y) = point
+        .x()
+        .zip(point.y())
+        .ok_or_else(|| Error::Certificate("token key point".into()))?;
+    let header = serde_json::json!({
+        "alg": "ES256",
+        "typ": "JWT",
+        "jwk": {
+            "kty": "EC", "crv": "P-256", "alg": "ES256",
+            "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y),
+            "x5c": [STANDARD.encode(cert)],
+        },
+    });
+    let input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let sig: Signature = SigningKey::from(key).sign(input.as_bytes());
+    Ok(format!(
+        "{input}.{}",
+        URL_SAFE_NO_PAD.encode(sig.to_bytes())
+    ))
 }
 
 /// Verifies a served genesis record and the live leaf as the CLI does, with the test chain.

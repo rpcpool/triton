@@ -46,9 +46,8 @@ pub fn min_seal_tcb(product: Product) -> Tcb {
     triton_attest::tcb::floor(product)
 }
 
-/// The floor that `resource-policy.rego` checks: the lowest value of each component over all
-/// products. Trustee's claims name no product, and no shipped policy may read `fmc`.
-pub fn resource_policy_min_tcb() -> Tcb {
+/// The lowest value of each seal floor component over all products, without `fmc`.
+pub fn lowest_seal_tcb() -> Tcb {
     let low = |f: fn(&Tcb) -> u8| MIN_SEAL_TCB.iter().map(|(_, t)| f(t)).min().unwrap_or(0);
     Tcb {
         bootloader: low(|t| t.bootloader),
@@ -128,6 +127,9 @@ impl GuestNet {
 /// Trustee's offline VCEK store on tmpfs. `as.json` names it.
 pub const KDS_STORE: &str = "/run/triton-kbs/kds-store";
 
+/// The attestation-token signer key and certificate on tmpfs. `as.json` and `kbs.toml` name them.
+pub const TOKEN_DIR: &str = "/run/triton-kbs/token";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,22 +145,6 @@ mod tests {
                 "{product}"
             );
         }
-    }
-
-    #[test]
-    fn the_resource_policy_minimum_tcb_matches_the_seal_minimum() {
-        let rego = include_str!("../../trustee/resource-policy.rego");
-        let t = &resource_policy_min_tcb();
-        for (_, floor) in &MIN_SEAL_TCB {
-            assert!(floor.meets(t));
-        }
-        let want = format!(
-            "min_tcb := {{\"bootloader\": {}, \"tee\": {}, \"snp\": {}, \"microcode\": {}}}",
-            t.bootloader, t.tee, t.snp, t.microcode
-        );
-        assert!(rego.lines().any(|l| l == want), "{want}");
-        assert!(rego.lines().any(|l| l == "default allow := false"));
-        assert!(!rego.lines().any(|l| l.starts_with("allow")));
     }
 
     #[test]
@@ -246,6 +232,23 @@ mod tests {
             sources,
             &serde_json::json!([{"type": "OfflineStore", "path": KDS_STORE}])
         );
+    }
+
+    #[test]
+    fn the_as_signs_with_the_token_key_that_the_kbs_trusts() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../trustee/as.json")).unwrap();
+        let dir = std::path::Path::new(TOKEN_DIR);
+        let key = dir.join(crate::token::KEY_FILE);
+        let cert = dir.join(crate::token::CERT_FILE);
+        assert_eq!(
+            config["attestation_token_broker"]["signer"],
+            serde_json::json!({"key_path": key, "cert_path": cert})
+        );
+        let toml = include_str!("../../trustee/kbs.toml");
+        let want = format!("trusted_certs_paths = [\"{}\"]", cert.display());
+        assert!(toml.lines().any(|l| l == want), "{want}");
+        assert!(toml.lines().any(|l| l == "insecure_header_jwk = false"));
     }
 
     #[test]

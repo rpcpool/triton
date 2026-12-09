@@ -432,7 +432,7 @@ jobs:
             printf '%s  %s\n' "$in_initrd" "sbin/$tool" >> tools.sha256
           done
           trustee=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-trustee)
-          for f in sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json etc/trustee/no-token-signer.pem:kbs/trustee/no-token-signer.pem; do
+          for f in sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
             in_initrd=$(cpio -i --quiet --to-stdout "${f%%:*}" < result/initrd.cpio | sha256sum | cut -d' ' -f1)
             built=$(sha256sum < "${f#*:}" | cut -d' ' -f1)
             measured=$(jq -r ".initrd_files[\"/${f%%:*}\"]" result/measurements.json)
@@ -445,7 +445,7 @@ jobs:
           # The measured init must not hold the insecure test boot or the SNP diagnostic path.
           if grep -aqF 'INSECURE TEST BUILD' init.bin; then echo "the release init is a test build"; exit 1; fi
           if grep -aqF 'SNP DIAGNOSTIC BUILD' init.bin; then echo "the release init is a diagnostic build"; exit 1; fi
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /etc/trustee/no-token-signer.pem /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-init"
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-init"
           printf '%s  %s\n' "$init_initrd" sbin/triton-kbs-init "$tini_initrd" sbin/tini > init.sha256
           cat tools.sha256 >> init.sha256
 

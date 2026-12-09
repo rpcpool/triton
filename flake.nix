@@ -72,7 +72,6 @@
         inherit pkgs tini trustee kata;
         trusteeConfig = ./kbs/trustee/kbs.toml;
         trusteeAsConfig = ./kbs/trustee/as.json;
-        trusteeSigner = ./kbs/trustee/no-token-signer.pem;
         init = "${kbs}/bin/triton-kbs-init";
         testInit = "${kbs-test}/bin/triton-kbs-init";
         diagInit = "${kbs-diag}/bin/triton-kbs-init";

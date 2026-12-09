@@ -9,7 +9,6 @@ dir /etc 0755 0 0
 dir /etc/trustee 0755 0 0
 file /etc/trustee/as.json @asconfig@ 0444 0 0
 file /etc/trustee/kbs.toml @kbsconfig@ 0444 0 0
-file /etc/trustee/no-token-signer.pem @kbssigner@ 0444 0 0
 dir /sbin 0755 0 0
 file /sbin/tini @tini@ 0555 0 0
 file /sbin/triton-kbs-init @init@ 0555 0 0
