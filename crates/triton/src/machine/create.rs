@@ -1,5 +1,6 @@
 //! `triton machine create`: pins the image, renders the Pod, runs genpolicy locally, and
 //! sends the init-data to the scheduler. The customer's machine writes the policy, not Triton.
+//! Before the scheduler call it stores a registry pull token in the KBS for the machine.
 
 use std::path::PathBuf;
 
@@ -8,6 +9,7 @@ use anyhow::{Context as _, bail};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::registry::Resolver;
 use super::{kbs, push, render, store, template};
+use crate::kbs::write::Writer;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -43,7 +45,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
     push::check_owner_image(&args.image, &owner, &registry)?;
     let id = template::new_id()?;
-    let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?;
+    let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref().map(|r| &r.kbs))?;
     let tpl = client
         .pod_template()
         .await
@@ -67,6 +69,13 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     )
     .await?;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
+
+    if let Some(r) = kbs.as_ref().filter(|r| r.kbs.registry_auth) {
+        let writer = Writer::connect(&r.checked)?;
+        kbs::store_registry_auth(client, &writer, &owner)
+            .await
+            .context("store the registry pull credentials in the KBS")?;
+    }
 
     let spec = Spec {
         image,

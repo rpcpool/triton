@@ -1,26 +1,33 @@
 //! The init-data that `create` hands to genpolicy: the owner claim, and the verified KBS address
 //! and genesis CA for the guest's attestation agent and CDH. genpolicy adds `policy.rego`.
+//! `create` also stores the registry pull credentials in the KBS.
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use toml::{Table, Value};
 
-use crate::kbs::verify::{self, TrustArgs};
+use super::api::{Client, MAX_PULL_TTL_SECONDS};
+use super::push::DEFAULT_REGISTRY;
+use crate::kbs::verify::{self, Checked, TrustArgs};
+use crate::kbs::write::{Kind, Writer};
 
 /// The `[data]` key that names the owner. The KBS resource policy reads it.
 pub const OWNER_KEY: &str = "triton.owner";
 /// The `[data]` key that names the machine. It makes HOST_DATA unique to one machine.
 pub const MACHINE_KEY: &str = "triton.machine";
-/// The in-cluster registry. CDH pulls from it over plain HTTP.
-const CLUSTER_REGISTRY: &str = "10.43.0.50:5000";
+/// The resource name of the registry credentials under `<owner>/registry/`.
+pub const REGISTRY_AUTH_TAG: &str = "auth";
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct KbsArgs {
-    /// Leave the KBS settings out of the init-data. The machine then gets no secrets.
-    #[arg(long)]
+    /// Leave the KBS settings out of the init-data. The machine then gets no secrets and pulls
+    /// only public images.
+    #[arg(long, verbatim_doc_comment)]
     no_kbs: bool,
-    /// Pull images with the credentials at `kbs:///<owner>/registry/auth`.
+    /// Do not give the machine pull credentials for your images in the machine registry.
     #[arg(long)]
-    kbs_registry_auth: bool,
+    no_registry_auth: bool,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -34,18 +41,26 @@ pub struct Kbs {
     pub registry_auth: bool,
 }
 
+/// The KBS for the init-data, and the verification result that a KBS write connects with.
+pub struct Resolved {
+    pub kbs: Kbs,
+    pub checked: Checked,
+}
+
 impl KbsArgs {
     /// Runs every `triton kbs verify` check and returns the KBS with its genesis CA.
     /// None with `--no-kbs`.
-    pub async fn resolve(&self) -> anyhow::Result<Option<Kbs>> {
+    pub async fn resolve(&self) -> anyhow::Result<Option<Resolved>> {
         if self.no_kbs {
-            if self.kbs_registry_auth {
-                bail!("--kbs-registry-auth needs a KBS");
-            }
             return Ok(None);
         }
         let checked = verify::establish(&self.trust).await?;
-        Kbs::new(&checked.url, checked.ca_certificate, self.kbs_registry_auth).map(Some)
+        let kbs = Kbs::new(
+            &checked.url,
+            checked.ca_certificate.clone(),
+            !self.no_registry_auth,
+        )?;
+        Ok(Some(Resolved { kbs, checked }))
     }
 }
 
@@ -63,6 +78,47 @@ impl Kbs {
             registry_auth,
         })
     }
+}
+
+/// CDH `auth.json` with one Basic credential for `registry`.
+pub fn registry_auth_json(registry: &str, owner: &str, token: &str) -> Vec<u8> {
+    let auth = STANDARD.encode(format!("{owner}:{token}"));
+    serde_json::json!({ "auths": { registry: { "auth": auth } } })
+        .to_string()
+        .into_bytes()
+}
+
+/// Mints a 30-day pull token and stores it in the KBS at `<owner>/registry/auth`, where the
+/// machine's CDH reads it to pull your images.
+pub async fn store_registry_auth(
+    client: &Client,
+    writer: &Writer,
+    owner: &str,
+) -> anyhow::Result<()> {
+    let token = client
+        .registry_pull_token(MAX_PULL_TTL_SECONDS)
+        .await
+        .context("get a registry pull token")?;
+    if token.registry.trim_end_matches('/') != DEFAULT_REGISTRY {
+        bail!(
+            "the API issues registry tokens for {}, not {DEFAULT_REGISTRY}",
+            token.registry
+        );
+    }
+    let ticket = client
+        .kbs_ticket()
+        .await
+        .context("get a KBS write ticket")?;
+    let value = registry_auth_json(DEFAULT_REGISTRY, owner, &token.token);
+    writer
+        .put(
+            &ticket.ticket,
+            owner,
+            Kind::Registry,
+            REGISTRY_AUTH_TAG,
+            value,
+        )
+        .await
 }
 
 /// `kbs:///<owner>/registry/auth`, the image pull credentials for CDH.
@@ -101,12 +157,9 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
         let mut cdh = table([("kbc", Value::Table(kbc))]);
         if k.registry_auth {
             let Some(o) = owner else {
-                bail!("--kbs-registry-auth needs the owner account ID");
+                bail!("registry credentials need the owner account ID");
             };
-            let registry = table([
-                ("prefix", CLUSTER_REGISTRY.into()),
-                ("insecure", true.into()),
-            ]);
+            let registry = table([("prefix", DEFAULT_REGISTRY.into())]);
             let image = table([
                 (
                     "authenticated_registry_credentials_uri",
@@ -176,9 +229,9 @@ mod tests {
             image["authenticated_registry_credentials_uri"].as_str(),
             Some("kbs:///acct-1/registry/auth")
         );
-        let reg = &image["registry_config"]["registry"][0];
-        assert_eq!(reg["prefix"].as_str(), Some(CLUSTER_REGISTRY));
-        assert_eq!(reg["insecure"].as_bool(), Some(true));
+        let reg = image["registry_config"]["registry"][0].as_table().unwrap();
+        assert_eq!(reg["prefix"].as_str(), Some("registry.ontriton.io"));
+        assert!(reg.get("insecure").is_none());
         assert!(initdata_toml(ID, None, Some(&kbs)).is_err());
     }
 
@@ -212,13 +265,15 @@ mod tests {
         let cli = Cli::try_parse_from(["t"]).unwrap();
         assert_eq!(cli.kbs.trust.url, verify::DEFAULT_URL);
         assert!(!cli.kbs.no_kbs);
+        assert!(!cli.kbs.no_registry_auth);
+        assert!(Cli::try_parse_from(["t", "--kbs-registry-auth"]).is_err());
         // A user certificate is no longer a way to trust a KBS.
         assert!(Cli::try_parse_from(["t", "--kbs-cert", "x.pem"]).is_err());
         assert!(Cli::try_parse_from(["t", "--revocations", "r", "--no-revocations"]).is_err());
     }
 
     #[tokio::test]
-    async fn no_kbs_skips_the_checks_and_registry_auth_needs_a_kbs() {
+    async fn no_kbs_skips_the_checks() {
         use clap::Parser as _;
         #[derive(clap::Parser)]
         struct Cli {
@@ -226,12 +281,57 @@ mod tests {
             kbs: KbsArgs,
         }
         let cli = Cli::try_parse_from(["t", "--no-kbs"]).unwrap();
-        assert_eq!(cli.kbs.resolve().await.unwrap(), None);
-        let cli = Cli::try_parse_from(["t", "--no-kbs", "--kbs-registry-auth"]).unwrap();
-        assert!(cli.kbs.resolve().await.is_err());
+        assert!(cli.kbs.resolve().await.unwrap().is_none());
         // Without --no-kbs the checks run, and they need a revocation decision first.
         let cli = Cli::try_parse_from(["t", "--release", "kbs-v0.1.0"]).unwrap();
-        let err = cli.kbs.resolve().await.unwrap_err();
+        let err = cli.kbs.resolve().await.err().unwrap();
         assert!(err.to_string().contains("--no-revocations"), "{err}");
+    }
+
+    #[test]
+    fn registry_auth_json_is_a_basic_credential() {
+        let v: serde_json::Value =
+            serde_json::from_slice(&registry_auth_json("registry.ontriton.io", "acct-1", "jwt"))
+                .unwrap();
+        let auth = v["auths"]["registry.ontriton.io"]["auth"].as_str().unwrap();
+        assert_eq!(STANDARD.decode(auth).unwrap(), b"acct-1:jwt");
+        assert_eq!(v.as_object().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_stores_a_pull_token_in_the_kbs() {
+        use crate::kbs::write::double;
+        use crate::machine::api::mock;
+        let (api, seen) = mock::serve("registry.ontriton.io").await;
+        let (writer, store) = double::writer().await;
+        store_registry_auth(&api, &writer, mock::OWNER)
+            .await
+            .unwrap();
+        let store = store.lock().unwrap();
+        let value = &store[&(mock::OWNER.into(), "registry".into(), "auth".into())];
+        assert_eq!(
+            value,
+            &registry_auth_json("registry.ontriton.io", mock::OWNER, "pull-jwt")
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, "registry-token");
+        assert_eq!(
+            seen[0].1,
+            serde_json::json!({"scope": "pull", "ttl_seconds": 2592000})
+        );
+        assert_eq!(seen[1].0, "kbs-ticket");
+    }
+
+    #[tokio::test]
+    async fn a_token_for_another_registry_is_not_stored() {
+        use crate::kbs::write::double;
+        use crate::machine::api::mock;
+        let (api, _) = mock::serve("other.example").await;
+        let (writer, store) = double::writer().await;
+        let err = store_registry_auth(&api, &writer, mock::OWNER)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("other.example"), "{err}");
+        assert!(store.lock().unwrap().is_empty());
     }
 }

@@ -427,10 +427,10 @@ mod tests {
         assert_eq!((r.registry.as_str(), r.tag), ("localhost:5000", None));
         let r = Reference::parse("user/app:1").unwrap();
         assert_eq!(r.repository, "user/app");
-        let r = Reference::parse(&format!("10.43.0.50:5000/acct/app:x@{D}")).unwrap();
+        let r = Reference::parse(&format!("192.0.2.50:5000/acct/app:x@{D}")).unwrap();
         assert_eq!(
             r.pinned(&r.digest.unwrap()),
-            format!("10.43.0.50:5000/acct/app@{D}")
+            format!("192.0.2.50:5000/acct/app@{D}")
         );
         for bad in ["", "a b", "Upper/x", "x@sha256:12", "x@md5:00"] {
             assert!(Reference::parse(bad).is_err(), "{bad}");

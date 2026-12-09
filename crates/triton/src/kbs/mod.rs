@@ -4,6 +4,7 @@ mod http;
 pub mod release;
 pub mod sigstore;
 pub mod verify;
+pub mod write;
 
 use std::path::PathBuf;
 

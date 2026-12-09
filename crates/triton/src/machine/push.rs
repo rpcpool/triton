@@ -38,7 +38,7 @@ pub struct Args {
     /// Machine registry host.
     #[arg(long, env = "TRITON_REGISTRY", default_value = DEFAULT_REGISTRY)]
     registry: String,
-    /// Use plain HTTP, for example for the in-cluster registry `10.43.0.50:5000`.
+    /// Use plain HTTP. For a local development registry only.
     #[arg(long)]
     plain_http: bool,
 }
