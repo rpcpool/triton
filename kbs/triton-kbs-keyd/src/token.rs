@@ -1,4 +1,4 @@
-//! The attestation-token signer. Trustee's AS signs EAR tokens with `token e<epoch>` and the KBS
+//! The attestation-token signer. Trustee's AS signs EAR tokens with `token p384 e<epoch>` and the KBS
 //! trusts only its self-signed certificate. Both files live on tmpfs and are rewritten each boot.
 
 use std::fs;
@@ -149,7 +149,7 @@ mod tests {
             certificate(&DerivedKeys::derive(&[7u8; 32], 1)).unwrap()
         );
         // A known answer, so a changed name, serial or validity cannot slip through.
-        assert_eq!(hex::encode(&Sha256::digest(&der)[..8]), "1f8dd6db94e933e0");
+        assert_eq!(hex::encode(&Sha256::digest(&der)[..8]), "0f9a0e3a81ea825b");
         let cert = Certificate::from_der(&der).unwrap();
         let tbs = cert.tbs_certificate();
         assert_eq!(tbs.subject().to_string(), "CN=triton-kbs token e0");

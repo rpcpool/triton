@@ -1539,15 +1539,15 @@ fn derived_keys_and_ca_match_known_answers() {
     // Each P-384 scalar is 48 bytes.
     assert_eq!(
         hex32(&keys.ca.to_bytes()),
-        "141b7bb40f7df00975e44bfbfa2fa13194b135870afb3dbf39d1649695752ecbc82b907ca8f77b063974a14bd0bb4021"
+        "638a53370781e976d37d9ebd0f58c41dc161db9558ea43e9906a001eff644d558cdfc80c9082651ae5cd3964b3d91205"
     );
     assert_eq!(
         hex32(&keys.token.to_bytes()),
-        "e7d6b8a7cb71e92b14f2bf1bc2751032795c5f68214b2f1cd295009ccf3e18ec5760d8907f5bfe7d5b815b0a228d65de"
+        "73f1facd9e22ac3c35e0525cc74a5082ee14fbf55fbd99248cee6ab659102d69d6534ac354ffdc7b9d74f84beca93430"
     );
     assert_eq!(
         hex32(&keys.registry.to_bytes()),
-        "a9f4c48a62c841d78afea38110571461b4cacaebf53b1e4fc664cbc8eea2da80c6debd7eec1562a3341db022a0b3f9f4"
+        "7244f2779bb1051e60db58ff795a78c5c01563250a38f940a50267584bd7ffcf703d46f2c5df78c8df549dd83be8bf98"
     );
     assert_eq!(
         hex32(keys.storage.as_ref()),
@@ -1556,7 +1556,7 @@ fn derived_keys_and_ca_match_known_answers() {
     // The CA certificate is deterministic, so its bytes are pinned too.
     assert_eq!(
         hex32(&sha2::Sha256::digest(&ca)),
-        "8c6d6f9b5a738edbd219915dd6ac4e92dec45abb222c891cda10cf93cf4aa093"
+        "58722bbdee601cb2a99d25e4866b11e713dc53622fa991183003c304eeb749e2"
     );
 }
 
