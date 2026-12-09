@@ -87,10 +87,9 @@ pub struct App {
     pub clock: fn() -> i64,
     /// The stored names. Every list, missing check and owner count reads it.
     pub index: Arc<Index>,
-    /// Held by each put and delete from the index change to the Trustee call, and by
-    /// [`reconcile`]. So parallel puts cannot pass the owner limit, and no change falls
-    /// between a marker and its resource.
-    pub writes: tokio::sync::Mutex<()>,
+    /// One owner's put or delete holds that owner's lock from the index change to the Trustee
+    /// call. So parallel puts cannot pass the owner limit, and owners do not wait for each other.
+    pub writes: Writes,
     /// True once the index covers the store: [`reconcile`] succeeded once on this index, in
     /// this run or an earlier one. Until then every request gets 503.
     pub ready: AtomicBool,
@@ -128,6 +127,52 @@ impl App {
     }
 }
 
+/// The write locks: a fixed set of locks that the owners share by hash, so the set never grows.
+/// Two owners with the same lock wait for each other, which costs time and nothing else.
+pub struct Writes {
+    owners: [tokio::sync::Mutex<()>; Writes::LOCKS],
+    /// Every put and delete shares it. [`reconcile`] holds it alone.
+    all: tokio::sync::RwLock<()>,
+}
+
+impl Default for Writes {
+    fn default() -> Self {
+        Self {
+            owners: std::array::from_fn(|_| Default::default()),
+            all: Default::default(),
+        }
+    }
+}
+
+impl Writes {
+    pub const LOCKS: usize = 64;
+
+    /// The number of the lock that `owner` takes.
+    pub fn lock_of(owner: &str) -> usize {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        owner.hash(&mut hasher);
+        (hasher.finish() % Self::LOCKS as u64) as usize
+    }
+
+    /// The lock of one owner's puts and deletes.
+    pub async fn owner(&self, owner: &str) -> OwnerWrites<'_> {
+        let all = self.all.read().await;
+        OwnerWrites(self.owners[Self::lock_of(owner)].lock().await, all)
+    }
+
+    /// The lock that shuts out every put and delete.
+    pub async fn all(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
+        self.all.write().await
+    }
+}
+
+/// One owner's write lock, held until it drops.
+pub struct OwnerWrites<'a>(
+    #[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>,
+    #[allow(dead_code)] tokio::sync::RwLockReadGuard<'a, ()>,
+);
+
 /// What [`reconcile`] changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reconciled {
@@ -143,7 +188,7 @@ pub struct Reconciled {
 /// other marker. It holds the write lock, so no put or delete runs between the list and the
 /// change. It fails when Trustee cannot list, and the index stays as it is.
 pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Display + Send>> {
-    let _writes = app.writes.lock().await;
+    let _writes = app.writes.all().await;
     let names = match app.trustee.names((app.clock)()).await {
         Ok(names) => names,
         Err(e) => return Err(Box::new(e)),
@@ -480,7 +525,7 @@ async fn store(
     if !app.ready.load(Ordering::Acquire) {
         return not_ready("put", &owner, Some(&resource), &ticket.jti);
     }
-    let _writes = app.writes.lock().await;
+    let _writes = app.writes.owner(&owner).await;
     // Read after the wait for the lock, so the admin token of this put is fresh.
     let now = (app.clock)();
     // The marker first. If the write below fails or the VM stops, the marker stays and the
@@ -522,7 +567,7 @@ async fn remove(
     if !app.ready.load(Ordering::Acquire) {
         return not_ready("delete", &owner, Some(&resource), &ticket.jti);
     }
-    let _writes = app.writes.lock().await;
+    let _writes = app.writes.owner(&owner).await;
     let now = (app.clock)();
     let marked = resource.clone();
     let (status, error): (_, Option<Failure>) =

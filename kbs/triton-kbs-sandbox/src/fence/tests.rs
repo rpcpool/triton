@@ -119,14 +119,15 @@ fn a_fence_binds_and_connects_only_its_ports() {
     // A socket that came from outside still accepts inside the fence.
     let none = Rules::default().build().unwrap();
     let addr = a.local_addr().unwrap();
-    let client = std::thread::spawn(move || TcpStream::connect(addr).map(drop));
+    // The connection waits in the queue of the listener.
+    let client = TcpStream::connect(addr).unwrap();
     on_thread(move || {
         none.enter().unwrap();
         a.accept().unwrap();
         assert!(denied(TcpStream::connect(addr)));
         assert!(denied(std::fs::read("/proc/self/status")));
     });
-    client.join().unwrap().unwrap();
+    drop(client);
     drop(b);
 }
 

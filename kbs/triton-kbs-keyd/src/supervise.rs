@@ -1,6 +1,6 @@
 //! Runs the services (Trustee's AS and KBS, the writer and the front) as children, each under its
-//! own identity and inside its Landlock rules, and restarts each with bounded backoff. After repeated failures the caller powers
-//! the VM off. tini, PID 1, reaps orphans.
+//! own identity and inside its Landlock rules, and restarts each with bounded backoff. After
+//! repeated failures the caller powers the VM off. tini, PID 1, reaps orphans.
 
 use std::time::Duration;
 

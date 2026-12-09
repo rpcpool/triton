@@ -832,14 +832,16 @@ fn a_stored_record_keeps_the_authority_of_the_build_that_ran_genesis() {
     let allow = allowlist(&fields);
     let none = Revocations::default();
     let keys = DerivedKeys::derive(&tmk, 0);
-    let key = crate::ratls::random_key().unwrap().public_key();
-    let leaf = Issuer::new(&keys, 0, &doc.hash().unwrap(), RELEASE, &names())
-        .unwrap()
-        .issue(&key, &reports, &testing::roots())
-        .unwrap()
-        .leaf_der;
+    let issuer = Issuer::new(&keys, 0, &doc.hash().unwrap(), RELEASE, &names()).unwrap();
+    let inst = instance_from(Arc::new(front::Context::new(
+        issuer,
+        Arc::new(FakeReports::new(fields.clone())),
+        testing::roots(),
+        b"{}".to_vec(),
+        front::Limits::default(),
+    )));
     let err = triton_attest::verify_leaf_for_genesis(
-        &leaf,
+        &inst.leaf_der,
         &doc,
         &expect(&allow, &none),
         &testing::roots(),
@@ -1126,7 +1128,12 @@ fn instance_for(reports: &FakeReports, tmk: &[u8; 32], release: &str) -> Instanc
 
 /// Makes a leaf key as the front does and asks the key holder for its leaf over the channel.
 fn instance_with(reports: Arc<dyn ReportSource>, tmk: &[u8; 32], release: &str) -> Instance {
-    let keyd = connect(context(reports, tmk, release));
+    instance_from(context(reports, tmk, release))
+}
+
+/// The same, from a key holder with `context`.
+fn instance_from(context: Arc<front::Context>) -> Instance {
+    let keyd = connect(context);
     let leaf_key = tls::LeafKey::generate().unwrap();
     let leaf = keyd.issue_leaf(&leaf_key.public_sec1().unwrap()).unwrap();
     let cmw = triton_attest::RaTlsEvidence::from_certificate(&leaf.leaf).unwrap();

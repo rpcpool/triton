@@ -113,10 +113,10 @@ pub fn handoff(user: User) -> Option<PathBuf> {
     (user == WRITER).then(|| Path::new(crate::config::STATE_DIR).join(WRITER_INDEX))
 }
 
-/// Makes the directory `name` in `parent` for `uid` alone (0700), or takes an existing one.
+/// Makes the directory `name` in `parent` for `uid` and `gid` (0700), or takes an existing one.
 /// A link in its place fails.
 #[cfg(target_os = "linux")]
-pub fn own_dir(parent: &Path, name: &str, uid: u32) -> Result<()> {
+pub fn own_dir(parent: &Path, name: &str, uid: u32, gid: u32) -> Result<()> {
     use rustix::fs::{Gid, Mode, OFlags, Uid, fchmod, fchown, mkdirat, open, openat};
     let path = parent.join(name);
     let io = |e: rustix::io::Errno| Error::Io(path.display().to_string(), e.into());
@@ -127,7 +127,7 @@ pub fn own_dir(parent: &Path, name: &str, uid: u32) -> Result<()> {
         Err(e) => return Err(io(e)),
     }
     let dir = openat(&parent, name, flags, Mode::empty()).map_err(io)?;
-    fchown(&dir, Some(Uid::from_raw(uid)), Some(Gid::from_raw(uid))).map_err(io)?;
+    fchown(&dir, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(io)?;
     fchmod(&dir, Mode::RWXU).map_err(io)
 }
 
@@ -417,16 +417,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("confine-own-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let uid = fs::metadata(&dir).unwrap().uid();
-        own_dir(&dir, "writer", uid).unwrap();
+        let meta = fs::metadata(&dir).unwrap();
+        let (uid, gid) = (meta.uid(), meta.gid());
+        own_dir(&dir, "writer", uid, gid).unwrap();
         fs::set_permissions(dir.join("writer"), fs::Permissions::from_mode(0o755)).unwrap();
-        own_dir(&dir, "writer", uid).unwrap();
+        own_dir(&dir, "writer", uid, gid).unwrap();
         assert_eq!(
             fs::metadata(dir.join("writer")).unwrap().mode() & 0o7777,
             0o700
         );
         std::os::unix::fs::symlink(dir.join("writer"), dir.join("link")).unwrap();
-        assert!(own_dir(&dir, "link", uid).is_err());
+        assert!(own_dir(&dir, "link", uid, gid).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
