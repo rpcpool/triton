@@ -8,7 +8,7 @@
 | `triton` CLI | The `main` branch. No CLI release exists. |
 | `triton-attest` | The `main` branch. |
 
-Pre-releases, such as `kbs-v0.1.0-rc1`, are for testing. They get no fixes.
+Pre-releases, such as `kbs-v0.1.0-rc.1`, are for testing. They get no fixes.
 
 ## Reporting a vulnerability
 

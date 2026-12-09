@@ -51,7 +51,7 @@ The host must launch the VM with these values. `triton-kbs-launch` sets them fro
 | `HOST_DATA` | all zero | no, checked separately |
 | Memory | 2048 MiB; any size gives the same value | no |
 | Devices | One user-mode `virtio-net-pci` with `restrict=on`, and one `virtio-blk-pci` data disk | no; the guest checks and encrypts what it uses |
-| fw_cfg | `opt/one.triton/snp-certs`, the VCEK chain | no; the guest verifies it |
+| fw_cfg | `opt/one.triton/snp-certs`, the VCEK chain | no; the launcher and the guest verify it |
 
 QEMU needs SEV-SNP support with `kernel-hashes` (9.1 or later). The VM image ships QEMU 10.2.4.
 
@@ -70,7 +70,7 @@ The value must equal `measurements.json` and the `MEASUREMENT` in a report from 
 
 The SNP hardware check confirms the measurement, the sealing key, genesis and the evidence endpoint on a real SNP host. Each `kbs-v*` release publishes it as the `triton-kbs-snp-check` image. The release notes name the image, and `kbs-snp-check-image.txt` holds its digest.
 
-Run it by digest with `/dev/kvm`, `/dev/sev` and HTTPS access to `kdsintf.amd.com`. It boots the release image on a scratch disk, and a diagnostic image that never opens a disk. It prints one `RESULT` line per check and a final `VERDICT`.
+Run it by digest with `/dev/kvm`, `/dev/sev` and HTTPS access to `kdsintf.amd.com`. It boots the release image on a scratch disk, and a diagnostic image that never opens a disk. `triton-kbs-check` decides every check from the run logs. The image prints one `RESULT` line per check and a final `VERDICT`.
 
 | Check | Passes when |
 |---|---|
@@ -78,7 +78,7 @@ Run it by digest with `/dev/kvm`, `/dev/sev` and HTTPS access to `kdsintf.amd.co
 | `item1-release-boot` | The release image boots under SNP and configures its network. |
 | `item2-report` | The report has policy `0x30000`, VMPL 0 and zero `HOST_DATA`. |
 | `item3-derived-key` | The sealing key is stable across boots of one image and differs for another image. |
-| `item4-vcek-fw-cfg` | The release init gets its VCEK through fw_cfg. |
+| `item4-vcek-fw-cfg` | The launcher gets a verified VCEK chain, and the release init gets its VCEK through fw_cfg. |
 | `item5-genesis` | A blank disk runs genesis, and the genesis record verifies against `measurements.json`. |
 | `item6-evidence` | The evidence endpoint answers a fresh nonce for the same chip and `MEASUREMENT`. |
 

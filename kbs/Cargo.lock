@@ -1633,6 +1633,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "triton-kbs-check"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "triton-attest",
+ "triton-kbs-init",
+ "x509-cert 0.3.0",
+]
+
+[[package]]
 name = "triton-kbs-init"
 version = "0.1.0"
 dependencies = [
@@ -1650,7 +1664,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sev",
  "sha2 0.11.1",
  "thiserror",
  "tokio",
@@ -1658,6 +1671,25 @@ dependencies = [
  "triton-attest",
  "x509-cert 0.3.0",
  "zeroize",
+]
+
+[[package]]
+name = "triton-kbs-launch"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tokio",
+ "tokio-rustls",
+ "triton-attest",
 ]
 
 [[package]]

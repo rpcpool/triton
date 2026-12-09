@@ -45,7 +45,7 @@ Each `kbs-v*` release has a `VERIFY.md` with the exact commands for that release
 
 ### Verify a live KBS
 
-1. Fetch the release you trust. The CLI checks its signed `SHA256SUMS` and saves `measurements.json`.
+1. Fetch the release you trust. The CLI checks the cosign signature on its `SHA256SUMS` and saves `measurements.json`.
    ```bash
    triton kbs fetch-release kbs-v0.1.0
    ```
@@ -54,12 +54,14 @@ Each `kbs-v*` release has a `VERIFY.md` with the exact commands for that release
    triton kbs verify --release kbs-v0.1.0 --no-revocations --genesis <hash>
    ```
 
-`verify` checks the genesis record, the live TLS certificate and a fresh attestation report. Each report must chain to the pinned AMD roots, carry an allowed `MEASUREMENT` and guest policy, and meet the TCB minimum for its CPU product. It exits non-zero on any failure.
+`verify` checks the genesis record, the live TLS certificate and a fresh attestation report for a random nonce. Each report must chain to the pinned AMD roots, carry an allowed `MEASUREMENT` and guest policy for its CPU product, and meet the TCB floor for that product. The TLS certificate must name the URL host and be signed by the genesis CA. It exits non-zero on any failure.
 
-- **Releases.** `--release` takes one or more tags, or `TRITON_KBS_RELEASES`. `--measurements DIR` sets where releases are saved. A missing release is fetched.
-- **Revocations.** Pass `--revocations <file>`, or `--no-revocations` to accept every listed release.
-- **Pin.** `--genesis`, `TRITON_KBS_GENESIS` or `kbs_genesis` in `~/.config/triton/config.toml`. Triton publishes the genesis hash in the release notes and `VERIFY.md` of the release that ran genesis. `--tofu` trusts the first hash it sees; compare it with the published value.
-- **Endpoint.** `--kbs-url` or `TRITON_KBS_URL`. The default is `https://kbs.ontriton.io`.
+- **Releases.** `--release` takes one or more tags, repeated or comma-separated, or `TRITON_KBS_RELEASES`. Every run checks the release's signed `SHA256SUMS` offline. `--measurements DIR` (or `TRITON_KBS_MEASUREMENTS`) sets where releases are saved, by default `~/.cache/triton/kbs-releases`. A missing release is fetched.
+- **Revocations.** Pass `--revocations <file>` (or `TRITON_KBS_REVOCATIONS`), or `--no-revocations` to accept every listed release. One of the two is required.
+- **TCB floor.** `crates/triton-attest/src/tcb.rs` holds one floor per CPU product. The KBS seals its keys to the same floors. `--min-tcb` raises components, such as `ucode=230` or `fmc=2`, and never lowers a floor.
+- **Pin.** `--genesis`, `TRITON_KBS_GENESIS` or `kbs_genesis` in `~/.config/triton/config.toml`. Compare the hash once with the value that Triton publishes, then pin it. With no pin, `verify` fails and prints the hash. `--tofu` trusts the first hash it sees and saves it to the config file.
+- **Endpoint.** `--kbs-url` (or `--url`, or `TRITON_KBS_URL`). The default is `https://kbs.ontriton.io`, and the URL must be `https://`.
+- **Output.** `--json` prints the result as JSON.
 
 ## Shreds commands
 
@@ -144,7 +146,7 @@ The first `create` downloads `kata-tools-static-4.2.0-amd64.tar.zst` from the Ka
 
 ### KBS
 
-The guest attests to the KBS and fetches secrets from it. Before `create` trusts the KBS, it runs every `triton kbs verify` check with the same flags. It then puts these keys in the init-data `[data]` table:
+The guest attests to the KBS and fetches secrets from it. Before `create` trusts the KBS, it runs every `triton kbs verify` check. It takes the same flags: `--kbs-url`, `--release`, `--measurements`, `--revocations` or `--no-revocations`, `--min-tcb`, `--genesis` and `--tofu`. It then puts these keys in the init-data `[data]` table:
 
 | Key | Content |
 |---|---|
@@ -175,7 +177,7 @@ The files have no trailing newline. `triton machine verify` and `triton machine 
 triton machine policy <id> --release kbs-v0.1.0 --no-revocations
 ```
 
-`policy` shows the init-data that the scheduler runs the machine with, and the policy inside it. It then runs the same steps as `create` for the machine's spec and ID, and compares the two documents key by key. A changed key shows a line diff. Pass the same KBS flags as at create. The command exits non-zero when a key differs, when the two HOST_DATA values differ, or when the stored `host-data.hex` differs from the running init-data.
+`policy` shows the init-data that the scheduler runs the machine with, and the policy inside it. It then runs the same steps as `create` for the machine's spec and ID, and compares the two documents key by key. A changed key shows a line diff. Pass the same KBS flags and `--kbs-registry-auth` as at create. `policy` verifies the KBS again to get its genesis CA. The command exits non-zero when a key differs, when the two HOST_DATA values differ, or when the stored `host-data.hex` differs from the running init-data.
 
 The scheduler can lie about what it runs. `policy` shows what the scheduler reports. `verify` proves what the guest runs.
 
@@ -256,7 +258,7 @@ WantedBy=multi-user.target
 | Crate | Purpose |
 |---|---|
 | `crates/triton` | The binary, including the `triton machine` commands in `src/machine/` and `triton kbs` in `src/kbs/` |
-| `crates/triton-attest` | SNP report, VCEK chain, allowlist, RA-TLS and genesis record checks, shared with the KBS |
+| `crates/triton-attest` | SNP report, VCEK chain, TCB floors, allowlist, RA-TLS and genesis record checks, shared with the KBS |
 | `crates/triton-shreds` | The receive loop, the Aegis client, the heartbeat, and the aya loader |
 | `crates/triton-shreds-ebpf` | The XDP program, written with aya-ebpf |
 | `crates/triton-shreds-common` | `no_std` map types and the packet classifier that the XDP program and the host tests share |
@@ -300,7 +302,7 @@ TRITON_KATA_TARBALL=/path/to/kata-tools-static-4.2.0-amd64.tar.zst \
 
 No CLI release workflow exists. `.goreleaser.yaml` describes the CLI build, and CI checks it.
 
-A maintainer releases the KBS with a signed annotated `kbs-vX.Y.Z` tag on the tip of `main`. The `KBS release` workflow rejects any other commit. A suffix such as `-rc1` gives a pre-release. `kbs/README.md` describes the workflow.
+A maintainer releases the KBS with a signed annotated `kbs-vX.Y.Z` tag on the tip of `main`. The `KBS release` workflow rejects any other commit. A suffix such as `-rc.1` gives a pre-release. `kbs/README.md` describes the workflow.
 
 ## Security
 

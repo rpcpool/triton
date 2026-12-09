@@ -169,6 +169,8 @@ pub fn boot(
                 chosen = Some((slot, unsealed));
                 break;
             }
+            // A firmware failure says nothing about the slot, so it never falls back.
+            Err(e @ Error::Firmware(_)) => return Err(e),
             Err(e) => ignored.push((slot, e.to_string())),
         }
     }

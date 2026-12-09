@@ -3,7 +3,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use triton_attest::Tcb;
+use triton_attest::{Product, Tcb};
 
 use crate::ratls::ServerNames;
 use crate::{Error, Result};
@@ -38,20 +38,32 @@ pub const TRUSTEE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCAL
 /// Evidence requests that may wait on the SNP firmware at once.
 pub const MAX_REPORT_JOBS: usize = 4;
 
-/// The lowest TCB a seal may name. The release manifest sets the real minimum.
-pub const MIN_SEAL_TCB: Tcb = Tcb {
-    bootloader: 0,
-    tee: 0,
-    snp: 0,
-    microcode: 0,
-    fmc: None,
-};
+/// The lowest TCB that genesis seals under and that an unseal accepts, per product.
+pub use triton_attest::tcb::FLOORS as MIN_SEAL_TCB;
+
+/// The seal floor for `product`, the product whose pinned ASK signs this chip's VCEK.
+pub fn min_seal_tcb(product: Product) -> Tcb {
+    triton_attest::tcb::floor(product)
+}
+
+/// The floor that `resource-policy.rego` checks: the lowest value of each component over all
+/// products. Trustee's claims name no product, and no shipped policy may read `fmc`.
+pub fn resource_policy_min_tcb() -> Tcb {
+    let low = |f: fn(&Tcb) -> u8| MIN_SEAL_TCB.iter().map(|(_, t)| f(t)).min().unwrap_or(0);
+    Tcb {
+        bootloader: low(|t| t.bootloader),
+        tee: low(|t| t.tee),
+        snp: low(|t| t.snp),
+        microcode: low(|t| t.microcode),
+        fmc: None,
+    }
+}
 
 /// The RA-TLS leaf names from `TRITON_KBS_SERVER_NAMES`: DNS names and IP addresses,
-/// separated by commas or whitespace. The default is the public host and the guest Service address.
+/// separated by commas or whitespace. The default is the public host name only.
 pub const SERVER_NAMES: &str = match option_env!("TRITON_KBS_SERVER_NAMES") {
     Some(names) => names,
-    None => "kbs.ontriton.io 10.43.0.52",
+    None => "kbs.ontriton.io",
 };
 
 /// [`SERVER_NAMES`], parsed. A bad entry is a build configuration error.
@@ -121,9 +133,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_product_has_one_seal_floor_in_its_layout() {
+        for product in Product::ALL {
+            let rows: Vec<_> = MIN_SEAL_TCB.iter().filter(|(p, _)| *p == product).collect();
+            assert_eq!(rows.len(), 1, "{product}");
+            assert_eq!(
+                min_seal_tcb(product).fmc.is_some(),
+                product.has_fmc(),
+                "{product}"
+            );
+        }
+    }
+
+    #[test]
     fn the_resource_policy_minimum_tcb_matches_the_seal_minimum() {
         let rego = include_str!("../../trustee/resource-policy.rego");
-        let t = &MIN_SEAL_TCB;
+        let t = &resource_policy_min_tcb();
+        for (_, floor) in &MIN_SEAL_TCB {
+            assert!(floor.meets(t));
+        }
         let want = format!(
             "min_tcb := {{\"bootloader\": {}, \"tee\": {}, \"snp\": {}, \"microcode\": {}}}",
             t.bootloader, t.tee, t.snp, t.microcode
@@ -134,11 +162,15 @@ mod tests {
     }
 
     #[test]
-    fn the_default_names_are_the_public_host_and_the_service_address() {
-        let names = ServerNames::parse("kbs.ontriton.io 10.43.0.52").unwrap();
+    fn the_default_names_are_the_public_host_only() {
+        let names = ServerNames::parse("kbs.ontriton.io").unwrap();
         assert_eq!(names.dns, ["kbs.ontriton.io"]);
-        assert_eq!(names.ips, [std::net::IpAddr::from([10, 43, 0, 52])]);
-        server_names().unwrap();
+        assert!(names.ips.is_empty());
+        if option_env!("TRITON_KBS_SERVER_NAMES").is_none() {
+            let names = server_names().unwrap();
+            assert_eq!(names.dns, ["kbs.ontriton.io"]);
+            assert!(names.ips.is_empty());
+        }
     }
 
     #[test]

@@ -72,6 +72,7 @@ pub fn serve_and_probe(
     let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
     let instance = Instance::new(
         &keys,
+        state.state_version,
         RELEASE,
         &config::server_names()?,
         reports.as_ref(),
