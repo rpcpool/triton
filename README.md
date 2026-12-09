@@ -163,13 +163,13 @@ triton secret rm api-key --no-revocations
 
 `triton secret` stores values in the confidential KBS for your machines. A machine reads a secret at `kbs:///<owner>/secret/<name>`. Inside the guest, the Confidential Data Hub serves it at `http://127.0.0.1:8006/cdh/resource/<owner>/secret/<name>`. The KBS releases it only to an attested machine whose init-data names your account.
 
-Each command runs every `triton kbs verify` check first and takes the same flags. It then gets a five-minute write ticket from `POST /v1/kbs/ticket` and calls the KBS writer API at `/triton/v1/resource/<owner>/...`. The TLS connection accepts only a leaf that the verified genesis CA signed for the KBS host, so the value is decrypted only inside the KBS VM. The writer API never returns a value: `ls` shows names only.
+Each command runs every `triton kbs verify` check first and takes the same flags. It then gets a five-minute write ticket from `POST /v1/kbs/ticket` and calls the KBS writer API at `/triton/v1/resource/<owner>/...`. The TLS connection accepts only a leaf certificate that the same run verified against the release policy, so the value is decrypted only inside a KBS VM that passed every check. The writer API never returns a value: `ls` shows names only.
 
 - Names match `[a-z0-9][a-z0-9._-]{0,62}`.
 - A value is 1 byte to 64 KiB. `put` reads it from `--from-file` or stdin and replaces an existing value.
 - Every command takes `--json`.
 
-The CLI keeps the secret names, never the values, per KBS identity in `~/.local/share/triton/kbs/<genesis>/secrets.json`. A new KBS release with a new genesis starts empty. `put` and `ls` then list the names that you stored under an earlier identity of the same KBS URL and account, so you know what to put again. The registry credentials refresh at the next `machine create`.
+The CLI keeps the secret names, never the values, per KBS identity, account and KBS URL under `~/.local/share/triton/kbs/<genesis>/secrets/<account>/`. A new KBS release with a new genesis starts empty. `put` and `ls` then list the names that you stored under an earlier identity of the same KBS URL and account, so you know what to put again. `rm` removes the name from every identity, so a deleted secret is never listed. The registry credentials refresh at the next `machine create`.
 
 ## KBS verification
 
