@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::machine::api::{Client, RegistryScope};
@@ -22,6 +23,8 @@ const HELPER_BIN: &str = "docker-credential-triton";
 const NOT_FOUND: &str = "credentials not found in native keychain";
 const MAX_PUSH_TTL: u64 = 12 * 3600;
 const MAX_PULL_TTL: u64 = 30 * 24 * 3600;
+/// The pull token for a usage request lives five minutes.
+const USAGE_TOKEN_TTL: u64 = 300;
 
 const EXAMPLES: &str = "\
 Examples:
@@ -30,7 +33,10 @@ Examples:
   docker push registry.ontriton.io/<account>/app:v1
 
   # Print a pull token for CI
-  triton registry token --scope pull --ttl 7d";
+  triton registry token --scope pull --ttl 7d
+
+  # Show stored size and this month's traffic
+  triton registry usage";
 
 #[derive(clap::Args)]
 #[command(after_help = EXAMPLES)]
@@ -49,6 +55,8 @@ pub enum Command {
     Login(LoginArgs),
     /// Remove the registry credentials and helper from the Docker config.
     Logout,
+    /// Show the account's stored size and month-to-date traffic. --json prints the registry's answer.
+    Usage,
 }
 
 #[derive(clap::Args)]
@@ -66,6 +74,105 @@ pub struct LoginArgs {
     /// Store a 12-hour push token in the Docker config instead of using the credential helper.
     #[arg(long = "static")]
     static_auth: bool,
+}
+
+/// The registry's answer to `GET /usage/v1/account`. Unknown fields are ignored.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Usage {
+    account_id: String,
+    storage: Storage,
+    month_to_date: MonthToDate,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Storage {
+    bytes: u64,
+    objects: u64,
+    updated_at: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MonthToDate {
+    from: Option<String>,
+    to: Option<String>,
+    bytes_in: u64,
+    bytes_out: u64,
+    requests: u64,
+    manifest_pushes: u64,
+    manifest_pulls: u64,
+}
+
+/// Fetches the account's usage with a short-lived pull token. `scheme` is `https` outside tests.
+async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
+    let t = client
+        .registry_token(RegistryScope::Pull, Some(USAGE_TOKEN_TTL))
+        .await
+        .context("mint a registry token")?;
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let resp = http
+        .get(format!("{scheme}://{}/usage/v1/account", t.registry))
+        .basic_auth(&t.username, Some(&t.token))
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("reach {}: {}", t.registry, e.without_url()))?;
+    let status = resp.status();
+    match status.as_u16() {
+        200 => {}
+        401 => bail!("the registry rejected the token (401)"),
+        403 => bail!("the token lacks the capability to read usage (403)"),
+        404 => bail!("usage metering is not enabled on {} (404)", t.registry),
+        503 => bail!("the usage store is unavailable; try again later (503)"),
+        n => bail!("the registry answered HTTP {n} for the usage request"),
+    }
+    resp.json()
+        .await
+        .context("read the registry's usage answer")
+}
+
+fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}", UNITS[i])
+}
+
+fn render_usage(u: &Usage) -> String {
+    let m = &u.month_to_date;
+    let mut out = format!(
+        "Account {}\nStored:      {} in {} objects",
+        u.account_id,
+        format_bytes(u.storage.bytes),
+        u.storage.objects
+    );
+    if let Some(t) = &u.storage.updated_at {
+        out += &format!(" (as of {t})");
+    }
+    out += "\nMonth to date";
+    if let (Some(from), Some(to)) = (&m.from, &m.to) {
+        out += &format!(" ({from} to {to})");
+    }
+    out += &format!(
+        ":\n  Pushed:    {}\n  Pulled:    {}\n  Requests:  {}\n  Manifest pushes: {}\n  Manifest pulls:  {}",
+        format_bytes(m.bytes_in),
+        format_bytes(m.bytes_out),
+        m.requests,
+        m.manifest_pushes,
+        m.manifest_pulls
+    );
+    out
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -109,6 +216,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                     out["registry"],
                     path.display()
                 );
+            }
+        }
+        Command::Usage => {
+            let client = machine::client(&args.opts)?;
+            let v = fetch_usage(&client, "https").await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                let u: Usage = serde_json::from_value(v)
+                    .context("the registry's usage answer has an unexpected shape")?;
+                println!("{}", render_usage(&u));
             }
         }
         Command::Logout => {
@@ -530,6 +648,102 @@ mod tests {
                 "{err}"
             );
             assert!(!err.contains("tok-1"), "{err}");
+        }
+    }
+
+    /// A mock API and registry in one server. The usage route answers `status` and `body`.
+    async fn serve_usage(status: StatusCode, body: Value) -> (Client, Arc<Mutex<Vec<String>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let host = addr.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/registry/token",
+                post(move |Json(b): Json<Value>| async move {
+                    assert_eq!(b, json!({"scope": "pull", "ttl_seconds": 300}));
+                    Json(json!({"registry": host, "username": OWNER, "token": "jwt-1"}))
+                }),
+            )
+            .route(
+                "/usage/v1/account",
+                axum::routing::get(move |h: HeaderMap| async move {
+                    let auth = h.get("authorization").unwrap().to_str().unwrap().to_owned();
+                    s.lock().unwrap().push(auth);
+                    (status, Json(body))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let c = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
+        (c, seen)
+    }
+
+    fn usage_body() -> Value {
+        json!({
+            "account_id": OWNER,
+            "storage": {"bytes": 3 * 1024 * 1024 * 1024u64, "objects": 42, "updated_at": "2026-12-01T10:00:00.000Z"},
+            "month_to_date": {
+                "from": "2026-12-01T00:00:00.000Z", "to": "2026-12-09T12:00:00.000Z",
+                "bytes_in": 1536, "bytes_out": 5 * 1024 * 1024, "requests": 900,
+                "manifest_pushes": 7, "manifest_pulls": 31, "future_field": 1
+            },
+            "extra": true
+        })
+    }
+
+    #[tokio::test]
+    async fn usage_sends_basic_auth_and_returns_the_server_json() {
+        let (c, seen) = serve_usage(StatusCode::OK, usage_body()).await;
+        let v = fetch_usage(&c, "http").await.unwrap();
+        assert_eq!(v, usage_body());
+        let want = format!("Basic {}", STANDARD.encode(format!("{OWNER}:jwt-1")));
+        assert_eq!(seen.lock().unwrap()[0], want);
+    }
+
+    #[test]
+    fn usage_renders_a_summary() {
+        let u: Usage = serde_json::from_value(usage_body()).unwrap();
+        let text = render_usage(&u);
+        assert!(text.contains(&format!("Account {OWNER}")), "{text}");
+        assert!(text.contains("3.0 GiB in 42 objects"), "{text}");
+        assert!(text.contains("Pushed:    1.5 KiB"), "{text}");
+        assert!(text.contains("Pulled:    5.0 MiB"), "{text}");
+        assert!(text.contains("Requests:  900"), "{text}");
+        assert!(text.contains("Manifest pushes: 7"), "{text}");
+        assert!(text.contains("Manifest pulls:  31"), "{text}");
+        assert!(!text.contains("jwt-1"));
+    }
+
+    #[test]
+    fn usage_parsing_tolerates_missing_fields() {
+        let u: Usage = serde_json::from_value(json!({"account_id": "a"})).unwrap();
+        let text = render_usage(&u);
+        assert!(text.contains("0 B in 0 objects"), "{text}");
+        assert!(text.contains("Requests:  0"), "{text}");
+        let u: Usage = serde_json::from_value(json!({"storage": {"bytes": 5}})).unwrap();
+        assert_eq!(u.storage.bytes, 5);
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+    }
+
+    #[tokio::test]
+    async fn usage_errors_are_one_clear_line() {
+        for (code, want) in [
+            (401, "rejected the token"),
+            (403, "lacks the capability"),
+            (404, "not enabled"),
+            (503, "unavailable"),
+            (500, "HTTP 500"),
+        ] {
+            let (c, _) = serve_usage(
+                StatusCode::from_u16(code).unwrap(),
+                json!({"errors": [{"code": "X", "message": "m"}]}),
+            )
+            .await;
+            let err = fetch_usage(&c, "http").await.unwrap_err().to_string();
+            assert!(err.contains(want) && !err.contains('\n'), "{code}: {err}");
+            assert!(!err.contains("jwt-1") && !err.contains("tok-1"), "{err}");
         }
     }
 
