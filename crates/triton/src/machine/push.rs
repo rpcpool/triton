@@ -14,7 +14,7 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use triton_machine_image::{Digest, Verifier};
 
-use super::config::Token;
+use super::api::Client;
 use super::registry::{Creds, MAX_MANIFEST, Reference, Resolver, read_capped};
 
 /// The Triton Machines registry. The scheduler's `--owner-registry` names the same host.
@@ -51,15 +51,36 @@ pub struct Pushed {
     pub tag: String,
 }
 
-pub async fn run(args: Args, owner: Option<&str>, token: Option<&Token>) -> anyhow::Result<Pushed> {
-    let owner = owner.context(
-        "push needs your account ID: pass --owner (or TRITON_OWNER). Images live under <registry>/<owner>/",
-    )?;
-    let fallback = token.map(|t| Creds {
-        username: owner.to_owned(),
-        secret: t.expose().to_owned(),
-    });
-    push(&Resolver::new()?, &args, owner, fallback).await
+pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
+    // Images live under <registry>/<owner>/, and the scheduler finds the owner from the token.
+    let owner = client.account().await.context("look up your account")?;
+    let fallback = if args.plain_http {
+        None
+    } else {
+        registry_creds(client, &args.registry).await
+    };
+    push(&Resolver::new()?, &args, &owner, fallback).await
+}
+
+/// A scheduler-minted push token for `registry`. Docker credentials still win when they exist.
+async fn registry_creds(client: &Client, registry: &str) -> Option<Creds> {
+    match client.registry_push_token().await {
+        Ok(t) if t.registry == registry.trim_end_matches('/') => Some(Creds {
+            username: t.username,
+            secret: t.token,
+        }),
+        Ok(t) => {
+            eprintln!(
+                "note: the scheduler issues tokens for {}, not {registry}",
+                t.registry
+            );
+            None
+        }
+        Err(e) => {
+            eprintln!("note: no registry token from the scheduler: {e:#}");
+            None
+        }
+    }
 }
 
 /// The image name and tag that the source suggests.
@@ -106,9 +127,6 @@ async fn push(
     owner: &str,
     fallback: Option<Creds>,
 ) -> anyhow::Result<Pushed> {
-    if !super::api::valid_owner(owner) {
-        bail!("owner {owner:?} is not a valid label value");
-    }
     let (layout, mut hint) = match parse_source(&args.source) {
         Source::Docker(r) => {
             let tmp = tempfile::tempdir()?;
@@ -961,6 +979,38 @@ mod tests {
         for bad in ["", ".x", "a/b", "a:b"] {
             assert!(check_tag(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_registry_token_goes_only_to_its_registry() {
+        let app = axum::Router::new().route(
+            "/v1/registry/token",
+            axum::routing::post(|| async {
+                axum::Json(serde_json::json!({
+                    "registry": "registry.ontriton.io", "username": "acct", "token": "jwt-1",
+                }))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let tok = super::super::config::Token::new("tok").unwrap();
+        let c = Client::new(&format!("http://{addr}"), tok).unwrap();
+        let creds = registry_creds(&c, "registry.ontriton.io/").await.unwrap();
+        assert_eq!(
+            (creds.username.as_str(), creds.secret.as_str()),
+            ("acct", "jwt-1")
+        );
+        assert!(registry_creds(&c, "other.example").await.is_none());
+        let down = Client::new(
+            "http://127.0.0.1:1",
+            super::super::config::Token::new("t").unwrap(),
+        );
+        assert!(
+            registry_creds(&down.unwrap(), "registry.ontriton.io")
+                .await
+                .is_none()
+        );
     }
 
     #[test]

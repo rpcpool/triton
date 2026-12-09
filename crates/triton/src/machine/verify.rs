@@ -307,7 +307,11 @@ mod tests {
             axum::Router::new().route("/aa/token", axum::routing::get(move || async move { body }));
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 
-        let client = Client::new("http://127.0.0.1:1", None, Some("acct".into())).unwrap();
+        let client = Client::new(
+            "http://127.0.0.1:1",
+            crate::machine::config::Token::new("tok").unwrap(),
+        )
+        .unwrap();
         let v = run(&client, args(tmp.path(), &url)).await.unwrap();
         assert!(v.passed, "{}", render(&v));
         assert!(render(&v).ends_with("\nverified\n"));

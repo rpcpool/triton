@@ -35,9 +35,6 @@ pub struct Opts {
     /// Triton Machines API base URL. The config file may also set `api`.
     #[arg(long, env = "TRITON_API", global = true)]
     pub api: Option<String>,
-    /// Owner account ID for internal callers on the tailnet. Makes the token optional.
-    #[arg(long, env = "TRITON_OWNER", global = true)]
-    pub owner: Option<String>,
     /// Print JSON instead of a table.
     #[arg(long, global = true)]
     pub json: bool,
@@ -91,14 +88,8 @@ pub struct DeleteArgs {
 pub fn client(opts: &Opts) -> anyhow::Result<Client> {
     let path = config::path()?;
     let file = config::load(&path)?;
-    let owner = opts.owner.clone().filter(|o| !o.is_empty());
-    let token = config::token(
-        std::env::var("TRITON_TOKEN").ok(),
-        &file,
-        &path,
-        owner.is_some(),
-    )?;
-    Client::new(&config::api(opts.api.clone(), &file), token, owner)
+    let token = config::token(std::env::var("TRITON_TOKEN").ok(), &file, &path)?;
+    Client::new(&config::api(opts.api.clone(), &file), token)
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
@@ -133,7 +124,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Command::Start(Id { id }) => show(json, &client.start(&id).await?)?,
         Command::Stop(Id { id }) => show(json, &client.stop(&id).await?)?,
         Command::Image(ImageCommand::Push(a)) => {
-            let p = push::run(a, client.owner(), client.token()).await?;
+            let p = push::run(a, &client).await?;
             if json {
                 print_json(&p)?;
             } else {
