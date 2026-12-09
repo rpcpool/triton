@@ -377,8 +377,8 @@ async fn signer(keys: &DerivedKeys) -> Result<()> {
     Ok(())
 }
 
-/// The curve of a guest's TEE key. p256-ok: the guest picks it, and Trustee encrypts to it.
-const GUEST_TEE_CURVE: &str = "P-256";
+/// The curve of a guest's TEE key. The guest's `aa.toml` selects it, and Trustee encrypts to it.
+const GUEST_TEE_CURVE: &str = "P-521";
 
 /// A token from a P-256 key with its own certificate. p256-ok: the KBS must refuse it.
 const OTHER_CURVE_TOKEN: &str = include_str!("p256-token.jwt");
@@ -440,12 +440,12 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let trusted = token::certificate(keys)?;
     let forged_key = crate::ratls::random_key()?;
     let forged = token::self_signed(&forged_key, keys.epoch)?;
-    // The guest's key from its attestation. Trustee encrypts the value to it. The guest picks
-    // the key type, and Kata guests send this one. The point is the public RFC 7515 A.3 key.
+    // The guest's key from its attestation. Trustee encrypts the value to it. The point is the
+    // public RFC 7515 A.4 key.
     let tee_pubkey = serde_json::json!({
         "kty": "EC", "crv": GUEST_TEE_CURVE, "alg": "ECDH-ES+A256KW",
-        "x": "f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
-        "y": "x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0",
+        "x": "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrjcBpXp5EOnYG_NjFZ6OvLFV1jSfS9tsz4qUxcWceqwQGk",
+        "y": "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaZmh9ubmf63e3kyMj2",
     });
     for (what, key, cert, claim_owner, path, want) in [
         ("its owner", &keys.token, &trusted, owner, &stored, 200),
@@ -498,6 +498,22 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
                 return Err(Error::Supervise(
                     "test probe: the released value is not a JWE".into(),
                 ));
+            }
+            let header: serde_json::Value = jwe["protected"]
+                .as_str()
+                .and_then(|p| {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(p)
+                        .ok()
+                })
+                .and_then(|p| serde_json::from_slice(&p).ok())
+                .unwrap_or_default();
+            if header["epk"]["crv"] != GUEST_TEE_CURVE {
+                return Err(Error::Supervise(format!(
+                    "test probe: the JWE is for {}, want {GUEST_TEE_CURVE}",
+                    header["epk"]["crv"]
+                )));
             }
             eprintln!("triton-kbs-keyd: test: the stored secret reached its owner as a JWE");
         }
@@ -1107,7 +1123,7 @@ mod tests {
             "alg": super::OTHER_ALG,
             "typ": "JWT",
             "jwk": {
-                "kty": "EC", "crv": super::GUEST_TEE_CURVE, "alg": super::OTHER_ALG,
+                "kty": "EC", "crv": "P-256", "alg": super::OTHER_ALG,
                 "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y),
                 "x5c": [STANDARD.encode(cert)],
             },
