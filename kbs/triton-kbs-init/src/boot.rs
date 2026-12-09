@@ -398,7 +398,8 @@ pub fn write_genesis_record(
     Ok(path)
 }
 
-/// Reads `genesis.json` and checks that it names the keys of this TMK.
+/// Reads `genesis.json` and checks that it names the keys of this TMK. The record keeps the
+/// handoff authority of the build that ran genesis, which may differ from this build's.
 pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> {
     let path = dir.join(GENESIS_RECORD_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
@@ -407,10 +408,28 @@ pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> 
         .and_then(|f| f.take(MAX_RECORD_LEN as u64 + 1).read_to_end(&mut raw))
         .map_err(io)?;
     let record = GenesisRecord::from_json(&raw)?;
-    if record.doc != genesis_doc(tmk, &record.doc.release)? {
+    let expected = GenesisDoc {
+        handoff_authority: record.doc.handoff_authority.clone(),
+        ..genesis_doc(tmk, &record.doc.release)?
+    };
+    if record.doc != expected {
         return Err(Error::Record("the stored record names other keys".into()));
     }
     Ok(record)
+}
+
+/// Checks the genesis record against the generation that this build serves. This build serves
+/// generation 0 only, where the handoff authority is the one that the genesis doc names.
+pub fn check_generation_0_authority(doc: &GenesisDoc) -> Result<()> {
+    let own = hex::encode(triton_attest::authority::descriptor().hash()?);
+    if doc.handoff_authority != own {
+        return Err(Error::Record(format!(
+            "the genesis record names handoff authority {} and this build has {own}; \
+             generation 0 runs only on a build with the genesis authority",
+            doc.handoff_authority
+        )));
+    }
+    Ok(())
 }
 
 fn tmp_name(name: &str) -> String {

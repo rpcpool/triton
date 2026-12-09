@@ -171,6 +171,7 @@ fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
         eprintln!("triton-kbs-init: test: wrote the genesis record");
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
+    boot::check_generation_0_authority(&record.doc)?;
     eprintln!("triton-kbs-init: genesis {}", hex::encode(record.hash()?));
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
