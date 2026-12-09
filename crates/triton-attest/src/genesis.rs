@@ -309,6 +309,7 @@ pub fn verify_leaf_for_genesis(
             )));
         }
     }
+    binding.check_chain_start(&doc.hash()?)?;
     Ok((verified, binding))
 }
 

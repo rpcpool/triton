@@ -230,6 +230,9 @@ pub struct Live {
     pub release: String,
     pub measurement: String,
     pub tcb: String,
+    /// The handoff count and the chain head that this instance reports.
+    pub generation: u64,
+    pub chain_head: String,
 }
 
 /// The result of a successful verification.
@@ -386,7 +389,7 @@ pub fn check(
     }
     let mut live = Vec::new();
     for leaf in &session.leaves {
-        let (v, _) = verify_leaf_for_genesis(leaf, &record.doc, &expect, roots)
+        let (v, binding) = verify_leaf_for_genesis(leaf, &record.doc, &expect, roots)
             .context("verify the live RA-TLS certificate against the genesis identity")?;
         policy
             .check(&v)
@@ -395,6 +398,8 @@ pub fn check(
             release: v.release,
             measurement: hex::encode(v.measurement),
             tcb: v.tcb.to_string(),
+            generation: binding.generation,
+            chain_head: binding.chain_head,
         });
     }
     let evidence = check_evidence(session, &record.doc, policy, roots)
@@ -472,6 +477,7 @@ fn check_binding_keys(binding: &BindingDoc, doc: &GenesisDoc) -> anyhow::Result<
             "the evidence {name} is not the genesis {name}"
         );
     }
+    binding.check_chain_start(&doc.hash()?)?;
     Ok(())
 }
 
@@ -589,8 +595,8 @@ pub fn render(c: &Checked) -> String {
     );
     for l in &c.live {
         out.push_str(&format!(
-            "live         {} measurement {} tcb {}: signed by the genesis CA\n",
-            l.release, l.measurement, l.tcb
+            "live         {} measurement {} tcb {} generation {}: signed by the genesis CA\n",
+            l.release, l.measurement, l.tcb, l.generation
         ));
     }
     out.push_str(&format!(
@@ -833,6 +839,9 @@ pub(crate) mod tests {
         assert_eq!(c.genesis_release, RELEASE);
         assert_eq!(c.live.len(), 1);
         assert_eq!(c.live[0].release, RELEASE);
+        // The instance never took a handoff: its chain head is the genesis hash.
+        assert_eq!(c.live[0].generation, 0);
+        assert_eq!(c.live[0].chain_head, c.genesis);
         assert_eq!(c.evidence_release, RELEASE);
         assert_eq!(c.nonce, hex::encode(NONCE));
         let text = render(&c);

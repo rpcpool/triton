@@ -131,6 +131,7 @@ fn serve(
     let instance = ratls::Instance::new(
         &keys,
         state_version,
+        &record.hash()?,
         config::RELEASE,
         &names,
         reports.as_ref(),
