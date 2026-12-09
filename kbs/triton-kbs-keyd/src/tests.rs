@@ -1894,6 +1894,71 @@ async fn a_tls_client_refuses_a_p256_server() {
     assert!(err.contains("NoSignatureSchemesInCommon"), "{err}");
 }
 
+/// The front agrees keys on secp384r1 only. A client that sends an X25519 or secp256r1 key share
+/// and also supports secp384r1 is asked to retry on secp384r1. A client without it gets no
+/// handshake.
+#[tokio::test]
+async fn the_front_agrees_keys_on_secp384r1_only() {
+    use rustls::NamedGroup;
+    use rustls::crypto::ring::kx_group::{SECP256R1, SECP384R1, X25519};
+
+    let server: Vec<_> = tls::provider().kx_groups.iter().map(|g| g.name()).collect();
+    assert_eq!(server, [NamedGroup::secp384r1]);
+
+    let reports = Arc::new(FakeReports::new(ReportFields::default()));
+    let inst = instance(&reports, &[3; 32]);
+    let (port, server) = start(&inst, 4, tls::Limits::default()).await;
+    let connect = |groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(inst.ca_der.to_vec()))
+            .unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::ring::default_provider()
+        };
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        async move {
+            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            TlsConnector::from(Arc::new(config))
+                .connect(kbs_name(), tcp)
+                .await
+        }
+    };
+
+    // rustls sends a key share for the first group alone, so these two start on another curve.
+    for first in [X25519, SECP256R1] {
+        let other = if first.name() == NamedGroup::X25519 {
+            SECP256R1
+        } else {
+            X25519
+        };
+        let stream = connect(vec![first, other, SECP384R1]).await.unwrap();
+        let conn = stream.get_ref().1;
+        assert_eq!(
+            conn.handshake_kind(),
+            Some(rustls::HandshakeKind::FullWithHelloRetryRequest)
+        );
+        let group = conn.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group, NamedGroup::secp384r1);
+    }
+
+    let stream = connect(vec![SECP384R1]).await.unwrap();
+    let conn = stream.get_ref().1;
+    assert_eq!(conn.handshake_kind(), Some(rustls::HandshakeKind::Full));
+    let group = conn.negotiated_key_exchange_group().unwrap().name();
+    assert_eq!(group, NamedGroup::secp384r1);
+
+    assert!(connect(vec![X25519, SECP256R1]).await.is_err());
+    server.abort();
+}
+
 /// A leaf for a P-256 key fails the genesis check, with a true report, binding doc and CA
 /// signature.
 #[test]

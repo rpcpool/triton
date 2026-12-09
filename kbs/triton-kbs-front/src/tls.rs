@@ -30,10 +30,12 @@ pub static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
     )],
 };
 
-/// The rustls provider for every TLS context in the KBS. It verifies [`SIGNATURES`] only.
+/// The rustls provider for every TLS context in the KBS. It verifies [`SIGNATURES`] only and
+/// agrees keys on secp384r1 only.
 pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
         signature_verification_algorithms: SIGNATURES,
+        kx_groups: vec![rustls::crypto::ring::kx_group::SECP384R1],
         ..rustls::crypto::ring::default_provider()
     })
 }
