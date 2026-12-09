@@ -185,7 +185,8 @@ pub fn serve_and_probe(
                 .map_err(|e| Error::Supervise(format!("test probe: key holder: {e}")))??;
         }
         eprintln!(
-            "triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or              listen, no ptrace, mount or namespace; the channel socket pair still opens"
+            "triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or \
+             listen, no ptrace, mount or namespace; the channel socket pair still opens"
         );
         tokio::select! {
             stopped = supervise::run_all(services) => Err(stopped),
