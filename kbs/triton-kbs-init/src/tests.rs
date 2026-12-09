@@ -611,6 +611,39 @@ fn reseals_alternate_slots_and_never_touch_the_active_one() {
 }
 
 #[test]
+fn a_newer_layout_stops_the_boot_before_a_reseal() {
+    let disk = disk();
+    let old = identity(&ReportFields::default());
+    let first = boot::genesis(&disk, &FakePsp::new(CHIP, &old), &old, RELEASE, &ZERO_TCB).unwrap();
+    finish_genesis(&disk.dir, &first);
+    disk.writes.borrow_mut().clear();
+    let slots = (slot(&disk, Slot::A), slot(&disk, Slot::B));
+    // The committed TCB moved, so this boot would reseal into slot B.
+    let new = identity(&ReportFields {
+        committed_tcb: tcb_snp(9),
+        ..ReportFields::default()
+    });
+    let psp = FakePsp::new(CHIP, &new);
+    let start = || {
+        boot::read_header(&disk)
+            .and_then(|h| boot::start(&disk, &h, &psp, &new, RELEASE, &ZERO_TCB))
+    };
+    let path = disk.dir.join(FORMAT_FILE);
+    let marker = std::fs::read(&path).unwrap();
+    std::fs::write(&path, r#"{"release":"kbs-v9.9.9","v":2}"#).unwrap();
+    let err = start().unwrap_err();
+    assert!(err.to_string().contains("newer than version 1"), "{err}");
+    assert!(disk.writes.borrow().is_empty());
+    assert_eq!((slot(&disk, Slot::A), slot(&disk, Slot::B)), slots);
+    // With a layout this build reads, the same boot reseals.
+    std::fs::write(&path, marker).unwrap();
+    let booted = start().unwrap();
+    assert_eq!(booted.origin, Origin::Unsealed { resealed: true });
+    assert_eq!(*disk.writes.borrow(), [Slot::B]);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
 fn a_torn_reseal_keeps_the_old_slot() {
     let disk = disk();
     let me = identity(&ReportFields::default());
