@@ -35,6 +35,7 @@ async fn main() {
         keys,
         trustee: Trustee::new(triton_kbs_writer::TRUSTEE, admin),
         clock: api::system_clock,
+        puts: Default::default(),
     });
     let listener = tokio::net::TcpListener::bind(triton_kbs_writer::LISTEN)
         .await

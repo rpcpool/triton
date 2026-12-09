@@ -17,6 +17,8 @@ use crate::trustee::Trustee;
 
 /// The largest resource value.
 pub const MAX_VALUE: usize = 64 * 1024;
+/// The most resources that one owner may store. A put of a new name beyond it gets 409.
+pub const MAX_RESOURCES_PER_OWNER: usize = 1000;
 /// The resource types that the writer accepts.
 pub const TYPES: [&str; 2] = ["registry", "secret"];
 
@@ -92,6 +94,8 @@ pub struct App {
     pub keys: Keys,
     pub trustee: Trustee,
     pub clock: fn() -> i64,
+    /// Held from the count to the write of a put, so parallel puts cannot pass the owner limit.
+    pub puts: tokio::sync::Mutex<()>,
 }
 
 /// The unix time from the VM clock.
@@ -296,11 +300,30 @@ async fn store(
         }
     };
     let size = value.len();
-    let (status, error) = match app.trustee.put(&resource, value, (app.clock)()).await {
-        Ok(()) => (StatusCode::NO_CONTENT, None),
-        Err(e) => (StatusCode::BAD_GATEWAY, Some(e)),
+    let now = (app.clock)();
+    let name = Name {
+        kind: resource.kind.clone(),
+        tag: resource.tag.clone(),
     };
-    let error = error.as_ref().map(|e| e as &dyn std::fmt::Display);
+    let _puts = app.puts.lock().await;
+    // A put needs the name list for the owner limit. It fails when Trustee cannot list.
+    let (status, error): (_, Option<Box<dyn std::fmt::Display + Send>>) =
+        match app.trustee.list(now).await {
+            Ok(stored) => {
+                let names = names_of(&owner, &stored);
+                if names.len() >= MAX_RESOURCES_PER_OWNER && !names.contains(&name) {
+                    (StatusCode::CONFLICT, Some(Box::new("owner limit reached")))
+                } else {
+                    match app.trustee.put(&resource, value, now).await {
+                        Ok(()) => (StatusCode::NO_CONTENT, None),
+                        Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+                    }
+                }
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+        };
+    drop(_puts);
+    let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
     let jti = &ticket.jti;
     audit("put", &owner, Some(&resource), size, jti, error, status);
     status.into_response()
