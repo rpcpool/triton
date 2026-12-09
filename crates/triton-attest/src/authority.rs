@@ -3,8 +3,8 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::VerifyingKey;
-use p256::pkcs8::DecodePublicKey as _;
+use p384::ecdsa::VerifyingKey;
+use p384::pkcs8::DecodePublicKey as _;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha512};
 
@@ -18,8 +18,8 @@ pub const VERSION: u32 = 1;
 pub const TYPE_SIGSTORE_GITHUB_RELEASE: &str = "sigstore-github-release";
 /// The authority type of a signature by one fixed public key.
 pub const TYPE_STATIC_PUBLIC_KEY: &str = "static-public-key";
-/// ECDSA with P-256 and SHA-256, the only algorithm of a static public key.
-pub const ALG_ECDSA_P256_SHA256: &str = "ecdsa-p256-sha256";
+/// ECDSA with P-384 and SHA-384, the only algorithm of a static public key.
+pub const ALG_ECDSA_P384_SHA384: &str = "ecdsa-p384-sha384";
 /// The largest canonical descriptor.
 pub const MAX_DESCRIPTOR_LEN: usize = 4 * 1024;
 /// The most authorities a descriptor may require.
@@ -164,7 +164,7 @@ impl SigstoreGithubRelease {
 
 impl StaticPublicKey {
     fn validate(&self) -> Result<()> {
-        if self.alg != ALG_ECDSA_P256_SHA256 {
+        if self.alg != ALG_ECDSA_P384_SHA384 {
             return bad(format!("unknown key algorithm {:?}", self.alg));
         }
         if self.key_id.is_empty() || !self.key_id.bytes().all(|b| b.is_ascii_graphic()) {
@@ -173,13 +173,13 @@ impl StaticPublicKey {
         self.key().map(|_| ())
     }
 
-    /// The P-256 key. `public_key` must be the canonical encoding of its DER.
+    /// The P-384 key. `public_key` must be the canonical encoding of its DER.
     pub fn key(&self) -> Result<VerifyingKey> {
         let der = URL_SAFE_NO_PAD
             .decode(&self.public_key)
             .map_err(|_| Error::Authority("public_key is not unpadded base64url".into()))?;
         VerifyingKey::from_public_key_der(&der)
-            .map_err(|e| Error::Authority(format!("public_key is not a P-256 key: {e}")))
+            .map_err(|e| Error::Authority(format!("public_key is not a P-384 key: {e}")))
     }
 
     fn canonical_json(&self) -> String {
@@ -306,13 +306,18 @@ mod tests {
     /// `printf 'triton-kbs/v1 handoff-authority%s' "$CANONICAL" | sha512sum`.
     const HASH: &str = "04186d1cff66a5557b9b22a02b77bb1dd1bf646df7fb22fed55ce343e2c21436ebf0cacfb19896bf52eca7839a3bbbcddca4f4f87dd017787340a7ecc329afed";
 
-    /// A test-only approval key: the P-256 key of the scalar 7.
+    /// The SPKI of [`test_key`], unpadded base64url.
+    const TEST_KEY: &str = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEsBv8Si1_4gleZifMXK-avRU9W1Uf5_baYV2p0b_RAejRkehZAsCjTqo6FuZmiAtzBZ9ljE1qblfAlZ3oAQmw-mtWvWPR1XAak9FTIvImehVSZkHGDNB8kSpt9Yqpk9ib";
+    /// The hash of the pipeline entry followed by [`test_key`].
+    const TWO_HASH: &str = "f3a7ae642f856cb4e5a0469461440f8e9b35e4b1f44bd8a79f04ec59019d31c39448d31a1bd2345ca980a06764f8bb2b2ae734cfb8592473517443eea4c5d024";
+
+    /// A test-only approval key: the P-384 key of the scalar with 48 bytes of 7.
     fn test_key() -> StaticPublicKey {
-        use p256::pkcs8::EncodePublicKey as _;
-        let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        use p384::pkcs8::EncodePublicKey as _;
+        let key = p384::ecdsa::SigningKey::from_slice(&[7; 48]).unwrap();
         let der = key.verifying_key().to_public_key_der().unwrap();
         StaticPublicKey {
-            alg: ALG_ECDSA_P256_SHA256.into(),
+            alg: ALG_ECDSA_P384_SHA384.into(),
             key_id: "test-only:v1".into(),
             public_key: URL_SAFE_NO_PAD.encode(der.as_bytes()),
         }
@@ -383,7 +388,7 @@ mod tests {
         let json = String::from_utf8(two.canonical_json().unwrap()).unwrap();
         let key = test_key();
         let entry = format!(
-            r#",{{"alg":"ecdsa-p256-sha256","key_id":"test-only:v1","public_key":"{}","type":"static-public-key"}}],"v":1}}"#,
+            r#",{{"alg":"ecdsa-p384-sha384","key_id":"test-only:v1","public_key":"{}","type":"static-public-key"}}],"v":1}}"#,
             key.public_key
         );
         assert_eq!(json, CANONICAL.replace(r#"],"v":1}"#, &entry));
@@ -417,6 +422,34 @@ mod tests {
         }
         let extra = json.replace(r#""alg":"#, r#""a":1,"alg":"#);
         assert!(Descriptor::from_canonical_json(extra.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_static_key_is_p384_only() {
+        let key = test_key();
+        assert_eq!(key.public_key, TEST_KEY);
+        assert_eq!(hex::encode(with_key(|_| ()).hash().unwrap()), TWO_HASH);
+        // The P-256 algorithm name is unknown, with either key.
+        let p256_der = {
+            use p256::pkcs8::EncodePublicKey as _;
+            let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+            let der = key.verifying_key().to_public_key_der().unwrap();
+            URL_SAFE_NO_PAD.encode(der.as_bytes())
+        };
+        for public_key in [key.public_key.clone(), p256_der.clone()] {
+            let old = with_key(|k| {
+                k.alg = "ecdsa-p256-sha256".into();
+                k.public_key = public_key;
+            });
+            let err = old.hash().unwrap_err().to_string();
+            assert!(err.contains("unknown key algorithm"), "{err}");
+            let json = String::from_utf8(with_key(|_| ()).canonical_json().unwrap()).unwrap();
+            let json = json.replace("ecdsa-p384-sha384", "ecdsa-p256-sha256");
+            assert!(Descriptor::from_canonical_json(json.as_bytes()).is_err());
+        }
+        // A P-256 key under the P-384 name does not parse.
+        let err = with_key(|k| k.public_key = p256_der).hash().unwrap_err();
+        assert!(err.to_string().contains("not a P-384 key"), "{err}");
     }
 
     #[test]
