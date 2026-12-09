@@ -297,8 +297,9 @@ pub fn kds_vcek_urls(report: &[u8]) -> Result<Vec<String>> {
 pub const KDS: &str = "https://kdsintf.amd.com";
 
 /// Verifies a live RA-TLS leaf as [`verify_leaf`] does, then requires the genesis identity:
-/// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys. Every
-/// key of the identity and the leaf key are P-384.
+/// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys. At
+/// generation 0 it also names the genesis hash and the genesis handoff authority. Every key
+/// of the identity and the leaf key are P-384.
 pub fn verify_leaf_for_genesis(
     leaf_der: &[u8],
     doc: &GenesisDoc,
@@ -337,6 +338,7 @@ pub fn verify_leaf_for_genesis(
         .map_err(|e| Error::Genesis(format!("certificate: {e}")))?;
     check_p384_spki("the leaf key", &spki)?;
     binding.check_chain_start(&doc.hash()?)?;
+    binding.check_authority_start(&doc.handoff_authority)?;
     Ok((verified, binding))
 }
 

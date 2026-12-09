@@ -234,6 +234,12 @@ pub struct Live {
     pub generation: u64,
     pub chain_head: String,
     pub grants: u64,
+    /// The hash of the handoff authority descriptor of the build that serves.
+    pub handoff_authority: String,
+    /// Whether that hash is the descriptor of this CLI build: the release workflow alone.
+    pub handoff_authority_known: bool,
+    /// Whether it differs from the genesis authority. Only a handoff changes it.
+    pub handoff_authority_rotated: bool,
 }
 
 /// The result of a successful verification.
@@ -246,7 +252,8 @@ pub struct Checked {
     pub genesis_release: String,
     pub genesis_measurement: String,
     pub genesis_tcb: String,
-    /// The hash of the handoff authority descriptor in the genesis doc.
+    /// The hash of the handoff authority descriptor in the genesis doc: the authority at
+    /// generation 0. Each live leaf names the authority of the build that serves now.
     pub handoff_authority: String,
     /// Whether that hash is the descriptor of this CLI build: the release workflow alone.
     pub handoff_authority_known: bool,
@@ -389,6 +396,7 @@ pub fn check(
     policy
         .check(&genesis)
         .context("verify the genesis record")?;
+    let own_authority = hex::encode(triton_attest::authority::descriptor().hash()?);
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
     }
@@ -399,14 +407,7 @@ pub fn check(
         policy
             .check(&v)
             .context("verify the live RA-TLS certificate")?;
-        live.push(Live {
-            release: v.release,
-            measurement: hex::encode(v.measurement),
-            tcb: v.tcb.to_string(),
-            generation: binding.generation,
-            chain_head: binding.chain_head,
-            grants: binding.grants,
-        });
+        live.push(live_leaf(v, binding, &record.doc, &own_authority));
     }
     let evidence = check_evidence(session, &record.doc, policy, roots)
         .context("verify the evidence answer to a fresh nonce")?;
@@ -418,8 +419,7 @@ pub fn check(
         genesis_release: genesis.release,
         genesis_measurement: hex::encode(genesis.measurement),
         genesis_tcb: genesis.tcb.to_string(),
-        handoff_authority_known: record.doc.handoff_authority
-            == hex::encode(triton_attest::authority::descriptor().hash()?),
+        handoff_authority_known: record.doc.handoff_authority == own_authority,
         handoff_authority: record.doc.handoff_authority.clone(),
         product: genesis.product.to_string(),
         chip_id: hex::encode(genesis.chip_id),
@@ -589,9 +589,37 @@ pub fn save_pin(path: &Path, genesis: &str) -> anyhow::Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
+/// The display form of a leaf that `verify_leaf_for_genesis` accepted for `doc`.
+fn live_leaf(
+    v: triton_attest::Verified,
+    binding: BindingDoc,
+    doc: &triton_attest::GenesisDoc,
+    own_authority: &str,
+) -> Live {
+    Live {
+        release: v.release,
+        measurement: hex::encode(v.measurement),
+        tcb: v.tcb.to_string(),
+        generation: binding.generation,
+        chain_head: binding.chain_head,
+        grants: binding.grants,
+        handoff_authority_known: binding.handoff_authority == own_authority,
+        handoff_authority_rotated: binding.handoff_authority != doc.handoff_authority,
+        handoff_authority: binding.handoff_authority,
+    }
+}
+
+fn authority_label(known: bool) -> &'static str {
+    if known {
+        "the release workflow"
+    } else {
+        "unknown to this triton build"
+    }
+}
+
 pub fn render(c: &Checked) -> String {
     let mut out = format!(
-        "url          {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nauthority    {} ({})\nchip         {} {}\nvcek         from the {}\n",
+        "url          {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nauthority    {} at genesis ({})\nchip         {} {}\nvcek         from the {}\n",
         c.url,
         c.genesis,
         c.genesis_id,
@@ -599,11 +627,7 @@ pub fn render(c: &Checked) -> String {
         c.genesis_measurement,
         c.genesis_tcb,
         c.handoff_authority,
-        if c.handoff_authority_known {
-            "the release workflow"
-        } else {
-            "unknown to this triton build"
-        },
+        authority_label(c.handoff_authority_known),
         c.product,
         c.chip_id,
         c.vcek_source
@@ -612,6 +636,16 @@ pub fn render(c: &Checked) -> String {
         out.push_str(&format!(
             "live         {} measurement {} tcb {} generation {} chain head {} grants {}: signed by the genesis CA\n",
             l.release, l.measurement, l.tcb, l.generation, l.chain_head, l.grants
+        ));
+        out.push_str(&format!(
+            "authority    {} live ({}): {}\n",
+            l.handoff_authority,
+            authority_label(l.handoff_authority_known),
+            if l.handoff_authority_rotated {
+                "rotated since genesis by a handoff"
+            } else {
+                "the genesis authority"
+            }
         ));
     }
     out.push_str(&format!(
@@ -883,13 +917,78 @@ pub(crate) mod tests {
         assert!(text.contains(&format!("genesis      {}\n", c.genesis)));
         assert!(text.contains("fresh for nonce"));
         assert!(text.contains(&format!(
-            "authority    {} (the release workflow)\n",
+            "authority    {} at genesis (the release workflow)\n",
+            c.handoff_authority
+        )));
+        // At generation 0 the live authority is the genesis authority.
+        assert_eq!(c.live[0].handoff_authority, c.handoff_authority);
+        assert!(c.live[0].handoff_authority_known);
+        assert!(!c.live[0].handoff_authority_rotated);
+        assert!(text.contains(&format!(
+            "authority    {} live (the release workflow): the genesis authority\n",
             c.handoff_authority
         )));
         assert!(text.contains(&format!(
             "generation 0 chain head {} grants 0: signed",
             c.genesis
         )));
+    }
+
+    #[test]
+    fn a_later_generation_may_name_a_rotated_authority() {
+        let record = GenesisRecord::from_json(GENESIS).unwrap();
+        let own = record.doc.handoff_authority.clone();
+        let binding = RaTlsEvidence::from_certificate(LEAF).unwrap().binding;
+        let genesis_binding = BindingDoc::from_canonical_json(&binding).unwrap();
+        let other = "b8".repeat(64);
+        // Generation 0 with another authority is refused.
+        let forged = BindingDoc {
+            handoff_authority: other.clone(),
+            ..genesis_binding.clone()
+        };
+        assert!(
+            forged
+                .check_authority_start(&record.doc.handoff_authority)
+                .is_err()
+        );
+        // After a handoff the successor build may compile another authority list.
+        let rotated = BindingDoc {
+            generation: 1,
+            chain_head: "ef".repeat(64),
+            ..forged
+        };
+        rotated
+            .check_authority_start(&record.doc.handoff_authority)
+            .unwrap();
+        let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        let verified = |c: &Checked| triton_attest::Verified {
+            product: Product::Milan,
+            release: c.live[0].release.clone(),
+            measurement: testing::ReportFields::default().measurement,
+            policy: triton_attest::GuestPolicy(0x30000),
+            tcb: testing::TCB,
+            chip_id: Vec::new(),
+        };
+        let live = live_leaf(verified(&c), rotated, &record.doc, &own);
+        assert_eq!(live.generation, 1);
+        assert_eq!(live.handoff_authority, other);
+        assert!(live.handoff_authority_rotated);
+        assert!(!live.handoff_authority_known);
+        c.live = vec![live];
+        let text = render(&c);
+        assert!(text.contains(&format!(
+            "authority    {own} at genesis (the release workflow)\n"
+        )));
+        assert!(text.contains(&format!(
+            "authority    {other} live (unknown to this triton build): rotated since genesis by a handoff\n"
+        )));
+        // A later generation with the genesis authority is not a rotation.
+        let same = BindingDoc {
+            generation: 1,
+            ..genesis_binding
+        };
+        let live = live_leaf(verified(&c), same, &record.doc, &own);
+        assert!(!live.handoff_authority_rotated && live.handoff_authority_known);
     }
 
     #[test]
