@@ -171,4 +171,40 @@ mod tests {
         let keys = DerivedKeys::derive(&[7u8; 32], 0);
         assert!(!hex::encode(*keys.storage).contains(&id));
     }
+
+    /// Known answers for the KBS identity of a fixed TMK. Clients pin the genesis doc values,
+    /// and guests pin the CA certificate bytes, so none of these may change in a later release.
+    #[test]
+    fn the_identity_of_a_fixed_tmk_is_pinned() {
+        use sha2::Digest as _;
+
+        use crate::ratls::{ca_certificate, spki_b64};
+
+        let tmk = [7u8; 32];
+        let keys = DerivedKeys::derive(&tmk, 0);
+        assert_eq!(genesis_id(&tmk), "b5cb669e45025362c3c5c5c65813e726");
+        assert_eq!(
+            spki_b64(&keys.ca).unwrap(),
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYjq-RGKjXeG-W-gwAHikm12vAeEyVzV4f8bIZZxyZfQo2yUfKkbfNtAIjHEcnqYGfNlaReOQNtgftJ7-b-8pcQ"
+        );
+        assert_eq!(
+            spki_b64(&keys.token).unwrap(),
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEngijS5QjinWyL5sKXm6FW4xqFmQhUqbcJ0zK05kAYYDIqayItxIIb-1QuPpBjWINs5dKTmOtYNhhBi_lxW8fwA"
+        );
+        assert_eq!(
+            spki_b64(&keys.registry).unwrap(),
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEL_qcq7UXP2Z7YhsvCqYslcaLgGoagL3coNqt0BEZGmCo6fW9mA9zrbxDyeybsfoxji6OrJzNSRCwCvwpPaFOrQ"
+        );
+        let cert = ca_certificate(&keys).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&cert)),
+            "5c7f991794254c888a1f6b0e46808bab7e49aeeac8bf989c15e8c4f0a1b08ab6"
+        );
+        // The genesis doc publishes the same three keys.
+        let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test").unwrap();
+        assert_eq!(doc.genesis_id, genesis_id(&tmk));
+        assert_eq!(doc.ca_pub, spki_b64(&keys.ca).unwrap());
+        assert_eq!(doc.token_pub, spki_b64(&keys.token).unwrap());
+        assert_eq!(doc.reg_pub, spki_b64(&keys.registry).unwrap());
+    }
 }
