@@ -132,7 +132,7 @@ async fn launch(run: Run) -> Result<u8> {
         .clone()
         .ok_or_else(|| err!("no data disk: pass --disk or set TRITON_KBS_DISK"))?;
     let launch = image(&run.image)?;
-    let (want, raw, certs) = platform_certs(&run.common).await?;
+    // Guest fetches can take minutes, so they run before the host TCB settles in `platform_certs`.
     let guest_vceks = cache::guest_vceks(
         &run.common.cache,
         &Roots::pinned().map_err(|e| err!("{e}"))?,
@@ -141,6 +141,7 @@ async fn launch(run: Run) -> Result<u8> {
         &Client::new()?,
     )
     .await?;
+    let (want, raw, certs) = platform_certs(&run.common).await?;
     let opts = Options {
         memory: run.memory,
         host_port: run.host_port,
