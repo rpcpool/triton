@@ -183,6 +183,8 @@ mod tests {
     /// still open the sockets that the key holder cannot.
     #[tokio::test]
     async fn a_service_started_for_a_key_holder_thread_keeps_its_network() {
+        // As at boot: the spawn thread starts from a thread outside the key holder filter.
+        start_spawn_thread().unwrap();
         let script = "exec 3<>/dev/tcp/127.0.0.1/9 2>/dev/null; true";
         if !std::path::Path::new("/bin/bash").exists() {
             return;

@@ -158,8 +158,11 @@ fn links_and_foreign_entries_are_never_followed_or_listed() {
             .unwrap()
     );
     assert!(!index.contains(&resource(OWNER, "secret", "dir")).unwrap());
-    // A put over the link fails at the link and writes nothing through it.
-    assert!(!index.mark(&resource(OWNER, "secret", "linked")).unwrap());
+    // A put over the link or the directory fails and writes nothing through it.
+    for tag in ["linked", "dir"] {
+        let e = index.mark(&resource(OWNER, "secret", tag)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{tag}");
+    }
     assert_eq!(std::fs::read(outside.join("secret/planted")).unwrap(), b"");
     assert_eq!(index.all().unwrap().len(), 1);
     std::fs::remove_dir_all(&outside).unwrap();
