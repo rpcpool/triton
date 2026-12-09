@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use crate::kbs::verify::{self, TrustArgs};
 use crate::kbs::write::{self, Kind, MAX_VALUE, Writer};
@@ -212,8 +213,8 @@ pub async fn put(
     s.writer
         .put(&s.ticket, &s.owner, Kind::Secret, name, value)
         .await?;
-    let mut names = Names::load(root, &s.genesis)?;
-    names.bind(&s.url, &s.owner);
+    let _lock = lock(root).await?;
+    let mut names = Names::load(root, &s.genesis, s)?;
     names.secrets.insert(name.to_owned());
     names.save(root, &s.genesis)?;
     Names::missing(root, s, &names.secrets)
@@ -221,6 +222,8 @@ pub async fn put(
 
 /// The secret names in the KBS, and the names to put again after an identity change.
 pub async fn ls(s: &Session, root: &Path) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    // The lock covers the remote list, so a concurrent `put` lands after this snapshot.
+    let _lock = lock(root).await?;
     let names: BTreeSet<String> = s
         .writer
         .list(&s.ticket, &s.owner)
@@ -229,25 +232,37 @@ pub async fn ls(s: &Session, root: &Path) -> anyhow::Result<(BTreeSet<String>, B
         .filter(|r| r.kind == Kind::Secret.as_str())
         .map(|r| r.tag)
         .collect();
-    let mut local = Names::load(root, &s.genesis)?;
-    local.bind(&s.url, &s.owner);
+    let mut local = Names::load(root, &s.genesis, s)?;
     local.secrets = names.clone();
     local.save(root, &s.genesis)?;
     let missing = Names::missing(root, s, &names)?;
     Ok((names, missing))
 }
 
-/// Deletes the secret and forgets its name. False when the KBS had no such secret.
+/// Deletes the secret and forgets its name under every identity of this KBS URL and account.
+/// False when the KBS had no such secret.
 pub async fn rm(s: &Session, root: &Path, name: &str) -> anyhow::Result<bool> {
     let existed = s
         .writer
         .delete(&s.ticket, &s.owner, Kind::Secret, name)
         .await?;
-    let mut names = Names::load(root, &s.genesis)?;
-    if names.secrets.remove(name) {
-        names.save(root, &s.genesis)?;
-    }
+    let _lock = lock(root).await?;
+    Names::forget(root, s, name)?;
     Ok(existed)
+}
+
+/// Takes the exclusive lock that serialises every change of the secret names under `root`.
+async fn lock(root: &Path) -> anyhow::Result<std::fs::File> {
+    let path = root.join(LOCK);
+    machine::store::create_private_dir(root)?;
+    tokio::task::spawn_blocking(move || {
+        let file =
+            std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("lock {}", path.display()))?;
+        Ok(file)
+    })
+    .await?
 }
 
 fn note_missing(missing: &BTreeSet<String>) {
@@ -272,8 +287,10 @@ fn names_root() -> anyhow::Result<PathBuf> {
     crate::kbs::floor::root()
 }
 
-/// The secret names stored under one KBS identity, at `<root>/<genesis>/secrets.json`.
-/// It holds names only, never values.
+const LOCK: &str = "secrets.lock";
+
+/// The secret names of one account at one KBS URL under one KBS identity, at
+/// `<root>/<genesis>/secrets/<owner>/<sha256 of the URL>.json`. It holds names only, never values.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Names {
@@ -283,32 +300,43 @@ struct Names {
 }
 
 impl Names {
-    fn path(root: &Path, genesis: &str) -> anyhow::Result<PathBuf> {
+    fn path(root: &Path, genesis: &str, url: &str, owner: &str) -> anyhow::Result<PathBuf> {
         ensure!(
             !genesis.is_empty() && genesis.bytes().all(|b| b.is_ascii_hexdigit()),
             "the genesis hash {genesis:?} is not hex"
         );
-        Ok(root.join(genesis).join("secrets.json"))
+        ensure!(
+            machine::api::valid_account(owner),
+            "owner {owner:?} is not a valid account ID"
+        );
+        let file = format!("{}.json", hex::encode(Sha256::digest(url.as_bytes())));
+        Ok(root.join(genesis).join("secrets").join(owner).join(file))
     }
 
-    fn load(root: &Path, genesis: &str) -> anyhow::Result<Self> {
-        let path = Self::path(root, genesis)?;
-        match std::fs::read(&path) {
+    /// The names for the session's URL and account under `genesis`. Empty when none are stored.
+    fn load(root: &Path, genesis: &str, s: &Session) -> anyhow::Result<Self> {
+        let path = Self::path(root, genesis, &s.url, &s.owner)?;
+        let names: Self = match std::fs::read(&path) {
             Ok(b) => {
-                serde_json::from_slice(&b).with_context(|| format!("parse {}", path.display()))
+                serde_json::from_slice(&b).with_context(|| format!("parse {}", path.display()))?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-        }
-    }
-
-    fn bind(&mut self, url: &str, owner: &str) {
-        url.clone_into(&mut self.url);
-        owner.clone_into(&mut self.owner);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
+                url: s.url.clone(),
+                owner: s.owner.clone(),
+                secrets: BTreeSet::new(),
+            },
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        };
+        ensure!(
+            names.url == s.url && names.owner == s.owner,
+            "{} names another KBS URL or account",
+            path.display()
+        );
+        Ok(names)
     }
 
     fn save(&self, root: &Path, genesis: &str) -> anyhow::Result<()> {
-        let path = Self::path(root, genesis)?;
+        let path = Self::path(root, genesis, &self.url, &self.owner)?;
         let dir = path.parent().context("the names file has no folder")?;
         machine::store::create_private_dir(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -316,6 +344,28 @@ impl Names {
         tmp.persist(&path)
             .with_context(|| format!("write {}", path.display()))?;
         Ok(())
+    }
+
+    /// Every KBS identity with a folder under `root`.
+    fn identities(root: &Path) -> anyhow::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", root.display())),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read {}", root.display()))?;
+            if !entry.path().is_dir() {
+                continue;
+            }
+            if let Some(genesis) = entry.file_name().to_str()
+                && genesis.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                found.push(genesis.to_owned());
+            }
+        }
+        Ok(found)
     }
 
     /// Names stored for the same KBS URL and account under another identity, and absent from
@@ -326,27 +376,35 @@ impl Names {
         current: &BTreeSet<String>,
     ) -> anyhow::Result<BTreeSet<String>> {
         let mut missing = BTreeSet::new();
-        let entries = match std::fs::read_dir(root) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(missing),
-            Err(e) => return Err(e).with_context(|| format!("read {}", root.display())),
-        };
-        for entry in entries {
-            let name = entry?.file_name();
-            let Some(genesis) = name.to_str() else {
-                continue;
-            };
-            if genesis == s.genesis || Self::path(root, genesis).is_err() {
+        for genesis in Self::identities(root)? {
+            if genesis == s.genesis {
                 continue;
             }
-            let Ok(other) = Self::load(root, genesis) else {
-                continue;
-            };
-            if other.url == s.url && other.owner == s.owner {
+            if let Ok(other) = Self::load(root, &genesis, s) {
                 missing.extend(other.secrets.difference(current).cloned());
             }
         }
         Ok(missing)
+    }
+
+    /// Removes `name` for the session's URL and account under every identity, so a deleted
+    /// secret is never listed as missing.
+    fn forget(root: &Path, s: &Session, name: &str) -> anyhow::Result<()> {
+        let mut names = Self::load(root, &s.genesis, s)?;
+        if names.secrets.remove(name) {
+            names.save(root, &s.genesis)?;
+        }
+        for genesis in Self::identities(root)? {
+            if genesis == s.genesis {
+                continue;
+            }
+            if let Ok(mut other) = Self::load(root, &genesis, s)
+                && other.secrets.remove(name)
+            {
+                other.save(root, &genesis)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -358,6 +416,7 @@ mod tests {
 
     const G1: &str = "aa";
     const G2: &str = "bb";
+    const OTHER: &str = "0b7d3c2a-1e4f-4a8b-9c6d-5e2f1a0b3c4d";
 
     async fn session(genesis: &str) -> (Session, double::Store) {
         let (writer, store) = double::writer().await;
@@ -399,10 +458,12 @@ mod tests {
         assert!(missing.is_empty());
         assert!(rm(&s, dir.path(), "db").await.unwrap());
         assert!(!rm(&s, dir.path(), "db").await.unwrap());
-        let local = Names::load(dir.path(), G1).unwrap();
+        let local = Names::load(dir.path(), G1, &s).unwrap();
         assert_eq!(local.secrets, BTreeSet::from(["api-key".into()]));
         assert_eq!(local.owner, mock::OWNER);
-        let text = std::fs::read_to_string(dir.path().join(G1).join("secrets.json")).unwrap();
+        let path = Names::path(dir.path(), G1, &s.url, &s.owner).unwrap();
+        assert!(path.starts_with(dir.path().join(G1).join("secrets").join(mock::OWNER)));
+        let text = std::fs::read_to_string(path).unwrap();
         assert!(!text.contains("pw"));
     }
 
@@ -421,10 +482,88 @@ mod tests {
         let missing = put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
         assert_eq!(missing, BTreeSet::from(["api-key".into()]));
         // Another KBS URL is not an identity change of this one.
-        let mut other = Names::load(dir.path(), G1).unwrap();
-        other.url = "https://kbs.example.org".into();
-        other.save(dir.path(), G1).unwrap();
+        let (mut elsewhere, _) = session(G2).await;
+        elsewhere.url = "https://kbs.example.org".into();
+        assert!(ls(&elsewhere, dir.path()).await.unwrap().1.is_empty());
+        // A file that names another URL or account is never read as this one's.
+        let path = Names::path(dir.path(), G1, &elsewhere.url, &elsewhere.owner).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old_path = Names::path(dir.path(), G1, &old.url, &old.owner).unwrap();
+        std::fs::copy(old_path, path).unwrap();
+        assert!(Names::load(dir.path(), G1, &elsewhere).is_err());
+        assert!(ls(&elsewhere, dir.path()).await.unwrap().1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_secret_is_not_listed_to_put_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, _) = session(G1).await;
+        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        put(&old, dir.path(), "api-key", b"k".to_vec())
+            .await
+            .unwrap();
+        let (new, _) = session(G2).await;
+        put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        assert!(rm(&new, dir.path(), "db").await.unwrap());
+        let (names, missing) = ls(&new, dir.path()).await.unwrap();
+        assert!(names.is_empty());
+        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+        // Deleting a name that only an earlier identity held clears its reminder too.
+        assert!(!rm(&new, dir.path(), "api-key").await.unwrap());
         assert!(ls(&new, dir.path()).await.unwrap().1.is_empty());
+    }
+
+    #[tokio::test]
+    async fn each_account_keeps_its_own_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _) = session(G1).await;
+        let (mut b, _) = session(G1).await;
+        b.owner = OTHER.into();
+        b.ticket = double::ticket(OTHER);
+        put(&a, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        put(&b, dir.path(), "api-key", b"k".to_vec()).await.unwrap();
+        // B's list replaces only B's names, and B's delete leaves A's name alone.
+        ls(&b, dir.path()).await.unwrap();
+        assert!(!rm(&b, dir.path(), "db").await.unwrap());
+        let names = |s: &Session| Names::load(dir.path(), G1, s).unwrap().secrets;
+        assert_eq!(names(&a), BTreeSet::from(["db".into()]));
+        assert_eq!(names(&b), BTreeSet::from(["api-key".into()]));
+        // After an identity change each account is reminded of its own names only.
+        let (mut b2, _) = session(G2).await;
+        b2.owner = OTHER.into();
+        b2.ticket = double::ticket(OTHER);
+        let (_, missing) = ls(&b2, dir.path()).await.unwrap();
+        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_puts_keep_every_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = session(G1).await;
+        let s = std::sync::Arc::new(s);
+        let want: BTreeSet<String> = (0..16).map(|i| format!("name-{i}")).collect();
+        let mut tasks = tokio::task::JoinSet::new();
+        for name in want.clone() {
+            let (s, root) = (s.clone(), dir.path().to_owned());
+            tasks.spawn(async move { put(&s, &root, &name, b"v".to_vec()).await.map(drop) });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done.unwrap().unwrap();
+        }
+        assert_eq!(Names::load(dir.path(), G1, &s).unwrap().secrets, want);
+    }
+
+    #[tokio::test]
+    async fn the_names_lock_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock(dir.path()).await.unwrap();
+        let second = std::fs::File::create(dir.path().join(LOCK)).unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        second.try_lock().unwrap();
     }
 
     #[test]
@@ -449,7 +588,8 @@ mod tests {
         );
         assert!(check_name("db.password").is_ok());
         assert!(check_name("DB").is_err());
-        assert!(Names::path(dir.path(), "../x").is_err());
+        assert!(Names::path(dir.path(), "../x", verify::DEFAULT_URL, mock::OWNER).is_err());
+        assert!(Names::path(dir.path(), G1, verify::DEFAULT_URL, "../x").is_err());
     }
 
     #[test]
