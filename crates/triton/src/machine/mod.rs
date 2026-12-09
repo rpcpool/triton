@@ -14,7 +14,7 @@ pub mod initdata;
 mod kbs;
 mod policy;
 mod push;
-mod registry;
+pub(crate) mod registry;
 mod render;
 pub mod store;
 mod template;

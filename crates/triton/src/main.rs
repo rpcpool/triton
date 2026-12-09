@@ -8,6 +8,7 @@ mod kbs;
 mod machine;
 #[cfg(all(feature = "shreds", target_os = "linux"))]
 mod receive;
+mod registry;
 #[cfg(feature = "shreds")]
 mod status;
 
@@ -33,6 +34,8 @@ enum Command {
     /// Verify the confidential KBS and pin its genesis identity.
     #[command(subcommand, after_help = kbs::EXAMPLES)]
     Kbs(kbs::Command),
+    /// Log Docker in to the machine registry and print registry tokens.
+    Registry(registry::Args),
 }
 
 #[cfg(feature = "shreds")]
@@ -47,6 +50,9 @@ enum Shreds {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if registry::invoked_as_helper() {
+        return registry::helper_main().await;
+    }
     let result = match Cli::parse().command {
         #[cfg(all(feature = "shreds", target_os = "linux"))]
         Command::Shreds(Shreds::Receive(args)) => receive::run(args).await,
@@ -54,6 +60,7 @@ async fn main() -> ExitCode {
         Command::Shreds(Shreds::Status(args)) => status::run(args).await,
         Command::Machine(args) => machine::run(args).await,
         Command::Kbs(command) => kbs::run(command).await,
+        Command::Registry(args) => registry::run(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
