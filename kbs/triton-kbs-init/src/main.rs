@@ -81,7 +81,7 @@ fn serve(
     use triton_kbs_init::endorse::{self, Endorsed};
     use triton_kbs_init::sev_guest::SevGuest;
     use triton_kbs_init::{
-        Error, config, evidence, genesis, keys, proxy, ratls, supervise, tls, trustee,
+        Error, config, evidence, genesis, keys, proxy, ratls, supervise, tls, token, trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
@@ -149,6 +149,7 @@ fn serve(
     .merge(genesis::router(&record)?)
     .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
     let config = tls::server_config(&instance)?;
+    token::write(std::path::Path::new(config::TOKEN_DIR), &keys)?;
     trustee::prepare(dir)?;
     trustee::stage_vcek(
         std::path::Path::new(config::KDS_STORE),

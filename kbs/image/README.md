@@ -6,7 +6,7 @@ PID 1 is a static tini 0.19.0 (`pkgsStatic.tini` from the pinned nixpkgs, flake 
 
 The initrd also holds static `dmsetup` (`kbs-dmsetup`) and `mke2fs` (`kbs-mke2fs`) from the pinned nixpkgs at `/sbin`. `initrd_files` records their sha256, and CI checks them against the store binaries.
 
-The initrd holds vanilla Trustee v0.23.0 (`kbs-trustee`): `kbs` at `/sbin/kbs` and `grpc-as` at `/sbin/grpc-as`, with `kbs.toml`, `as.json` and the token signer placeholder `no-token-signer.pem` under `/etc/trustee`. `initrd_files` records the sha256 of each file, and `trustee` records the tag and commit. CI checks each file against the store path or the repository file. The init starts both after the data disk opens. `kbs/README.md` describes the config and the TLS proxy.
+The initrd holds vanilla Trustee v0.23.0 (`kbs-trustee`): `kbs` at `/sbin/kbs` and `grpc-as` at `/sbin/grpc-as`, with `kbs.toml` and `as.json` under `/etc/trustee`. `initrd_files` records the sha256 of each file, and `trustee` records the tag and commit. CI checks each file against the store path or the repository file. The init starts both after the data disk opens. `kbs/README.md` describes the config and the TLS proxy.
 
 The `kbs` build sets `TRITON_KBS_DATA_DEVICE=/dev/vda` and `TRITON_KBS_DATA_FSTYPE=ext4`. Both are compile-time constants in the init, so the measurement covers them. The host attaches the data disk as the only virtio-blk device. `kbs/README.md` describes the disk layout and the encryption.
 
@@ -22,7 +22,7 @@ The `kbs` build sets `TRITON_KBS_DATA_DEVICE=/dev/vda` and `TRITON_KBS_DATA_FSTY
 | `measure.py` | Runs `sev-snp-measure` for each vCPU type and writes `measurements.json`. |
 | `snp-check.nix`, `snp-check.sh` | The SNP hardware check image. See [SNP hardware check](#snp-hardware-check). |
 | `vm.nix`, `check-vm-image.sh` | The KBS VM image (`kbs-vm`) and its test variant, and the CI check of their contents. See "VM image" in `kbs/README.md`. |
-| `../trustee/` | The Trustee derivation, `kbs.toml`, `as.json`, the token signer placeholder and the resource policy. |
+| `../trustee/` | The Trustee derivation, `kbs.toml`, `as.json`, the resource policy and its data. |
 
 ## Pinned inputs
 
