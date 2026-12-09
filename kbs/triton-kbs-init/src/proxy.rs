@@ -1,5 +1,6 @@
-//! Forwards the KBS protocol paths from the public TLS listener to Trustee on loopback.
-//! Only an allowlist of methods and paths passes; every other request gets 404 here.
+//! Forwards the KBS protocol paths from the public TLS listener to Trustee on loopback, and the
+//! writer API under `/triton/v1/` to `triton-kbs-writer`. Only an allowlist of methods and paths
+//! passes; every other request, Trustee's admin API included, gets 404 here.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -35,6 +36,8 @@ const RESPONSE_HEADERS: [header::HeaderName; 3] = [
 pub struct Limits {
     /// The largest request body. Larger bodies get 413.
     pub max_request_body: usize,
+    /// The largest request body for the writer: one resource value.
+    pub max_writer_body: usize,
     /// The largest Trustee response body. Larger bodies get 502.
     pub max_response_body: usize,
     /// Requests in flight to Trustee. The rest get 503. A request takes a slot only after its
@@ -52,6 +55,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_request_body: 256 * 1024,
+            max_writer_body: 64 * 1024,
             max_response_body: 1024 * 1024,
             max_in_flight: 64,
             body_timeout: Duration::from_secs(5),
@@ -61,16 +65,23 @@ impl Default for Limits {
     }
 }
 
+/// The loopback services behind the proxy.
+#[derive(Debug, Clone, Copy)]
+pub struct Upstreams {
+    pub trustee: SocketAddr,
+    pub writer: SocketAddr,
+}
+
 struct Proxy {
-    upstream: SocketAddr,
+    upstreams: Upstreams,
     limits: Limits,
     slots: Arc<Semaphore>,
 }
 
-/// A router whose fallback forwards allowed requests to `upstream`.
-pub fn router(upstream: SocketAddr, limits: Limits) -> Router {
+/// A router whose fallback forwards allowed requests to Trustee or the writer.
+pub fn router(upstreams: Upstreams, limits: Limits) -> Router {
     let proxy = Proxy {
-        upstream,
+        upstreams,
         limits,
         slots: Arc::new(Semaphore::new(limits.max_in_flight)),
     };
@@ -105,6 +116,26 @@ pub fn allowed(method: &Method, uri: &Uri) -> bool {
     false
 }
 
+/// The writer API: `GET /triton/v1/resource/<owner>` and `PUT` or `DELETE`
+/// `/triton/v1/resource/<owner>/<type>/<tag>`. The writer checks the names itself.
+pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
+    if uri.query().is_some() {
+        return false;
+    }
+    let Some(rest) = uri.path().strip_prefix("/triton/v1/resource/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if !parts.iter().all(|p| segment_ok(p)) {
+        return false;
+    }
+    match parts.len() {
+        1 => *method == Method::GET,
+        3 => *method == Method::PUT || *method == Method::DELETE,
+        _ => false,
+    }
+}
+
 fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[header::HeaderName]) {
     for name in names {
         for value in from.get_all(name) {
@@ -114,16 +145,15 @@ fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[header::HeaderNam
 }
 
 async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
-    if !allowed(request.method(), request.uri()) {
+    let (upstream, max_body) = if writer_allowed(request.method(), request.uri()) {
+        (proxy.upstreams.writer, proxy.limits.max_writer_body)
+    } else if allowed(request.method(), request.uri()) {
+        (proxy.upstreams.trustee, proxy.limits.max_request_body)
+    } else {
         return StatusCode::NOT_FOUND.into_response();
-    }
+    };
     let (parts, body) = request.into_parts();
-    let body = match timeout(
-        proxy.limits.body_timeout,
-        to_bytes(body, proxy.limits.max_request_body),
-    )
-    .await
-    {
+    let body = match timeout(proxy.limits.body_timeout, to_bytes(body, max_body)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
@@ -134,28 +164,34 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
     let Ok(uri) = Uri::builder().path_and_query(parts.uri.path()).build() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let mut upstream = Request::new(Body::from(body));
-    *upstream.method_mut() = parts.method;
-    *upstream.uri_mut() = uri;
-    copy_headers(&parts.headers, upstream.headers_mut(), &REQUEST_HEADERS);
-    if let Ok(host) = HeaderValue::from_str(&proxy.upstream.to_string()) {
-        upstream.headers_mut().insert(header::HOST, host);
+    let mut request = Request::new(Body::from(body));
+    *request.method_mut() = parts.method;
+    *request.uri_mut() = uri;
+    copy_headers(&parts.headers, request.headers_mut(), &REQUEST_HEADERS);
+    if let Ok(host) = HeaderValue::from_str(&upstream.to_string()) {
+        request.headers_mut().insert(header::HOST, host);
     }
-    match timeout(proxy.limits.response_timeout, send(&proxy, upstream)).await {
+    match timeout(
+        proxy.limits.response_timeout,
+        send(&proxy, upstream, request),
+    )
+    .await
+    {
         Ok(Ok(response)) => response,
         Ok(Err(status)) => status.into_response(),
         Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
     }
 }
 
-async fn send(proxy: &Proxy, request: Request) -> Result<Response, StatusCode> {
-    let tcp = timeout(
-        proxy.limits.connect_timeout,
-        TcpStream::connect(proxy.upstream),
-    )
-    .await
-    .map_err(|_| StatusCode::BAD_GATEWAY)?
-    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+async fn send(
+    proxy: &Proxy,
+    upstream: SocketAddr,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let tcp = timeout(proxy.limits.connect_timeout, TcpStream::connect(upstream))
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -216,6 +252,127 @@ mod tests {
             (Method::GET, "/"),
         ] {
             assert!(!ok(method.clone(), uri), "{method} {uri}");
+        }
+    }
+
+    fn writer(method: Method, uri: &str) -> bool {
+        writer_allowed(&method, &uri.parse().unwrap())
+    }
+
+    const OWNER: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn only_the_writer_api_reaches_the_writer() {
+        assert!(writer(Method::GET, &format!("/triton/v1/resource/{OWNER}")));
+        assert!(writer(
+            Method::PUT,
+            &format!("/triton/v1/resource/{OWNER}/secret/a.b")
+        ));
+        assert!(writer(
+            Method::DELETE,
+            &format!("/triton/v1/resource/{OWNER}/registry/auth")
+        ));
+        for (method, uri) in [
+            (
+                Method::POST,
+                format!("/triton/v1/resource/{OWNER}/secret/a"),
+            ),
+            (Method::GET, format!("/triton/v1/resource/{OWNER}/secret/a")),
+            (Method::PUT, format!("/triton/v1/resource/{OWNER}")),
+            (Method::DELETE, format!("/triton/v1/resource/{OWNER}")),
+            (
+                Method::PUT,
+                format!("/triton/v1/resource/{OWNER}/secret/a?x=1"),
+            ),
+            (Method::GET, format!("/triton/v1/resource/{OWNER}?x=1")),
+            (Method::PUT, format!("/triton/v1/resource/{OWNER}/secret")),
+            (
+                Method::PUT,
+                format!("/triton/v1/resource/{OWNER}/secret/a/b"),
+            ),
+            (Method::PUT, format!("/triton/v1/resource/{OWNER}/../a")),
+            (Method::PUT, format!("/triton/v1/resource/{OWNER}//a")),
+            (
+                Method::PUT,
+                format!("/triton/v1/resource/{OWNER}/secret/%2e%2e"),
+            ),
+            (Method::GET, "/triton/v1/resource/".into()),
+            (Method::GET, "/triton/v1/resource".into()),
+            (Method::GET, "/triton/v1/".into()),
+            (Method::GET, "/triton/v2/resource/x".into()),
+        ] {
+            assert!(!writer(method.clone(), &uri), "{method} {uri}");
+        }
+        // Trustee's admin paths reach neither upstream.
+        for (method, uri) in [
+            (Method::GET, "/kbs/v0/resource"),
+            (Method::POST, "/kbs/v0/resource/a/b/c"),
+            (Method::DELETE, "/kbs/v0/resource/a/b/c"),
+        ] {
+            assert!(
+                !writer(method.clone(), uri) && !ok(method.clone(), uri),
+                "{method} {uri}"
+            );
+        }
+    }
+
+    /// The proxy forwards the writer API to the writer, caps its bodies at 64 KiB and still
+    /// answers 404 for Trustee's admin API.
+    #[tokio::test]
+    async fn the_writer_api_goes_to_the_writer() {
+        use axum::extract::Request as Req;
+        async fn named(name: &'static str, req: Req) -> String {
+            let len = to_bytes(req.into_body(), 1 << 20).await.unwrap().len();
+            format!("{name} {len}")
+        }
+        let mut addrs = Vec::new();
+        for name in ["trustee", "writer"] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(l.local_addr().unwrap());
+            let app = Router::new().fallback(move |req: Req| named(name, req));
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        }
+        let upstreams = Upstreams {
+            trustee: addrs[0],
+            writer: addrs[1],
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = l.local_addr().unwrap();
+        let app = router(upstreams, Limits::default());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let call = |method: &'static str, path: String, body: usize| async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut tcp = TcpStream::connect(front).await.unwrap();
+            let head = format!(
+                "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {body}\r\n\r\n"
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            tcp.write_all(&vec![b'a'; body]).await.unwrap();
+            let mut raw = Vec::new();
+            let _ = tcp.read_to_end(&mut raw).await;
+            String::from_utf8_lossy(&raw).into_owned()
+        };
+        let put = format!("/triton/v1/resource/{OWNER}/secret/a");
+        let r = call("PUT", put.clone(), 64 * 1024).await;
+        assert!(
+            r.starts_with("HTTP/1.1 200") && r.ends_with("writer 65536"),
+            "{r}"
+        );
+        let r = call("PUT", put, 64 * 1024 + 1).await;
+        assert!(r.starts_with("HTTP/1.1 413"), "{r}");
+        let r = call("GET", format!("/triton/v1/resource/{OWNER}"), 0).await;
+        assert!(r.ends_with("writer 0"), "{r}");
+        let r = call("POST", "/kbs/v0/auth".into(), 10).await;
+        assert!(r.ends_with("trustee 10"), "{r}");
+        for (method, path) in [
+            ("GET", "/kbs/v0/resource".to_string()),
+            ("POST", "/kbs/v0/resource/a/b/c".into()),
+            ("DELETE", "/kbs/v0/resource/a/b/c".into()),
+            ("POST", "/kbs/v0/resource-policy".into()),
+        ] {
+            let r = call(method, path.clone(), 1).await;
+            assert!(r.starts_with("HTTP/1.1 404"), "{method} {path}: {r}");
         }
     }
 }
