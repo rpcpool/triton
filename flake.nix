@@ -61,7 +61,7 @@
         buildInputs = lib.filter (p: (p.pname or "") != "libarchive") old.buildInputs;
       });
 
-      # Vanilla Trustee v0.23.0. The initrd holds its `kbs` and `grpc-as` binaries.
+      # Trustee v0.23.0 with one source patch. The initrd holds its `kbs` and `grpc-as` binaries.
       trustee = import ./kbs/trustee { inherit pkgs; };
 
       # Kata Containers reference parts for the SNP hardware check. The release never uses them.
