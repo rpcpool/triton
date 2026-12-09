@@ -257,6 +257,9 @@ pub struct Checked {
     /// The genesis CA certificate, PEM. Its key is the genesis `ca_pub`.
     pub ca_certificate: String,
     pub pin: String,
+    /// The DER of every leaf this run verified. The writer connects only to one of them.
+    #[serde(skip)]
+    pub leaves: Vec<Vec<u8>>,
 }
 
 /// Runs every check against the KBS at `args.url` and handles the pin. The result holds the
@@ -445,6 +448,7 @@ pub fn check(
         generation,
         ca_certificate,
         pin: String::new(),
+        leaves: session.leaves.clone(),
     })
 }
 
