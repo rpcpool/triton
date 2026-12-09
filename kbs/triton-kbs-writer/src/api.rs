@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use serde::Serialize;
 
-use crate::ticket::{Keys, Ticket, owner_ok};
+use crate::ticket::{Keys, Ticket, TicketError, owner_ok};
 use crate::trustee::Trustee;
 
 /// The largest resource value.
@@ -112,7 +112,7 @@ pub fn router(app: Arc<App>) -> Router {
         .fallback(|| async { unknown("-") })
         .method_not_allowed_fallback(|| async {
             let s = StatusCode::METHOD_NOT_ALLOWED;
-            audit("-", "-", None, 0, "-", s);
+            audit("-", "-", None, 0, "-", None, s);
             s.into_response()
         })
         .with_state(app)
@@ -121,22 +121,84 @@ pub fn router(app: Arc<App>) -> Router {
 /// A path that does not exist. Its names are not logged, so a client cannot write the log.
 fn unknown(op: &str) -> Response {
     let s = StatusCode::NOT_FOUND;
-    audit(op, "-", None, 0, "-", s);
+    audit(op, "-", None, 0, "-", None, s);
     s.into_response()
 }
 
-/// One line per request: the operation, the names, the size, the ticket ID and the status.
-/// Never a value or a ticket. Names that are not checked yet are `-`.
-fn audit(op: &str, owner: &str, r: Option<&Resource>, size: usize, jti: &str, s: StatusCode) {
+/// The audit line of one request: the operation, the names, the size, the ticket ID, the
+/// error as `reason=` when there is one, and the status. Names that are not checked yet are `-`.
+fn audit_line(
+    op: &str,
+    owner: &str,
+    r: Option<&Resource>,
+    size: usize,
+    jti: &str,
+    error: Option<&dyn std::fmt::Display>,
+    s: StatusCode,
+) -> String {
     let (kind, tag) = r.map_or(("-", "-"), |r| (r.kind.as_str(), r.tag.as_str()));
-    eprintln!(
-        "triton-kbs-writer: op={op} owner={owner} type={kind} tag={tag} size={size} jti={jti} status={}",
+    let reason = error.map_or(String::new(), |e| format!(" reason={}", reason(e)));
+    format!(
+        "triton-kbs-writer: op={op} owner={owner} type={kind} tag={tag} size={size} jti={jti}{reason} status={}",
         s.as_u16()
-    );
+    )
+}
+
+/// Logs exactly one line per request, in one write. Never a value or a ticket.
+fn audit(
+    op: &str,
+    owner: &str,
+    r: Option<&Resource>,
+    size: usize,
+    jti: &str,
+    error: Option<&dyn std::fmt::Display>,
+    s: StatusCode,
+) {
+    use std::io::Write as _;
+    let line = audit_line(op, owner, r, size, jti, error, s) + "\n";
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
+/// An error as one bounded log token: every byte outside `[A-Za-z0-9._:-]` becomes `_`.
+fn reason(e: &dyn std::fmt::Display) -> String {
+    e.to_string()
+        .chars()
+        .take(120)
+        .map(|c| match c {
+            'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | ':' | '-' => c,
+            _ => '_',
+        })
+        .collect()
+}
+
+/// A refused request: the status, the ticket ID when the ticket verified, and the error.
+struct Denied {
+    status: StatusCode,
+    jti: String,
+    error: Option<TicketError>,
+}
+
+impl Denied {
+    fn respond(self, op: &str, owner: &str, r: Option<&Resource>) -> Response {
+        let error = self.error.as_ref().map(|e| e as &dyn std::fmt::Display);
+        audit(op, owner, r, 0, &self.jti, error, self.status);
+        let mut response = self.status.into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, "Bearer".parse().expect("static"));
+        }
+        response
+    }
 }
 
 /// Verifies the bearer ticket and its owner. 401 for a bad ticket, 403 for another owner.
-fn authorize(app: &App, headers: &HeaderMap, owner: &str) -> Result<Ticket, (StatusCode, String)> {
+fn authorize(app: &App, headers: &HeaderMap, owner: &str) -> Result<Ticket, Denied> {
+    let unauthorized = |error| Denied {
+        status: StatusCode::UNAUTHORIZED,
+        jti: "-".into(),
+        error,
+    };
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -144,29 +206,19 @@ fn authorize(app: &App, headers: &HeaderMap, owner: &str) -> Result<Ticket, (Sta
             let (scheme, token) = v.split_once(' ')?;
             scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
         })
-        .ok_or((StatusCode::UNAUTHORIZED, "-".to_string()))?;
+        .ok_or_else(|| unauthorized(None))?;
     let ticket = app
         .keys
         .verify(token, (app.clock)())
-        .map_err(|e| (StatusCode::UNAUTHORIZED, format!("- reason={}", reason(&e))))?;
+        .map_err(|e| unauthorized(Some(e)))?;
     if ticket.owner != owner {
-        return Err((StatusCode::FORBIDDEN, ticket.jti));
+        return Err(Denied {
+            status: StatusCode::FORBIDDEN,
+            jti: ticket.jti,
+            error: None,
+        });
     }
     Ok(ticket)
-}
-
-fn reason(e: &crate::ticket::TicketError) -> String {
-    e.to_string().replace(' ', "_")
-}
-
-fn deny(status: StatusCode) -> Response {
-    let mut response = status.into_response();
-    if status == StatusCode::UNAUTHORIZED {
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, "Bearer".parse().expect("static"));
-    }
-    response
 }
 
 async fn list(
@@ -182,10 +234,7 @@ async fn list(
     }
     let ticket = match authorize(&app, &headers, &owner) {
         Ok(t) => t,
-        Err((status, jti)) => {
-            audit("list", &owner, None, 0, &jti, status);
-            return deny(status);
-        }
+        Err(denied) => return denied.respond("list", &owner, None),
     };
     match app.trustee.list((app.clock)()).await {
         Ok(stored) => {
@@ -196,21 +245,15 @@ async fn list(
                 None,
                 resources.len(),
                 &ticket.jti,
+                None,
                 StatusCode::OK,
             );
             axum::Json(List { resources }).into_response()
         }
         Err(e) => {
-            eprintln!("triton-kbs-writer: list: {e}");
-            audit(
-                "list",
-                &owner,
-                None,
-                0,
-                &ticket.jti,
-                StatusCode::BAD_GATEWAY,
-            );
-            StatusCode::BAD_GATEWAY.into_response()
+            let s = StatusCode::BAD_GATEWAY;
+            audit("list", &owner, None, 0, &ticket.jti, Some(&e), s);
+            s.into_response()
         }
     }
 }
@@ -229,22 +272,13 @@ async fn store(
     };
     let ticket = match authorize(&app, &headers, &owner) {
         Ok(t) => t,
-        Err((status, jti)) => {
-            audit("put", &owner, Some(&resource), 0, &jti, status);
-            return deny(status);
-        }
+        Err(denied) => return denied.respond("put", &owner, Some(&resource)),
     };
     let value = match to_bytes(body, MAX_VALUE).await {
         Ok(v) if v.is_empty() => {
-            audit(
-                "put",
-                &owner,
-                Some(&resource),
-                0,
-                &ticket.jti,
-                StatusCode::BAD_REQUEST,
-            );
-            return StatusCode::BAD_REQUEST.into_response();
+            let s = StatusCode::BAD_REQUEST;
+            audit("put", &owner, Some(&resource), 0, &ticket.jti, None, s);
+            return s.into_response();
         }
         Ok(v) => v,
         Err(_) => {
@@ -255,20 +289,20 @@ async fn store(
                 Some(&resource),
                 MAX_VALUE + 1,
                 &ticket.jti,
+                None,
                 s,
             );
             return s.into_response();
         }
     };
     let size = value.len();
-    let status = match app.trustee.put(&resource, value, (app.clock)()).await {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(e) => {
-            eprintln!("triton-kbs-writer: put: {e}");
-            StatusCode::BAD_GATEWAY
-        }
+    let (status, error) = match app.trustee.put(&resource, value, (app.clock)()).await {
+        Ok(()) => (StatusCode::NO_CONTENT, None),
+        Err(e) => (StatusCode::BAD_GATEWAY, Some(e)),
     };
-    audit("put", &owner, Some(&resource), size, &ticket.jti, status);
+    let error = error.as_ref().map(|e| e as &dyn std::fmt::Display);
+    let jti = &ticket.jti;
+    audit("put", &owner, Some(&resource), size, jti, error, status);
     status.into_response()
 }
 
@@ -285,34 +319,29 @@ async fn remove(
     };
     let ticket = match authorize(&app, &headers, &owner) {
         Ok(t) => t,
-        Err((status, jti)) => {
-            audit("delete", &owner, Some(&resource), 0, &jti, status);
-            return deny(status);
-        }
+        Err(denied) => return denied.respond("delete", &owner, Some(&resource)),
     };
     let now = (app.clock)();
-    let status = match app.trustee.list(now).await {
-        Ok(stored)
-            if !names_of(&owner, &stored).contains(&Name {
-                kind: resource.kind.clone(),
-                tag: resource.tag.clone(),
-            }) =>
-        {
-            StatusCode::NOT_FOUND
-        }
-        Ok(_) => match app.trustee.delete(&resource, now).await {
-            Ok(()) => StatusCode::NO_CONTENT,
-            Err(e) => {
-                eprintln!("triton-kbs-writer: delete: {e}");
-                StatusCode::BAD_GATEWAY
-            }
-        },
-        Err(e) => {
-            eprintln!("triton-kbs-writer: delete: {e}");
-            StatusCode::BAD_GATEWAY
+    let name = Name {
+        kind: resource.kind.clone(),
+        tag: resource.tag.clone(),
+    };
+    // The list only tells a missing resource apart. The delete still runs when Trustee cannot list.
+    let missing = matches!(
+        app.trustee.list(now).await,
+        Ok(stored) if !names_of(&owner, &stored).contains(&name)
+    );
+    let (status, error) = if missing {
+        (StatusCode::NOT_FOUND, None)
+    } else {
+        match app.trustee.delete(&resource, now).await {
+            Ok(()) => (StatusCode::NO_CONTENT, None),
+            Err(e) => (StatusCode::BAD_GATEWAY, Some(e)),
         }
     };
-    audit("delete", &owner, Some(&resource), 0, &ticket.jti, status);
+    let error = error.as_ref().map(|e| e as &dyn std::fmt::Display);
+    let jti = &ticket.jti;
+    audit("delete", &owner, Some(&resource), 0, jti, error, status);
     status.into_response()
 }
 

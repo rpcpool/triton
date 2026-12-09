@@ -169,7 +169,10 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
         return match relay(&proxy, proxy.upstreams.writer, limit, request).await {
             Ok(response) => response,
             Err(status) => {
-                eprintln!("{}", writer_refusal(op, status));
+                // One write, so the line stays whole next to the writer's own lines.
+                use std::io::Write as _;
+                let line = writer_refusal(op, status) + "\n";
+                let _ = std::io::stderr().write_all(line.as_bytes());
                 status.into_response()
             }
         };

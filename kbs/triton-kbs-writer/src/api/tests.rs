@@ -31,6 +31,8 @@ fn clock() -> i64 {
 struct Fake {
     store: BTreeMap<String, Vec<u8>>,
     calls: Vec<(Method, String, bool)>,
+    /// Answers the name list with 500, as Trustee does when its store cannot list.
+    list_fails: bool,
 }
 
 type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
@@ -81,6 +83,9 @@ async fn fake_trustee(State(shared): State<Shared>, request: Request) -> (Status
     fake.calls.push((method.clone(), path.clone(), admin));
     let rest = path.strip_prefix("/kbs/v0/resource");
     match (method, rest) {
+        (Method::GET, Some("")) if admin && fake.list_fails => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new())
+        }
         (Method::GET, Some("")) if admin => {
             let names: Vec<&String> = fake.store.keys().collect();
             (StatusCode::OK, serde_json::to_vec(&names).unwrap().into())
@@ -477,6 +482,86 @@ async fn trustee_down_is_502() {
         .status,
         502
     );
+}
+
+#[tokio::test]
+async fn delete_works_when_trustee_cannot_list() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let p = path(TEST_OWNER, "secret", "x");
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&auth), b"v").await.status,
+        204
+    );
+    h.shared.0.lock().unwrap().list_fails = true;
+    let list = format!("/triton/v1/resource/{TEST_OWNER}");
+    assert_eq!(
+        call(h.writer, "GET", &list, Some(&auth), b"").await.status,
+        502
+    );
+    // Another owner's ticket still gets 403, and the resource stays.
+    let other = bearer(OTHER_OWNER);
+    assert_eq!(
+        call(h.writer, "DELETE", &p, Some(&other), b"").await.status,
+        403
+    );
+    assert_eq!(h.stored().len(), 1);
+    assert_eq!(
+        call(h.writer, "DELETE", &p, Some(&auth), b"").await.status,
+        204
+    );
+    assert!(h.stored().is_empty());
+    h.check_calls();
+}
+
+#[test]
+fn audit_line_is_one_line_with_the_error_as_reason() {
+    let r = Resource::parse(TEST_OWNER, "secret", "x").unwrap();
+    let ok = audit_line(
+        "put",
+        TEST_OWNER,
+        Some(&r),
+        3,
+        "j1",
+        None,
+        StatusCode::NO_CONTENT,
+    );
+    assert_eq!(
+        ok,
+        format!(
+            "triton-kbs-writer: op=put owner={TEST_OWNER} type=secret tag=x size=3 jti=j1 status=204"
+        )
+    );
+    let e = crate::trustee::StoreError::Unreachable("connect: refused\n(os error 111)".into());
+    let line = audit_line(
+        "list",
+        TEST_OWNER,
+        None,
+        0,
+        "j1",
+        Some(&e),
+        StatusCode::BAD_GATEWAY,
+    );
+    assert_eq!(
+        line,
+        format!(
+            "triton-kbs-writer: op=list owner={TEST_OWNER} type=- tag=- size=0 jti=j1 \
+             reason=Trustee_is_unreachable:_connect:_refused__os_error_111_ status=502"
+        )
+    );
+    let long = crate::trustee::StoreError::Unreachable("x y=z ".repeat(100));
+    let line = audit_line(
+        "put",
+        "-",
+        None,
+        0,
+        "-",
+        Some(&long),
+        StatusCode::BAD_GATEWAY,
+    );
+    assert_eq!(line.matches(' ').count(), 8);
+    assert_eq!(line.matches('=').count(), 8);
+    assert!(line.ends_with(" status=502") && line.len() < 256);
 }
 
 #[test]

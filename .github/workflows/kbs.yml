@@ -738,6 +738,9 @@ jobs:
             if grep -F 'probe value' console.log; then echo "a value reached the log"; exit 1; fi
             # The proxy answers the oversized put itself and logs the writer's audit line for it.
             grep -Fx 'triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- status=413' console.log
+            # Every writer request is exactly one audit line that ends in its status.
+            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|list|-) owner=[0-9a-f-]+ type=[a-z-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
+            if grep -E '^triton-kbs-writer: (put|delete|list): ' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-init: test: writer probes passed' console.log
             grep -Fx 'triton-kbs-init: test: stored resource policy matches the image' console.log
             grep -Fx 'triton-kbs-init: test: tampered with the stored resource policy' console.log
