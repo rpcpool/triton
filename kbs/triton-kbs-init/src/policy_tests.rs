@@ -1,0 +1,267 @@
+//! The resource policy under Trustee v0.23.0's engine (regorus 0.13), with EAR claims in the
+//! shape its AS issues: SNP claims in `ear_attester_claims`, parsed init-data in `ear_verifier_claims`.
+
+use serde_json::{Value, json};
+use triton_attest::{Product, tcb};
+
+use crate::trustee::{GUEST_CHIPS, GUEST_MEASUREMENTS, RESOURCE_POLICY};
+
+const OWNER: &str = "0b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
+
+fn chip(generation: &str) -> String {
+    let chips: Value = serde_json::from_str(GUEST_CHIPS).unwrap();
+    chips[generation][0].as_str().unwrap().to_owned()
+}
+
+fn measurement() -> String {
+    let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
+    m["4"].as_str().unwrap().to_owned()
+}
+
+/// Claims for a guest on `generation` at exactly its floor, as Trustee v0.23.0's AS issues them.
+fn claims(generation: &str, product: Product) -> Value {
+    let f = tcb::guest_floor(product);
+    json!({
+        "eat_profile": "tag:github.com,2023:veraison/ear",
+        "iat": 1_700_000_000,
+        "exp": 1_700_000_300,
+        "ear.verifier-id": {"build": "attestation-service 0.23.0", "developer": "https://confidentialcontainers.org"},
+        "submods": {
+            "cpu0": {
+                "ear_status": "contraindicated",
+                "ear_trustworthiness_vector": {"executables": 33, "hardware": 97, "configuration": 36},
+                "ear_appraisal_policy_id": "default",
+                "ear_attester_claims": {
+                    "tee": "snp",
+                    "init_data": "11".repeat(32),
+                    "report_data": "22".repeat(64),
+                    "claims": {
+                        "policy_abi_major": 0,
+                        "policy_abi_minor": 0,
+                        "policy_smt_allowed": true,
+                        "policy_migrate_ma": false,
+                        "policy_debug_allowed": false,
+                        "policy_single_socket": false,
+                        "reported_tcb_bootloader": f.bootloader,
+                        "reported_tcb_tee": f.tee,
+                        "reported_tcb_snp": f.snp,
+                        "reported_tcb_microcode": f.microcode,
+                        "platform_tsme_enabled": false,
+                        "platform_smt_enabled": true,
+                        "measurement": measurement(),
+                        "chip_id": chip(generation),
+                    }
+                },
+                "ear_verifier_claims": {
+                    "init_data": {"triton.owner": OWNER, "policy.rego": "package agent_policy"},
+                    "runtime_data": {"tee-pubkey": {"kty": "EC", "crv": "P-256", "alg": "ECDH-ES", "x": "x", "y": "y"}}
+                }
+            }
+        }
+    })
+}
+
+fn genoa() -> Value {
+    claims("genoa", Product::Genoa)
+}
+
+fn snp(c: &mut Value) -> &mut Value {
+    &mut c["submods"]["cpu0"]["ear_attester_claims"]["claims"]
+}
+
+/// Evaluates `data.policy.allow` as Trustee's KBS does: request data as `data`, claims as `input`.
+fn allow_path(c: &Value, plugin: &str, path: &[&str]) -> bool {
+    let mut engine = regorus::Engine::new();
+    engine
+        .add_policy(String::new(), RESOURCE_POLICY.clone())
+        .unwrap();
+    let data = json!({"plugin": plugin, "resource-path": path, "query": {}});
+    engine
+        .add_data(regorus::Value::from_json_str(&data.to_string()).unwrap())
+        .unwrap();
+    engine.set_input_json(&c.to_string()).unwrap();
+    let out = engine.eval_rule("data.policy.allow".into()).unwrap();
+    out == regorus::Value::from(true)
+}
+
+fn allow(c: &Value, path: &[&str]) -> bool {
+    allow_path(c, "resource", path)
+}
+
+#[test]
+fn the_owner_reads_its_resources_on_every_listed_generation() {
+    for (generation, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
+        let c = claims(generation, product);
+        assert!(allow(&c, &[OWNER, "registry", "auth"]), "{generation}");
+        assert!(
+            allow(&c, &[OWNER, "secret", "db.password-2_x"]),
+            "{generation}"
+        );
+        assert!(
+            allow(&c, &[OWNER, "secret", &"a".repeat(63)]),
+            "{generation}"
+        );
+    }
+    let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
+    for launch in m.as_object().unwrap().values() {
+        let mut c = genoa();
+        snp(&mut c)["measurement"] = launch.clone();
+        assert!(allow(&c, &[OWNER, "registry", "auth"]));
+    }
+}
+
+#[test]
+fn the_policy_never_reads_the_ear_status() {
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_status"] = json!("affirming");
+    assert!(allow(&c, &[OWNER, "registry", "auth"]));
+    c["submods"]["cpu0"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ear_status");
+    assert!(allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+#[test]
+fn another_owner_is_denied() {
+    let c = genoa();
+    let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
+    assert!(!allow(&c, &[other, "registry", "auth"]));
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = json!(other);
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+#[test]
+fn missing_or_bad_init_data_is_denied() {
+    let path = [OWNER, "registry", "auth"];
+    let mut c = genoa();
+    c["submods"]["cpu0"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ear_verifier_claims");
+    assert!(!allow(&c, &path));
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_verifier_claims"]
+        .as_object_mut()
+        .unwrap()
+        .remove("init_data");
+    assert!(!allow(&c, &path));
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"] = json!({"policy.rego": "x"});
+    assert!(!allow(&c, &path));
+    for bad in [
+        json!(OWNER.to_uppercase()),
+        json!("not-a-uuid"),
+        json!(format!("{OWNER}0")),
+        json!(""),
+        json!(7),
+        json!([OWNER]),
+    ] {
+        let mut c = genoa();
+        c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = bad.clone();
+        let id = bad.as_str().unwrap_or(OWNER);
+        assert!(!allow(&c, &[id, "registry", "auth"]), "{bad}");
+    }
+}
+
+#[test]
+fn debug_and_migration_agents_are_denied() {
+    for key in ["policy_debug_allowed", "policy_migrate_ma"] {
+        let mut c = genoa();
+        snp(&mut c)[key] = json!(true);
+        assert!(!allow(&c, &[OWNER, "registry", "auth"]), "{key}");
+        snp(&mut c).as_object_mut().unwrap().remove(key);
+        assert!(!allow(&c, &[OWNER, "registry", "auth"]), "{key} missing");
+    }
+}
+
+#[test]
+fn a_foreign_chip_is_denied() {
+    let mut c = genoa();
+    snp(&mut c)["chip_id"] = json!("ab".repeat(64));
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+    // Trustee shortens a Turin CHIP_ID only for KDS; the claim keeps all 64 bytes.
+    let mut c = claims("turin", Product::Turin);
+    snp(&mut c)["chip_id"] = json!(&chip("turin")[..16]);
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+    snp(&mut c).as_object_mut().unwrap().remove("chip_id");
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+#[test]
+fn a_tcb_below_the_generation_floor_is_denied() {
+    for (generation, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
+        for key in [
+            "reported_tcb_bootloader",
+            "reported_tcb_tee",
+            "reported_tcb_snp",
+            "reported_tcb_microcode",
+        ] {
+            let mut c = claims(generation, product);
+            let v = snp(&mut c)[key].as_u64().unwrap();
+            if v == 0 {
+                continue;
+            }
+            snp(&mut c)[key] = json!(v - 1);
+            assert!(
+                !allow(&c, &[OWNER, "registry", "auth"]),
+                "{generation} {key}"
+            );
+            snp(&mut c)[key] = json!(v + 1);
+            assert!(
+                allow(&c, &[OWNER, "registry", "auth"]),
+                "{generation} {key}"
+            );
+        }
+    }
+    // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
+    let turin = tcb::guest_floor(Product::Turin);
+    let mut c = genoa();
+    snp(&mut c)["reported_tcb_bootloader"] = json!(turin.bootloader);
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+#[test]
+fn an_unknown_measurement_is_denied() {
+    let mut c = genoa();
+    snp(&mut c)["measurement"] = json!("00".repeat(48));
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+    snp(&mut c)["measurement"] = json!(measurement().to_uppercase());
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+#[test]
+fn bad_paths_are_denied() {
+    let c = genoa();
+    let long = "a".repeat(64);
+    for path in [
+        &[OWNER, "image-kek", "k1"][..],
+        &[OWNER, "Secret", "k1"],
+        &[OWNER, "secret", "Upper"],
+        &[OWNER, "secret", ".hidden"],
+        &[OWNER, "secret", "-dash"],
+        &[OWNER, "secret", ""],
+        &[OWNER, "secret", "a b"],
+        &[OWNER, "secret", &long],
+        &[OWNER, "registry"],
+        &[OWNER, "registry", "auth", "x"],
+        &[OWNER],
+        &[],
+    ] {
+        assert!(!allow(&c, path), "{path:?}");
+    }
+    assert!(!allow_path(&c, "other", &[OWNER, "registry", "auth"]));
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_attester_claims"]["tee"] = json!("sample");
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+#[test]
+fn empty_claims_are_denied() {
+    assert!(!allow(&json!({}), &[OWNER, "registry", "auth"]));
+    assert!(!allow(
+        &json!({"submods": {}}),
+        &[OWNER, "registry", "auth"]
+    ));
+}

@@ -21,10 +21,10 @@ identity_providers = [
 [admin.authorization.regex_acl]
 acls = [{ role = "resource-writer", allowed_endpoints = "^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+)?$" }]
 
-# The only trusted token signer is a certificate whose key was destroyed, so no token verifies.
+# The only trusted token signer is the self-signed certificate of the TMK-derived token key.
 [attestation_token]
 insecure_header_jwk = false
-trusted_certs_paths = ["/etc/trustee/no-token-signer.pem"]
+trusted_certs_paths = ["/run/triton-kbs/token/token.crt"]
 
 [attestation_service]
 type = "coco_as_grpc"

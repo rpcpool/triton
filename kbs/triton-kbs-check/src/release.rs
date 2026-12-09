@@ -11,7 +11,7 @@ use triton_attest::{
     Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Revocations, Roots,
     check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
-use triton_kbs_init::config::{RELEASE, min_seal_tcb, resource_policy_min_tcb};
+use triton_kbs_init::config::{RELEASE, lowest_seal_tcb, min_seal_tcb};
 use triton_kbs_init::evidence::EvidenceResponse;
 use x509_cert::der::{DecodePem as _, Encode as _};
 
@@ -95,7 +95,7 @@ fn steps(i: &Inputs<'_>, out: &mut Outcome) -> Result<(), String> {
     let allow = allowlist(&read(i.measurements)?)?;
     let none = Revocations::default();
     let expect = Expectations {
-        min_tcb: resource_policy_min_tcb(),
+        min_tcb: lowest_seal_tcb(),
         allowlist: &allow,
         revocations: &none,
         report_data: [0; 64],
