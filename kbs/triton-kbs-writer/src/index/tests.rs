@@ -1,0 +1,193 @@
+use super::*;
+
+const OWNER: &str = "00000000-0000-4000-8000-000000000001";
+const OTHER: &str = "00000000-0000-4000-8000-000000000002";
+
+struct Temp(std::path::PathBuf);
+
+impl Temp {
+    fn new(name: &str) -> (Self, Index) {
+        let dir = std::env::temp_dir().join(format!("index-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = Index::open(&dir).unwrap();
+        (Self(dir), index)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resource(owner: &str, kind: &str, tag: &str) -> Resource {
+    Resource::parse(owner, kind, tag).unwrap()
+}
+
+fn tags(index: &Index, owner: &str) -> Vec<String> {
+    let names = index.list(owner).unwrap();
+    names
+        .iter()
+        .map(|n| format!("{}/{}", n.kind, n.tag))
+        .collect()
+}
+
+#[test]
+fn markers_are_empty_files_under_owner_and_type() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, index) = Temp::new("layout");
+    let r = resource(OWNER, "secret", "db.password-1");
+    assert!(!index.contains(&r).unwrap());
+    assert!(index.mark(&r).unwrap());
+    assert!(!index.mark(&r).unwrap());
+    assert!(index.contains(&r).unwrap());
+    let file = dir.0.join(OWNER).join("secret").join("db.password-1");
+    let meta = std::fs::metadata(&file).unwrap();
+    assert!(meta.is_file() && meta.len() == 0);
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir.0.join(OWNER)), 0o700);
+    assert_eq!(mode(&dir.0.join(OWNER).join("secret")), 0o700);
+    assert!(index.mark(&resource(OWNER, "registry", "auth")).unwrap());
+    assert!(index.mark(&resource(OWNER, "secret", "a")).unwrap());
+    assert_eq!(
+        tags(&index, OWNER),
+        ["registry/auth", "secret/a", "secret/db.password-1"]
+    );
+    assert_eq!(index.all().unwrap().len(), 3);
+}
+
+#[test]
+fn removing_the_last_marker_removes_its_directories() {
+    let (dir, index) = Temp::new("prune");
+    let (a, b) = (
+        resource(OWNER, "secret", "a"),
+        resource(OWNER, "registry", "b"),
+    );
+    index.mark(&a).unwrap();
+    index.mark(&b).unwrap();
+    assert!(index.unmark(&a).unwrap());
+    assert!(!index.unmark(&a).unwrap());
+    assert!(!dir.0.join(OWNER).join("secret").exists());
+    assert!(dir.0.join(OWNER).join("registry").exists());
+    assert!(index.unmark(&b).unwrap());
+    assert!(!dir.0.join(OWNER).exists());
+    assert!(index.all().unwrap().is_empty());
+    assert!(tags(&index, OWNER).is_empty());
+    assert!(!index.unmark(&resource(OTHER, "secret", "a")).unwrap());
+    // The name can come back.
+    assert!(index.mark(&a).unwrap());
+    assert_eq!(tags(&index, OWNER), ["secret/a"]);
+}
+
+#[test]
+fn each_owner_has_its_own_directory() {
+    let (_dir, index) = Temp::new("owners");
+    for i in 0..5 {
+        index
+            .mark(&resource(OWNER, "secret", &format!("s{i}")))
+            .unwrap();
+    }
+    index.mark(&resource(OTHER, "secret", "s0")).unwrap();
+    assert_eq!(index.list(OWNER).unwrap().len(), 5);
+    assert_eq!(tags(&index, OTHER), ["secret/s0"]);
+    assert!(index.unmark(&resource(OTHER, "secret", "s0")).unwrap());
+    assert_eq!(index.list(OWNER).unwrap().len(), 5);
+    assert!(!index.contains(&resource(OTHER, "secret", "s1")).unwrap());
+    assert!(tags(&index, "00000000-0000-4000-8000-000000000003").is_empty());
+}
+
+#[test]
+fn names_that_are_no_resource_names_never_reach_the_disk() {
+    let (dir, index) = Temp::new("names");
+    for (owner, kind, tag) in [
+        ("..", "secret", "a"),
+        (OWNER, "..", "a"),
+        (OWNER, "secret", ".."),
+        (OWNER, "secret", "a/b"),
+        (OWNER, "secret", ""),
+        (OWNER, "image-kek", "a"),
+        ("", "secret", "a"),
+        ("/etc", "secret", "a"),
+    ] {
+        let r = Resource {
+            owner: owner.into(),
+            kind: kind.into(),
+            tag: tag.into(),
+        };
+        for result in [index.mark(&r), index.unmark(&r), index.contains(&r)] {
+            let e = result.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{r:?}");
+        }
+    }
+    assert!(index.list("..").is_err() && index.list("").is_err());
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+}
+
+#[test]
+fn links_and_foreign_entries_are_never_followed_or_listed() {
+    use std::os::unix::fs::symlink;
+    let (dir, index) = Temp::new("links");
+    let outside = dir.0.with_extension("outside");
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(outside.join("secret")).unwrap();
+    std::fs::write(outside.join("secret/planted"), "").unwrap();
+    // An owner directory that is a link to another tree.
+    symlink(&outside, dir.0.join(OTHER)).unwrap();
+    let r = resource(OTHER, "secret", "a");
+    assert!(index.mark(&r).is_err());
+    assert!(index.contains(&r).is_err());
+    assert!(index.list(OTHER).is_err());
+    assert!(!outside.join("secret/a").exists());
+    // The link is no owner directory, so the whole index does not name it.
+    assert!(index.all().unwrap().is_empty());
+    // A marker that is a link, a directory, or has a name that is no tag.
+    index.mark(&resource(OWNER, "secret", "real")).unwrap();
+    let kind = dir.0.join(OWNER).join("secret");
+    symlink(outside.join("secret/planted"), kind.join("linked")).unwrap();
+    std::fs::create_dir(kind.join("dir")).unwrap();
+    std::fs::write(kind.join("UPPER"), "").unwrap();
+    std::fs::write(kind.join(".hidden"), "").unwrap();
+    std::fs::create_dir(dir.0.join(OWNER).join("image-kek")).unwrap();
+    std::fs::write(dir.0.join("not-an-owner"), "").unwrap();
+    assert_eq!(tags(&index, OWNER), ["secret/real"]);
+    assert!(
+        !index
+            .contains(&resource(OWNER, "secret", "linked"))
+            .unwrap()
+    );
+    assert!(!index.contains(&resource(OWNER, "secret", "dir")).unwrap());
+    // A put over the link fails at the link and writes nothing through it.
+    assert!(!index.mark(&resource(OWNER, "secret", "linked")).unwrap());
+    assert_eq!(std::fs::read(outside.join("secret/planted")).unwrap(), b"");
+    assert_eq!(index.all().unwrap().len(), 1);
+    std::fs::remove_dir_all(&outside).unwrap();
+}
+
+#[test]
+fn the_complete_mark_stays_and_is_no_name() {
+    let (dir, index) = Temp::new("complete");
+    assert!(!index.complete().unwrap());
+    index.set_complete().unwrap();
+    index.set_complete().unwrap();
+    assert!(index.complete().unwrap());
+    assert!(index.all().unwrap().is_empty());
+    let r = resource(OWNER, "secret", "a");
+    index.mark(&r).unwrap();
+    index.unmark(&r).unwrap();
+    assert!(Index::open(&dir.0).unwrap().complete().unwrap());
+    // A directory or a link in its place is no mark.
+    std::fs::remove_file(dir.0.join(".complete")).unwrap();
+    std::fs::create_dir(dir.0.join(".complete")).unwrap();
+    assert!(!index.complete().unwrap());
+}
+
+#[test]
+fn a_file_is_no_index() {
+    let (dir, _index) = Temp::new("file");
+    std::fs::write(dir.0.join("f"), "").unwrap();
+    assert!(Index::open(&dir.0.join("f")).is_err());
+    let file = std::fs::File::open(dir.0.join("f")).unwrap();
+    assert!(Index::new(file.into()).is_err());
+}

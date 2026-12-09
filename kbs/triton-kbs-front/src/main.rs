@@ -7,7 +7,7 @@ mod linux {
     use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
     use std::sync::Arc;
 
-    use triton_kbs_front::{Error, Result, config, keyd, proxy, tls};
+    use triton_kbs_front::{Error, Result, config, keyd, proxy, sandbox, tls};
     use triton_kbs_ipc::Channel;
 
     fn option(fd: RawFd, name: libc::c_int) -> Result<libc::c_int> {
@@ -66,6 +66,8 @@ mod linux {
         // No core dump and no /proc/<pid>/mem for another process of this identity.
         // SAFETY: prctl takes plain integers here.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) };
+        // This is the one thread so far, and each later thread inherits the rules.
+        sandbox::fence().map_err(Error::Sandbox)?;
 
         let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?);
         let upstreams = proxy::Upstreams {
@@ -79,6 +81,8 @@ mod linux {
         let runtime = tokio::runtime::Runtime::new().map_err(|e| Error::Io("runtime".into(), e))?;
         runtime.block_on(async {
             let listener = tokio::net::TcpListener::from_std(listener).map_err(io)?;
+            // The leaf is issued and the runtime runs. From here only the calls of a server.
+            sandbox::seal().map_err(Error::Sandbox)?;
             eprintln!("triton-kbs-front: serving with a new leaf");
             tls::serve(listener, front.config, front.router, tls::Limits::default()).await?;
             Err(Error::Tls("the server stopped".into()))

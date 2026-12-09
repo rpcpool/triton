@@ -1,5 +1,6 @@
 //! The identities of the supervised services and the modes that keep them apart. Each service
-//! runs under its own uid and gid with no groups, no capabilities and `no_new_privs`.
+//! runs under its own uid and gid with no groups, no capabilities and `no_new_privs`, inside
+//! Landlock rules that name the files and TCP ports it uses.
 
 use std::fs;
 use std::io;
@@ -40,11 +41,14 @@ pub const FRONT: User = User {
 /// The front's binary. The supervisor links this one service to the key holder.
 pub const FRONT_BINARY: &str = "/sbin/triton-kbs-front";
 
+/// The writer's binary.
+pub const WRITER_BINARY: &str = "/sbin/triton-kbs-writer";
+
 /// The identity of each service binary. A command outside this table does not start.
 pub const SERVICES: [(&str, User); 4] = [
     ("/sbin/grpc-as", AS),
     ("/sbin/kbs", KBS),
-    ("/sbin/triton-kbs-writer", WRITER),
+    (WRITER_BINARY, WRITER),
     (FRONT_BINARY, FRONT),
 ];
 
@@ -55,6 +59,76 @@ pub fn service_user(path: &str) -> Result<User> {
         .find(|(binary, _)| *binary == path)
         .map(|(_, user)| *user)
         .ok_or_else(|| Error::Config(format!("service {path:?} has no identity")))
+}
+
+/// The writer's name index on the data disk, a directory of the state directory.
+pub const WRITER_INDEX: &str = "writer";
+
+/// The files and TCP ports of the service that runs `program` as `user`. Trustee's two services
+/// get the paths that their configs name. The writer gets its key and its index, and the front
+/// gets no file at all.
+#[cfg(target_os = "linux")]
+pub fn rules(user: User, program: &str) -> triton_kbs_sandbox::fence::Rules {
+    use crate::config::{
+        ADMIN_DIR, AS_CONFIG, AS_PORT, KBS_CONFIG, KDS_STORE, STATE_DIR, TOKEN_DIR, TRUSTEE_PORT,
+        WRITER_PORT,
+    };
+    let token = |file: &str| Path::new(TOKEN_DIR).join(file);
+    let state = Path::new(STATE_DIR);
+    let mut rules = triton_kbs_sandbox::fence::Rules {
+        execute: vec![program.into()],
+        ..Default::default()
+    };
+    if user == AS {
+        rules.read = vec![
+            AS_CONFIG.into(),
+            token(crate::token::KEY_FILE),
+            token(crate::token::CERT_FILE),
+            KDS_STORE.into(),
+        ];
+        rules.bind = vec![AS_PORT];
+    } else if user == KBS {
+        rules.read = vec![
+            KBS_CONFIG.into(),
+            token(crate::token::CERT_FILE),
+            crate::admin::public_path(Path::new(ADMIN_DIR)),
+        ];
+        rules.write = vec![crate::trustee::storage_dir(state)];
+        rules.bind = vec![TRUSTEE_PORT];
+        rules.connect = vec![AS_PORT];
+    } else if user == WRITER {
+        rules.read = vec![crate::admin::private_path(Path::new(ADMIN_DIR))];
+        rules.write = vec![state.join(WRITER_INDEX)];
+        rules.bind = vec![WRITER_PORT];
+        rules.connect = vec![TRUSTEE_PORT];
+    } else if user == FRONT {
+        rules.connect = vec![TRUSTEE_PORT, WRITER_PORT];
+    }
+    rules
+}
+
+/// The directory that the service of `user` gets as an open descriptor, its last argument.
+/// The writer reaches its index only through it, so it needs no way into the state directory.
+pub fn handoff(user: User) -> Option<PathBuf> {
+    (user == WRITER).then(|| Path::new(crate::config::STATE_DIR).join(WRITER_INDEX))
+}
+
+/// Makes the directory `name` in `parent` for `uid` alone (0700), or takes an existing one.
+/// A link in its place fails.
+#[cfg(target_os = "linux")]
+pub fn own_dir(parent: &Path, name: &str, uid: u32) -> Result<()> {
+    use rustix::fs::{Gid, Mode, OFlags, Uid, fchmod, fchown, mkdirat, open, openat};
+    let path = parent.join(name);
+    let io = |e: rustix::io::Errno| Error::Io(path.display().to_string(), e.into());
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let parent = open(parent, flags, Mode::empty()).map_err(io)?;
+    match mkdirat(&parent, name, Mode::RWXU) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(io(e)),
+    }
+    let dir = openat(&parent, name, flags, Mode::empty()).map_err(io)?;
+    fchown(&dir, Some(Uid::from_raw(uid)), Some(Gid::from_raw(uid))).map_err(io)?;
+    fchmod(&dir, Mode::RWXU).map_err(io)
 }
 
 /// The sysctls that the init sets before any other process starts. Yama scope 3 forbids every
@@ -295,6 +369,65 @@ mod tests {
             let open = OPEN_DEVICES.iter().any(|d| name == format!("/dev/{d}"));
             assert_eq!(line.contains(" 0666 "), open, "{line}");
         }
+    }
+
+    /// Each service binds its own port and no other, and reaches only the ports it calls.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_rules_give_each_port_to_one_service() {
+        let all: Vec<_> = SERVICES.iter().map(|(b, u)| (*u, rules(*u, b))).collect();
+        for port in [50004, 8080, 8081] {
+            let binders = all.iter().filter(|(_, r)| r.bind.contains(&port)).count();
+            assert_eq!(binders, 1, "{port}");
+        }
+        for (user, rules) in &all {
+            // No service binds the public port: the key holder passes the bound listener.
+            assert!(!rules.bind.contains(&443), "{}", user.name);
+            assert_eq!(
+                rules.bind.len(),
+                usize::from(*user != FRONT),
+                "{}",
+                user.name
+            );
+            assert_eq!(rules.execute.len(), 1);
+        }
+        let of = |user: User| &all.iter().find(|(u, _)| *u == user).unwrap().1;
+        assert!(of(AS).connect.is_empty() && of(AS).write.is_empty());
+        assert_eq!(of(KBS).connect, [50004]);
+        assert_eq!(of(WRITER).connect, [8080]);
+        assert_eq!(of(FRONT).connect, [8080, 8081]);
+        assert!(of(FRONT).read.is_empty() && of(FRONT).write.is_empty());
+        // No two services write the same tree, and only the AS reads the token key.
+        assert_ne!(of(KBS).write, of(WRITER).write);
+        let key = Path::new(crate::config::TOKEN_DIR).join(crate::token::KEY_FILE);
+        for (user, rules) in &all {
+            assert_eq!(rules.read.contains(&key), *user == AS, "{}", user.name);
+        }
+        assert_eq!(handoff(WRITER), Some("/var/lib/triton-kbs/writer".into()));
+        assert!(
+            SERVICES
+                .iter()
+                .all(|(_, u)| handoff(*u).is_some() == (*u == WRITER))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owned_directory_is_private_and_never_a_link() {
+        let dir = std::env::temp_dir().join(format!("confine-own-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let uid = fs::metadata(&dir).unwrap().uid();
+        own_dir(&dir, "writer", uid).unwrap();
+        fs::set_permissions(dir.join("writer"), fs::Permissions::from_mode(0o755)).unwrap();
+        own_dir(&dir, "writer", uid).unwrap();
+        assert_eq!(
+            fs::metadata(dir.join("writer")).unwrap().mode() & 0o7777,
+            0o700
+        );
+        std::os::unix::fs::symlink(dir.join("writer"), dir.join("link")).unwrap();
+        assert!(own_dir(&dir, "link", uid).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

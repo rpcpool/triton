@@ -168,11 +168,7 @@ pub fn start(
                 ignored: Vec::new(),
             })
         }
-        Header::Sealed(slots) => {
-            let booted = boot(disk, slots, psp, me, min_tcb)?;
-            check_format(disk.state_dir(), release)?;
-            Ok(booted)
-        }
+        Header::Sealed(slots) => boot_checked(disk, slots, psp, me, min_tcb, Some(release)),
     }
 }
 
@@ -205,14 +201,26 @@ fn open_slot(
     Ok(unsealed)
 }
 
-/// Unseals the newest slot that opens and meets `min_tcb`, reseals into the other slot if the
-/// committed TCB moved, and opens the data area.
+/// Unseals the newest slot that opens and meets `min_tcb`, opens the data area, and reseals into
+/// the other slot if the committed TCB moved.
 pub fn boot(
     disk: &dyn Storage,
     slots: &Slots,
     psp: &dyn DerivedKeySource,
     me: &Identity,
     min_tcb: &Tcb,
+) -> Result<Booted> {
+    boot_checked(disk, slots, psp, me, min_tcb, None)
+}
+
+/// [`boot`], with the layout check for `release` before any slot write.
+fn boot_checked(
+    disk: &dyn Storage,
+    slots: &Slots,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+    release: Option<&str>,
 ) -> Result<Booted> {
     let mut ignored: Vec<(Slot, String)> = Vec::new();
     let mut candidates: Vec<(Slot, u64, &[u8])> = Vec::new();
@@ -249,11 +257,15 @@ pub fn boot(
     eprintln!("triton-kbs-keyd: data disk slot {slot} generation {generation}");
     let state = unsealed.state;
     let resealed = unsealed.tcb_moved;
+    // A data area that this build refuses keeps both header slots as they are.
+    disk.open(&disk_key(&state.tmk), false)?;
+    if let Some(release) = release {
+        check_format(disk.state_dir(), release)?;
+    }
     if resealed {
         (slot, generation) = commit(disk, psp, me, &state, slot, generation)?;
         eprintln!("triton-kbs-keyd: resealed into data disk slot {slot} generation {generation}");
     }
-    disk.open(&disk_key(&state.tmk), false)?;
     let origin = if exists(&disk.state_dir().join(GENESIS_PENDING_FILE))? {
         Origin::Genesis
     } else {

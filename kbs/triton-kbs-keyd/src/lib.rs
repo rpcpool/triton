@@ -23,6 +23,8 @@ pub mod mounts;
 #[cfg(target_os = "linux")]
 pub mod net;
 pub mod ratls;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
 pub mod seal;
 #[cfg(target_os = "linux")]
 pub mod sev_guest;

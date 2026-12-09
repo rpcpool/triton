@@ -1,7 +1,8 @@
 //! `triton-kbs-keyd`: mounts the VM filesystems, unseals TMK or runs genesis on a blank disk,
 //! opens the encrypted data area, derives the KBS keys, and supervises the services. It signs
 //! the RA-TLS leaf and makes the evidence for the front over one typed channel, and it accepts no
-//! network connection itself. Every fatal error powers the VM off. Logs hold no keys.
+//! network connection itself: once the services run, a seccomp filter refuses it every network
+//! call. Every fatal error powers the VM off. Logs hold no keys.
 
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::convert::Infallible> {
@@ -84,7 +85,8 @@ fn serve(
     use triton_kbs_keyd::endorse::{self, Endorsed};
     use triton_kbs_keyd::sev_guest::SevGuest;
     use triton_kbs_keyd::{
-        admin, config, confine, front, keys, mounts, ratls, supervise, token, trustee,
+        Error, admin, config, confine, front, keys, mounts, ratls, sandbox, supervise, token,
+        trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
@@ -161,6 +163,7 @@ fn serve(
     trustee::prepare(dir, confine::KBS.id, confine::KBS.id)?;
     // Trustee and the writer read the admin key pair at start, so it exists before both.
     admin::prepare(std::path::Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
+    confine::own_dir(dir, confine::WRITER_INDEX, confine::WRITER.id)?;
     let store = std::path::Path::new(config::KDS_STORE);
     trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
     trustee::stage_guest_vceks(store, &guests)?;
@@ -179,6 +182,9 @@ fn serve(
     // The key holder binds the public port and never accepts on it. Each front gets the socket.
     let link = Arc::new(front::Link::bind(config::LISTEN, Arc::new(context))?);
     let services = supervise::link_front(services, link)?;
+    // The network is up and the listener is bound. This thread needs no network call again.
+    sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
+    eprintln!("triton-kbs-keyd: the key holder makes no network call from here on");
     Err(runtime.block_on(supervise::run_all(services)))
 }
 
@@ -192,7 +198,21 @@ fn main() {
         std::process::exit(code);
     }
     fatal::install_panic_hook();
-    let runtime = match tokio::runtime::Runtime::new() {
+    // The spawn thread starts first, so it never carries the key holder's filter into a service.
+    if let Err(e) = triton_kbs_keyd::sandbox::start_spawn_thread() {
+        fatal::power_off(&e);
+    }
+    // Every runtime thread is a key holder thread from its start. None of them sets up the
+    // network: this thread does, and it enters the same filter before it supervises.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(|| {
+            if let Err(e) = triton_kbs_keyd::sandbox::enter_thread() {
+                fatal::power_off(&Error::Io("seccomp".into(), e));
+            }
+        })
+        .build();
+    let runtime = match runtime {
         Ok(runtime) => runtime,
         Err(e) => fatal::power_off(&Error::Io("runtime".into(), e)),
     };

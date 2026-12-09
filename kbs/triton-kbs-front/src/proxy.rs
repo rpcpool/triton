@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -82,6 +82,8 @@ struct Proxy {
     upstreams: Upstreams,
     limits: Limits,
     slots: Arc<Semaphore>,
+    /// Counts writer requests. The count is the request ID in the audit line.
+    writer_requests: AtomicU64,
 }
 
 /// A router whose fallback forwards allowed requests to Trustee or the writer.
@@ -90,6 +92,7 @@ pub fn router(upstreams: Upstreams, limits: Limits) -> Router {
         upstreams,
         limits,
         slots: Arc::new(Semaphore::new(limits.max_in_flight)),
+        writer_requests: AtomicU64::new(1),
     };
     Router::new().fallback(forward).with_state(Arc::new(proxy))
 }
@@ -166,15 +169,20 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
     }
     if writer_namespace(request.uri()) {
         let op = writer_op(request.method());
+        let rid = format!(
+            "{:x}",
+            proxy.writer_requests.fetch_add(1, Ordering::Relaxed)
+        );
         if !writer_allowed(request.method(), request.uri()) {
-            log_line(writer_refusal(op, StatusCode::NOT_FOUND));
+            log_line(writer_refusal(op, &rid, StatusCode::NOT_FOUND));
             return StatusCode::NOT_FOUND.into_response();
         }
         let limit = proxy.limits.max_writer_body;
-        return match relay(&proxy, proxy.upstreams.writer, limit, request).await {
+        let upstream = proxy.upstreams.writer;
+        return match relay(&proxy, upstream, limit, request, Some(&rid)).await {
             Ok(response) => response,
             Err(e) => {
-                log_line(writer_failure(op, e));
+                log_line(writer_failure(op, &rid, e));
                 e.status.into_response()
             }
         };
@@ -183,7 +191,7 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
         return StatusCode::NOT_FOUND.into_response();
     }
     let limit = proxy.limits.max_request_body;
-    relay(&proxy, proxy.upstreams.trustee, limit, request)
+    relay(&proxy, proxy.upstreams.trustee, limit, request, None)
         .await
         .unwrap_or_else(|e| e.status.into_response())
 }
@@ -204,24 +212,29 @@ fn writer_op(method: &Method) -> &'static str {
     }
 }
 
+/// The header that names a writer request for the writer. Its audit line repeats the ID as `rid=`.
+const WRITER_REQUEST_ID: header::HeaderName =
+    header::HeaderName::from_static("x-triton-request-id");
+
 /// The writer's audit line for a request that never reaches the writer. The writer logs the rest.
-fn writer_refusal(op: &str, status: StatusCode) -> String {
+fn writer_refusal(op: &str, rid: &str, status: StatusCode) -> String {
     format!(
-        "triton-kbs-writer: op={op} owner=- type=- tag=- size=0 jti=- status={}",
+        "triton-kbs-writer: op={op} owner=- type=- tag=- size=0 jti=- rid={rid} status={}",
         status.as_u16()
     )
 }
 
 /// The log line of a failed writer request. A request that was sent on may have the writer's
-/// own audit line, so its line is a proxy line and not a second audit line.
-fn writer_failure(op: &str, e: RelayError) -> String {
+/// own audit line, so its line is a proxy line with the same `rid`, and not a second audit line.
+/// A proxy line whose `rid` has no audit line is a request that the writer did not finish.
+fn writer_failure(op: &str, rid: &str, e: RelayError) -> String {
     if e.dispatched {
         let status = e.status.as_u16();
         format!(
-            "triton-kbs-front: proxy: writer request {op} failed after dispatch, answered {status}"
+            "triton-kbs-front: proxy: writer request {op} rid={rid} failed after dispatch, answered {status}"
         )
     } else {
-        writer_refusal(op, e.status)
+        writer_refusal(op, rid, e.status)
     }
 }
 
@@ -246,12 +259,14 @@ fn refused(status: StatusCode) -> RelayError {
     }
 }
 
-/// Reads the body, forwards the request to `upstream` and returns its answer.
+/// Reads the body, forwards the request to `upstream` and returns its answer. A writer request
+/// carries its ID in `WRITER_REQUEST_ID`; a client cannot set that header.
 async fn relay(
     proxy: &Proxy,
     upstream: SocketAddr,
     max_body: usize,
     request: Request,
+    writer_request: Option<&str>,
 ) -> Result<Response, RelayError> {
     let (parts, body) = request.into_parts();
     let body = match timeout(proxy.limits.body_timeout, to_bytes(body, max_body)).await {
@@ -269,6 +284,9 @@ async fn relay(
     *request.method_mut() = parts.method;
     *request.uri_mut() = uri;
     copy_headers(&parts.headers, request.headers_mut(), &REQUEST_HEADERS);
+    if let Some(Ok(id)) = writer_request.map(HeaderValue::from_str) {
+        request.headers_mut().insert(WRITER_REQUEST_ID, id);
+    }
     if let Ok(host) = HeaderValue::from_str(&upstream.to_string()) {
         request.headers_mut().insert(header::HOST, host);
     }
@@ -468,8 +486,8 @@ mod tests {
     #[test]
     fn a_proxy_refusal_logs_the_writer_audit_line() {
         assert_eq!(
-            writer_refusal(writer_op(&Method::PUT), StatusCode::PAYLOAD_TOO_LARGE),
-            "triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- status=413"
+            writer_refusal(writer_op(&Method::PUT), "2a", StatusCode::PAYLOAD_TOO_LARGE),
+            "triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- rid=2a status=413"
         );
         assert_eq!(writer_op(&Method::DELETE), "delete");
         assert_eq!(writer_op(&Method::GET), "list");
@@ -479,11 +497,12 @@ mod tests {
             status: StatusCode::BAD_GATEWAY,
             dispatched: true,
         };
-        let line = writer_failure("list", late);
+        let line = writer_failure("list", "2b", late);
         assert!(line.starts_with("triton-kbs-front: proxy: ") && !line.contains("op="));
+        assert!(line.contains(" rid=2b "));
         assert_eq!(
-            writer_failure("list", refused(StatusCode::SERVICE_UNAVAILABLE)),
-            "triton-kbs-writer: op=list owner=- type=- tag=- size=0 jti=- status=503"
+            writer_failure("list", "2c", refused(StatusCode::SERVICE_UNAVAILABLE)),
+            "triton-kbs-writer: op=list owner=- type=- tag=- size=0 jti=- rid=2c status=503"
         );
     }
 

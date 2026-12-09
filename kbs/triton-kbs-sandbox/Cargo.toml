@@ -1,0 +1,15 @@
+[package]
+name = "triton-kbs-sandbox"
+description = "Landlock rule sets and seccomp filters for the processes of the Triton confidential KBS VM"
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[dependencies]
+thiserror = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+libc = "0.2"
+seccompiler = { version = "0.5", default-features = false }

@@ -249,7 +249,7 @@ pub fn serve(channel: &Channel, context: Arc<Context>) {
 }
 
 #[cfg(target_os = "linux")]
-pub use link::Link;
+pub use link::{Link, inherit};
 
 #[cfg(test)]
 mod tests;
@@ -292,7 +292,7 @@ mod link {
     }
 
     /// Lets `fd` pass exec. It runs between fork and exec, so only the child keeps the flag.
-    fn inherit(fd: RawFd) -> io::Result<()> {
+    pub fn inherit(fd: RawFd) -> io::Result<()> {
         // SAFETY: fcntl with F_SETFD takes one integer flag argument.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } != 0 {
             return Err(io::Error::last_os_error());

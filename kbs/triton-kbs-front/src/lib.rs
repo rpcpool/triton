@@ -8,6 +8,8 @@ pub mod evidence;
 pub mod genesis;
 pub mod keyd;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
 pub mod tls;
 
 use std::sync::Arc;
@@ -24,6 +26,8 @@ pub enum Error {
     Tls(String),
     #[error("{0}: {1}")]
     Io(String, std::io::Error),
+    #[error("sandbox: {0}")]
+    Sandbox(std::io::Error),
     #[error("key holder: {0}")]
     Keyd(String),
     #[error("leaf key: {0}")]
