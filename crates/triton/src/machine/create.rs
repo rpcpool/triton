@@ -35,22 +35,15 @@ pub struct Created {
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
-    let owner = client.owner();
-    if kbs.is_some() && owner.is_none() {
-        bail!(
-            "the KBS releases secrets to the owner named in the init-data: \
-             pass --owner (or TRITON_OWNER) with your account ID, or --no-kbs"
-        );
-    }
-    if let Some(o) = owner {
-        let registry = std::env::var("TRITON_REGISTRY")
-            .ok()
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
-        push::check_owner_image(&args.image, o, &registry)?;
-    }
+    // The init-data names the owner, and the KBS releases secrets only to that owner.
+    let owner = client.account().await.context("look up your account")?;
+    let registry = std::env::var("TRITON_REGISTRY")
+        .ok()
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
+    push::check_owner_image(&args.image, &owner, &registry)?;
     let id = template::new_id()?;
-    let base = kbs::initdata_toml(&id, owner, kbs.as_ref())?;
+    let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?;
     let tpl = client
         .pod_template()
         .await
@@ -101,11 +94,9 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
             machine.init_data_sha256
         );
     }
-    if let Some(o) = owner
-        && machine.owner != o
-    {
+    if machine.owner != owner {
         bail!(
-            "the scheduler made machine {id} for owner {}, but its init-data names {o}; delete it",
+            "the scheduler made machine {id} for owner {}, but its init-data names {owner}; delete it",
             machine.owner
         );
     }
