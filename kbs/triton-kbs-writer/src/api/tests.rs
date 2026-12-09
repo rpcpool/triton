@@ -23,8 +23,13 @@ use crate::trustee::Trustee;
 
 const NOW: i64 = 1_765_280_100;
 
+thread_local! {
+    /// The clock of one test. The test runtime runs the writer and the fake Trustee on the test's thread.
+    static CLOCK: std::cell::Cell<i64> = const { std::cell::Cell::new(NOW) };
+}
+
 fn clock() -> i64 {
-    NOW
+    CLOCK.get()
 }
 
 #[derive(Default)]
@@ -66,7 +71,7 @@ fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
     claims["iss"] == admin::ISSUER
         && claims["aud"] == admin::AUDIENCE
         && claims["role"] == admin::ROLE
-        && claims["exp"].as_i64().is_some_and(|e| e > NOW)
+        && claims["exp"].as_i64().is_some_and(|e| e > clock())
         && request.uri().query().is_none()
         && acl
 }
@@ -105,6 +110,7 @@ async fn fake_trustee(State(shared): State<Shared>, request: Request) -> (Status
 struct Harness {
     writer: SocketAddr,
     shared: Shared,
+    app: Arc<App>,
 }
 
 async fn harness() -> Harness {
@@ -124,8 +130,13 @@ async fn harness() -> Harness {
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let writer = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
-    Harness { writer, shared }
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
+    Harness {
+        writer,
+        shared,
+        app,
+    }
 }
 
 struct Answer {
@@ -557,6 +568,76 @@ async fn an_owner_has_a_resource_limit() {
     h.check_calls();
 }
 
+#[tokio::test]
+async fn a_put_that_waited_uses_a_fresh_admin_token() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let queue = h.app.puts.lock().await;
+    let p = path(TEST_OWNER, "secret", "x");
+    let writer = h.writer;
+    let put = tokio::spawn(async move { call(writer, "PUT", &p, Some(&auth), b"v").await.status });
+    // The put passes the ticket check and waits for the lock. Then the clock moves past the
+    // 60 s life of an admin token made before the wait.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(h.calls().is_empty());
+    CLOCK.set(NOW + 120);
+    drop(queue);
+    assert_eq!(put.await.unwrap(), 204);
+    h.check_calls();
+}
+
+#[tokio::test]
+async fn the_list_has_no_size_limit_for_other_owners() {
+    let h = harness().await;
+    {
+        // More than 4 MiB of other owners' names.
+        let mut fake = h.shared.0.lock().unwrap();
+        for owner in 0..40 {
+            for i in 0..1000 {
+                let name = format!(
+                    "00000000-0000-4000-8000-0000000001{owner:02}/secret/{i:04}{}",
+                    "t".repeat(59)
+                );
+                fake.store.insert(name, vec![1]);
+            }
+        }
+        let size: usize = fake.store.keys().map(|k| k.len() + 3).sum();
+        assert!(size > 4 * 1024 * 1024);
+    }
+    let auth = bearer(TEST_OWNER);
+    let p = path(TEST_OWNER, "secret", "x");
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&auth), b"v").await.status,
+        204
+    );
+    let list = format!("/triton/v1/resource/{TEST_OWNER}");
+    let a = call(h.writer, "GET", &list, Some(&auth), b"").await;
+    assert_eq!(a.status, 200);
+    assert!(
+        a.body
+            .contains(r#"{"resources":[{"type":"secret","tag":"x"}]}"#)
+    );
+    assert_eq!(
+        call(h.writer, "DELETE", &p, Some(&auth), b"").await.status,
+        204
+    );
+    assert_eq!(
+        call(h.writer, "DELETE", &p, Some(&auth), b"").await.status,
+        404
+    );
+    h.check_calls();
+}
+
+#[test]
+fn request_ids_are_short_hex() {
+    for ok in ["0", "2a", "0123456789abcdef"] {
+        assert!(request_id_ok(ok), "{ok}");
+    }
+    for bad in ["", "-", "2A", "a b", "status=200", "0123456789abcdef0"] {
+        assert!(!request_id_ok(bad), "{bad}");
+    }
+}
+
 #[test]
 fn audit_line_is_one_line_with_the_error_as_reason() {
     let r = Resource::parse(TEST_OWNER, "secret", "x").unwrap();
@@ -565,14 +646,14 @@ fn audit_line_is_one_line_with_the_error_as_reason() {
         TEST_OWNER,
         Some(&r),
         3,
-        "j1",
+        ("j1", "2a"),
         None,
         StatusCode::NO_CONTENT,
     );
     assert_eq!(
         ok,
         format!(
-            "triton-kbs-writer: op=put owner={TEST_OWNER} type=secret tag=x size=3 jti=j1 status=204"
+            "triton-kbs-writer: op=put owner={TEST_OWNER} type=secret tag=x size=3 jti=j1 rid=2a status=204"
         )
     );
     let e = crate::trustee::StoreError::Unreachable("connect: refused\n(os error 111)".into());
@@ -581,14 +662,14 @@ fn audit_line_is_one_line_with_the_error_as_reason() {
         TEST_OWNER,
         None,
         0,
-        "j1",
+        ("j1", "-"),
         Some(&e),
         StatusCode::BAD_GATEWAY,
     );
     assert_eq!(
         line,
         format!(
-            "triton-kbs-writer: op=list owner={TEST_OWNER} type=- tag=- size=0 jti=j1 \
+            "triton-kbs-writer: op=list owner={TEST_OWNER} type=- tag=- size=0 jti=j1 rid=- \
              reason=Trustee_is_unreachable:_connect:_refused__os_error_111_ status=502"
         )
     );
@@ -598,12 +679,12 @@ fn audit_line_is_one_line_with_the_error_as_reason() {
         "-",
         None,
         0,
-        "-",
+        ("-", "-"),
         Some(&long),
         StatusCode::BAD_GATEWAY,
     );
-    assert_eq!(line.matches(' ').count(), 8);
-    assert_eq!(line.matches('=').count(), 8);
+    assert_eq!(line.matches(' ').count(), 9);
+    assert_eq!(line.matches('=').count(), 9);
     assert!(line.ends_with(" status=502") && line.len() < 256);
 }
 
