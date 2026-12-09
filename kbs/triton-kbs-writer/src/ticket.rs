@@ -223,7 +223,8 @@ impl Keys {
             return Err(TicketError::Claim("scope"));
         }
         let (iat, exp) = (int("iat")?, int("exp")?);
-        if exp <= iat || exp - iat > MAX_LIFETIME {
+        // A lifetime that overflows is longer than any limit.
+        if !matches!(exp.checked_sub(iat), Some(1..=MAX_LIFETIME)) {
             return Err(TicketError::Claim("exp"));
         }
         if now >= exp.saturating_add(LEEWAY) {

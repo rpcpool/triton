@@ -321,6 +321,21 @@ fn claims_are_checked() {
             with(|c| drop(c.insert("exp".into(), json!(1.5e9)))),
             Claim("exp"),
         ),
+        // A lifetime that overflows i64.
+        (
+            with(|c| {
+                c.insert("iat".into(), json!(i64::MIN));
+                c.insert("exp".into(), json!(i64::MAX));
+            }),
+            Claim("exp"),
+        ),
+        (
+            with(|c| {
+                c.insert("iat".into(), json!(-2));
+                c.insert("exp".into(), json!(i64::MAX));
+            }),
+            Claim("exp"),
+        ),
         (with(|c| drop(c.remove("jti"))), Claim("jti")),
         (
             with(|c| drop(c.insert("jti".into(), json!("a b")))),
