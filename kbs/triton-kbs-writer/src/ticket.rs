@@ -1,12 +1,13 @@
-//! Scheduler write tickets: compact ES256 JWS tokens in the scheduler's JWT format. The
-//! header is `{"alg":"ES256","kid":"<key>-v<N>","typ":"JWT"}` and the signature is raw R || S.
+//! Scheduler write tickets: compact ES384 JWS tokens in the scheduler's JWT format. The
+//! header is `{"alg":"ES384","kid":"machine-scheduler-kbs-v<N>","typ":"JWT"}` and the signature
+//! is the raw 96-byte R || S. ES256 tickets and P-256 keys are refused.
 
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::signature::Verifier as _;
-use p256::ecdsa::{Signature, VerifyingKey};
+use p384::ecdsa::signature::Verifier as _;
+use p384::ecdsa::{Signature, VerifyingKey};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -103,7 +104,7 @@ pub struct Keys {
 }
 
 impl Keys {
-    /// Parses `{"keys":[{"kid":"..","jwk":{"kty":"EC","crv":"P-256","x":"..","y":".."}}]}`.
+    /// Parses `{"keys":[{"kid":"..","jwk":{"kty":"EC","crv":"P-384","x":"..","y":".."}}]}`.
     pub fn from_json(text: &str) -> Result<Self, String> {
         let file: KeyFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let mut keys = BTreeMap::new();
@@ -112,7 +113,7 @@ impl Keys {
                 return Err(format!("bad kid {:?}", entry.kid));
             }
             if entry.jwk.kid.as_deref().is_some_and(|k| k != entry.kid)
-                || entry.jwk.alg.as_deref().is_some_and(|a| a != "ES256")
+                || entry.jwk.alg.as_deref().is_some_and(|a| a != "ES384")
                 || entry.jwk.use_.as_deref().is_some_and(|u| u != "sig")
             {
                 return Err(format!("{}: the JWK kid, alg or use is wrong", entry.kid));
@@ -166,8 +167,8 @@ impl Keys {
         };
         let header: Header = serde_json::from_slice(&b64(h64)?)
             .map_err(|_| TicketError::Malformed("header is not the expected JSON"))?;
-        if header.alg != "ES256" {
-            return Err(TicketError::Header("alg must be ES256"));
+        if header.alg != "ES384" {
+            return Err(TicketError::Header("alg must be ES384"));
         }
         if header.typ.as_deref().is_some_and(|t| t != "JWT") {
             return Err(TicketError::Header("typ must be JWT"));
@@ -256,20 +257,20 @@ fn b64(part: &str) -> Result<Vec<u8>, TicketError> {
 }
 
 fn jwk_key(jwk: &Jwk) -> Result<VerifyingKey, String> {
-    if jwk.kty != "EC" || jwk.crv != "P-256" {
-        return Err("the key must be an EC P-256 JWK".into());
+    if jwk.kty != "EC" || jwk.crv != "P-384" {
+        return Err("the key must be an EC P-384 JWK".into());
     }
     let coord = |c: &str| {
         URL_SAFE_NO_PAD
             .decode(c)
             .ok()
-            .filter(|b| b.len() == 32)
-            .ok_or_else(|| "a coordinate is not 32 bytes of base64url".to_string())
+            .filter(|b| b.len() == 48)
+            .ok_or_else(|| "a coordinate is not 48 bytes of base64url".to_string())
     };
     let mut sec1 = vec![4u8];
     sec1.extend(coord(&jwk.x)?);
     sec1.extend(coord(&jwk.y)?);
-    VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| "the point is not on P-256".into())
+    VerifyingKey::from_sec1_bytes(&sec1).map_err(|_| "the point is not on P-384".into())
 }
 
 /// A `kid` or `jti`: 1 to 128 ASCII letters, digits, `.`, `_` or `-`. Safe to log.

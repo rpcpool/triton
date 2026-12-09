@@ -10,8 +10,8 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::signature::Verifier as _;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p384::ecdsa::signature::Verifier as _;
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -42,7 +42,7 @@ struct Fake {
 
 type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
 
-/// Trustee's admin check: an ES256 JWT from the admin key, the issuer, audience and role from
+/// Trustee's admin check: an ES384 JWT from the admin key, the issuer, audience and role from
 /// `kbs.toml`, an unexpired `exp`, and the ACL path regex.
 fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
     let Some(token) = request
@@ -59,6 +59,11 @@ fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
         return false;
     };
     if key.verify(format!("{h}.{c}").as_bytes(), &sig).is_err() {
+        return false;
+    }
+    let header: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).unwrap()).unwrap();
+    if header["alg"] != "ES384" {
         return false;
     }
     let claims: serde_json::Value =
@@ -114,7 +119,7 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    let admin = SigningKey::from_slice(&[0x33; 32]).unwrap();
+    let admin = SigningKey::from_slice(&[0x33; 48]).unwrap();
     let shared: Shared = Arc::new((Mutex::new(Fake::default()), *admin.verifying_key()));
     let trustee = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let trustee_addr = trustee.local_addr().unwrap();
@@ -462,7 +467,7 @@ async fn trustee_down_is_502() {
         keys: Keys::from_json(testing::TEST_TICKET_KEYS).unwrap(),
         trustee: Trustee::new(
             "127.0.0.1:1".parse().unwrap(),
-            AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 32]).unwrap()),
+            AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 48]).unwrap()),
         ),
         clock,
         puts: Default::default(),
@@ -709,7 +714,7 @@ fn names_of_filters_by_owner_and_shape() {
 
 #[test]
 fn admin_tokens_verify_with_the_admin_key() {
-    let key = SigningKey::from_slice(&[0x33; 32]).unwrap();
+    let key = SigningKey::from_slice(&[0x33; 48]).unwrap();
     let token = AdminKey::from_signing_key(key.clone()).token(NOW);
     let request = Request::builder()
         .uri("/kbs/v0/resource")

@@ -1,6 +1,6 @@
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use p256::ecdsa::Signature;
-use p256::ecdsa::signature::Signer as _;
+use p384::ecdsa::Signature;
+use p384::ecdsa::signature::Signer as _;
 use serde_json::json;
 
 use super::*;
@@ -28,7 +28,7 @@ fn with(f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
 }
 
 /// The scheduler's exact bytes: serde_json without `preserve_order` sorts object keys.
-const GOLDEN_HEADER: &str = r#"{"alg":"ES256","kid":"triton-kbs-test-ticket-v1","typ":"JWT"}"#;
+const GOLDEN_HEADER: &str = r#"{"alg":"ES384","kid":"triton-kbs-test-ticket-v1","typ":"JWT"}"#;
 const GOLDEN_CLAIMS: &str = r#"{"account_id":"00000000-0000-4000-8000-000000000001","aud":"kbs.ontriton.io","exp":1765280300,"iat":1765280000,"iss":"https://api.ontriton.io","jti":"5f0c1e2d3a4b5c6d7e8f901a2b3c4d5e","scope":"kbs:write","sub":"00000000-0000-4000-8000-000000000001"}"#;
 /// GOLDEN_HEADER and GOLDEN_CLAIMS signed by the test key (RFC 6979, so the bytes are fixed).
 const GOLDEN: &str = include_str!("../../tests/data/golden-ticket.txt");
@@ -115,8 +115,11 @@ fn high_s_signatures_verify() {
 fn malformed_tickets_fail() {
     let good = testing::ticket(&claims());
     let parts: Vec<&str> = good.split('.').collect();
-    let padded_sig = URL_SAFE.encode(URL_SAFE_NO_PAD.decode(parts[2]).unwrap());
+    // A 96-byte signature has no base64 padding, so the padded part is the header.
+    let padded_header = URL_SAFE.encode(URL_SAFE_NO_PAD.decode(parts[0]).unwrap());
+    assert!(padded_header.ends_with('='));
     let std_sig = STANDARD.encode(URL_SAFE_NO_PAD.decode(parts[2]).unwrap());
+    assert_ne!(std_sig, parts[2]);
     let cases = [
         String::new(),
         ".".into(),
@@ -127,7 +130,7 @@ fn malformed_tickets_fail() {
         format!("{}..{}", parts[0], parts[2]),
         format!("{}.{}.", parts[0], parts[1]),
         format!(".{}.{}", parts[1], parts[2]),
-        format!("{}.{}.{padded_sig}", parts[0], parts[1]),
+        format!("{padded_header}.{}.{}", parts[1], parts[2]),
         format!("{}.{}.{std_sig}", parts[0], parts[1]),
         format!("{} ", good),
         format!(" {}", good),
@@ -153,50 +156,50 @@ fn header_must_be_the_scheduler_header() {
     for (header, want) in [
         (
             json!({"alg":"none","kid":TEST_KID,"typ":"JWT"}),
-            TicketError::Header("alg must be ES256"),
+            TicketError::Header("alg must be ES384"),
         ),
         (
-            json!({"alg":"HS256","kid":TEST_KID}),
-            TicketError::Header("alg must be ES256"),
+            json!({"alg":"HS384","kid":TEST_KID}),
+            TicketError::Header("alg must be ES384"),
         ),
         (
-            json!({"alg":"ES384","kid":TEST_KID}),
-            TicketError::Header("alg must be ES256"),
+            json!({"alg":"ES256","kid":TEST_KID}),
+            TicketError::Header("alg must be ES384"),
         ),
         (
-            json!({"alg":"es256","kid":TEST_KID}),
-            TicketError::Header("alg must be ES256"),
+            json!({"alg":"es384","kid":TEST_KID}),
+            TicketError::Header("alg must be ES384"),
         ),
         (
-            json!({"alg":"ES256","kid":TEST_KID,"typ":"JOSE"}),
+            json!({"alg":"ES384","kid":TEST_KID,"typ":"JOSE"}),
             TicketError::Header("typ must be JWT"),
         ),
         (
-            json!({"alg":"ES256","kid":"machine-scheduler-kbs-v9"}),
+            json!({"alg":"ES384","kid":"machine-scheduler-kbs-v9"}),
             TicketError::UnknownKid,
         ),
         (
-            json!({"alg":"ES256","kid":"triton-kbs-test-ticket-v2"}),
+            json!({"alg":"ES384","kid":"triton-kbs-test-ticket-v2"}),
             TicketError::UnknownKid,
         ),
         (
-            json!({"alg":"ES256"}),
+            json!({"alg":"ES384"}),
             TicketError::Malformed("header is not the expected JSON"),
         ),
         (
-            json!({"alg":"ES256","kid":1}),
+            json!({"alg":"ES384","kid":1}),
             TicketError::Malformed("header is not the expected JSON"),
         ),
         (
-            json!({"alg":"ES256","kid":TEST_KID,"jwk":{"kty":"EC"}}),
+            json!({"alg":"ES384","kid":TEST_KID,"jwk":{"kty":"EC"}}),
             TicketError::Malformed("header is not the expected JSON"),
         ),
         (
-            json!({"alg":"ES256","kid":TEST_KID,"crit":["exp"]}),
+            json!({"alg":"ES384","kid":TEST_KID,"crit":["exp"]}),
             TicketError::Malformed("header is not the expected JSON"),
         ),
         (
-            json!({"alg":"ES256","kid":TEST_KID,"x5c":["AA"]}),
+            json!({"alg":"ES384","kid":TEST_KID,"x5c":["AA"]}),
             TicketError::Malformed("header is not the expected JSON"),
         ),
     ] {
@@ -204,7 +207,7 @@ fn header_must_be_the_scheduler_header() {
         assert_eq!(verify(&token), Err(want), "{header}");
     }
     // No typ is accepted, as long as alg and kid are right.
-    let token = testing::sign(&key, &json!({"alg":"ES256","kid":TEST_KID}), &c);
+    let token = testing::sign(&key, &json!({"alg":"ES384","kid":TEST_KID}), &c);
     assert!(verify(&token).is_ok());
 }
 
@@ -235,12 +238,14 @@ fn signatures_must_match() {
 
     // A DER signature, a short one and a zero one.
     let input = format!("{}.{}", g[0], g[1]);
-    let der: p256::ecdsa::DerSignature = testing::test_key().sign(input.as_bytes());
+    let raw: Signature = testing::test_key().sign(input.as_bytes());
     for sig in [
-        der.as_bytes().to_vec(),
-        vec![1; 63],
-        vec![0; 64],
-        vec![1; 65],
+        raw.to_der().as_bytes().to_vec(),
+        vec![1; 95],
+        vec![0; 96],
+        vec![1; 97],
+        // The size of an ES256 signature.
+        raw.to_bytes()[..64].to_vec(),
     ] {
         let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig));
         assert_eq!(verify(&token), Err(TicketError::Signature));
@@ -382,19 +387,63 @@ fn key_sets_are_strict() {
         r#"{"keys":{}}"#,
         r#"{"keys":[],"extra":1}"#,
         r#"{"keys":[{"kid":"a"}]}"#,
-        r#"{"keys":[{"kid":"a b","jwk":{"kty":"EC","crv":"P-256","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"RSA","crv":"P-256","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
+        r#"{"keys":[{"kid":"a b","jwk":{"kty":"EC","crv":"P-384","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"RSA","crv":"P-384","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        // A P-256 key, as P-256 and under the P-384 name.
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
         r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q="}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5U"}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}},{"kid":"a","jwk":{"kty":"EC","crv":"P-256","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","kid":"b","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","alg":"ES384","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","use":"enc","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
-        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","d":"AA","x":"AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0","y":"GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-256","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-521","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O="}}]}"#,
+        // A point that is not on the curve.
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4P"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}},{"kid":"a","jwk":{"kty":"EC","crv":"P-384","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","kid":"b","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","alg":"ES256","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","alg":"ES512","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","use":"enc","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
+        r#"{"keys":[{"kid":"a","jwk":{"kty":"EC","crv":"P-384","d":"AA","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#,
     ] {
         assert!(Keys::from_json(bad).is_err(), "{bad}");
     }
+    // The export form of the scheduler's key, with alg, use and kid.
+    let good = r#"{"keys":[{"kid":"machine-scheduler-kbs-v1","jwk":{"kty":"EC","crv":"P-384","alg":"ES384","use":"sig","kid":"machine-scheduler-kbs-v1","x":"OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt","y":"0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"}}]}"#;
+    assert_eq!(Keys::from_json(good).unwrap().len(), 1);
+}
+
+/// An ES256 ticket from a P-256 key fails under every header, and so does its key.
+#[test]
+fn es256_tickets_and_p256_keys_are_refused() {
+    use p256::ecdsa::signature::Signer as _;
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let c = claims().to_value();
+    let mint = |header: Value| {
+        let b64 = |v: &Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap());
+        let input = format!("{}.{}", b64(&header), b64(&c));
+        let sig: p256::ecdsa::Signature = key.sign(input.as_bytes());
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    };
+    assert_eq!(
+        verify(&mint(json!({"alg":"ES256","kid":TEST_KID,"typ":"JWT"}))),
+        Err(TicketError::Header("alg must be ES384"))
+    );
+    // The same signature under the ES384 name is 64 bytes, not 96.
+    assert_eq!(
+        verify(&mint(json!({"alg":"ES384","kid":TEST_KID,"typ":"JWT"}))),
+        Err(TicketError::Signature)
+    );
+    // A key set cannot hold the P-256 key, so no kid selects it.
+    let p = key.verifying_key().to_sec1_point(false);
+    let jwk = format!(
+        r#"{{"keys":[{{"kid":"p256-v1","jwk":{{"kty":"EC","crv":"P-256","x":"{}","y":"{}"}}}}]}}"#,
+        URL_SAFE_NO_PAD.encode(p.x().unwrap()),
+        URL_SAFE_NO_PAD.encode(p.y().unwrap())
+    );
+    assert!(Keys::from_json(&jwk).is_err());
+    assert_eq!(
+        verify(&mint(json!({"alg":"ES256","kid":"p256-v1","typ":"JWT"}))),
+        Err(TicketError::Header("alg must be ES384"))
+    );
 }
 
 /// Deterministic mutations of a good ticket: every changed ticket fails, none panics.

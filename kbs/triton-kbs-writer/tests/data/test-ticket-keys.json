@@ -4,12 +4,12 @@
       "kid": "triton-kbs-test-ticket-v1",
       "jwk": {
         "kty": "EC",
-        "crv": "P-256",
-        "alg": "ES256",
+        "crv": "P-384",
+        "alg": "ES384",
         "use": "sig",
         "kid": "triton-kbs-test-ticket-v1",
-        "x": "AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0",
-        "y": "GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"
+        "x": "OG52fqXLcWyc1iD_c0ISnIkqb8zv5hIUDIC_9Z6UNGgBndoW5QebDB2QAdI6Yktt",
+        "y": "0IjQw4JjlBlHh0A-in0H5eIvfpwLjoD6H6_10otLtZeyZ_C4cCPKYfyEVL3e_S4O"
       }
     }
   ]

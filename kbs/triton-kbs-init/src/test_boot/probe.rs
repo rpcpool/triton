@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::routing::get;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -383,7 +385,21 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     let pem = std::fs::read_to_string(Path::new(config::ADMIN_DIR).join("writer.key"))
         .map_err(|e| Error::Io("writer.key".into(), e))?;
     let admin = triton_kbs_writer::admin::AdminKey::from_pem(&pem).map_err(Error::Config)?;
-    let token = format!("Bearer {}", admin.token(now()));
+    let token = admin.token(now());
+    // Trustee verifies this token with the per-boot P-384 key. The 200 below proves ES384.
+    let (head, sig) = (token.split('.').next(), token.rsplit('.').next());
+    let decode = |part: Option<&str>| URL_SAFE_NO_PAD.decode(part.unwrap_or_default());
+    let alg = decode(head)
+        .ok()
+        .and_then(|h| serde_json::from_slice::<serde_json::Value>(&h).ok())
+        .and_then(|h| h["alg"].as_str().map(str::to_owned));
+    if alg.as_deref() != Some("ES384") || decode(sig).map(|s| s.len()).ok() != Some(96) {
+        return Err(Error::Supervise(
+            "test probe: the admin token is not ES384".into(),
+        ));
+    }
+    eprintln!("triton-kbs-init: test: admin token alg ES384, signature 96 bytes");
+    let token = format!("Bearer {token}");
     for (method, p, status) in [
         ("GET", "/kbs/v0/resource".to_string(), 200),
         ("GET", format!("/kbs/v0/resource/{owner}/secret/probe"), 401),

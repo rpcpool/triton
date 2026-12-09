@@ -3,8 +3,8 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::signature::Signer as _;
-use p256::ecdsa::{Signature, SigningKey};
+use p384::ecdsa::signature::Signer as _;
+use p384::ecdsa::{Signature, SigningKey};
 use serde_json::{Map, Value, json};
 
 /// The `kid` of the test key, in the scheduler's `<key name>-v<version>` form.
@@ -18,12 +18,12 @@ pub const OTHER_OWNER: &str = "00000000-0000-4000-8000-000000000002";
 
 /// The fixed test signing key. Its public half is in `tests/data/test-ticket-keys.json`.
 pub fn test_key() -> SigningKey {
-    SigningKey::from_slice(&[0x11; 32]).expect("fixed test scalar")
+    SigningKey::from_slice(&[0x11; 48]).expect("fixed test scalar")
 }
 
 /// A key that no key set trusts, for forged tickets.
 pub fn forged_key() -> SigningKey {
-    SigningKey::from_slice(&[0x22; 32]).expect("fixed test scalar")
+    SigningKey::from_slice(&[0x22; 48]).expect("fixed test scalar")
 }
 
 /// What a ticket says.
@@ -67,7 +67,7 @@ impl Claims {
 }
 
 /// Signs `header` and `claims` as the scheduler does: unpadded base64url of the compact
-/// serde_json bytes, and the raw 64-byte R || S signature.
+/// serde_json bytes, and the raw 96-byte R || S signature.
 pub fn sign(key: &SigningKey, header: &Value, claims: &Value) -> String {
     let b64 = |v: &Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).expect("JSON"));
     let input = format!("{}.{}", b64(header), b64(claims));
@@ -77,7 +77,7 @@ pub fn sign(key: &SigningKey, header: &Value, claims: &Value) -> String {
 
 /// The scheduler's header for `kid`.
 pub fn header(kid: &str) -> Value {
-    json!({ "alg": "ES256", "typ": "JWT", "kid": kid })
+    json!({ "alg": "ES384", "typ": "JWT", "kid": kid })
 }
 
 /// A ticket signed by the test key.

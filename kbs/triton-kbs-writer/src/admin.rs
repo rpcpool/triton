@@ -4,10 +4,10 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::SecretKey;
-use p256::ecdsa::signature::Signer as _;
-use p256::ecdsa::{Signature, SigningKey};
-use p256::pkcs8::DecodePrivateKey as _;
+use p384::SecretKey;
+use p384::ecdsa::signature::Signer as _;
+use p384::ecdsa::{Signature, SigningKey};
+use p384::pkcs8::DecodePrivateKey as _;
 use serde_json::json;
 
 /// `issuer` of the identity provider in `kbs.toml`.
@@ -38,10 +38,10 @@ impl AdminKey {
         Self { key }
     }
 
-    /// A compact ES256 JWT for Trustee's `bearer_jwt` provider, valid from `now`.
+    /// A compact ES384 JWT for Trustee's `bearer_jwt` provider, valid from `now`.
     pub fn token(&self, now: i64) -> String {
         let b64 = |v: &serde_json::Value| URL_SAFE_NO_PAD.encode(v.to_string());
-        let header = json!({ "alg": "ES256", "typ": "JWT" });
+        let header = json!({ "alg": "ES384", "typ": "JWT" });
         let claims = json!({
             "iss": ISSUER,
             "aud": AUDIENCE,
