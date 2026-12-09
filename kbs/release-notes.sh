@@ -112,6 +112,8 @@ Launch parameters: $vcpus vCPUs, guest features \`$features\`, guest policy \`$p
 
 The VM image \`$vm_image\` runs the KBS. The SNP hardware check image \`$snp_image\` checks the KBS on an SNP host. \`kbs-vm-image.txt\` and \`kbs-snp-check-image.txt\` hold their digests. Pull and run them by digest.
 
+Use cosign v3.1.6 or later. An older \`cosign verify\` can accept the provenance attestation alone as an image signature ([GHSA-8984-84r5-8mvx](https://github.com/sigstore/cosign/security/advisories/GHSA-8984-84r5-8mvx)).
+
 \`\`\`bash
 for ref in '$vm_image'@\$(cat kbs-vm-image.txt) '$snp_image'@\$(cat kbs-snp-check-image.txt); do
   cosign verify "\$ref" \\
