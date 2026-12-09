@@ -18,7 +18,7 @@ use crate::binding::BindingDoc;
 use crate::ratls::verify_leaf;
 use crate::report::{REPORT_LEN, Report};
 use crate::roots::{Product, Roots};
-use crate::verify::{Expectations, Verified, verify_with_roots};
+use crate::verify::{Expectations, Origin, Verified, verify_origin, verify_with_roots};
 use crate::{Error, Result};
 
 /// The format version of the doc and of the record.
@@ -251,6 +251,13 @@ impl GenesisRecord {
             )));
         }
         Ok(verified)
+    }
+
+    /// The checks for a record whose hash the caller already trusts, such as a pinned genesis:
+    /// the VCEK chain to `roots`, the report signature and REPORT_DATA = the doc hash. Releases,
+    /// revocations and TCB minimums apply to the live KBS, never to this record.
+    pub fn verify_origin(&self, vcek: &[u8], roots: &Roots) -> Result<Origin> {
+        verify_origin(&self.report, vcek, &self.hash()?, roots)
     }
 }
 

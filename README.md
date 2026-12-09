@@ -203,6 +203,8 @@ Pass `--revocations revocations.json` to reject revoked releases. `--no-revocati
 | evidence | A report from `/.well-known/triton-kbs/evidence` answers this run's random nonce, binds a leaf of this session and passes the same report checks. |
 | pin | The genesis hash equals `--genesis`, `TRITON_KBS_GENESIS` or `kbs_genesis` in the config file. |
 
+A genesis record whose hash equals the pin passes with the VCEK chain, signature and report data checks alone. The pin already names the identity, so the release that ran genesis can be revoked or left out of `--release` later. The measurement, product, policy and minimum tcb checks always apply to the live endpoint and to the evidence. With `--tofu` and no pin, the genesis record passes every check too.
+
 The genesis hash is SHA-512 of `triton-kbs/v1 genesis` followed by the canonical genesis doc, as 128 hex characters. The command prints it. Check it once against a value that Triton publishes, then pin it. Every later run then rejects a KBS with another identity, even if that KBS runs an allowed build. With no pin the command fails and prints the hash. `--tofu` trusts the first hash it sees and appends `kbs_genesis = "<hash>"` to `~/.config/triton/config.toml` with mode 0600. It is dangerous: an attacker on the network can serve an honest public KBS image under a genesis that the attacker controls.
 
 `--kbs-url` (or `--url`, or `TRITON_KBS_URL`) sets the KBS address. The default is `https://kbs.ontriton.io`, and the URL must be `https://`. `--json` prints the result as JSON.

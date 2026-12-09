@@ -18,7 +18,7 @@ use triton_attest::genesis::{
     MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls, parse_pin,
 };
 use triton_attest::{
-    BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Revocations, Roots, Tcb,
+    BindingDoc, Expectations, GenesisDoc, GenesisRecord, Origin, Product, Revocations, Roots, Tcb,
     Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
 use x509_cert::Certificate;
@@ -305,7 +305,13 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
         Some(_) => None,
         None => Some(fetch_kds_vcek(&record.report).await?),
     };
-    let mut checked = check(&session, kds.as_deref(), &policy, &Roots::pinned()?)?;
+    let mut checked = check(
+        &session,
+        kds.as_deref(),
+        pin.as_ref(),
+        &policy,
+        &Roots::pinned()?,
+    )?;
     checked.url = url;
     let action = check_pin(&checked.genesis, pin.as_ref(), args.tofu, &path)?;
     checked.pin = match action {
@@ -362,9 +368,12 @@ pub fn resolve_pin(
 
 /// Verifies the genesis record, every leaf and the evidence answer against the genesis identity,
 /// and finds the genesis CA certificate. `kds_vcek` is the AMD KDS VCEK for a record without one.
+/// A record with the hash `pin` needs a valid VCEK chain, signature and REPORT_DATA only. With no
+/// pin the record also meets `policy`. Every leaf and the evidence always meet `policy`.
 pub fn check(
     session: &Session,
     kds_vcek: Option<&[u8]>,
+    pin: Option<&[u8; 64]>,
     policy: &Policy<'_>,
     roots: &Roots,
 ) -> anyhow::Result<Checked> {
@@ -375,12 +384,25 @@ pub fn check(
         (None, Some(v)) => (v, "AMD KDS"),
         (None, None) => bail!("the genesis record carries no VCEK and none came from AMD KDS"),
     };
-    let genesis = record
-        .verify_with_vcek(vcek, &expect, roots)
-        .context("verify the genesis record")?;
-    policy
-        .check(&genesis)
-        .context("verify the genesis record")?;
+    let hash = record.hash()?;
+    let genesis = match pin {
+        Some(p) if *p == hash => record
+            .verify_origin(vcek, roots)
+            .context("verify the pinned genesis record")?,
+        Some(p) => bail!(other_identity(&hex::encode(hash), p)),
+        None => {
+            let v = record
+                .verify_with_vcek(vcek, &expect, roots)
+                .context("verify the genesis record")?;
+            policy.check(&v).context("verify the genesis record")?;
+            Origin {
+                product: v.product,
+                measurement: v.measurement,
+                tcb: v.tcb,
+                chip_id: v.chip_id,
+            }
+        }
+    };
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
     }
@@ -402,9 +424,9 @@ pub fn check(
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
         url: String::new(),
-        genesis: hex::encode(record.hash()?),
+        genesis: hex::encode(hash),
         genesis_id: record.doc.genesis_id.clone(),
-        genesis_release: genesis.release,
+        genesis_release: record.doc.release.clone(),
         genesis_measurement: hex::encode(genesis.measurement),
         genesis_tcb: genesis.tcb.to_string(),
         product: genesis.product.to_string(),
@@ -529,10 +551,7 @@ pub fn check_pin(
 ) -> anyhow::Result<PinAction> {
     match pin {
         Some(p) if hex::encode(p) == genesis => Ok(PinAction::Matched),
-        Some(p) => bail!(
-            "the KBS genesis {genesis} is not the pinned genesis {}: this KBS has another identity",
-            hex::encode(p)
-        ),
+        Some(p) => bail!(other_identity(genesis, p)),
         None if tofu => Ok(PinAction::Trust),
         None => bail!(
             "no genesis pin. The verified KBS genesis is {genesis}. Compare it with the published \
@@ -541,6 +560,13 @@ pub fn check_pin(
             config.display()
         ),
     }
+}
+
+fn other_identity(genesis: &str, pin: &[u8; 64]) -> String {
+    format!(
+        "the KBS genesis {genesis} is not the pinned genesis {}: this KBS has another identity",
+        hex::encode(pin)
+    )
 }
 
 /// Appends `kbs_genesis` to the config file and creates the file with mode 0600 if needed.
@@ -811,7 +837,7 @@ pub(crate) mod tests {
             floor,
             raise: TcbRaise::default(),
         };
-        check(s, None, &policy, &testing::roots())
+        check(s, None, None, &policy, &testing::roots())
     }
 
     fn run_check(record: &[u8], leaves: &[&[u8]], r: &Releases) -> anyhow::Result<Checked> {
@@ -893,9 +919,9 @@ pub(crate) mod tests {
             floor: test_floor,
             raise: TcbRaise::default(),
         };
-        check(&s, None, &policy, &testing::roots()).unwrap();
+        check(&s, None, None, &policy, &testing::roots()).unwrap();
         policy.raise = parse_tcb_raise(&format!("ucode={}", testing::TCB.microcode + 1)).unwrap();
-        assert!(check(&s, None, &policy, &testing::roots()).is_err());
+        assert!(check(&s, None, None, &policy, &testing::roots()).is_err());
         policy.floor = triton_attest::tcb::floor;
         policy.raise = TcbRaise::default();
         for p in Product::ALL {
@@ -974,6 +1000,7 @@ pub(crate) mod tests {
         let err = check(
             &session(GENESIS, &[LEAF]),
             None,
+            None,
             &policy,
             &Roots::pinned().unwrap(),
         )
@@ -1005,8 +1032,175 @@ pub(crate) mod tests {
             raise: TcbRaise::default(),
         };
         let s = session(GENESIS, &[LEAF]);
-        let err = check(&s, None, &policy, &testing::roots()).unwrap_err();
+        let err = check(&s, None, None, &policy, &testing::roots()).unwrap_err();
         assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+    }
+
+    const OLD_RELEASE: &str = "kbs-v0.0.9";
+    const OLD_MEASUREMENT: [u8; 48] = [0x33; 48];
+
+    /// The fixture identity with a genesis report from [`OLD_RELEASE`], and its hash.
+    fn old_genesis() -> (Vec<u8>, [u8; 64]) {
+        let mut record = GenesisRecord::from_json(GENESIS).unwrap();
+        record.doc.release = OLD_RELEASE.into();
+        let hash = record.hash().unwrap();
+        record.report = testing::signed_report(&testing::ReportFields {
+            report_data: hash,
+            measurement: OLD_MEASUREMENT,
+            ..Default::default()
+        });
+        (record.to_json().unwrap(), hash)
+    }
+
+    /// The live release, and [`OLD_RELEASE`] when `with_old` is set.
+    fn releases_since_genesis(with_old: bool) -> Releases {
+        let mut r = good_releases();
+        if with_old {
+            r.allowlist.releases.push(AllowlistEntry {
+                release: OLD_RELEASE.into(),
+                measurement: OLD_MEASUREMENT,
+                policy: triton_attest::GuestPolicy(0x30000),
+            });
+            r.measured.push(release::Measured {
+                release: OLD_RELEASE.into(),
+                product: Product::Milan,
+                measurement: OLD_MEASUREMENT,
+            });
+        }
+        r
+    }
+
+    fn run_pinned(
+        record: &[u8],
+        pin: Option<&[u8; 64]>,
+        r: &Releases,
+        revoked: &[&str],
+    ) -> anyhow::Result<Checked> {
+        let revocations = Revocations {
+            version: 1,
+            revoked: revoked.iter().map(|t| (*t).into()).collect(),
+        };
+        let policy = Policy {
+            releases: r,
+            revocations: &revocations,
+            floor: test_floor,
+            raise: TcbRaise::default(),
+        };
+        let s = session(record, &[LEAF]);
+        check(&s, None, pin, &policy, &testing::roots())
+    }
+
+    #[test]
+    fn a_pinned_genesis_outlives_its_release() {
+        let (record, hash) = old_genesis();
+        // The genesis release is revoked, or no longer listed: the live KBS still verifies.
+        for (r, revoked) in [
+            (releases_since_genesis(true), &[OLD_RELEASE][..]),
+            (releases_since_genesis(false), &[]),
+        ] {
+            let c = run_pinned(&record, Some(&hash), &r, revoked).unwrap();
+            assert_eq!(c.genesis, hex::encode(hash));
+            assert_eq!(c.genesis_release, OLD_RELEASE);
+            assert_eq!(c.genesis_measurement, hex::encode(OLD_MEASUREMENT));
+            assert_eq!(c.live[0].release, RELEASE);
+            assert_eq!(c.evidence_release, RELEASE);
+        }
+        // With no pin the genesis record meets the full policy.
+        let r = releases_since_genesis(true);
+        run_pinned(&record, None, &r, &[]).unwrap();
+        let err = run_pinned(&record, None, &r, &[OLD_RELEASE]).unwrap_err();
+        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+        let err = run_pinned(&record, None, &releases_since_genesis(false), &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not in the allowlist"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_pin_never_relaxes_the_live_checks() {
+        let (record, hash) = old_genesis();
+        let pin = Some(&hash);
+        let r = releases_since_genesis(true);
+        // A revoked live release.
+        let err = run_pinned(&record, pin, &r, &[RELEASE]).unwrap_err();
+        assert!(format!("{err:#}").contains("live RA-TLS"), "{err:#}");
+        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+        // A live MEASUREMENT that no accepted release holds.
+        let mut only_old = releases_since_genesis(true);
+        only_old.allowlist.releases.remove(0);
+        only_old.measured.remove(0);
+        let err = run_pinned(&record, pin, &only_old, &[]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not in the allowlist"),
+            "{err:#}"
+        );
+        // The live TCB minimum and the live product.
+        let none = Revocations::default();
+        let mut policy = Policy {
+            releases: &r,
+            revocations: &none,
+            floor: triton_attest::tcb::floor,
+            raise: TcbRaise::default(),
+        };
+        let s = session(&record, &[LEAF]);
+        let err = check(&s, None, pin, &policy, &testing::roots()).unwrap_err();
+        assert!(format!("{err:#}").contains("below the minimum"), "{err:#}");
+        policy.floor = test_floor;
+        check(&s, None, pin, &policy, &testing::roots()).unwrap();
+        let mut turin = releases_since_genesis(true);
+        turin.measured[0].product = Product::Turin;
+        let err = run_pinned(&record, pin, &turin, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("for Milan"), "{err:#}");
+        // Stale evidence and a leaf from another identity.
+        let mut s = session(&record, &[LEAF]);
+        s.nonce = [0x5b; 32];
+        policy.releases = &r;
+        let err = check(&s, None, pin, &policy, &testing::roots()).unwrap_err();
+        assert!(format!("{err:#}").contains("fresh nonce"), "{err:#}");
+        let s = session(&record, &[OTHER_LEAF]);
+        let err = check(&s, None, pin, &policy, &testing::roots()).unwrap_err();
+        assert!(format!("{err:#}").contains("genesis CA"), "{err:#}");
+    }
+
+    #[test]
+    fn a_pinned_record_still_needs_its_hash_chain_and_report() {
+        let (record, hash) = old_genesis();
+        let r = releases_since_genesis(true);
+        // Another pin, and a record whose doc changed under the pin.
+        let err = run_pinned(&record, Some(&[7; 64]), &r, &[]).unwrap_err();
+        assert!(err.to_string().contains("another identity"), "{err}");
+        let pin = parse_pin(&run_check(GENESIS, &[LEAF], &r).unwrap().genesis).unwrap();
+        let err = run_pinned(&record, Some(&pin), &r, &[]).unwrap_err();
+        assert!(err.to_string().contains("another identity"), "{err}");
+        // A report that does not bind the pinned doc, and a report with a bad signature.
+        let edit = |f: &dyn Fn(&mut GenesisRecord)| {
+            let mut rec = GenesisRecord::from_json(&record).unwrap();
+            f(&mut rec);
+            rec.to_json().unwrap()
+        };
+        let unbound = edit(&|rec| {
+            rec.report = testing::signed_report(&testing::ReportFields {
+                measurement: OLD_MEASUREMENT,
+                ..Default::default()
+            });
+        });
+        let err = run_pinned(&unbound, Some(&hash), &r, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("REPORT_DATA"), "{err:#}");
+        let forged = edit(&|rec| rec.report[0x90] ^= 1);
+        let err = run_pinned(&forged, Some(&hash), &r, &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("signature"), "{err:#}");
+        // The pinned AMD roots reject the test chain.
+        let none = Revocations::default();
+        let policy = Policy {
+            releases: &r,
+            revocations: &none,
+            floor: test_floor,
+            raise: TcbRaise::default(),
+        };
+        let s = session(&record, &[LEAF]);
+        let err = check(&s, None, Some(&hash), &policy, &Roots::pinned().unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("pinned genesis"), "{err:#}");
     }
 
     #[test]
@@ -1134,13 +1328,13 @@ pub(crate) mod tests {
         };
         let roots = testing::roots();
         let s = session(&record, &[LEAF]);
-        let err = check(&s, None, &policy, &roots).unwrap_err();
+        let err = check(&s, None, None, &policy, &roots).unwrap_err();
         assert!(format!("{err:#}").contains("KDS"), "{err:#}");
-        let c = check(&s, Some(testing::VCEK_DER), &policy, &roots).unwrap();
+        let c = check(&s, Some(testing::VCEK_DER), None, &policy, &roots).unwrap();
         assert_eq!(c.vcek_source, "AMD KDS");
         // A VCEK for another chip fails the report checks.
         let other = include_bytes!("../../../triton-attest/tests/data/vcek_milan.der");
-        assert!(check(&s, Some(other), &policy, &roots).is_err());
+        assert!(check(&s, Some(other), None, &policy, &roots).is_err());
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub use report::Report;
 pub use roots::{Product, Roots};
 pub use tcb::Tcb;
 pub use vcek::Vcek;
-pub use verify::{Expectations, Verified, verify, verify_with_roots};
+pub use verify::{Expectations, Origin, Verified, verify, verify_origin, verify_with_roots};
 
 /// Every failure that the checks in this crate report.
 #[derive(Debug, thiserror::Error)]

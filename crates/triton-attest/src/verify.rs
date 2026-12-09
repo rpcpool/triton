@@ -36,6 +36,39 @@ pub struct Verified {
     pub chip_id: Vec<u8>,
 }
 
+/// What a report says about its origin, for a caller that trusts the REPORT_DATA value itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub product: Product,
+    pub measurement: [u8; 48],
+    pub tcb: Tcb,
+    pub chip_id: Vec<u8>,
+}
+
+/// Checks only the VCEK chain to `roots`, the report signature and REPORT_DATA. It applies no
+/// allowlist, revocation list, TCB minimum or policy, so it never authorizes a running KBS.
+pub fn verify_origin(
+    report: &[u8],
+    vcek_der: &[u8],
+    report_data: &[u8; 64],
+    roots: &Roots,
+) -> Result<Origin> {
+    let report = Report::from_bytes(report)?;
+    let vcek = Vcek::from_der(vcek_der)?;
+    let product = vcek.chain_to(roots)?;
+    report.verify_signature(&vcek)?;
+    report.check_matches_vcek(&vcek, product)?;
+    if report.report_data() != report_data {
+        return Err(Error::ReportData);
+    }
+    Ok(Origin {
+        product,
+        measurement: *report.measurement(),
+        tcb: report.reported_tcb()?,
+        chip_id: vcek.hw_id().to_vec(),
+    })
+}
+
 /// Verifies a raw report and its DER VCEK against the pinned AMD roots and `expect`.
 pub fn verify(report: &[u8], vcek_der: &[u8], expect: &Expectations<'_>) -> Result<Verified> {
     verify_with_roots(report, vcek_der, expect, &Roots::pinned()?)
