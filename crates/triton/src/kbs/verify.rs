@@ -230,6 +230,10 @@ pub struct Live {
     pub release: String,
     pub measurement: String,
     pub tcb: String,
+    /// The handoff count, the chain head and the grant count that this instance reports.
+    pub generation: u64,
+    pub chain_head: String,
+    pub grants: u64,
 }
 
 /// The result of a successful verification.
@@ -242,6 +246,10 @@ pub struct Checked {
     pub genesis_release: String,
     pub genesis_measurement: String,
     pub genesis_tcb: String,
+    /// The hash of the handoff authority descriptor in the genesis doc.
+    pub handoff_authority: String,
+    /// Whether that hash is the descriptor of this CLI build: the release workflow alone.
+    pub handoff_authority_known: bool,
     pub product: String,
     pub chip_id: String,
     /// Where the VCEK came from: the record (the host's certificate table) or AMD KDS.
@@ -386,7 +394,7 @@ pub fn check(
     }
     let mut live = Vec::new();
     for leaf in &session.leaves {
-        let (v, _) = verify_leaf_for_genesis(leaf, &record.doc, &expect, roots)
+        let (v, binding) = verify_leaf_for_genesis(leaf, &record.doc, &expect, roots)
             .context("verify the live RA-TLS certificate against the genesis identity")?;
         policy
             .check(&v)
@@ -395,6 +403,9 @@ pub fn check(
             release: v.release,
             measurement: hex::encode(v.measurement),
             tcb: v.tcb.to_string(),
+            generation: binding.generation,
+            chain_head: binding.chain_head,
+            grants: binding.grants,
         });
     }
     let evidence = check_evidence(session, &record.doc, policy, roots)
@@ -407,6 +418,9 @@ pub fn check(
         genesis_release: genesis.release,
         genesis_measurement: hex::encode(genesis.measurement),
         genesis_tcb: genesis.tcb.to_string(),
+        handoff_authority_known: record.doc.handoff_authority
+            == hex::encode(triton_attest::authority::descriptor().hash()?),
+        handoff_authority: record.doc.handoff_authority.clone(),
         product: genesis.product.to_string(),
         chip_id: hex::encode(genesis.chip_id),
         vcek_source: vcek_source.into(),
@@ -472,6 +486,7 @@ fn check_binding_keys(binding: &BindingDoc, doc: &GenesisDoc) -> anyhow::Result<
             "the evidence {name} is not the genesis {name}"
         );
     }
+    binding.check_chain_start(&doc.hash()?)?;
     Ok(())
 }
 
@@ -576,21 +591,27 @@ pub fn save_pin(path: &Path, genesis: &str) -> anyhow::Result<()> {
 
 pub fn render(c: &Checked) -> String {
     let mut out = format!(
-        "url          {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nchip         {} {}\nvcek         from the {}\n",
+        "url          {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nauthority    {} ({})\nchip         {} {}\nvcek         from the {}\n",
         c.url,
         c.genesis,
         c.genesis_id,
         c.genesis_release,
         c.genesis_measurement,
         c.genesis_tcb,
+        c.handoff_authority,
+        if c.handoff_authority_known {
+            "the release workflow"
+        } else {
+            "unknown to this triton build"
+        },
         c.product,
         c.chip_id,
         c.vcek_source
     );
     for l in &c.live {
         out.push_str(&format!(
-            "live         {} measurement {} tcb {}: signed by the genesis CA\n",
-            l.release, l.measurement, l.tcb
+            "live         {} measurement {} tcb {} generation {} grants {}: signed by the genesis CA\n",
+            l.release, l.measurement, l.tcb, l.generation, l.grants
         ));
     }
     out.push_str(&format!(
@@ -833,11 +854,23 @@ pub(crate) mod tests {
         assert_eq!(c.genesis_release, RELEASE);
         assert_eq!(c.live.len(), 1);
         assert_eq!(c.live[0].release, RELEASE);
+        // The instance never took a handoff: its chain head is the genesis hash.
+        assert_eq!(c.live[0].generation, 0);
+        assert_eq!(c.live[0].chain_head, c.genesis);
+        assert_eq!(c.live[0].grants, 0);
+        // The genesis doc names the handoff authority of the build that ran genesis.
+        assert_eq!(c.handoff_authority, record.doc.handoff_authority);
+        assert!(c.handoff_authority_known);
         assert_eq!(c.evidence_release, RELEASE);
         assert_eq!(c.nonce, hex::encode(NONCE));
         let text = render(&c);
         assert!(text.contains(&format!("genesis      {}\n", c.genesis)));
         assert!(text.contains("fresh for nonce"));
+        assert!(text.contains(&format!(
+            "authority    {} (the release workflow)\n",
+            c.handoff_authority
+        )));
+        assert!(text.contains("generation 0 grants 0: signed"));
     }
 
     #[test]

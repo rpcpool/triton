@@ -12,7 +12,7 @@ use triton_attest::testing::{self, ReportFields};
 use triton_attest::{Allowlist, Expectations, Revocations, Tcb, verify_evidence, verify_leaf};
 use x509_cert::der::{Decode as _, Encode as _};
 
-use crate::boot::{self, GENESIS_PENDING_FILE, GENESIS_RECORD_FILE, Header, Origin};
+use crate::boot::{self, FORMAT_FILE, GENESIS_PENDING_FILE, GENESIS_RECORD_FILE, Header, Origin};
 use crate::disk::Storage as _;
 use crate::doubles::{FakeDisk, FakePsp, FakeReports};
 use crate::evidence::{self, EvidenceResponse};
@@ -261,6 +261,71 @@ fn a_blank_disk_runs_genesis_once_then_unseals() {
     assert_eq!(*again.state.tmk, *first.state.tmk);
     assert_eq!(*disk.opens.borrow(), [true, false]);
     assert_eq!(disk.writes.borrow().len(), 2);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn genesis_writes_the_layout_marker_and_later_boots_check_it() {
+    let disk = disk();
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    let start = |release: &str| {
+        boot::read_header(&disk).and_then(|h| boot::start(&disk, &h, &psp, &me, release, &ZERO_TCB))
+    };
+    let first = start(RELEASE).unwrap();
+    finish_genesis(&disk.dir, &first.state);
+    let path = disk.dir.join(FORMAT_FILE);
+    let marker = format!(r#"{{"release":"{RELEASE}","v":1}}"#);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), marker);
+    assert_eq!(boot::LAYOUT_VERSION, 1);
+
+    // A later release reads the marker and keeps it.
+    start("kbs-v9.9.9").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), marker);
+    // A later minor revision may add fields.
+    std::fs::write(&path, r#"{"release":"kbs-v9.9.9","trustee":"x","v":1}"#).unwrap();
+    assert_eq!(boot::check_format(&disk.dir, RELEASE).unwrap(), 1);
+
+    // A newer layout, version 0 and a marker that does not parse all stop the boot.
+    for (bad, want) in [
+        (r#"{"release":"kbs-v9.9.9","v":2}"#, "newer than version 1"),
+        (r#"{"release":"kbs-v9.9.9","v":0}"#, "layout version 0"),
+        (r#"{"release":"kbs-v9.9.9"}"#, "not a layout marker"),
+        ("", "not a layout marker"),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let err = start(RELEASE).unwrap_err();
+        assert!(matches!(err, Error::Disk(_)), "{err}");
+        assert!(err.to_string().contains(want), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
+    assert!(
+        boot::check_format(&disk.dir, RELEASE)
+            .unwrap_err()
+            .to_string()
+            .starts_with("data disk: ")
+    );
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_data_area_without_a_layout_marker_is_layout_1() {
+    let disk = disk();
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    finish_genesis(&disk.dir, &first);
+    // A disk from a build without the marker.
+    let path = disk.dir.join(FORMAT_FILE);
+    std::fs::remove_file(&path).unwrap();
+    let header = boot::read_header(&disk).unwrap();
+    let booted = boot::start(&disk, &header, &psp, &me, "kbs-v9.9.9", &ZERO_TCB).unwrap();
+    assert_eq!(*booted.state.tmk, *first.tmk);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        r#"{"release":"kbs-v9.9.9","v":1}"#
+    );
+    assert!(disk.dir.join(GENESIS_RECORD_FILE).exists());
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
@@ -726,6 +791,22 @@ fn the_live_leaf_must_come_from_the_genesis_ca() {
     .unwrap();
     assert_eq!(binding.ca_pub, doc.ca_pub);
     assert_eq!(verified.release, RELEASE);
+    // Genesis is generation 0, and its chain head is the genesis hash.
+    assert_eq!(binding.generation, 0);
+    assert_eq!(binding.chain_head, hex::encode(doc.hash().unwrap()));
+    // The same leaf fails against a genesis doc with another hash.
+    let moved = triton_attest::GenesisDoc {
+        release: "kbs-v9.9.9".into(),
+        ..doc.clone()
+    };
+    let err = triton_attest::verify_leaf_for_genesis(
+        &same.leaf_der,
+        &moved,
+        &expect(&allow, &none),
+        &testing::roots(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, triton_attest::Error::Binding(_)), "{err}");
     // Another TMK is another CA: it fails even with a valid attested leaf.
     let other = instance(&reports, &[8u8; 32]);
     let err = triton_attest::verify_leaf_for_genesis(
@@ -801,13 +882,27 @@ fn names() -> ServerNames {
     }
 }
 
+fn genesis_hash(tmk: &[u8; 32]) -> [u8; 64] {
+    boot::genesis_doc(tmk, RELEASE).unwrap().hash().unwrap()
+}
+
 fn instance(reports: &FakeReports, tmk: &[u8; 32]) -> Instance {
     instance_for(reports, tmk, RELEASE)
 }
 
 fn instance_for(reports: &FakeReports, tmk: &[u8; 32], release: &str) -> Instance {
     let keys = DerivedKeys::derive(tmk, 0);
-    Instance::new(&keys, 0, release, &names(), reports, &testing::roots()).unwrap()
+    let genesis = genesis_hash(tmk);
+    Instance::new(
+        &keys,
+        0,
+        &genesis,
+        release,
+        &names(),
+        reports,
+        &testing::roots(),
+    )
+    .unwrap()
 }
 
 fn allowlist(fields: &ReportFields) -> Allowlist {
@@ -1552,9 +1647,18 @@ fn the_leaf_names_every_configured_server_name_and_nothing_else() {
     let reports = FakeReports::new(ReportFields::default());
     let names = ServerNames::parse("kbs.ontriton.io kbs.example.org 192.0.2.52").unwrap();
     let keys = DerivedKeys::derive(&[3; 32], 0);
-    let leaf = Instance::new(&keys, 0, RELEASE, &names, &reports, &testing::roots())
-        .unwrap()
-        .leaf_der;
+    let genesis = genesis_hash(&[3; 32]);
+    let leaf = Instance::new(
+        &keys,
+        0,
+        &genesis,
+        RELEASE,
+        &names,
+        &reports,
+        &testing::roots(),
+    )
+    .unwrap()
+    .leaf_der;
     for host in [
         "kbs.ontriton.io",
         "KBS.ontriton.io.",

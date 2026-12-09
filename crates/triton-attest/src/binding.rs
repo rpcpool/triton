@@ -17,7 +17,9 @@ pub const EVIDENCE_DOMAIN: &[u8] = b"triton-kbs/v1 evidence";
 /// `{v:1, tls_spki_sha256, hpke_pub, token_pub, reg_pub, ca_pub, release, host_data:0,
 /// state_version, ca_epoch}`. Public keys are base64url without padding; this crate does not
 /// interpret them. `state_version` and `ca_epoch` come from the sealed state, so a client can
-/// require that they never go down.
+/// require that they never go down. `generation` counts handoffs and `chain_head` is 128 hex:
+/// the genesis hash at generation 0, then the hash of the latest handoff record. `grants` counts
+/// the handoff grants that this instance and its predecessors gave; it is 0 until a grant.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BindingDoc {
@@ -31,6 +33,9 @@ pub struct BindingDoc {
     pub host_data: u32,
     pub state_version: u64,
     pub ca_epoch: u32,
+    pub generation: u64,
+    pub chain_head: String,
+    pub grants: u64,
 }
 
 impl BindingDoc {
@@ -50,6 +55,16 @@ impl BindingDoc {
         if !hex_ok {
             return Err(Error::Binding(
                 "tls_spki_sha256 must be 64 lowercase hex characters".into(),
+            ));
+        }
+        let head_ok = self.chain_head.len() == 128
+            && self
+                .chain_head
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !head_ok {
+            return Err(Error::Binding(
+                "chain_head must be 128 lowercase hex characters".into(),
             ));
         }
         for (name, value) in [
@@ -74,9 +89,12 @@ impl BindingDoc {
         self.validate()?;
         // Keys in byte order; values are validated above, so none needs escaping.
         let json = format!(
-            r#"{{"ca_epoch":{},"ca_pub":"{}","host_data":{},"hpke_pub":"{}","reg_pub":"{}","release":"{}","state_version":{},"tls_spki_sha256":"{}","token_pub":"{}","v":{}}}"#,
+            r#"{{"ca_epoch":{},"ca_pub":"{}","chain_head":"{}","generation":{},"grants":{},"host_data":{},"hpke_pub":"{}","reg_pub":"{}","release":"{}","state_version":{},"tls_spki_sha256":"{}","token_pub":"{}","v":{}}}"#,
             self.ca_epoch,
             self.ca_pub,
+            self.chain_head,
+            self.generation,
+            self.grants,
             self.host_data,
             self.hpke_pub,
             self.reg_pub,
@@ -103,6 +121,17 @@ impl BindingDoc {
         let mut h = Sha512::new_with_prefix(DOMAIN);
         h.update(self.canonical_json()?);
         Ok(h.finalize().into())
+    }
+
+    /// Checks the chain start: at generation 0 `chain_head` is the genesis hash. A later
+    /// generation names a handoff record, which the caller verifies through the chain.
+    pub fn check_chain_start(&self, genesis_hash: &[u8; 64]) -> Result<()> {
+        if self.generation == 0 && self.chain_head != hex::encode(genesis_hash) {
+            return Err(Error::Binding(
+                "chain_head at generation 0 is not the genesis hash".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Checks that `tls_spki_sha256` names the key in this DER leaf certificate.
@@ -155,6 +184,9 @@ mod tests {
             host_data: 0,
             state_version: 7,
             ca_epoch: 2,
+            generation: 0,
+            chain_head: "cd".repeat(64),
+            grants: 0,
         }
     }
 
@@ -164,7 +196,10 @@ mod tests {
         assert_eq!(
             json,
             concat!(
-                r#"{"ca_epoch":2,"ca_pub":"Y2E-_w","host_data":0,"hpke_pub":"aHBrZQ","reg_pub":"cmVn","#,
+                r#"{"ca_epoch":2,"ca_pub":"Y2E-_w","chain_head":""#,
+                "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                r#"","generation":0,"grants":0,"host_data":0,"hpke_pub":"aHBrZQ","reg_pub":"cmVn","#,
                 r#""release":"kbs-v0.1.0","state_version":7,"tls_spki_sha256":"abababababababababababababababababababababababababababababababab","#,
                 r#""token_pub":"dG9rZW4","v":1}"#
             )
@@ -190,6 +225,9 @@ mod tests {
             ("host_data", d.host_data.into()),
             ("state_version", d.state_version.into()),
             ("ca_epoch", d.ca_epoch.into()),
+            ("generation", d.generation.into()),
+            ("chain_head", d.chain_head.clone().into()),
+            ("grants", d.grants.into()),
         ]
         .into_iter()
         .collect();
@@ -218,6 +256,18 @@ mod tests {
             },
             BindingDoc {
                 ca_epoch: 3,
+                ..d.clone()
+            },
+            BindingDoc {
+                generation: 1,
+                ..d.clone()
+            },
+            BindingDoc {
+                chain_head: "ce".repeat(64),
+                ..d.clone()
+            },
+            BindingDoc {
+                grants: 1,
                 ..d.clone()
             },
         ] {
@@ -271,10 +321,58 @@ mod tests {
                 release: "v0.1.0".into(),
                 ..doc()
             },
+            BindingDoc {
+                chain_head: "cd".repeat(63),
+                ..doc()
+            },
+            BindingDoc {
+                chain_head: "CD".repeat(64),
+                ..doc()
+            },
         ];
         for d in bad {
             assert!(d.canonical_json().is_err(), "{d:?}");
         }
+    }
+
+    #[test]
+    fn report_data_known_answer() {
+        // printf 'triton-kbs/v1%s' "$json" | sha512sum, for the JSON in the test above.
+        assert_eq!(
+            hex::encode(doc().report_data().unwrap()),
+            "6d0c4c1f9ffc5cbc862c2cab73da0374e6150765e5e9f68d80264b483231a94923994c17cf48b2a3aa66cc6af9e6cec90e020eec06d8604ee7abf0dc95743489"
+        );
+    }
+
+    #[test]
+    fn docs_without_the_handoff_fields_are_rejected() {
+        let json = String::from_utf8(doc().canonical_json().unwrap()).unwrap();
+        let head = format!(r#""chain_head":"{}","#, "cd".repeat(64));
+        for missing in [
+            json.replace(&head, ""),
+            json.replace(r#""generation":0,"#, ""),
+            json.replace(r#""grants":0,"#, ""),
+        ] {
+            assert_ne!(missing, json);
+            assert!(BindingDoc::from_canonical_json(missing.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_later_generation_parses_and_only_generation_0_pins_the_chain_head() {
+        let genesis = [0xcd; 64];
+        doc().check_chain_start(&genesis).unwrap();
+        assert!(doc().check_chain_start(&[0xce; 64]).is_err());
+        // A handoff raises the generation and names a record this build cannot check yet.
+        let later = BindingDoc {
+            generation: u64::MAX,
+            chain_head: "ef".repeat(64),
+            grants: u64::MAX,
+            ..doc()
+        };
+        let json = later.canonical_json().unwrap();
+        assert_eq!(BindingDoc::from_canonical_json(&json).unwrap(), later);
+        later.check_chain_start(&genesis).unwrap();
     }
 
     #[test]

@@ -8,6 +8,13 @@ use triton_attest::Product;
 
 use crate::{Result, err};
 
+/// Reserved for handoff: the boot mode of a receiving instance. The launcher never passes it.
+pub const FW_CFG_BOOT_MODE: &str = "opt/one.triton/boot-mode";
+/// Reserved for handoff: the transfer seal and chain to adopt. The launcher never passes it.
+pub const FW_CFG_ADOPT_SEAL: &str = "opt/one.triton/adopt-seal";
+/// The fw_cfg names that no other feature may take.
+pub const FW_CFG_RESERVED: [&str; 2] = [FW_CFG_BOOT_MODE, FW_CFG_ADOPT_SEAL];
+
 /// The fw_cfg file that the init reads the certificate table from.
 pub const FW_CFG_NAME: &str = "opt/one.triton/snp-certs";
 
@@ -326,5 +333,27 @@ mod tests {
         }
         assert!(check_path("image", Path::new("/nix/store/x,y")).is_err());
         assert!(check_path("image", Path::new("/nix/store/x-y")).is_ok());
+    }
+
+    #[test]
+    fn reserved_fw_cfg_names_are_never_passed() {
+        assert_eq!(
+            FW_CFG_RESERVED,
+            ["opt/one.triton/boot-mode", "opt/one.triton/adopt-seal"]
+        );
+        assert!(!FW_CFG_RESERVED.contains(&FW_CFG_NAME));
+        let f = Fixture::new("reserved");
+        let argv = f.argv();
+        let files: Vec<&String> = argv
+            .iter()
+            .zip(&argv[1..])
+            .filter_map(|(flag, value)| (flag == "-fw_cfg").then_some(value))
+            .collect();
+        assert!(!files.is_empty());
+        for value in &argv {
+            for name in FW_CFG_RESERVED {
+                assert!(!value.contains(name), "{value}");
+            }
+        }
     }
 }
