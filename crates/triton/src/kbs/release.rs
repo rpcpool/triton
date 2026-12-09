@@ -2,6 +2,7 @@
 //! `SHA256SUMS` lists its hash and the release workflow of this repository signed `SHA256SUMS`.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -185,17 +186,7 @@ pub fn load(dir: &Path, tags: &[String]) -> anyhow::Result<Releases> {
     let mut measured = Vec::new();
     for tag in tags {
         check_release_tag(tag)?;
-        let folder = dir.join(tag);
-        let read = |name: &str| {
-            let path = folder.join(name);
-            std::fs::read(&path).with_context(|| {
-                format!(
-                    "read {}; run `triton kbs fetch-release {tag}` first",
-                    path.display()
-                )
-            })
-        };
-        let [sums, bundle, json] = [read(ASSETS[0])?, read(ASSETS[1])?, read(ASSETS[2])?];
+        let [sums, bundle, json] = read_assets(dir, tag)?;
         for (m, policy) in verify_assets(tag, &sums, &bundle, &json, &root)? {
             releases.push(AllowlistEntry {
                 release: tag.clone(),
@@ -256,13 +247,8 @@ pub fn save(
         let path = tmp.path().join(name);
         std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
     }
-    let lock_path = dir.join(format!(".{tag}.lock"));
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("open {}", lock_path.display()))?;
+    let lock_path = lock_path(dir, tag);
+    let lock = open_lock(&lock_path)?;
     lock.lock()
         .with_context(|| format!("lock {}", lock_path.display()))?;
     let folder = dir.join(tag);
@@ -281,6 +267,45 @@ pub fn save(
     std::fs::rename(tmp.path(), &folder).with_context(|| format!("save {}", folder.display()))?;
     let _ = tmp.keep();
     Ok(())
+}
+
+fn lock_path(dir: &Path, tag: &str) -> PathBuf {
+    dir.join(format!(".{tag}.lock"))
+}
+
+fn open_lock(path: &Path) -> anyhow::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.
+fn read_assets(dir: &Path, tag: &str) -> anyhow::Result<[Vec<u8>; 3]> {
+    let path = lock_path(dir, tag);
+    // A cache this user cannot write is read unlocked. A mixed read then fails verification.
+    let lock = match open_lock(&path) {
+        Ok(f) => Some(f),
+        Err(_) => File::open(&path).ok(),
+    };
+    if let Some(f) = &lock {
+        f.lock_shared()
+            .with_context(|| format!("lock {}", path.display()))?;
+    }
+    let folder = dir.join(tag);
+    let read = |name: &str| {
+        let path = folder.join(name);
+        std::fs::read(&path).with_context(|| {
+            format!(
+                "read {}; run `triton kbs fetch-release {tag}` first",
+                path.display()
+            )
+        })
+    };
+    Ok([read(ASSETS[0])?, read(ASSETS[1])?, read(ASSETS[2])?])
 }
 
 /// Whether the saved assets in `folder` verify for `tag`.
@@ -425,6 +450,26 @@ mod tests {
         });
         assert_eq!(read_all(&folder), vec![vec![7u8]; 3]);
         assert_eq!(entries(dir.path()), [TAG]);
+    }
+
+    #[test]
+    fn readers_never_see_a_repair_half_done() {
+        let dir = tempfile::tempdir().unwrap();
+        save_valid(dir.path(), 1, 1).unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in 0..300u32 {
+                    // Each save finds the copy invalid and swaps in a new one.
+                    save_valid(dir.path(), 1 + (i % 2) as u8, 0).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let [a, b, c] = read_assets(dir.path(), TAG).unwrap();
+                assert!(a == b && b == c, "assets from two copies");
+            }
+        });
     }
 
     #[test]
