@@ -51,11 +51,25 @@ struct Account {
 }
 
 /// A registry token from the scheduler. The registry reads `token` as the Basic auth password.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct RegistryToken {
     pub registry: String,
     pub username: String,
     pub token: String,
+    /// RFC 3339 UTC.
+    #[serde(default)]
+    pub expires_at: String,
+    /// `<registry>/<account>/`: the repositories the token reaches.
+    #[serde(default)]
+    pub repository_prefix: String,
+}
+
+/// What a registry token allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryScope {
+    Push,
+    Pull,
 }
 
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
@@ -91,7 +105,19 @@ impl Client {
 
     /// A push token for the caller's repositories in the machine registry.
     pub async fn registry_push_token(&self) -> anyhow::Result<RegistryToken> {
-        let body = serde_json::json!({ "scope": "push" });
+        self.registry_token(RegistryScope::Push, None).await
+    }
+
+    /// A registry token for the caller's repositories. The API picks the TTL when it is `None`.
+    pub async fn registry_token(
+        &self,
+        scope: RegistryScope,
+        ttl_seconds: Option<u64>,
+    ) -> anyhow::Result<RegistryToken> {
+        let mut body = serde_json::json!({ "scope": scope });
+        if let Some(ttl) = ttl_seconds {
+            body["ttl_seconds"] = ttl.into();
+        }
         self.must(Method::POST, "/v1/registry/token", Some(&body))
             .await
     }
