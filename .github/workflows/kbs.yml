@@ -51,13 +51,13 @@ jobs:
         run: kbs/sync-lock.sh --check
 
       - name: Check formatting
-        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc --check
+        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --check
 
       - name: Run clippy
-        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc --all-targets -- -D warnings
+        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc
+        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox
 
       - name: Lint and test the insecure test boot build
         # The boot smoke test image enables this feature. The release image never does.
@@ -89,7 +89,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: cc
         run: |
           rustup target add x86_64-unknown-linux-musl
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-attest -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc --all-targets -- -D warnings
+          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-attest -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch -p triton-kbs-check --all-targets -- -D warnings
@@ -780,6 +780,10 @@ jobs:
             if grep -F 'failed after dispatch' console.log; then exit 1; fi
             if grep -E '^triton-kbs-writer: (put|delete|list): ' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-keyd: test: writer probes passed' console.log
+            # The writer lists from its own index. A killed writer comes back and sets the index equal to Trustee's list.
+            grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-writer exited with signal: 9 \(SIGKILL\); restart in 1s' console.log
+            grep -Fx 'triton-kbs-writer: index: reconciled with Trustee: 1 names, 1 added, 1 removed' console.log
+            grep -Fx 'triton-kbs-keyd: test: the writer restarted and reconciled its index: the marker without a resource is gone and the resource without a marker is listed' console.log
             # The writer's secret through Trustee's policy, with tokens shaped as the AS issues them.
             for line in 'its owner: 200' 'another owner: 403' 'its owner, missing tag: 404' 'a foreign signer: 401'; do
               grep -Fx "triton-kbs-keyd: test: stored secret for $line" console.log
@@ -790,7 +794,10 @@ jobs:
             grep -xE 'triton-kbs-keyd: locked [0-9]+ device nodes for root alone' console.log
             for svc in 'grpc-as runs as as (uid 601)' 'kbs runs as kbs (uid 602)' 'triton-kbs-writer runs as writer (uid 603)' 'triton-kbs-front runs as front (uid 604)'; do
               grep -Fx "triton-kbs-keyd: /sbin/$svc" console.log
-              grep -Fx "triton-kbs-keyd: test: /sbin/$svc and cannot be dumped" console.log
+            done
+            # The services carry the key holder's two seccomp filters. The front and the writer add their own two.
+            for svc in 'grpc-as runs as as (uid 601) under 2' 'kbs runs as kbs (uid 602) under 2' 'triton-kbs-writer runs as writer (uid 603) under 4' 'triton-kbs-front runs as front (uid 604) under 4'; do
+              grep -Fx "triton-kbs-keyd: test: /sbin/$svc seccomp filters and cannot be dumped" console.log
             done
             test "$(grep -cE '^triton-kbs-keyd: test: confined (as|kbs|writer): uid 60[123] alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, [1-9] of its own paths open, the memory of [0-9]+ processes denied$' console.log)" -eq 3
             # The front owns no file. It holds its channel and the listener and nothing else, it cannot
@@ -809,6 +816,23 @@ jobs:
             if grep -E '^triton-kbs-front: stopped' console.log; then exit 1; fi
             if grep -F 'FAILED' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-keyd: test: confined probes passed' console.log
+            # The key holder makes no network call once the services run.
+            grep -Fx 'triton-kbs-keyd: the key holder makes no network call from here on' console.log
+            grep -Fx 'triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or listen, no ptrace, mount or namespace; the channel socket pair still opens' console.log
+            # Inside each service's sandbox: Landlock closes every path and port outside its rules, and seccomp refuses the calls.
+            test "$(grep -cE '^triton-kbs-keyd: test: sandboxed (as|kbs|writer|front): Landlock ABI [0-9]+; [0-9]+ opens and writes outside its rules denied, [0-9]+ of its own paths open; 22 system calls refused$' console.log)" -eq 4
+            ports='of [443, 8080, 8081, 50004, 8082]'
+            grep -Fx "triton-kbs-keyd: test: sandboxed as: binds [50004] and connects to [] $ports" console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed kbs: binds [8080] and connects to [50004] $ports" console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed writer: binds [8081] and connects to [8080] $ports" console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed front: binds [] and connects to [8080, 8081] $ports" console.log
+            # The front and the writer then enter their own layer, and a call outside its list kills each.
+            grep -Fx "triton-kbs-keyd: test: sandboxed front: own layer: binds [] and connects to [8080, 8081] $ports; any call outside its list kills it" console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed writer: own layer: the admin key is closed, the index is open; binds [] and connects to [8080] $ports; any call outside its list kills it" console.log
+            for svc in front writer; do
+              grep -Fx "triton-kbs-keyd: test: sandboxed $svc: killed by SIGSYS at a call outside its list" console.log
+            done
+            grep -Fx 'triton-kbs-keyd: test: sandboxed probes passed' console.log
             grep -Fx 'triton-kbs-keyd: test: stored resource policy matches the image' console.log
             grep -Fx 'triton-kbs-keyd: test: tampered with the stored resource policy' console.log
             grep -Fx 'triton-kbs-keyd: test: kbs probes passed' console.log

@@ -9,5 +9,6 @@ members = [
     "kbs/triton-kbs-ipc",
     "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
+    "kbs/triton-kbs-sandbox",
     "kbs/triton-kbs-writer",
 ]

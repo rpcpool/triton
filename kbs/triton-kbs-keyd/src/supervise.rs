@@ -1,5 +1,5 @@
 //! Runs the services (Trustee's AS and KBS, the writer and the front) as children, each under its
-//! own identity, and restarts each with bounded backoff. After repeated failures the caller powers
+//! own identity and inside its Landlock rules, and restarts each with bounded backoff. After repeated failures the caller powers
 //! the VM off. tini, PID 1, reaps orphans.
 
 use std::time::Duration;
@@ -90,6 +90,11 @@ pub fn parse_commands(spec: Option<&str>) -> Result<Vec<Vec<String>>> {
 pub struct Service {
     argv: Vec<String>,
     user: Option<User>,
+    /// The Landlock rules that the service enters before exec. A service has them always.
+    #[cfg(target_os = "linux")]
+    rules: Option<triton_kbs_sandbox::fence::Rules>,
+    /// A directory that the service gets as an open descriptor, its last argument.
+    handoff: Option<std::path::PathBuf>,
     /// The front alone: its channel to the key holder and the listener, new at each start.
     #[cfg(target_os = "linux")]
     link: Option<std::sync::Arc<crate::front::Link>>,
@@ -101,13 +106,21 @@ impl Service {
         let path = argv
             .first()
             .ok_or_else(|| Error::Config("empty child command".into()))?;
-        let user = Some(confine::service_user(path)?);
-        Ok(Self {
+        let user = confine::service_user(path)?;
+        Ok(Self::confined(argv, user))
+    }
+
+    /// `argv` as the service of `user` runs: its identity, its rules and its directory.
+    fn confined(argv: Vec<String>, user: User) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            rules: argv.first().map(|program| confine::rules(user, program)),
+            handoff: confine::handoff(user),
             argv,
-            user,
+            user: Some(user),
             #[cfg(target_os = "linux")]
             link: None,
-        })
+        }
     }
 
     /// True for the front, the one service that the key holder links to itself.
@@ -122,14 +135,22 @@ impl Service {
         self
     }
 
-    /// Any command under `user`, for the test boot's probes.
-    #[cfg(feature = "insecure-test-boot")]
+    /// Any command under the identity of `user` alone, for the test boot's probes.
+    #[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
     pub fn with_user(argv: Vec<String>, user: User) -> Self {
         Self {
             argv,
             user: Some(user),
+            rules: None,
+            handoff: None,
             link: None,
         }
+    }
+
+    /// Any command confined as the service of `user` is, for the test boot's probes.
+    #[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
+    pub fn as_service(argv: Vec<String>, user: User) -> Self {
+        Self::confined(argv, user)
     }
 
     /// A command that keeps the caller's identity, for unit tests without root.
@@ -139,7 +160,19 @@ impl Service {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             user: None,
             #[cfg(target_os = "linux")]
+            rules: None,
+            handoff: None,
+            #[cfg(target_os = "linux")]
             link: None,
+        }
+    }
+
+    /// A command that keeps the caller's identity and enters `rules`.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fenced(argv: &[&str], rules: triton_kbs_sandbox::fence::Rules) -> Self {
+        Self {
+            rules: Some(rules),
+            ..Self::unconfined(argv)
         }
     }
 
@@ -170,17 +203,45 @@ impl Service {
 
 #[cfg(target_os = "linux")]
 impl Service {
-    /// Starts the command. A linked service gets a new channel, served from its start to its exit.
+    /// Starts the command from the spawn thread. The child drops to its identity, enters its
+    /// rules and then executes. A linked service gets a new channel, served from its start to
+    /// its exit.
     pub fn start(&self) -> std::io::Result<tokio::process::Child> {
+        use std::os::fd::AsRawFd as _;
+
         let mut command = self.command();
+        if let Some(rules) = &self.rules {
+            // Built at each start, so the rules name the files as they are now.
+            let fence = rules.build().map_err(std::io::Error::other)?;
+            // SAFETY: enter makes two direct system calls, as the fork child requires.
+            unsafe { command.pre_exec(move || fence.enter()) };
+        }
+        let handoff = match &self.handoff {
+            Some(path) => Some(open_dir(path)?),
+            None => None,
+        };
+        if let Some(dir) = &handoff {
+            let fd = dir.as_raw_fd();
+            command.arg(fd.to_string());
+            // SAFETY: the closure makes one fcntl call and allocates nothing.
+            unsafe { command.pre_exec(move || crate::front::inherit(fd)) };
+        }
         let Some(link) = &self.link else {
-            return command.spawn();
+            return crate::sandbox::spawn(command);
         };
         let attached = link.attach(&mut command)?;
-        let child = command.spawn()?;
+        let child = crate::sandbox::spawn(command)?;
         attached.serve()?;
         Ok(child)
     }
+}
+
+/// Opens a directory that is no link. The descriptor closes on exec unless the child keeps it.
+#[cfg(target_os = "linux")]
+fn open_dir(path: &std::path::Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(open(path, flags, Mode::empty())?)
 }
 
 /// The build-time services with their identities. See [`parse_commands`] for the format.
@@ -353,5 +414,54 @@ mod tests {
             matches!(&err, Error::Supervise(m) if m.contains("did not start")),
             "{err}"
         );
+    }
+
+    /// A service enters its rules before exec: it reads what they name and nothing else.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fenced_child_reads_only_its_rules() {
+        use triton_kbs_sandbox::fence::Rules;
+        let dir = std::env::temp_dir().join(format!("supervise-fence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("handoff")).unwrap();
+        std::fs::write(dir.join("mine"), "x\n").unwrap();
+        std::fs::write(dir.join("other"), "x\n").unwrap();
+        let system: Vec<std::path::PathBuf> =
+            ["/bin", "/usr", "/lib", "/lib64", "/etc/ld.so.cache"]
+                .into_iter()
+                .map(Into::into)
+                .filter(|p: &std::path::PathBuf| p.exists())
+                .collect();
+        let rules = Rules {
+            execute: system.clone(),
+            read: system.into_iter().chain([dir.join("mine")]).collect(),
+            write: vec![dir.join("handoff")],
+            ..Rules::default()
+        };
+        let run = async |script: String, rules: &Rules| {
+            let mut service = Service::fenced(&["/bin/sh", "-c", &script], rules.clone());
+            service.handoff = Some(dir.join("handoff"));
+            service.start().unwrap().wait().await.unwrap().success()
+        };
+        let path = |name: &str| dir.join(name).display().to_string();
+        assert!(run(format!("read x < {}", path("mine")), &rules).await);
+        assert!(!run(format!("read x < {}", path("other")), &rules).await);
+        assert!(!run(format!("echo x > {}", path("mine")), &rules).await);
+        assert!(!run("read x < /proc/self/status".into(), &rules).await);
+        // The handoff directory arrives as the last argument, an open descriptor: sh sees it as $0.
+        let script = format!(
+            "test -d /proc/self/fd/$0 || test \"$0\" -ge 3 && echo x > {}",
+            path("handoff/f")
+        );
+        assert!(run(script, &rules).await);
+        assert_eq!(std::fs::read(dir.join("handoff/f")).unwrap(), b"x\n");
+        // A path that is missing fails the start: no service runs outside its rules.
+        let missing = Rules {
+            read: vec![dir.join("none")],
+            ..rules.clone()
+        };
+        let service = Service::fenced(&["/bin/sh", "-c", "true"], missing);
+        assert!(service.start().is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -70,6 +70,7 @@ pub fn serve_and_probe(
 ) -> Result<()> {
     trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
     crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
+    confine::own_dir(state_dir, confine::WRITER_INDEX, confine::WRITER.id)?;
     let store = Path::new(config::KDS_STORE);
     trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
     for path in trustee::vcek_paths(store, reports.vcek()) {
@@ -134,18 +135,57 @@ pub fn serve_and_probe(
     let probe_link = Arc::new(link.with_context(Arc::new(probe_context))?);
     let port = link.local_addr()?.port();
     let services = supervise::link_front(services, link)?;
-    runtime.block_on(async move {
-        tokio::select! {
-            stopped = supervise::run_all(services) => Err(stopped),
-            probed = async {
-                probe(port, &ca, state_dir, &keys, probe_link).await?;
+    // The probes connect as a client does, which no key holder thread may. So they run on a
+    // thread that starts before this one enters the key holder filter.
+    let (done, probed) = tokio::sync::oneshot::channel();
+    let state_dir = state_dir.to_owned();
+    let probes = move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Io("probe runtime".into(), e));
+        let result = runtime.and_then(|runtime| {
+            runtime.block_on(async {
+                probe(port, &ca, &state_dir, &keys, probe_link).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => eprintln!("triton-kbs-keyd: test: request over the forwarded port"),
-                    Err(_) => eprintln!("triton-kbs-keyd: test: no request over the forwarded port"),
+                    Err(_) => {
+                        eprintln!("triton-kbs-keyd: test: no request over the forwarded port")
+                    }
                 }
                 outbound().await;
                 Ok(())
-            } => probed,
+            })
+        });
+        let _ = done.send(result);
+    };
+    std::thread::Builder::new()
+        .name("probe".into())
+        .spawn(probes)
+        .map_err(|e| Error::Io("probe thread".into(), e))?;
+    // As in the release boot: this thread enters the filter, then supervises.
+    crate::sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
+    eprintln!("triton-kbs-keyd: the key holder makes no network call from here on");
+    let check = |thread: &str| {
+        crate::sandbox::check_key_holder_thread()
+            .map_err(|why| Error::Supervise(format!("test probe: key holder {thread}: {why}")))
+    };
+    check("main thread")?;
+    runtime.block_on(async move {
+        let worker = tokio::spawn(async move { check("runtime thread") });
+        let blocking = tokio::task::spawn_blocking(move || check("blocking thread"));
+        for thread in [worker, blocking] {
+            thread
+                .await
+                .map_err(|e| Error::Supervise(format!("test probe: key holder: {e}")))??;
+        }
+        eprintln!(
+            "triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or              listen, no ptrace, mount or namespace; the channel socket pair still opens"
+        );
+        tokio::select! {
+            stopped = supervise::run_all(services) => Err(stopped),
+            probed = probed => probed
+                .unwrap_or_else(|_| Err(Error::Supervise("test probe: the probes stopped".into()))),
         }
     })
 }
@@ -257,6 +297,7 @@ async fn probe(
     }
     tokens(&client, keys).await?;
     writer(&client, state_dir).await?;
+    writer_index(&client, state_dir).await?;
     released(&client, keys).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
@@ -635,6 +676,74 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         return Err(failed("writer list after delete", &r));
     }
     eprintln!("triton-kbs-keyd: test: writer probes passed");
+    Ok(())
+}
+
+/// Checks the writer's index on the disk, then breaks it both ways and kills the writer. The
+/// new writer serves from the index at once and sets it equal to Trustee's list.
+async fn writer_index(client: &Client, state_dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let owner = writer_testing::TEST_OWNER;
+    let bad = |why: &str| Error::Supervise(format!("test probe: writer index: {why}"));
+    let index = state_dir.join(confine::WRITER_INDEX);
+    let secrets = index.join(owner).join("secret");
+    let io = |e| Error::Io(index.display().to_string(), e);
+    let root = std::fs::metadata(&index).map_err(io)?;
+    if (root.uid(), root.mode() & 0o7777) != (confine::WRITER.id, 0o700) {
+        return Err(bad("the directory is not the writer's alone"));
+    }
+    let marker = std::fs::symlink_metadata(secrets.join("probe")).map_err(io)?;
+    if !marker.is_file() || marker.len() != 0 || marker.uid() != confine::WRITER.id {
+        return Err(bad("secret/probe has no empty marker of the writer"));
+    }
+    if index.join(owner).join("registry").exists() {
+        return Err(bad("the deleted registry/auth left its directory"));
+    }
+    // A marker with no resource, and a resource with no marker.
+    std::fs::write(secrets.join("orphan"), "").map_err(io)?;
+    std::fs::remove_file(secrets.join("probe")).map_err(io)?;
+    let list_path = format!("/triton/v1/resource/{owner}");
+    let auth = || bearer(&Claims::new(owner, now()));
+    let r = client
+        .tls("GET", &list_path, &[("authorization", &auth())], "")
+        .await?;
+    if r.status != 200 || r.body != r#"{"resources":[{"type":"secret","tag":"orphan"}]}"# {
+        return Err(failed("writer list from a changed index", &r));
+    }
+    let pid = super::confined::pid_of(confine::WRITER_BINARY)
+        .ok_or_else(|| bad("the writer is not running"))?;
+    // SAFETY: kill takes a pid and a signal number.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } != 0 {
+        return Err(Error::Io(
+            "kill the writer".into(),
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let want = r#"{"resources":[{"type":"secret","tag":"probe"}]}"#;
+    let started = Instant::now();
+    loop {
+        let listed = client
+            .tls("GET", &list_path, &[("authorization", &auth())], "")
+            .await;
+        match listed {
+            Ok(r) if r.status == 200 && r.body == want => break,
+            Ok(r) if started.elapsed() > READY_TIMEOUT => {
+                return Err(failed("writer list after its restart", &r));
+            }
+            Err(e) if started.elapsed() > READY_TIMEOUT => return Err(e),
+            _ => sleep(Duration::from_millis(500)).await,
+        }
+    }
+    if super::confined::pid_of(confine::WRITER_BINARY).is_none_or(|new| new == pid) {
+        return Err(bad("no new writer process"));
+    }
+    if secrets.join("orphan").exists() || !secrets.join("probe").is_file() {
+        return Err(bad("the restart did not reconcile the markers"));
+    }
+    eprintln!(
+        "triton-kbs-keyd: test: the writer restarted and reconciled its index: the marker \
+         without a resource is gone and the resource without a marker is listed"
+    );
     Ok(())
 }
 

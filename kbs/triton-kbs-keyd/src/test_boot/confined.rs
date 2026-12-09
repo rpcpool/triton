@@ -1,7 +1,7 @@
-//! INSECURE TEST BUILD only: proves the service identities from the inside. The test init
-//! starts itself once under each service identity, through the supervisor's own drop, and that
-//! child tries to open what the identity must not reach. Under the front's identity it also gets
-//! a channel and the listener as the front does, and tries what the channel must refuse.
+//! INSECURE TEST BUILD only: proves the service identities and sandboxes from the inside. The
+//! test init starts itself under each service identity, through the supervisor's own start:
+//! once with the identity alone, and once inside the Landlock rules and the seccomp filter of
+//! that service. Each child tries what the service must not reach.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -263,6 +263,294 @@ fn open(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The second argument of a child that runs inside the sandbox of its service.
+const SANDBOXED: &str = "sandboxed";
+/// TCP ports on loopback: the public port, the three services, and one that nothing uses.
+const PORTS: [u16; 5] = [
+    443,
+    config::TRUSTEE_PORT,
+    config::WRITER_PORT,
+    config::AS_PORT,
+    8082,
+];
+
+/// One system call with integer arguments. Returns the result, or the negative error number.
+fn raw(nr: libc::c_long, a: u64, b: u64, c: u64) -> i64 {
+    // SAFETY: each caller passes integers and null pointers, which the kernel checks.
+    let rc = unsafe { libc::syscall(nr, a, b, c, 0u64, 0u64) };
+    if rc < 0 {
+        -i64::from(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    } else {
+        rc
+    }
+}
+
+/// The calls that the filter of every service answers with an error, and that error.
+fn refused_calls() -> Vec<(&'static str, i64, i64)> {
+    let eperm = -i64::from(libc::EPERM);
+    let socket = |domain: i32, kind: i32| {
+        raw(
+            libc::SYS_socket,
+            domain as u64,
+            (kind | libc::SOCK_CLOEXEC) as u64,
+            0,
+        )
+    };
+    vec![
+        (
+            "ptrace",
+            raw(libc::SYS_ptrace, libc::PTRACE_TRACEME as u64, 0, 0),
+            eperm,
+        ),
+        (
+            "process_vm_readv",
+            raw(libc::SYS_process_vm_readv, 1, 0, 0),
+            eperm,
+        ),
+        ("mount", raw(libc::SYS_mount, 0, 0, 0), eperm),
+        ("umount2", raw(libc::SYS_umount2, 0, 0, 0), eperm),
+        ("pivot_root", raw(libc::SYS_pivot_root, 0, 0, 0), eperm),
+        ("kexec_load", raw(libc::SYS_kexec_load, 0, 0, 0), eperm),
+        ("init_module", raw(libc::SYS_init_module, 0, 0, 0), eperm),
+        (
+            "finit_module",
+            raw(libc::SYS_finit_module, u64::MAX, 0, 0),
+            eperm,
+        ),
+        ("bpf", raw(libc::SYS_bpf, 0, 0, 0), eperm),
+        (
+            "perf_event_open",
+            raw(libc::SYS_perf_event_open, 0, 0, 0),
+            eperm,
+        ),
+        ("userfaultfd", raw(libc::SYS_userfaultfd, 0, 0, 0), eperm),
+        (
+            "io_uring_setup",
+            raw(libc::SYS_io_uring_setup, 0, 0, 0),
+            eperm,
+        ),
+        ("keyctl", raw(libc::SYS_keyctl, 0, 0, 0), eperm),
+        ("add_key", raw(libc::SYS_add_key, 0, 0, 0), eperm),
+        ("request_key", raw(libc::SYS_request_key, 0, 0, 0), eperm),
+        ("unshare", raw(libc::SYS_unshare, 0, 0, 0), eperm),
+        ("setns", raw(libc::SYS_setns, u64::MAX, 0, 0), eperm),
+        (
+            "a netlink socket",
+            socket(libc::AF_NETLINK, libc::SOCK_RAW),
+            eperm,
+        ),
+        (
+            "a packet socket",
+            socket(libc::AF_PACKET, libc::SOCK_RAW),
+            eperm,
+        ),
+        (
+            "a raw IP socket",
+            socket(libc::AF_INET, libc::SOCK_RAW),
+            eperm,
+        ),
+        (
+            "a UDP socket",
+            socket(libc::AF_INET, libc::SOCK_DGRAM),
+            eperm,
+        ),
+        (
+            "clone3",
+            raw(libc::SYS_clone3, 0, 0, 0),
+            -i64::from(libc::ENOSYS),
+        ),
+    ]
+}
+
+/// Tries to bind and to connect on every port of [`PORTS`]. A port outside `bind` or `connect`
+/// must fail with a permission error. A port inside reaches the service that runs on it.
+fn ports(bind: &[u16], connect: &[u16]) -> std::result::Result<String, String> {
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    for port in PORTS {
+        let got = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map(drop);
+        let kind = got.as_ref().err().map(std::io::Error::kind);
+        let want = if bind.contains(&port) {
+            ErrorKind::AddrInUse
+        } else {
+            ErrorKind::PermissionDenied
+        };
+        if kind != Some(want) {
+            return Err(format!("bind {port}: {got:?}"));
+        }
+        let got = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map(drop);
+        let denied = got
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
+        if connect.contains(&port) != got.is_ok() || !(got.is_ok() || denied) {
+            return Err(format!("connect {port}: {got:?}"));
+        }
+    }
+    Ok(format!(
+        "binds {bind:?} and connects to {connect:?} of {PORTS:?}"
+    ))
+}
+
+/// Paths that no service may open, whatever their mode: Landlock alone refuses most of them.
+fn outside(user: User) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = ["/", "/etc", "/dev/null", "/proc/self/status", "/sbin/tini"]
+        .map(Into::into)
+        .into();
+    paths.push("/tmp".into());
+    if user != confine::AS {
+        paths.push(config::AS_CONFIG.into());
+    }
+    if user != confine::KBS {
+        paths.push(config::KBS_CONFIG.into());
+    }
+    paths
+}
+
+/// Makes and removes one file in `dir`.
+fn write_in(dir: &Path) -> std::io::Result<()> {
+    let file = dir.join(".sandbox-probe");
+    fs::File::create(&file)?;
+    fs::remove_file(&file)
+}
+
+/// Makes and removes one entry under the open directory `dir`, and lists it.
+fn write_under(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, unlinkat};
+    mkdirat(dir, ".sandbox-probe", Mode::RWXU)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let made = openat(dir, ".sandbox-probe", flags, Mode::empty())?;
+    rustix::fs::Dir::read_from(&made)?.count();
+    Ok(unlinkat(dir, ".sandbox-probe", AtFlags::REMOVEDIR)?)
+}
+
+/// Runs inside the sandbox of the service of `user`: its identity, its Landlock rules and the
+/// seccomp filter that it inherits. Returns the exit code. A child of the front or the writer
+/// then enters that program's own layer and ends at a call that kills it.
+fn sandboxed(user: User, args: &[String]) -> i32 {
+    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+    let name = user.name;
+    let mut failures = 0;
+    let mut fail = |what: String| {
+        eprintln!("triton-kbs-keyd: test: sandboxed {name}: FAILED: {what}");
+        failures += 1;
+    };
+    // SAFETY: these calls take no argument and cannot fail.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    if (uid, gid) != (user.id, user.id) {
+        fail(format!("runs as {uid}:{gid}"));
+    }
+    let abi = triton_kbs_sandbox::fence::abi().unwrap_or(0);
+    if abi < 6 {
+        fail(format!(
+            "Landlock ABI {abi}: the image kernel has 6 or later"
+        ));
+    }
+    let rules = confine::rules(user, SELF);
+    let mut denied = 0;
+    let (_, foreign) = paths(user);
+    for path in foreign.iter().chain(&outside(user)) {
+        match open(path) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => denied += 1,
+            other => fail(format!("open {}: {other:?}", path.display())),
+        }
+    }
+    // The writer reaches its index through the descriptor, as the state directory is closed.
+    let index = match args.first().and_then(|a| a.parse().ok()) {
+        // SAFETY: the key holder passed this descriptor to this process alone.
+        Some(fd) if user == confine::WRITER && fd >= 3 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
+        _ if user == confine::WRITER => return 2,
+        _ => None,
+    };
+    let mut opened = 0;
+    for path in &rules.read {
+        match open(path) {
+            Ok(()) => opened += 1,
+            Err(e) => fail(format!("open {}: {e}", path.display())),
+        }
+        // A file that the service reads is no file that it writes.
+        let dir = if path.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        match write_in(dir) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => denied += 1,
+            other => fail(format!("write in {}: {other:?}", dir.display())),
+        }
+    }
+    for path in &rules.write {
+        let wrote = match &index {
+            Some(index) => write_under(index.as_fd()),
+            None => open(path).and_then(|()| write_in(path)),
+        };
+        match wrote {
+            Ok(()) => opened += 1,
+            Err(e) => fail(format!("write in {}: {e}", path.display())),
+        }
+    }
+    match ports(&rules.bind, &rules.connect) {
+        Ok(summary) => eprintln!("triton-kbs-keyd: test: sandboxed {name}: {summary}"),
+        Err(why) => fail(why),
+    }
+    let calls = refused_calls();
+    for (what, got, want) in &calls {
+        if got != want {
+            fail(format!("{what}: {got}, want {want}"));
+        }
+    }
+    if failures > 0 {
+        return 1;
+    }
+    eprintln!(
+        "triton-kbs-keyd: test: sandboxed {name}: Landlock ABI {abi}; {denied} opens and writes \
+         outside its rules denied, {opened} of its own paths open; {} system calls refused",
+        calls.len()
+    );
+    let own = match &index {
+        Some(index) => own_layer_of_the_writer(index.as_fd()),
+        None if user == confine::FRONT => own_layer_of_the_front(),
+        None => return 0,
+    };
+    match own {
+        Ok(summary) => eprintln!("triton-kbs-keyd: test: sandboxed {name}: own layer: {summary}"),
+        Err(why) => {
+            eprintln!("triton-kbs-keyd: test: sandboxed {name}: FAILED: own layer: {why}");
+            return 1;
+        }
+    }
+    // A call outside the allow filter. The kernel kills this process here, and the parent
+    // checks the signal.
+    raw(libc::SYS_execve, 0, 0, 0);
+    3
+}
+
+/// Enters the front's own rules and filter, as the front does after its start.
+fn own_layer_of_the_front() -> std::result::Result<String, String> {
+    triton_kbs_front::sandbox::fence().map_err(|e| format!("Landlock: {e}"))?;
+    let rules = triton_kbs_front::sandbox::rules();
+    let summary = ports(&rules.bind, &rules.connect)?;
+    triton_kbs_front::sandbox::seal().map_err(|e| format!("seccomp: {e}"))?;
+    Ok(format!("{summary}; any call outside its list kills it"))
+}
+
+/// Enters the writer's own rules and filter, as the writer does after its start.
+fn own_layer_of_the_writer(
+    index: std::os::fd::BorrowedFd<'_>,
+) -> std::result::Result<String, String> {
+    triton_kbs_writer::sandbox::fence(index).map_err(|e| format!("Landlock: {e}"))?;
+    // The admin key was readable for the start. It is closed now.
+    match open(&writer_key()) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+        other => return Err(format!("open the admin key: {other:?}")),
+    }
+    let rules = triton_kbs_writer::sandbox::rules();
+    let summary = ports(&rules.bind, &rules.connect)?;
+    triton_kbs_writer::sandbox::seal().map_err(|e| format!("seccomp: {e}"))?;
+    write_under(index).map_err(|e| format!("index: {e}"))?;
+    Ok(format!(
+        "the admin key is closed, the index is open; {summary}; any call outside its list kills it"
+    ))
+}
+
 /// Runs inside the child, under the service identity `name`. Returns the exit code.
 fn child(name: &str, args: &[String]) -> i32 {
     let Some(user) = confine::SERVICES
@@ -272,6 +560,9 @@ fn child(name: &str, args: &[String]) -> i32 {
     else {
         return 2;
     };
+    if args.first().map(String::as_str) == Some(SANDBOXED) {
+        return sandboxed(user, &args[1..]);
+    }
     let mut failures = 0;
     let mut fail = |what: String| {
         eprintln!("triton-kbs-keyd: test: confined {name}: FAILED: {what}");
@@ -432,11 +723,19 @@ fn running(binary: &str, user: User) -> Result<()> {
         ("NoNewPrivs", "1"),
         ("CapPrm", "0000000000000000"),
         ("CapBnd", "0000000000000000"),
+        ("Seccomp", "2"),
     ] {
         let got = field(&status, key);
         if got != want {
             return Err(bad(format!("{key} is {got:?}, want {want:?}")));
         }
+    }
+    // Two filters come from the key holder. The front and the writer add two of their own.
+    let own = user == confine::FRONT || user == confine::WRITER;
+    let want = if own { 4 } else { 2 };
+    let filters: u32 = field(&status, "Seccomp_filters").parse().unwrap_or(0);
+    if filters != want {
+        return Err(bad(format!("{filters} seccomp filters, want {want}")));
     }
     // The kernel gives the /proc files of a process that cannot be dumped to root.
     let owner = fs::metadata(format!("/proc/{pid}/environ"))
@@ -448,7 +747,8 @@ fn running(binary: &str, user: User) -> Result<()> {
         )));
     }
     eprintln!(
-        "triton-kbs-keyd: test: {binary} runs as {} (uid {}) and cannot be dumped",
+        "triton-kbs-keyd: test: {binary} runs as {} (uid {}) under {filters} seccomp filters and \
+         cannot be dumped",
         user.name, user.id
     );
     Ok(())
@@ -483,5 +783,32 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
         }
     }
     eprintln!("triton-kbs-keyd: test: confined probes passed");
+    for (_, user) in confine::SERVICES {
+        let argv = [SELF, ARG, user.name, SANDBOXED].map(str::to_owned).into();
+        let io = |e| Error::Io(format!("sandboxed probe as {}", user.name), e);
+        let service = Service::as_service(argv, user);
+        let status = service.start().map_err(io)?.wait().await.map_err(io)?;
+        // The front and the writer end at a call that their own allow filter kills.
+        use std::os::unix::process::ExitStatusExt as _;
+        let own = user == confine::FRONT || user == confine::WRITER;
+        let passed = if own {
+            status.signal() == Some(libc::SIGSYS)
+        } else {
+            status.success()
+        };
+        if !passed {
+            return Err(Error::Supervise(format!(
+                "test probe: sandboxed {}: {status}",
+                user.name
+            )));
+        }
+        if own {
+            eprintln!(
+                "triton-kbs-keyd: test: sandboxed {}: killed by SIGSYS at a call outside its list",
+                user.name
+            );
+        }
+    }
+    eprintln!("triton-kbs-keyd: test: sandboxed probes passed");
     Ok(())
 }

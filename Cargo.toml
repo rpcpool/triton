@@ -12,6 +12,7 @@ members = [
     "kbs/triton-kbs-ipc",
     "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
+    "kbs/triton-kbs-sandbox",
     "kbs/triton-kbs-writer",
 ]
 # The shreds crates build only with `--features shreds`; the eBPF crate builds only through aya-build.
@@ -24,6 +25,7 @@ default-members = [
     "kbs/triton-kbs-ipc",
     "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
+    "kbs/triton-kbs-sandbox",
     "kbs/triton-kbs-writer",
 ]
 

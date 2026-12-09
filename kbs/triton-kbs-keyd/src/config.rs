@@ -32,6 +32,21 @@ pub const CHILD_COMMAND: Option<&str> = option_env!("TRITON_KBS_CHILD");
 /// The address of the public listener. The key holder binds it and the front accepts on it.
 pub const LISTEN: &str = "0.0.0.0:443";
 
+/// The TCP port of Trustee's attestation service on loopback, `as_addr` in `kbs.toml`.
+pub const AS_PORT: u16 = 50004;
+
+/// The TCP port of Trustee's KBS on loopback, `sockets` in `kbs.toml`.
+pub const TRUSTEE_PORT: u16 = 8080;
+
+/// The TCP port of `triton-kbs-writer` on loopback.
+pub const WRITER_PORT: u16 = 8081;
+
+/// The config file of Trustee's attestation service in the initrd.
+pub const AS_CONFIG: &str = "/etc/trustee/as.json";
+
+/// The config file of Trustee's KBS in the initrd.
+pub const KBS_CONFIG: &str = "/etc/trustee/kbs.toml";
+
 /// The per-boot admin key pair on tmpfs: `admin.pub` for Trustee, `writer.key` for the writer.
 pub const ADMIN_DIR: &str = "/run/triton-kbs/admin";
 
@@ -267,6 +282,29 @@ mod tests {
             format!("dir_path = \"{STATE_DIR}/trustee\""),
         ] {
             assert!(toml.lines().any(|l| l == want), "{want}");
+        }
+    }
+
+    /// The ports in the Landlock rules are the ports that the services use.
+    #[test]
+    fn the_ports_match_the_services() {
+        assert_eq!(TRUSTEE.port(), TRUSTEE_PORT);
+        assert_eq!(triton_kbs_front::config::WRITER.port(), WRITER_PORT);
+        let toml = include_str!("../../trustee/kbs.toml");
+        let want = format!("as_addr = \"http://127.0.0.1:{AS_PORT}\"");
+        assert!(toml.lines().any(|l| l == want), "{want}");
+        let list = include_str!("../../image/initramfs.list");
+        for config in [AS_CONFIG, KBS_CONFIG] {
+            assert!(list.contains(&format!("file {config} ")), "{config}");
+        }
+        // A build that sets the services starts each with its config and its port.
+        if let Some(spec) = CHILD_COMMAND {
+            let listen = format!("--socket 127.0.0.1:{AS_PORT} --config-file {AS_CONFIG};");
+            assert!(spec.contains(&listen), "{spec}");
+            assert!(
+                spec.contains(&format!("--config-file {KBS_CONFIG};")),
+                "{spec}"
+            );
         }
     }
 

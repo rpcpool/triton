@@ -1,7 +1,9 @@
 //! The writer API under `/triton/v1/`. Every request carries a scheduler ticket whose owner
-//! must equal the path owner. Each request logs one audit line and never a value.
+//! must equal the path owner. Each request logs one audit line and never a value. The names
+//! come from the writer's index, so no request needs Trustee's list.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -12,6 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use serde::Serialize;
 
+use crate::index::Index;
 use crate::ticket::{Keys, Ticket, TicketError, owner_ok};
 use crate::trustee::Trustee;
 
@@ -23,7 +26,7 @@ pub const MAX_RESOURCES_PER_OWNER: usize = 1000;
 pub const TYPES: [&str; 2] = ["registry", "secret"];
 
 /// One resource: `kbs:///<owner>/<type>/<tag>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Resource {
     pub owner: String,
     pub kind: String,
@@ -38,6 +41,17 @@ impl Resource {
             kind: kind.into(),
             tag: tag.into(),
         })
+    }
+
+    /// A name from Trustee's list, `<owner>/<type>/<tag>`. `None` for any other name.
+    pub fn from_stored(name: &str) -> Option<Self> {
+        let mut parts = name.split('/');
+        let (Some(owner), Some(kind), Some(tag), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        Self::parse(owner, kind, tag)
     }
 
     pub fn trustee_path(&self) -> String {
@@ -67,35 +81,131 @@ pub struct List {
     pub resources: Vec<Name>,
 }
 
-/// The names of `owner`'s resources in Trustee's list, sorted.
-pub fn names_of(owner: &str, stored: &[String]) -> Vec<Name> {
-    let mut names: Vec<Name> = stored
-        .iter()
-        .filter_map(|name| {
-            let mut parts = name.split('/');
-            let (Some(o), Some(k), Some(t), None) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
-                return None;
-            };
-            let r = Resource::parse(o, k, t).filter(|r| r.owner == owner)?;
-            Some(Name {
-                kind: r.kind,
-                tag: r.tag,
-            })
-        })
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-}
-
 pub struct App {
     pub keys: Keys,
     pub trustee: Trustee,
     pub clock: fn() -> i64,
-    /// Held from the count to the write of a put, so parallel puts cannot pass the owner limit.
-    pub puts: tokio::sync::Mutex<()>,
+    /// The stored names. Every list, missing check and owner count reads it.
+    pub index: Arc<Index>,
+    /// Held by each put and delete from the index change to the Trustee call, and by
+    /// [`reconcile`]. So parallel puts cannot pass the owner limit, and no change falls
+    /// between a marker and its resource.
+    pub writes: tokio::sync::Mutex<()>,
+    /// True once the index covers the store: [`reconcile`] succeeded once on this index, in
+    /// this run or an earlier one. Until then every request gets 503.
+    pub ready: AtomicBool,
+}
+
+impl App {
+    /// A new index waits for [`reconcile`], which fills it once from a store that an earlier
+    /// build wrote. An index that was reconciled before serves at once.
+    pub fn new(
+        keys: Keys,
+        trustee: Trustee,
+        clock: fn() -> i64,
+        index: Index,
+    ) -> std::io::Result<Self> {
+        let ready = index.complete()?;
+        Ok(Self {
+            keys,
+            trustee,
+            clock,
+            index: Arc::new(index),
+            writes: Default::default(),
+            ready: AtomicBool::new(ready),
+        })
+    }
+
+    /// Runs one index call off the request threads.
+    async fn index<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&Index) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let index = self.index.clone();
+        tokio::task::spawn_blocking(move || call(&index))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+}
+
+/// What [`reconcile`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reconciled {
+    /// Writer resources in Trustee's list.
+    pub stored: usize,
+    /// Markers made for stored resources that had none.
+    pub added: usize,
+    /// Markers removed because their resource is not stored.
+    pub removed: usize,
+}
+
+/// Sets the index equal to Trustee's list of names: a marker for each stored resource and no
+/// other marker. It holds the write lock, so no put or delete runs between the list and the
+/// change. It fails when Trustee cannot list, and the index stays as it is.
+pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Display + Send>> {
+    let _writes = app.writes.lock().await;
+    let names = match app.trustee.names((app.clock)()).await {
+        Ok(names) => names,
+        Err(e) => return Err(Box::new(e)),
+    };
+    let stored: std::collections::BTreeSet<Resource> = names
+        .iter()
+        .filter_map(|n| Resource::from_stored(n))
+        .collect();
+    let changed = app
+        .index(move |index| {
+            let marked = index.all()?;
+            let (mut added, mut removed) = (0, 0);
+            for resource in stored.difference(&marked) {
+                added += usize::from(index.mark(resource)?);
+            }
+            for resource in marked.difference(&stored) {
+                removed += usize::from(index.unmark(resource)?);
+            }
+            index.set_complete()?;
+            Ok(Reconciled {
+                stored: stored.len(),
+                added,
+                removed,
+            })
+        })
+        .await;
+    match changed {
+        Ok(changed) => {
+            app.ready.store(true, Ordering::Release);
+            Ok(changed)
+        }
+        Err(e) => Err(Box::new(e)),
+    }
+}
+
+/// Runs [`reconcile`] until it succeeds once, with a delay that doubles up to a minute.
+pub async fn reconcile_until_done(app: Arc<App>) {
+    let mut delay = std::time::Duration::from_secs(1);
+    let mut failures = 0u32;
+    loop {
+        match reconcile(&app).await {
+            Ok(r) => {
+                eprintln!(
+                    "triton-kbs-writer: index: reconciled with Trustee: {} names, {} added, {} removed",
+                    r.stored, r.added, r.removed
+                );
+                return;
+            }
+            Err(e) => {
+                // One line for the first failure and one for every tenth after it.
+                if failures.is_multiple_of(10) {
+                    eprintln!(
+                        "triton-kbs-writer: index: not reconciled yet: reason={}",
+                        reason(&*e)
+                    );
+                }
+                failures = failures.saturating_add(1);
+            }
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(std::time::Duration::from_secs(60));
+    }
 }
 
 /// The unix time from the VM clock.
@@ -260,6 +370,23 @@ fn authorize(app: &App, headers: &HeaderMap, owner: &str) -> Result<Ticket, Deni
     Ok(ticket)
 }
 
+/// The answer while the index does not cover the store yet.
+fn not_ready(op: &str, owner: &str, r: Option<&Resource>, jti: &str) -> Response {
+    let s = StatusCode::SERVICE_UNAVAILABLE;
+    audit(op, owner, r, 0, jti, Some(&"index not ready"), s);
+    s.into_response()
+}
+
+type Failure = Box<dyn std::fmt::Display + Send>;
+
+/// An index that cannot be read or written: the fault is in this VM, not in Trustee.
+fn index_failed(e: std::io::Error) -> (StatusCode, Option<Failure>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Some(Box::new(format!("index: {e}"))),
+    )
+}
+
 async fn list(
     State(app): State<Arc<App>>,
     owner: Result<Path<String>, PathRejection>,
@@ -275,9 +402,12 @@ async fn list(
         Ok(t) => t,
         Err(denied) => return denied.respond("list", &owner, None),
     };
-    match app.trustee.list(&owner, (app.clock)()).await {
-        Ok(stored) => {
-            let resources = names_of(&owner, &stored);
+    if !app.ready.load(Ordering::Acquire) {
+        return not_ready("list", &owner, None, &ticket.jti);
+    }
+    let of = owner.clone();
+    match app.index(move |index| index.list(&of)).await {
+        Ok(resources) => {
             audit(
                 "list",
                 &owner,
@@ -290,11 +420,23 @@ async fn list(
             axum::Json(List { resources }).into_response()
         }
         Err(e) => {
-            let s = StatusCode::BAD_GATEWAY;
-            audit("list", &owner, None, 0, &ticket.jti, Some(&e), s);
+            let (s, error) = index_failed(e);
+            let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
+            audit("list", &owner, None, 0, &ticket.jti, error, s);
             s.into_response()
         }
     }
+}
+
+/// The index part of a put: the owner limit, then the marker. False at the limit.
+fn mark_within_limit(index: &Index, resource: &Resource) -> std::io::Result<bool> {
+    if index.contains(resource)? {
+        return Ok(true);
+    }
+    if index.list(&resource.owner)?.len() >= MAX_RESOURCES_PER_OWNER {
+        return Ok(false);
+    }
+    index.mark(resource).map(|_| true)
 }
 
 async fn store(
@@ -335,30 +477,27 @@ async fn store(
         }
     };
     let size = value.len();
-    let name = Name {
-        kind: resource.kind.clone(),
-        tag: resource.tag.clone(),
-    };
-    let _puts = app.puts.lock().await;
-    // Read after the wait for the lock, so the admin tokens of this put are fresh.
+    if !app.ready.load(Ordering::Acquire) {
+        return not_ready("put", &owner, Some(&resource), &ticket.jti);
+    }
+    let _writes = app.writes.lock().await;
+    // Read after the wait for the lock, so the admin token of this put is fresh.
     let now = (app.clock)();
-    // A put needs the name list for the owner limit. It fails when Trustee cannot list.
-    let (status, error): (_, Option<Box<dyn std::fmt::Display + Send>>) =
-        match app.trustee.list(&owner, now).await {
-            Ok(stored) => {
-                let names = names_of(&owner, &stored);
-                if names.len() >= MAX_RESOURCES_PER_OWNER && !names.contains(&name) {
-                    (StatusCode::CONFLICT, Some(Box::new("owner limit reached")))
-                } else {
-                    match app.trustee.put(&resource, value, now).await {
-                        Ok(()) => (StatusCode::NO_CONTENT, None),
-                        Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
-                    }
-                }
-            }
+    // The marker first. If the write below fails or the VM stops, the marker stays and the
+    // name reads as missing until a delete or the next start removes it.
+    let marked = resource.clone();
+    let (status, error): (_, Option<Failure>) = match app
+        .index(move |index| mark_within_limit(index, &marked))
+        .await
+    {
+        Ok(false) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
+        Ok(true) => match app.trustee.put(&resource, value, now).await {
+            Ok(()) => (StatusCode::NO_CONTENT, None),
             Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
-        };
-    drop(_puts);
+        },
+        Err(e) => index_failed(e),
+    };
+    drop(_writes);
     let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
     let jti = &ticket.jti;
     audit("put", &owner, Some(&resource), size, jti, error, status);
@@ -380,25 +519,31 @@ async fn remove(
         Ok(t) => t,
         Err(denied) => return denied.respond("delete", &owner, Some(&resource)),
     };
+    if !app.ready.load(Ordering::Acquire) {
+        return not_ready("delete", &owner, Some(&resource), &ticket.jti);
+    }
+    let _writes = app.writes.lock().await;
     let now = (app.clock)();
-    let name = Name {
-        kind: resource.kind.clone(),
-        tag: resource.tag.clone(),
-    };
-    // The list only tells a missing resource apart. The delete still runs when Trustee cannot list.
-    let missing = matches!(
-        app.trustee.list(&owner, now).await,
-        Ok(stored) if !names_of(&owner, &stored).contains(&name)
-    );
-    let (status, error) = if missing {
-        (StatusCode::NOT_FOUND, None)
-    } else {
-        match app.trustee.delete(&resource, now).await {
-            Ok(()) => (StatusCode::NO_CONTENT, None),
-            Err(e) => (StatusCode::BAD_GATEWAY, Some(e)),
-        }
-    };
-    let error = error.as_ref().map(|e| e as &dyn std::fmt::Display);
+    let marked = resource.clone();
+    let (status, error): (_, Option<Failure>) =
+        match app.index(move |index| index.contains(&marked)).await {
+            Ok(false) => (StatusCode::NOT_FOUND, None),
+            // The resource first, then the marker. If the VM stops between the two, the
+            // marker stays and a second delete removes it.
+            Ok(true) => match app.trustee.delete(&resource, now).await {
+                Ok(()) => {
+                    let marked = resource.clone();
+                    match app.index(move |index| index.unmark(&marked)).await {
+                        Ok(_) => (StatusCode::NO_CONTENT, None),
+                        Err(e) => index_failed(e),
+                    }
+                }
+                Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+            },
+            Err(e) => index_failed(e),
+        };
+    drop(_writes);
+    let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
     let jti = &ticket.jti;
     audit("delete", &owner, Some(&resource), 0, jti, error, status);
     status.into_response()

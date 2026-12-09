@@ -64,10 +64,10 @@ impl Trustee {
         .await
     }
 
-    /// The stored names of `owner`, as `<owner>/<type>/<tag>`. The writer reads Trustee's list
-    /// of every name as a stream and keeps only this owner's names, so its size has no limit.
-    pub async fn list(&self, owner: &str, now: i64) -> Result<Vec<String>, StoreError> {
-        let mut names = NameFilter::new(owner);
+    /// Every stored name, as Trustee lists them. Only [`crate::api::reconcile`] calls this, when
+    /// the writer starts. The answer is read as a stream that keeps one name at a time.
+    pub async fn names(&self, now: i64) -> Result<Vec<String>, StoreError> {
+        let mut names = NameFilter::new("");
         self.call(
             Method::GET,
             "/kbs/v0/resource",
@@ -141,8 +141,9 @@ impl Trustee {
     }
 }
 
-/// Reads a JSON array of strings in pieces and keeps the strings that start with `<owner>/`.
-/// It holds one name at a time, so the memory it uses does not grow with the list.
+/// Reads a JSON array of strings in pieces and keeps the strings that start with a prefix:
+/// `<owner>/` for one owner, or nothing for every name. A string longer than a resource name
+/// is dropped as it is read.
 pub(crate) struct NameFilter {
     prefix: String,
     kept: Vec<String>,
@@ -156,9 +157,15 @@ pub(crate) struct NameFilter {
 }
 
 impl NameFilter {
+    /// A filter for the names of `owner`. An empty owner keeps every name.
     pub(crate) fn new(owner: &str) -> Self {
+        let prefix = if owner.is_empty() {
+            String::new()
+        } else {
+            format!("{owner}/")
+        };
         Self {
-            prefix: format!("{owner}/"),
+            prefix,
             kept: Vec::new(),
             name: None,
             skip: false,

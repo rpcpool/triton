@@ -1,9 +1,12 @@
 //! `triton-kbs-writer`: stores customer resources in Trustee through its loopback admin API.
 //! A scheduler ticket authorises each write for one owner. The writer never holds TMK and has
-//! no call that reads a resource value.
+//! no call that reads a resource value. It keeps the stored names in its own index.
 
 pub mod admin;
 pub mod api;
+pub mod index;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
 #[cfg(any(test, feature = "insecure-test-keys"))]
 pub mod testing;
 pub mod ticket;
