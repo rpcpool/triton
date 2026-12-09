@@ -3,6 +3,8 @@
 //! RA-TLS certificate, the evidence endpoint and the genesis record. All key material is
 //! generated in the VM.
 
+#[cfg(unix)]
+pub mod admin;
 pub mod boot;
 pub mod config;
 #[cfg(all(target_os = "linux", feature = "snp-diag"))]

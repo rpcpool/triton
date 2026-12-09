@@ -75,6 +75,9 @@
         init = "${kbs}/bin/triton-kbs-init";
         testInit = "${kbs-test}/bin/triton-kbs-init";
         diagInit = "${kbs-diag}/bin/triton-kbs-init";
+        writer = "${kbs}/bin/triton-kbs-writer";
+        # kbs-test builds the writer with the test ticket key; only the test initrd holds it.
+        testWriter = "${kbs-test}/bin/triton-kbs-writer";
         dmsetup = "${dmsetup}/libexec/dmsetup";
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
@@ -140,7 +143,7 @@
           TRITON_KBS_DATA_DEVICE = "/dev/vda";
           TRITON_KBS_DATA_FSTYPE = "ext4";
           # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
-          TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml";
+          TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer";
           TRITON_KBS_SERVER_NAMES = serverNames;
         };
         configurePhase = ''

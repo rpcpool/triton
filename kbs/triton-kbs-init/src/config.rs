@@ -35,6 +35,12 @@ pub const LISTEN: &str = "0.0.0.0:443";
 /// Trustee's plain HTTP listener on loopback. Only the TLS proxy in this init reaches it.
 pub const TRUSTEE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
 
+/// `triton-kbs-writer`'s plain HTTP listener on loopback. The proxy forwards `/triton/v1/` to it.
+pub const WRITER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8081));
+
+/// The per-boot admin key pair on tmpfs: `admin.pub` for Trustee, `writer.key` for the writer.
+pub const ADMIN_DIR: &str = "/run/triton-kbs/admin";
+
 /// Evidence requests that may wait on the SNP firmware at once.
 pub const MAX_REPORT_JOBS: usize = 4;
 
@@ -257,10 +263,24 @@ mod tests {
         for want in [
             format!("sockets = [\"{TRUSTEE}\"]"),
             "insecure_http = true".into(),
-            "authorization_mode = \"DenyAll\"".into(),
+            "authorization_mode = \"AuthenticatedAuthorization\"".into(),
+            format!("  {{ issuer = \"triton-kbs-writer\", audience = \"triton-kbs-admin\", public_key_uri = \"{ADMIN_DIR}/admin.pub\" }},"),
+            r#"acls = [{ role = "resource-writer", allowed_endpoints = "^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+)?$" }]"#.into(),
             format!("dir_path = \"{STATE_DIR}/trustee\""),
         ] {
             assert!(toml.lines().any(|l| l == want), "{want}");
         }
+    }
+
+    /// The writer listens where the proxy forwards and reads the key that the init writes.
+    #[cfg(feature = "insecure-test-boot")]
+    #[test]
+    fn the_writer_matches_the_init() {
+        assert_eq!(triton_kbs_writer::LISTEN, WRITER);
+        assert_eq!(triton_kbs_writer::TRUSTEE, TRUSTEE);
+        assert_eq!(
+            std::path::Path::new(triton_kbs_writer::ADMIN_KEY),
+            crate::admin::private_path(std::path::Path::new(ADMIN_DIR))
+        );
     }
 }

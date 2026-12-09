@@ -183,9 +183,15 @@ jobs:
           test "$init_built" = "$init_initrd"
           test "$init_measured" = "$init_initrd"
           test "$released" = "$init_initrd"
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-init"
-          for f in target/kbs/bin/triton-kbs-init target/kbs/image/*; do
-            if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' "$f"; then echo "$f holds a test or diagnostic init"; exit 1; fi
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-init /sbin/triton-kbs-writer"
+          # The measured writer is the built writer.
+          cpio -i --quiet --to-stdout sbin/triton-kbs-writer < result/initrd.cpio > "$RUNNER_TEMP/writer.bin"
+          test -s "$RUNNER_TEMP/writer.bin"
+          writer_initrd=$(sha256sum < "$RUNNER_TEMP/writer.bin" | cut -d' ' -f1)
+          test "$(sha256sum < target/kbs/bin/triton-kbs-writer | cut -d' ' -f1)" = "$writer_initrd"
+          test "$(jq -r '.initrd_files["/sbin/triton-kbs-writer"]' result/measurements.json)" = "$writer_initrd"
+          for f in target/kbs/bin/triton-kbs-init target/kbs/bin/triton-kbs-writer target/kbs/image/*; do
+            if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' "$f"; then echo "$f holds a test or diagnostic build"; exit 1; fi
           done
           if grep -E 'earlycon|earlyprintk|ignore_loglevel|triton.diag' result/cmdline; then echo "the command line has a diagnostic option"; exit 1; fi
 

@@ -10,6 +10,7 @@ members = [
     "kbs/triton-kbs-check",
     "kbs/triton-kbs-init",
     "kbs/triton-kbs-launch",
+    "kbs/triton-kbs-writer",
 ]
 # The shreds crates build only with `--features shreds`; the eBPF crate builds only through aya-build.
 default-members = [
@@ -19,6 +20,7 @@ default-members = [
     "kbs/triton-kbs-check",
     "kbs/triton-kbs-init",
     "kbs/triton-kbs-launch",
+    "kbs/triton-kbs-writer",
 ]
 
 [workspace.package]

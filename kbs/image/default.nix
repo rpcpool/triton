@@ -4,6 +4,8 @@
 # `trustee` holds Trustee's static `kbs` and `grpc-as`; the init runs them with `trusteeConfig`
 # and `trusteeAsConfig`. The init writes the token signer key and certificate to tmpfs.
 # `testInit` is the INSECURE test init; only `testInitrd` uses it, never the measured image.
+# `writer` is the static triton-kbs-writer; `testWriter` also trusts the test ticket key and
+# only `testInitrd` holds it.
 # `diagInit` is the SNP diagnostic init; only `diagImage` and `diagMatrix` use it, never the release image.
 # `kata` holds the Kata reference parts (kata.nix); only `diagMatrix` uses them.
 {
@@ -11,6 +13,8 @@
   init,
   testInit,
   diagInit,
+  writer,
+  testWriter,
   kata,
   tini,
   dmsetup,
@@ -40,6 +44,7 @@ let
     "/sbin/mke2fs=${mke2fs}"
     "/sbin/kbs=${kbs}"
     "/sbin/grpc-as=${grpcAs}"
+    "/sbin/triton-kbs-writer=${writer}"
     "/etc/trustee/kbs.toml=${trusteeConfig}"
     "/etc/trustee/as.json=${trusteeAsConfig}"
   ];
@@ -172,7 +177,7 @@ let
 
   # gen_init_cpio writes fixed owners, inode numbers and mtimes, so the archive is deterministic.
   mkInitrd =
-    name: init:
+    name: init: writer:
     pkgs.runCommand name
       {
         nativeBuildInputs = [
@@ -182,7 +187,7 @@ let
       }
       ''
         # The initrd has no dynamic loader, so every binary must be static.
-        for f in ${tini}/bin/tini ${init} ${dmsetup} ${mke2fs} ${kbs} ${grpcAs}; do
+        for f in ${tini}/bin/tini ${init} ${writer} ${dmsetup} ${mke2fs} ${kbs} ${grpcAs}; do
           readelf -h "$f" > /dev/null
           if readelf -lW "$f" | grep -q 'Requesting program interpreter'; then echo "$f is dynamic"; exit 1; fi
         done
@@ -190,14 +195,14 @@ let
           --replace-fail @dmsetup@ ${dmsetup} --replace-fail @mke2fs@ ${mke2fs} \
           --replace-fail @kbs@ ${kbs} --replace-fail @kbsconfig@ ${trusteeConfig} \
           --replace-fail @grpcas@ ${grpcAs} \
-          --replace-fail @asconfig@ ${trusteeAsConfig}
+          --replace-fail @asconfig@ ${trusteeAsConfig} --replace-fail @writer@ ${writer}
         mkdir $out
         gen_init_cpio -t 1 list > $out/initrd.cpio
       '';
 
-  initrd = mkInitrd "triton-kbs-initrd" init;
-  testInitrd = mkInitrd "triton-kbs-test-initrd" testInit;
-  diagInitrd = mkInitrd "triton-kbs-diag-initrd" diagInit;
+  initrd = mkInitrd "triton-kbs-initrd" init writer;
+  testInitrd = mkInitrd "triton-kbs-test-initrd" testInit testWriter;
+  diagInitrd = mkInitrd "triton-kbs-diag-initrd" diagInit writer;
 
   measurements =
     pkgs.runCommand "triton-kbs-measurements"

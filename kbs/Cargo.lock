@@ -1887,6 +1887,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "p256",
+ "p384",
  "rand_core 0.6.4",
  "regorus",
  "rustix",
@@ -1898,6 +1899,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "triton-attest",
+ "triton-kbs-writer",
  "x509-cert 0.3.0",
  "zeroize",
 ]
@@ -1919,6 +1921,22 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "triton-attest",
+]
+
+[[package]]
+name = "triton-kbs-writer"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "hyper",
+ "hyper-util",
+ "p256",
+ "p384",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

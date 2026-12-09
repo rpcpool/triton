@@ -12,6 +12,7 @@ file /etc/trustee/kbs.toml @kbsconfig@ 0444 0 0
 dir /sbin 0755 0 0
 file /sbin/tini @tini@ 0555 0 0
 file /sbin/triton-kbs-init @init@ 0555 0 0
+file /sbin/triton-kbs-writer @writer@ 0555 0 0
 file /sbin/dmsetup @dmsetup@ 0555 0 0
 file /sbin/mke2fs @mke2fs@ 0555 0 0
 file /sbin/kbs @kbs@ 0555 0 0
