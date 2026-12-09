@@ -23,8 +23,8 @@ archives:
 checksum:
   name_template: "triton-kbs-checksums.txt"
   extra_files:
-    - glob: target/kbs/bin/triton-kbs-init
-      name_template: triton-kbs-init
+    - glob: target/kbs/bin/triton-kbs-keyd
+      name_template: triton-kbs-keyd
     - glob: target/kbs/image/OVMF.fd
     - glob: target/kbs/image/bzImage
     - glob: target/kbs/image/initrd.cpio
@@ -36,8 +36,8 @@ checksum:
 
 release:
   extra_files:
-    - glob: target/kbs/bin/triton-kbs-init
-      name_template: triton-kbs-init
+    - glob: target/kbs/bin/triton-kbs-keyd
+      name_template: triton-kbs-keyd
     - glob: target/kbs/image/OVMF.fd
     - glob: target/kbs/image/bzImage
     - glob: target/kbs/image/initrd.cpio

@@ -882,7 +882,7 @@ async fn the_genesis_endpoint_serves_the_stored_record() {
 fn tempdir() -> std::path::PathBuf {
     let mut name = [0u8; 8];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut name);
-    let dir = std::env::temp_dir().join(format!("triton-kbs-init-{}", hex::encode(name)));
+    let dir = std::env::temp_dir().join(format!("triton-kbs-keyd-{}", hex::encode(name)));
     std::fs::create_dir(&dir).unwrap();
     dir
 }
@@ -1610,7 +1610,7 @@ fn the_genesis_ca_check_needs_ecdsa_sha256_in_both_algorithm_fields() {
 }
 
 /// Writes the CLI's genesis fixtures. Run it by hand after a format change:
-/// `TRITON_KBS_FIXTURES=crates/triton/src/kbs/testdata cargo test -p triton-kbs-init write_cli_fixtures -- --ignored`
+/// `TRITON_KBS_FIXTURES=crates/triton/src/kbs/testdata cargo test -p triton-kbs-keyd write_cli_fixtures -- --ignored`
 #[test]
 #[ignore]
 fn write_cli_fixtures() {

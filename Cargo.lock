@@ -3930,12 +3930,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "triton-attest",
- "triton-kbs-init",
+ "triton-kbs-keyd",
  "x509-cert 0.3.0",
 ]
 
 [[package]]
-name = "triton-kbs-init"
+name = "triton-kbs-keyd"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",

@@ -162,7 +162,7 @@ pub async fn run(service: Service, policy: Policy) -> Error {
     let path = service.path();
     if let Some(user) = service.user {
         eprintln!(
-            "triton-kbs-init: {path} runs as {} (uid {})",
+            "triton-kbs-keyd: {path} runs as {} (uid {})",
             user.name, user.id
         );
     }
@@ -179,7 +179,7 @@ pub async fn run(service: Service, policy: Policy) -> Error {
         };
         match restarts.exited(started.elapsed()) {
             Decision::Restart(delay) => {
-                eprintln!("triton-kbs-init: {path} {outcome}; restart in {delay:?}");
+                eprintln!("triton-kbs-keyd: {path} {outcome}; restart in {delay:?}");
                 tokio::time::sleep(delay).await;
             }
             Decision::GiveUp => {

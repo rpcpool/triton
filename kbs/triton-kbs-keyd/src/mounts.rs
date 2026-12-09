@@ -1,4 +1,4 @@
-//! The filesystems triton-kbs-init mounts. PID 1 is tini, which mounts nothing.
+//! The filesystems triton-kbs-keyd mounts. PID 1 is tini, which mounts nothing.
 //! The plan is fixed at build time; any failed mount is fatal.
 
 use std::path::Path;

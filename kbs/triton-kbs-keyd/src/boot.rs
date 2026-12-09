@@ -51,7 +51,7 @@ pub fn check_format(dir: &Path, release: &str) -> Result<u32> {
     let path = dir.join(FORMAT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
     if !exists(&path)? {
-        eprintln!("triton-kbs-init: no {FORMAT_FILE}: the data area has layout 1");
+        eprintln!("triton-kbs-keyd: no {FORMAT_FILE}: the data area has layout 1");
         write_format(dir, release)?;
         return Ok(1);
     }
@@ -139,7 +139,7 @@ pub fn read_header(disk: &dyn Storage) -> Result<Header> {
     if !slots.iter().any(|s| matches!(s.parsed, Ok(Some(_)))) {
         for s in &slots {
             if let Err(e) = &s.parsed {
-                eprintln!("triton-kbs-init: data disk slot {} unusable: {e}", s.slot);
+                eprintln!("triton-kbs-keyd: data disk slot {} unusable: {e}", s.slot);
             }
         }
         return Err(Error::NoUsableSlot);
@@ -158,7 +158,7 @@ pub fn start(
 ) -> Result<Booted> {
     match header {
         Header::Blank => {
-            eprintln!("triton-kbs-init: data disk header is blank: genesis");
+            eprintln!("triton-kbs-keyd: data disk header is blank: genesis");
             let state = genesis(disk, psp, me, release, min_tcb)?;
             Ok(Booted {
                 state,
@@ -238,20 +238,20 @@ pub fn boot(
     }
     let Some((mut slot, unsealed)) = chosen else {
         for (slot, reason) in &ignored {
-            eprintln!("triton-kbs-init: data disk slot {slot} unusable: {reason}");
+            eprintln!("triton-kbs-keyd: data disk slot {slot} unusable: {reason}");
         }
         return Err(Error::NoUsableSlot);
     };
     for (slot, reason) in &ignored {
-        eprintln!("triton-kbs-init: data disk slot {slot} ignored: {reason}");
+        eprintln!("triton-kbs-keyd: data disk slot {slot} ignored: {reason}");
     }
     let mut generation = unsealed.generation;
-    eprintln!("triton-kbs-init: data disk slot {slot} generation {generation}");
+    eprintln!("triton-kbs-keyd: data disk slot {slot} generation {generation}");
     let state = unsealed.state;
     let resealed = unsealed.tcb_moved;
     if resealed {
         (slot, generation) = commit(disk, psp, me, &state, slot, generation)?;
-        eprintln!("triton-kbs-init: resealed into data disk slot {slot} generation {generation}");
+        eprintln!("triton-kbs-keyd: resealed into data disk slot {slot} generation {generation}");
     }
     disk.open(&disk_key(&state.tmk), false)?;
     let origin = if exists(&disk.state_dir().join(GENESIS_PENDING_FILE))? {

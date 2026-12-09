@@ -1,5 +1,5 @@
 # Trustee KBS config, baked into the measured initrd as /etc/trustee/kbs.toml.
-# Trustee listens on loopback only. triton-kbs-init terminates TLS on port 443 and forwards to it.
+# Trustee listens on loopback only. triton-kbs-keyd terminates TLS on port 443 and forwards to it.
 session_storage_type = "Memory"
 
 [http_server]

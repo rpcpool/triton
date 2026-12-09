@@ -1,5 +1,5 @@
 [package]
-name = "triton-kbs-init"
+name = "triton-kbs-keyd"
 description = "The core of the Triton confidential KBS VM, run by tini: sealing, genesis, RA-TLS and the evidence endpoint"
 edition = "2024"
 license = "MIT"
@@ -13,7 +13,7 @@ insecure-test-boot = ["tokio/io-util", "triton-attest/testing", "dep:triton-kbs-
 snp-diag = []
 
 [[bin]]
-name = "triton-kbs-init"
+name = "triton-kbs-keyd"
 path = "src/main.rs"
 
 [dependencies]

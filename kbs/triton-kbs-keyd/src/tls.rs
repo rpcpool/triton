@@ -156,7 +156,7 @@ pub async fn serve<I: Incoming>(
             }
             Err(e) => {
                 let delay = backoff.fail();
-                eprintln!("triton-kbs-init: accept: {e}; retrying in {delay:?}");
+                eprintln!("triton-kbs-keyd: accept: {e}; retrying in {delay:?}");
                 drop(slot);
                 tokio::time::sleep(delay).await;
                 continue;

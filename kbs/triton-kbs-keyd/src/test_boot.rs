@@ -72,7 +72,7 @@ fn endorsed() -> Result<Arc<Endorsed>> {
         None => Endorsed::new(Arc::new(TestReports), &roots, &|| Ok(None))?,
     };
     eprintln!(
-        "triton-kbs-init: test: VCEK from {}: {} chip {} tcb {}",
+        "triton-kbs-keyd: test: VCEK from {}: {} chip {} tcb {}",
         reports.source,
         reports.product(),
         hex::encode(reports.vcek().hw_id()),
@@ -128,7 +128,7 @@ pub fn run(
 }
 
 fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
-    eprintln!("triton-kbs-init: {MARKER}: fixed fake PSP, not for release");
+    eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let me = Identity {
         policy: 0x30000,
         measurement: [0; 48],
@@ -147,12 +147,12 @@ fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
     let booted = boot::start(disk, &header, &FixedPsp, &me, RELEASE, &min)?;
     let state = match header {
         Header::Blank => {
-            eprintln!("triton-kbs-init: test: genesis formatted the data disk");
+            eprintln!("triton-kbs-keyd: test: genesis formatted the data disk");
             booted.state
         }
         Header::Sealed(_) => {
             eprintln!(
-                "triton-kbs-init: test: unsealed TMK and opened the data disk ({:?})",
+                "triton-kbs-keyd: test: unsealed TMK and opened the data disk ({:?})",
                 booted.origin
             );
             // Every test boot reseals, so CI exercises the slot alternation.
@@ -164,17 +164,17 @@ fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
                 booted.slot,
                 booted.generation,
             )?;
-            eprintln!("triton-kbs-init: test: resealed into slot {slot} generation {generation}");
+            eprintln!("triton-kbs-keyd: test: resealed into slot {slot} generation {generation}");
             booted.state
         }
     };
     let dir = disk.state_dir();
     if booted.origin == Origin::Genesis {
         boot::write_genesis_record(dir, &state.tmk, RELEASE, &TestReports, &testing::roots())?;
-        eprintln!("triton-kbs-init: test: wrote the genesis record");
+        eprintln!("triton-kbs-keyd: test: wrote the genesis record");
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
-    eprintln!("triton-kbs-init: genesis {}", hex::encode(record.hash()?));
+    eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
     let count: u32 = match fs::read_to_string(&path) {
@@ -189,6 +189,6 @@ fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
     let mut file = fs::File::create(&path).map_err(io)?;
     writeln!(file, "{count}").map_err(io)?;
     file.sync_all().map_err(io)?;
-    eprintln!("triton-kbs-init: test: boot count {count}");
+    eprintln!("triton-kbs-keyd: test: boot count {count}");
     Ok((state, record))
 }

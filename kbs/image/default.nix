@@ -1,5 +1,5 @@
 # The KBS VM image: OVMF (AmdSev), kernel, initrd, command line and the expected SNP measurement.
-# `init` is the static triton-kbs-init from the flake's `kbs` output and becomes /sbin/triton-kbs-init.
+# `init` is the static triton-kbs-keyd from the flake's `kbs` output and becomes /sbin/triton-kbs-keyd.
 # `tini` is the static tini package (PID 1). `dmsetup` and `mke2fs` are static binaries for the data disk.
 # `trustee` holds Trustee's static `kbs` and `grpc-as`; the init runs them with `trusteeConfig`
 # and `trusteeAsConfig`. The init writes the token signer key and certificate to tmpfs.
@@ -32,7 +32,7 @@ let
   linux = pkgs.linux_6_18;
 
   # measurements.json records this label for the init.
-  initLabel = "triton-kbs-init";
+  initLabel = "triton-kbs-keyd";
 
   kbs = "${trustee.kbs}/bin/kbs";
   grpcAs = "${trustee.as}/bin/grpc-as";
@@ -216,7 +216,7 @@ let
         mkdir $out
         python3 ${./measure.py} ${./launch.json} ${ovmf}/OVMF.fd ${kernel}/bzImage \
           ${initrd}/initrd.cpio ${initLabel} v${trustee.version} ${trustee.rev} \
-          /sbin/triton-kbs-init=${init} ${sharedFiles} > $out/measurements.json
+          /sbin/triton-kbs-keyd=${init} ${sharedFiles} > $out/measurements.json
       '';
 
   # The diagnostic image: the release OVMF and kernel with the diagnostic initrd. Variant `a` uses
@@ -247,7 +247,7 @@ let
         mkdir $out
         python3 ${./measure.py} $launchPath ${ovmf}/OVMF.fd ${kernel}/bzImage \
           ${diagInitrd}/initrd.cpio triton-kbs-diag v${trustee.version} ${trustee.rev} \
-          /sbin/triton-kbs-init=${diagInit} ${sharedFiles} > $out/measurements.json
+          /sbin/triton-kbs-keyd=${diagInit} ${sharedFiles} > $out/measurements.json
       ''
   ) diagLaunch;
 

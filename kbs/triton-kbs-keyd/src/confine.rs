@@ -146,7 +146,7 @@ pub fn lock_dev(data_device: &str) -> Result<()> {
     let keys = key_devices(data_device);
     require_locked(&keys.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
     eprintln!(
-        "triton-kbs-init: locked {} device nodes for root alone",
+        "triton-kbs-keyd: locked {} device nodes for root alone",
         locked.len()
     );
     Ok(())

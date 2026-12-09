@@ -72,9 +72,9 @@
         inherit pkgs tini trustee kata;
         trusteeConfig = ./kbs/trustee/kbs.toml;
         trusteeAsConfig = ./kbs/trustee/as.json;
-        init = "${kbs}/bin/triton-kbs-init";
-        testInit = "${kbs-test}/bin/triton-kbs-init";
-        diagInit = "${kbs-diag}/bin/triton-kbs-init";
+        init = "${kbs}/bin/triton-kbs-keyd";
+        testInit = "${kbs-test}/bin/triton-kbs-keyd";
+        diagInit = "${kbs-diag}/bin/triton-kbs-keyd";
         writer = "${kbs}/bin/triton-kbs-writer";
         # kbs-test builds the writer with the test ticket key; only the test initrd holds it.
         testWriter = "${kbs-test}/bin/triton-kbs-writer";
@@ -194,12 +194,12 @@
       # The INSECURE test init for the boot smoke only. It is never released or measured.
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
-        features = [ "triton-kbs-init/insecure-test-boot" ];
+        features = [ "triton-kbs-keyd/insecure-test-boot" ];
       };
       # The SNP diagnostic init for the SNP hardware check only. It is never released or part of kbs-image.
       kbs-diag = mkKbs {
         pname = "triton-kbs-diag";
-        features = [ "triton-kbs-init/snp-diag" ];
+        features = [ "triton-kbs-keyd/snp-diag" ];
       };
       # The SNP hardware check verdict, triton-kbs-check. It is never released.
       kbs-check = mkKbs {

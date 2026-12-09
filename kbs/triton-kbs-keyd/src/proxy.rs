@@ -218,7 +218,7 @@ fn writer_failure(op: &str, e: RelayError) -> String {
     if e.dispatched {
         let status = e.status.as_u16();
         format!(
-            "triton-kbs-init: proxy: writer request {op} failed after dispatch, answered {status}"
+            "triton-kbs-keyd: proxy: writer request {op} failed after dispatch, answered {status}"
         )
     } else {
         writer_refusal(op, e.status)
@@ -480,7 +480,7 @@ mod tests {
             dispatched: true,
         };
         let line = writer_failure("list", late);
-        assert!(line.starts_with("triton-kbs-init: proxy: ") && !line.contains("op="));
+        assert!(line.starts_with("triton-kbs-keyd: proxy: ") && !line.contains("op="));
         assert_eq!(
             writer_failure("list", refused(StatusCode::SERVICE_UNAVAILABLE)),
             "triton-kbs-writer: op=list owner=- type=- tag=- size=0 jti=- status=503"

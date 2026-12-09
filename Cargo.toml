@@ -8,7 +8,7 @@ members = [
     "crates/triton-shreds-common",
     "crates/triton-shreds-ebpf",
     "kbs/triton-kbs-check",
-    "kbs/triton-kbs-init",
+    "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
     "kbs/triton-kbs-writer",
 ]
@@ -18,7 +18,7 @@ default-members = [
     "crates/triton-attest",
     "crates/triton-machine-image",
     "kbs/triton-kbs-check",
-    "kbs/triton-kbs-init",
+    "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
     "kbs/triton-kbs-writer",
 ]

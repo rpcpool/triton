@@ -53,7 +53,7 @@ sha256sum -c SHA256SUMS
 sha256sum -c --ignore-missing triton-kbs-checksums.txt
 \`\`\`
 
-\`SHA256SUMS\` covers the image files. \`triton-kbs-checksums.txt\` adds \`triton-kbs-init\` and \`SHA256SUMS\`. The provenance in step 3 covers every asset, including this file and the image digest files.
+\`SHA256SUMS\` covers the image files. \`triton-kbs-checksums.txt\` adds \`triton-kbs-keyd\` and \`SHA256SUMS\`. The provenance in step 3 covers every asset, including this file and the image digest files.
 
 ## 2. Signatures
 

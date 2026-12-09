@@ -1,11 +1,11 @@
-//! `triton-kbs-init`: mounts the VM filesystems, unseals TMK or runs genesis on a blank disk,
+//! `triton-kbs-keyd`: mounts the VM filesystems, unseals TMK or runs genesis on a blank disk,
 //! opens the encrypted data area, derives the KBS keys, serves the RA-TLS evidence and the
 //! genesis record, and supervises the optional service. Every fatal error powers the VM off.
 //! Logs hold no keys.
 
 #[cfg(target_os = "linux")]
-fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::convert::Infallible> {
-    use triton_kbs_init::{Error, config, confine, disk, fatal, mounts, net, supervise};
+fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::convert::Infallible> {
+    use triton_kbs_keyd::{Error, config, confine, disk, fatal, mounts, net, supervise};
 
     fatal::harden()?;
     // The watcher runs on a worker thread, so a signal powers off even if boot below stalls.
@@ -26,12 +26,12 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::conver
     mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
     // Before any other process exists: no ptrace attach and no core dump for the life of the VM.
     confine::apply_sysctls(std::path::Path::new(config::SYSCTL_DIR))?;
-    eprintln!("triton-kbs-init: ptrace scope 3, core dumps off");
+    eprintln!("triton-kbs-keyd: ptrace scope 3, core dumps off");
     mounts::wait_for(device, &mounts::System)?;
     let n = &config::GUEST_NET;
     net::configure(n)?;
     eprintln!(
-        "triton-kbs-init: network {} {}/{} via {}",
+        "triton-kbs-keyd: network {} {}/{} via {}",
         n.interface, n.address, n.prefix, n.gateway
     );
     let services = supervise::services(config::CHILD_COMMAND)?;
@@ -45,29 +45,29 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::conver
 #[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
 fn test_boot(
     runtime: &tokio::runtime::Runtime,
-    disk: &dyn triton_kbs_init::disk::Storage,
-    services: Vec<triton_kbs_init::supervise::Service>,
-) -> triton_kbs_init::Result<std::convert::Infallible> {
-    Err(triton_kbs_init::test_boot::run(runtime, disk, services))
+    disk: &dyn triton_kbs_keyd::disk::Storage,
+    services: Vec<triton_kbs_keyd::supervise::Service>,
+) -> triton_kbs_keyd::Result<std::convert::Infallible> {
+    Err(triton_kbs_keyd::test_boot::run(runtime, disk, services))
 }
 
 #[cfg(all(target_os = "linux", not(feature = "insecure-test-boot")))]
 fn test_boot(
     _: &tokio::runtime::Runtime,
-    _: &dyn triton_kbs_init::disk::Storage,
-    _: Vec<triton_kbs_init::supervise::Service>,
-) -> triton_kbs_init::Result<std::convert::Infallible> {
-    Err(triton_kbs_init::Error::Config("not a test build".into()))
+    _: &dyn triton_kbs_keyd::disk::Storage,
+    _: Vec<triton_kbs_keyd::supervise::Service>,
+) -> triton_kbs_keyd::Result<std::convert::Infallible> {
+    Err(triton_kbs_keyd::Error::Config("not a test build".into()))
 }
 
 #[cfg(all(target_os = "linux", feature = "snp-diag"))]
-fn diag() -> triton_kbs_init::Result<std::convert::Infallible> {
-    Err(triton_kbs_init::diag::run())
+fn diag() -> triton_kbs_keyd::Result<std::convert::Infallible> {
+    Err(triton_kbs_keyd::diag::run())
 }
 
 #[cfg(all(target_os = "linux", not(feature = "snp-diag")))]
-fn diag() -> triton_kbs_init::Result<std::convert::Infallible> {
-    Err(triton_kbs_init::Error::Config(
+fn diag() -> triton_kbs_keyd::Result<std::convert::Infallible> {
+    Err(triton_kbs_keyd::Error::Config(
         "not a diagnostic build".into(),
     ))
 }
@@ -75,15 +75,15 @@ fn diag() -> triton_kbs_init::Result<std::convert::Infallible> {
 #[cfg(target_os = "linux")]
 fn serve(
     runtime: &tokio::runtime::Runtime,
-    disk: &dyn triton_kbs_init::disk::Storage,
-    services: Vec<triton_kbs_init::supervise::Service>,
-) -> triton_kbs_init::Result<std::convert::Infallible> {
+    disk: &dyn triton_kbs_keyd::disk::Storage,
+    services: Vec<triton_kbs_keyd::supervise::Service>,
+) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     use std::sync::Arc;
 
-    use triton_kbs_init::boot::{self, Origin};
-    use triton_kbs_init::endorse::{self, Endorsed};
-    use triton_kbs_init::sev_guest::SevGuest;
-    use triton_kbs_init::{
+    use triton_kbs_keyd::boot::{self, Origin};
+    use triton_kbs_keyd::endorse::{self, Endorsed};
+    use triton_kbs_keyd::sev_guest::SevGuest;
+    use triton_kbs_keyd::{
         Error, admin, config, confine, evidence, genesis, keys, mounts, proxy, ratls, supervise,
         tls, token, trustee,
     };
@@ -99,7 +99,7 @@ fn serve(
         endorse::read_fw_cfg(endorse::FW_CFG_CERTS)
     })?);
     eprintln!(
-        "triton-kbs-init: VCEK from {}: {} chip {} tcb {}",
+        "triton-kbs-keyd: VCEK from {}: {} chip {} tcb {}",
         reports.source,
         reports.product(),
         hex::encode(reports.vcek().hw_id()),
@@ -113,7 +113,7 @@ fn serve(
     let guests = trustee::guest_vceks(raw.as_deref(), &roots)?;
     for (vcek, _) in &guests {
         eprintln!(
-            "triton-kbs-init: guest VCEK chip {} tcb {}",
+            "triton-kbs-keyd: guest VCEK chip {} tcb {}",
             hex::encode(vcek.hw_id()),
             vcek.tcb()
         );
@@ -129,19 +129,19 @@ fn serve(
         config::RELEASE,
         &min_tcb,
     )?;
-    eprintln!("triton-kbs-init: {} TMK: {origin:?}", config::RELEASE);
+    eprintln!("triton-kbs-keyd: {} TMK: {origin:?}", config::RELEASE);
 
     let dir = disk.state_dir();
     if origin == Origin::Genesis {
         let path =
             boot::write_genesis_record(dir, &state.tmk, config::RELEASE, reports.as_ref(), &roots)?;
-        eprintln!("triton-kbs-init: wrote {}", path.display());
+        eprintln!("triton-kbs-keyd: wrote {}", path.display());
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
-    eprintln!("triton-kbs-init: genesis {}", hex::encode(record.hash()?));
+    eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
     let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
     // Nothing below needs TMK. Dropping the Zeroizing copy wipes it.
-    let triton_kbs_init::seal::State {
+    let triton_kbs_keyd::seal::State {
         tmk, state_version, ..
     } = state;
     drop(tmk);
@@ -155,7 +155,7 @@ fn serve(
         &roots,
     )?;
     eprintln!(
-        "triton-kbs-init: binding {}",
+        "triton-kbs-keyd: binding {}",
         String::from_utf8_lossy(&instance.binding_json)
     );
 
@@ -198,11 +198,11 @@ fn serve(
 
 #[cfg(target_os = "linux")]
 fn main() {
-    use triton_kbs_init::{Error, fatal};
+    use triton_kbs_keyd::{Error, fatal};
 
     // The test init starts itself under each service identity to probe it from the inside.
     #[cfg(feature = "insecure-test-boot")]
-    if let Some(code) = triton_kbs_init::test_boot::child_probe() {
+    if let Some(code) = triton_kbs_keyd::test_boot::child_probe() {
         std::process::exit(code);
     }
     fatal::install_panic_hook();
@@ -220,6 +220,6 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("triton-kbs-init: SEV-SNP guests run Linux only");
+    eprintln!("triton-kbs-keyd: SEV-SNP guests run Linux only");
     std::process::exit(1);
 }

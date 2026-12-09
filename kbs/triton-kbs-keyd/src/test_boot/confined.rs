@@ -14,7 +14,7 @@ use crate::{Error, Result, admin, config, token, trustee};
 /// The first argument that turns the test init into the probe child.
 pub const ARG: &str = "confined-probe";
 /// The test init's own path in the initrd.
-const SELF: &str = "/sbin/triton-kbs-init";
+const SELF: &str = "/sbin/triton-kbs-keyd";
 
 /// One field of `/proc/<pid>/status`, with its whitespace collapsed.
 fn field(status: &str, name: &str) -> String {
@@ -105,7 +105,7 @@ fn child(name: &str) -> i32 {
     };
     let mut failures = 0;
     let mut fail = |what: String| {
-        eprintln!("triton-kbs-init: test: confined {name}: FAILED: {what}");
+        eprintln!("triton-kbs-keyd: test: confined {name}: FAILED: {what}");
         failures += 1;
     };
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -204,7 +204,7 @@ fn child(name: &str) -> i32 {
         return 1;
     }
     eprintln!(
-        "triton-kbs-init: test: confined {name}: uid {} alone, no groups, no capabilities, \
+        "triton-kbs-keyd: test: confined {name}: uid {} alone, no groups, no capabilities, \
          no_new_privs; {denied} opens denied, {} of its own paths open, the memory of {} processes \
          denied",
         user.id,
@@ -266,7 +266,7 @@ fn running(binary: &str, user: User) -> Result<()> {
         )));
     }
     eprintln!(
-        "triton-kbs-init: test: {binary} runs as {} (uid {}) and cannot be dumped",
+        "triton-kbs-keyd: test: {binary} runs as {} (uid {}) and cannot be dumped",
         user.name, user.id
     );
     Ok(())
@@ -298,6 +298,6 @@ pub async fn probe() -> Result<()> {
             )));
         }
     }
-    eprintln!("triton-kbs-init: test: confined probes passed");
+    eprintln!("triton-kbs-keyd: test: confined probes passed");
     Ok(())
 }

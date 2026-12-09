@@ -1,4 +1,4 @@
-//! Process hardening and the fatal path. triton-kbs-init never exits: on a fatal error or a
+//! Process hardening and the fatal path. triton-kbs-keyd never exits: on a fatal error or a
 //! panic it logs a reason without key material, syncs, and powers the VM off.
 
 use std::fmt::Display;
@@ -43,7 +43,7 @@ pub fn power_off(reason: &dyn Display) -> ! {
 /// Writes one log line in one write and ignores write errors, so a broken console cannot stop
 /// the power-off.
 fn log(out: &mut dyn Write, line: std::fmt::Arguments<'_>) {
-    let _ = out.write_all(format!("triton-kbs-init: {line}\n").as_bytes());
+    let _ = out.write_all(format!("triton-kbs-keyd: {line}\n").as_bytes());
 }
 
 /// The shutdown signals, registered before any slow or secret-handling step. A signal that
@@ -112,7 +112,7 @@ mod tests {
         log(&mut Broken, format_args!("fatal: test"));
         let mut buf = Vec::new();
         log(&mut buf, format_args!("fatal: {}", 1));
-        assert_eq!(buf, b"triton-kbs-init: fatal: 1\n");
+        assert_eq!(buf, b"triton-kbs-keyd: fatal: 1\n");
     }
 
     #[test]
