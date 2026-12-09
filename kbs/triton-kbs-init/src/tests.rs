@@ -1507,7 +1507,9 @@ fn write_cli_fixtures() {
     let tmk = [0x61; 32];
     boot::write_genesis_record(&state, &tmk, RELEASE, &reports, &testing::roots()).unwrap();
     std::fs::copy(state.join(GENESIS_RECORD_FILE), dir.join("genesis.json")).unwrap();
-    std::fs::write(dir.join("leaf.der"), instance(&reports, &tmk).leaf_der).unwrap();
+    let own = instance(&reports, &tmk);
+    std::fs::write(dir.join("leaf.der"), &own.leaf_der).unwrap();
+    std::fs::write(dir.join("ca.der"), &own.ca_der).unwrap();
     std::fs::write(
         dir.join("other-leaf.der"),
         instance(&reports, &[0x62; 32]).leaf_der,

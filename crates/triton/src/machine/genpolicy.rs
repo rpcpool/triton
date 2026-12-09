@@ -277,8 +277,8 @@ mod tests {
                 std::fs::write(work.path().join("pod.yaml"), pod).unwrap();
                 let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
                 let kbs = crate::machine::kbs::Kbs::new(
-                    crate::machine::kbs::DEFAULT_URL,
-                    Some(cert.into()),
+                    crate::kbs::verify::DEFAULT_URL,
+                    cert.into(),
                     true,
                 )
                 .unwrap();

@@ -39,22 +39,11 @@ pub const TRUSTEE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCAL
 pub const MAX_REPORT_JOBS: usize = 4;
 
 /// The lowest TCB that genesis seals under and that an unseal accepts, per product.
-/// kbs/README.md gives the source of each row.
-#[rustfmt::skip]
-pub const MIN_SEAL_TCB: [(Product, Tcb); 3] = [
-    //                                fmc        bootloader  tee      snp       microcode
-    (Product::Milan, Tcb { fmc: None,    bootloader: 4,  tee: 0, snp: 31, microcode: 222 }),
-    (Product::Genoa, Tcb { fmc: None,    bootloader: 10, tee: 0, snp: 30, microcode: 88 }),
-    (Product::Turin, Tcb { fmc: Some(1), bootloader: 2,  tee: 2, snp: 6,  microcode: 98 }),
-];
+pub use triton_attest::tcb::FLOORS as MIN_SEAL_TCB;
 
 /// The seal floor for `product`, the product whose pinned ASK signs this chip's VCEK.
 pub fn min_seal_tcb(product: Product) -> Tcb {
-    MIN_SEAL_TCB
-        .iter()
-        .find(|(p, _)| *p == product)
-        .map(|(_, tcb)| *tcb)
-        .expect("MIN_SEAL_TCB has a row for every product")
+    triton_attest::tcb::floor(product)
 }
 
 /// The floor that `resource-policy.rego` checks: the lowest value of each component over all

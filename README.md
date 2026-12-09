@@ -98,7 +98,7 @@ The guest attests to a Trustee KBS and fetches secrets from it. `create` puts th
 | `aa.toml` | `[token_configs.kbs]` with `url` and `cert`, for the attestation agent |
 | `cdh.toml` | `[kbc]` with `name = "cc_kbc"`, `url` and `kbs_cert`, for the Confidential Data Hub |
 
-`--kbs` (or `TRITON_KBS`) sets the KBS URL. The default is `https://10.43.0.51:8080`, the in-cluster KBS service address. `--kbs-cert` (or `TRITON_KBS_CERT`) names its PEM certificate, which an `https://` KBS needs. `--kbs off` leaves out both TOML files. With a KBS, `create` needs `--owner`.
+Before `create` writes these keys, it runs every `triton kbs verify` check against the KBS and takes the same flags: `--kbs-url`, `--release`, `--revocations` or `--no-revocations`, `--genesis` and `--min-tcb`. The default KBS is `https://kbs.ontriton.io`. The URL must be `https://`. The `cert` and `kbs_cert` values are the genesis CA certificate that the KBS sends with its leaf. Its key must equal the verified genesis `ca_pub`. `--no-kbs` leaves out both TOML files. With a KBS, `create` needs `--owner`.
 
 `--kbs-registry-auth` adds `[image] authenticated_registry_credentials_uri = "kbs:///<owner>/registry/auth"` to `cdh.toml`, so the guest pulls with credentials from the KBS. It also marks the in-cluster registry `10.43.0.50:5000` as plain HTTP. Store the credentials in the KBS first, or the pull fails.
 
@@ -119,10 +119,10 @@ The files have no trailing newline. `triton machine verify` and `triton machine 
 ### Policy
 
 ```bash
-triton machine policy <id> --kbs-cert kbs.crt
+triton machine policy <id> --release kbs-v0.1.0 --revocations revocations.json
 ```
 
-`policy` shows the init-data that the scheduler runs the machine with, and the policy inside it. It then runs the same steps as `create` for the machine's spec and ID, and compares the two documents key by key. A changed key shows a line diff. Pass the same `--kbs`, `--kbs-cert` and `--kbs-registry-auth` as at create. The command exits non-zero when a key differs, when the two HOST_DATA values differ, or when the stored `host-data.hex` differs from the running init-data.
+`policy` shows the init-data that the scheduler runs the machine with, and the policy inside it. It then runs the same steps as `create` for the machine's spec and ID, and compares the two documents key by key. A changed key shows a line diff. Pass the same KBS flags and `--kbs-registry-auth` as at create. `policy` verifies the KBS again to get its genesis CA. The command exits non-zero when a key differs, when the two HOST_DATA values differ, or when the stored `host-data.hex` differs from the running init-data.
 
 The scheduler can lie about what it runs. `policy` shows what the scheduler reports. `verify` proves what the guest runs.
 
@@ -155,25 +155,38 @@ The broker verifies the AMD certificate chain from the ARK to the VCEK. `verify`
 ## KBS verification
 
 ```bash
-triton kbs verify --measurements allowlist.json --genesis <hash>
+triton kbs fetch-release kbs-v0.1.0
+triton kbs verify --release kbs-v0.1.0 --revocations revocations.json --genesis <hash>
 ```
 
-The confidential KBS creates its identity once, at genesis. It publishes that identity as a genesis record at `/.well-known/triton-kbs/genesis`. `triton kbs verify` fetches the record over TLS and checks it, then checks the live RA-TLS certificate of the same connection against it. All checks come from `crates/triton-attest`.
+The confidential KBS creates its identity once, at genesis. It publishes that identity as a genesis record at `/.well-known/triton-kbs/genesis`. `triton kbs verify` fetches the record over TLS and checks it. It then checks the live RA-TLS certificate of the same connection, and a fresh evidence report for a random nonce. All report checks come from `crates/triton-attest`.
+
+### Release measurements
+
+`--release` names the KBS release tags to accept. Repeat it or separate tags with commas. `triton kbs fetch-release <tag>` downloads the release's `measurements.json`, `SHA256SUMS` and `SHA256SUMS.sigstore.json` into `~/.cache/triton/kbs-releases/<tag>/` (`--measurements` changes the folder). `verify` fetches a missing release itself.
+
+Every run checks the cosign bundle on `SHA256SUMS` offline, against the Sigstore trusted root in `crates/triton/src/kbs/sigstore/`. The signer must be `.github/workflows/kbs-release.yml` of this repository at `refs/tags/<tag>`, on a GitHub-hosted runner, for a tag push. The `measurements.json` hash must match its line in `SHA256SUMS`. Each MEASUREMENT keeps its CPU product: `EPYC-Milan`, `EPYC-Genoa` or `EPYC-Turin`.
+
+Pass `--revocations revocations.json` to reject revoked releases. `--no-revocations` accepts every listed release. One of the two is required.
+
+### Checks
 
 | Check | Passes when |
 |---|---|
 | VCEK chain | The VCEK chains to the pinned AMD ARK and ASK. The record carries the VCEK from the host's SNP certificate table when the host has one. Otherwise the command fetches it from AMD KDS (`kdsintf.amd.com`) by the report's chip ID and TCB. |
 | signature | The VCEK signs the raw report bytes, and every reserved report byte is zero. |
 | report data | REPORT_DATA equals SHA-512 of `triton-kbs/v1 genesis` followed by the canonical genesis doc. |
-| measurement | MEASUREMENT is in `--measurements` and its release is not in `--revocations`. The doc names the same release. |
+| measurement | MEASUREMENT is in a verified `--release` and its release is not revoked. The doc names the same release. |
+| product | The release publishes the MEASUREMENT for the VCEK's product. |
 | policy | The guest policy forbids debug and migration agents and equals the release's policy. VMPL is 0 and HOST_DATA is zero. |
-| minimum tcb | The reported TCB meets `--min-tcb` (default `bl=3,tee=2,snp=6,ucode=98`). |
-| live endpoint | The genesis CA key signs the TLS leaf. The leaf passes the same report checks, and its binding doc names the genesis CA, token and registry keys. |
+| minimum tcb | The reported TCB meets the product's floor in `triton_attest::tcb::FLOORS`, the KBS seal floor. `--min-tcb` raises components, such as `ucode=230` or `fmc=2`. It never lowers a floor. |
+| live endpoint | The leaf names the URL host. The genesis CA key signs the leaf. The leaf passes the same report checks, and its binding doc names the genesis CA, token and registry keys. |
+| evidence | A report from `/.well-known/triton-kbs/evidence` answers this run's random nonce, binds a leaf of this session and passes the same report checks. |
 | pin | The genesis hash equals `--genesis`, `TRITON_KBS_GENESIS` or `kbs_genesis` in the config file. |
 
-The genesis hash is SHA-512 of `triton-kbs/v1 genesis` followed by the canonical genesis doc, as 128 hex characters. The command prints it. Check it once against a value that Triton publishes, then pin it. Every later run then rejects a KBS with another identity, even if that KBS runs an allowed build. With no pin the command fails and prints the hash. `--tofu` trusts the first hash it sees and appends `kbs_genesis = "<hash>"` to `~/.config/triton/config.toml`.
+The genesis hash is SHA-512 of `triton-kbs/v1 genesis` followed by the canonical genesis doc, as 128 hex characters. The command prints it. Check it once against a value that Triton publishes, then pin it. Every later run then rejects a KBS with another identity, even if that KBS runs an allowed build. With no pin the command fails and prints the hash. `--tofu` trusts the first hash it sees and appends `kbs_genesis = "<hash>"` to `~/.config/triton/config.toml` with mode 0600. It is dangerous: an attacker on the network can serve an honest public KBS image under a genesis that the attacker controls.
 
-`--measurements` takes an `allowlist.json` (`{"version":1,"releases":[{"release","measurement","policy"}]}`) or the `measurements.json` of a KBS release together with `--release <kbs-v tag>`. `--url` (or `TRITON_KBS_URL`) sets the KBS address. The default is `https://kbs.ontriton.io`. `--json` prints the result as JSON.
+`--kbs-url` (or `--url`, or `TRITON_KBS_URL`) sets the KBS address. The default is `https://kbs.ontriton.io`, and the URL must be `https://`. `--json` prints the result as JSON.
 
 ## The XDP health check
 
