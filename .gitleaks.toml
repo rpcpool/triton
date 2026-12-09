@@ -1,0 +1,6 @@
+# The golden ticket is signed by a fixed, public test key that only test builds trust.
+[extend]
+useDefault = true
+
+[allowlist]
+paths = ['kbs/triton-kbs-writer/tests/data/golden-ticket\.txt']
