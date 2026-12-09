@@ -5,7 +5,7 @@
 
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::convert::Infallible> {
-    use triton_kbs_init::{Error, config, disk, fatal, mounts, net, supervise};
+    use triton_kbs_init::{Error, config, confine, disk, fatal, mounts, net, supervise};
 
     fatal::harden()?;
     // The watcher runs on a worker thread, so a signal powers off even if boot below stalls.
@@ -24,6 +24,9 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::conver
     let device = mounts::data_device(config::DATA_DEVICE)?;
     let disk = disk::Dm::new(device, config::DATA_FSTYPE, config::STATE_DIR)?;
     mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
+    // Before any other process exists: no ptrace attach and no core dump for the life of the VM.
+    confine::apply_sysctls(std::path::Path::new(config::SYSCTL_DIR))?;
+    eprintln!("triton-kbs-init: ptrace scope 3, core dumps off");
     mounts::wait_for(device, &mounts::System)?;
     let n = &config::GUEST_NET;
     net::configure(n)?;
@@ -31,7 +34,7 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::conver
         "triton-kbs-init: network {} {}/{} via {}",
         n.interface, n.address, n.prefix, n.gateway
     );
-    let services = supervise::parse_commands(config::CHILD_COMMAND)?;
+    let services = supervise::services(config::CHILD_COMMAND)?;
 
     if cfg!(feature = "insecure-test-boot") {
         return test_boot(runtime, &disk, services);
@@ -43,7 +46,7 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_init::Result<std::conver
 fn test_boot(
     runtime: &tokio::runtime::Runtime,
     disk: &dyn triton_kbs_init::disk::Storage,
-    services: Vec<Vec<String>>,
+    services: Vec<triton_kbs_init::supervise::Service>,
 ) -> triton_kbs_init::Result<std::convert::Infallible> {
     Err(triton_kbs_init::test_boot::run(runtime, disk, services))
 }
@@ -52,7 +55,7 @@ fn test_boot(
 fn test_boot(
     _: &tokio::runtime::Runtime,
     _: &dyn triton_kbs_init::disk::Storage,
-    _: Vec<Vec<String>>,
+    _: Vec<triton_kbs_init::supervise::Service>,
 ) -> triton_kbs_init::Result<std::convert::Infallible> {
     Err(triton_kbs_init::Error::Config("not a test build".into()))
 }
@@ -73,7 +76,7 @@ fn diag() -> triton_kbs_init::Result<std::convert::Infallible> {
 fn serve(
     runtime: &tokio::runtime::Runtime,
     disk: &dyn triton_kbs_init::disk::Storage,
-    services: Vec<Vec<String>>,
+    services: Vec<triton_kbs_init::supervise::Service>,
 ) -> triton_kbs_init::Result<std::convert::Infallible> {
     use std::sync::Arc;
 
@@ -81,7 +84,8 @@ fn serve(
     use triton_kbs_init::endorse::{self, Endorsed};
     use triton_kbs_init::sev_guest::SevGuest;
     use triton_kbs_init::{
-        Error, admin, config, evidence, genesis, keys, proxy, ratls, supervise, tls, token, trustee,
+        Error, admin, config, confine, evidence, genesis, keys, mounts, proxy, ratls, supervise,
+        tls, token, trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
@@ -169,16 +173,21 @@ fn serve(
         proxy::Limits::default(),
     ));
     let config = tls::server_config(&instance)?;
-    token::write(std::path::Path::new(config::TOKEN_DIR), &keys)?;
-    trustee::prepare(dir)?;
-    // Trustee and the writer read the admin key pair at start, so it exists before both.
-    admin::prepare(std::path::Path::new(config::ADMIN_DIR))?;
-    trustee::stage_vcek(
-        std::path::Path::new(config::KDS_STORE),
-        reports.vcek(),
-        reports.vcek_der(),
+    // Each service reads only its own files: the AS the token key and the VCEK store, the KBS
+    // its storage, the writer the admin key.
+    token::write(
+        std::path::Path::new(config::TOKEN_DIR),
+        &keys,
+        confine::AS.id,
     )?;
-    trustee::stage_guest_vceks(std::path::Path::new(config::KDS_STORE), &guests)?;
+    trustee::prepare(dir, confine::KBS.id, confine::KBS.id)?;
+    // Trustee and the writer read the admin key pair at start, so it exists before both.
+    admin::prepare(std::path::Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
+    let store = std::path::Path::new(config::KDS_STORE);
+    trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
+    trustee::stage_guest_vceks(store, &guests)?;
+    confine::share_tree(store, confine::AS.id, 0o750, 0o440)?;
+    confine::lock_dev(mounts::data_device(config::DATA_DEVICE)?)?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(config::LISTEN)
             .await
@@ -191,6 +200,11 @@ fn serve(
 fn main() {
     use triton_kbs_init::{Error, fatal};
 
+    // The test init starts itself under each service identity to probe it from the inside.
+    #[cfg(feature = "insecure-test-boot")]
+    if let Some(code) = triton_kbs_init::test_boot::child_probe() {
+        std::process::exit(code);
+    }
     fatal::install_panic_hook();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,

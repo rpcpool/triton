@@ -7,6 +7,8 @@
 pub mod admin;
 pub mod boot;
 pub mod config;
+#[cfg(unix)]
+pub mod confine;
 #[cfg(all(target_os = "linux", feature = "snp-diag"))]
 pub mod diag;
 pub mod disk;

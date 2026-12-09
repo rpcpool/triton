@@ -25,7 +25,7 @@ use crate::keys::DerivedKeys;
 use crate::ratls::Instance;
 use crate::seal::State;
 use crate::snp::ReportSource;
-use crate::{Error, Result, config, genesis, proxy, supervise, tls, token, trustee};
+use crate::{Error, Result, config, confine, genesis, proxy, supervise, tls, token, trustee};
 
 /// A test-only path. The boot smoke runner requests it through the forwarded port.
 const EXTERNAL_PATH: &str = "/.well-known/triton-kbs/test-forwarded";
@@ -62,10 +62,10 @@ pub fn serve_and_probe(
     record: &GenesisRecord,
     reports: Arc<Endorsed>,
     guests: &[(Vcek, Vec<u8>)],
-    services: Vec<Vec<String>>,
+    services: Vec<supervise::Service>,
 ) -> Result<()> {
-    trustee::prepare(state_dir)?;
-    crate::admin::prepare(Path::new(config::ADMIN_DIR))?;
+    trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
+    crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
     let store = Path::new(config::KDS_STORE);
     trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
     for path in trustee::vcek_paths(store, reports.vcek()) {
@@ -90,7 +90,11 @@ pub fn serve_and_probe(
         guests.len()
     );
     let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
-    token::write(Path::new(config::TOKEN_DIR), &keys)?;
+    token::write(Path::new(config::TOKEN_DIR), &keys, confine::AS.id)?;
+    confine::share_tree(store, confine::AS.id, 0o750, 0o440)?;
+    // TCG has no guest device. The stand-in starts open to all, and the lock must close it.
+    super::confined::guest_device_stand_in()?;
+    confine::lock_dev(crate::mounts::data_device(config::DATA_DEVICE)?)?;
     let instance = Instance::new(
         &keys,
         state.state_version,
@@ -251,6 +255,8 @@ async fn probe(
     }
     tokens(&client, keys).await?;
     writer(&client, state_dir).await?;
+    released(&client, keys).await?;
+    super::confined::probe().await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -313,6 +319,88 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
                 "test probe: token from {what}: status {}, want {want}: {}",
                 answer.status, answer.body
             )));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the secret that the writer stored, with tokens shaped as the AS issues them: the owner's
+/// guest gets the value as a JWE, another owner's guest 403, a missing tag 404, a bad token 401.
+async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
+
+    let owner = writer_testing::TEST_OWNER;
+    let stored = format!("/kbs/v0/resource/{owner}/secret/probe");
+    let missing = format!("/kbs/v0/resource/{owner}/secret/absent");
+    let trusted = token::certificate(keys)?;
+    let forged_key = crate::ratls::random_key()?;
+    let forged = token::self_signed(&forged_key, keys.epoch)?;
+    // The guest's key from its attestation. Trustee encrypts the value to it.
+    let tee = crate::ratls::random_key()?;
+    let point = tee.public_key().to_sec1_point(false);
+    let (x, y) = point
+        .x()
+        .zip(point.y())
+        .ok_or_else(|| Error::Certificate("guest key point".into()))?;
+    let tee_pubkey = serde_json::json!({
+        "kty": "EC", "crv": "P-256", "alg": "ECDH-ES+A256KW",
+        "x": URL_SAFE_NO_PAD.encode(x), "y": URL_SAFE_NO_PAD.encode(y),
+    });
+    for (what, key, cert, claim_owner, path, want) in [
+        ("its owner", &keys.token, &trusted, owner, &stored, 200),
+        (
+            "another owner",
+            &keys.token,
+            &trusted,
+            writer_testing::OTHER_OWNER,
+            &stored,
+            403,
+        ),
+        (
+            "its owner, missing tag",
+            &keys.token,
+            &trusted,
+            owner,
+            &missing,
+            404,
+        ),
+        (
+            "a foreign signer",
+            &forged_key,
+            &forged,
+            owner,
+            &stored,
+            401,
+        ),
+    ] {
+        let mut claims = ear(claim_owner)?;
+        claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] =
+            serde_json::json!({"tee-pubkey": tee_pubkey});
+        let bearer = format!("Bearer {}", mint(key, cert, &claims)?);
+        let answer = client
+            .tls("GET", path, &[("authorization", &bearer)], "")
+            .await?;
+        eprintln!(
+            "triton-kbs-init: test: stored secret for {what}: {}",
+            answer.status
+        );
+        if answer.status != want || answer.body.contains(PROBE_VALUE) {
+            return Err(Error::Supervise(format!(
+                "test probe: stored secret for {what}: status {}, want {want}",
+                answer.status
+            )));
+        }
+        if want == 200 {
+            let jwe: serde_json::Value = serde_json::from_str(&answer.body)
+                .map_err(|e| Error::Supervise(format!("test probe: released value: {e}")))?;
+            if !jwe["protected"].is_string() || !jwe["ciphertext"].is_string() {
+                return Err(Error::Supervise(
+                    "test probe: the released value is not a JWE".into(),
+                ));
+            }
+            eprintln!("triton-kbs-init: test: the stored secret reached its owner as a JWE");
         }
     }
     Ok(())

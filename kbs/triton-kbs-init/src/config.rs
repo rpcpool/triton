@@ -41,6 +41,9 @@ pub const WRITER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALH
 /// The per-boot admin key pair on tmpfs: `admin.pub` for Trustee, `writer.key` for the writer.
 pub const ADMIN_DIR: &str = "/run/triton-kbs/admin";
 
+/// The kernel settings that the init writes at boot. See [`crate::confine::SYSCTLS`].
+pub const SYSCTL_DIR: &str = "/proc/sys";
+
 /// Evidence requests that may wait on the SNP firmware at once.
 pub const MAX_REPORT_JOBS: usize = 4;
 

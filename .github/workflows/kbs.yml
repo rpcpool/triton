@@ -746,6 +746,21 @@ jobs:
             if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|list|-) owner=[0-9a-f-]+ type=[a-z-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
             if grep -E '^triton-kbs-writer: (put|delete|list): ' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-init: test: writer probes passed' console.log
+            # The writer's secret through Trustee's policy, with tokens shaped as the AS issues them.
+            for line in 'its owner: 200' 'another owner: 403' 'its owner, missing tag: 404' 'a foreign signer: 401'; do
+              grep -Fx "triton-kbs-init: test: stored secret for $line" console.log
+            done
+            grep -Fx 'triton-kbs-init: test: the stored secret reached its owner as a JWE' console.log
+            # Each service runs under its own identity, and none opens a key device, another
+            # identity's files or another process's memory.
+            grep -xE 'triton-kbs-init: locked [0-9]+ device nodes for root alone' console.log
+            for svc in 'grpc-as runs as as (uid 601)' 'kbs runs as kbs (uid 602)' 'triton-kbs-writer runs as writer (uid 603)'; do
+              grep -Fx "triton-kbs-init: /sbin/$svc" console.log
+              grep -Fx "triton-kbs-init: test: /sbin/$svc and cannot be dumped" console.log
+            done
+            test "$(grep -cE '^triton-kbs-init: test: confined (as|kbs|writer): uid 60[123] alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, [1-9] of its own paths open, the memory of [0-9]+ processes denied$' console.log)" -eq 3
+            if grep -F 'FAILED' console.log; then exit 1; fi
+            grep -Fx 'triton-kbs-init: test: confined probes passed' console.log
             grep -Fx 'triton-kbs-init: test: stored resource policy matches the image' console.log
             grep -Fx 'triton-kbs-init: test: tampered with the stored resource policy' console.log
             grep -Fx 'triton-kbs-init: test: kbs probes passed' console.log
@@ -765,6 +780,10 @@ jobs:
           # shellcheck disable=SC2046
           boot $release $(disk blank.img)
           network
+          # The release kernel has Yama and Landlock, and the init forbids ptrace before any service starts.
+          grep -F 'Yama: becoming mindful' console.log
+          grep -F 'landlock: Up and running' console.log
+          grep -Fx 'triton-kbs-init: ptrace scope 3, core dumps off' console.log
           fatal '/dev/sev-guest: No such file or directory (os error 2)'
           if grep -E 'INSECURE|EXT4-fs|device-mapper: (integrity|crypt)|genesis|TMK' console.log; then exit 1; fi
           no_trustee

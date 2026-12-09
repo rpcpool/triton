@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -95,20 +94,91 @@ pub fn resource_policy_path(state_dir: &Path) -> PathBuf {
         .join("resource-policy.rego")
 }
 
-/// Writes [`RESOURCE_POLICY`] over any stored copy, through a synced temporary file.
-pub fn prepare(state_dir: &Path) -> Result<()> {
+/// Gives `trustee/` to the KBS identity (0700) and writes [`RESOURCE_POLICY`] over any stored copy.
+/// The KBS owns that tree across boots, so no step here follows a link inside it.
+#[cfg(target_os = "linux")]
+pub fn prepare(state_dir: &Path, uid: u32, gid: u32) -> Result<()> {
     let path = resource_policy_path(state_dir);
-    let io = |e| Error::Io(path.display().to_string(), e);
-    let dir = path
-        .parent()
-        .ok_or_else(|| Error::Config("policy path".into()))?;
-    fs::create_dir_all(dir).map_err(io)?;
-    let tmp = dir.join("resource-policy.rego.tmp");
-    let mut file = fs::File::create(&tmp).map_err(io)?;
-    file.write_all(RESOURCE_POLICY.as_bytes()).map_err(io)?;
-    file.sync_all().map_err(io)?;
-    fs::rename(&tmp, &path).map_err(io)?;
-    fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)
+    fs::create_dir_all(state_dir).map_err(|e| Error::Io(state_dir.display().to_string(), e))?;
+    crate::confine::share_with(state_dir, gid, 0o750)?;
+    storage::prepare(state_dir, uid, gid, RESOURCE_POLICY.as_bytes())
+        .map_err(|e| Error::Io(path.display().to_string(), e.into()))
+}
+
+#[cfg(target_os = "linux")]
+mod storage {
+    use std::io::Write as _;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::Path;
+
+    use rustix::fs::{
+        AtFlags, Dir, FileType, Gid, Mode, OFlags, Uid, chownat, fchmod, fchown, fstat, fsync,
+        mkdirat, open, openat, renameat, statat, unlinkat,
+    };
+    use rustix::io::{Errno, Result};
+
+    const POLICY: &str = "resource-policy.rego";
+    const POLICY_TMP: &str = "resource-policy.rego.tmp";
+
+    fn dir_flags() -> OFlags {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    }
+
+    /// Opens the directory `name` in `parent`, creating it when missing. A link fails.
+    fn subdir(parent: &impl AsFd, name: &str) -> Result<OwnedFd> {
+        match mkdirat(parent, name, Mode::RWXU) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(e),
+        }
+        openat(parent, name, dir_flags(), Mode::empty())
+    }
+
+    /// Gives every entry under `dir` to `uid` and `gid`. It changes a link itself, never its target.
+    fn give_tree(dir: &impl AsFd, uid: Uid, gid: Gid) -> Result<()> {
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            chownat(dir, name, Some(uid), Some(gid), AtFlags::SYMLINK_NOFOLLOW)?;
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) == FileType::Directory {
+                give_tree(&openat(dir, name, dir_flags(), Mode::empty())?, uid, gid)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare(state_dir: &Path, uid: u32, gid: u32, policy: &[u8]) -> Result<()> {
+        let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
+        let state = open(state_dir, dir_flags(), Mode::empty())?;
+        let storage = subdir(&state, "trustee")?;
+        let namespace = subdir(&storage, "kbs")?;
+        // A tree from a build that ran the KBS as root. The top changes last, so a boot that
+        // stops halfway runs this again.
+        if fstat(&storage)?.st_uid != uid.as_raw() {
+            give_tree(&storage, uid, gid)?;
+        }
+        for dir in [&namespace, &storage] {
+            fchown(dir, Some(uid), Some(gid))?;
+            fchmod(dir, Mode::RWXU)?;
+        }
+        match unlinkat(&namespace, POLICY_TMP, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e),
+        }
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let read_only = Mode::RUSR | Mode::RGRP | Mode::ROTH;
+        let mut file = std::fs::File::from(openat(&namespace, POLICY_TMP, flags, read_only)?);
+        let io = |e: std::io::Error| Errno::from_io_error(&e).unwrap_or(Errno::IO);
+        file.write_all(policy).map_err(io)?;
+        fchmod(&file, read_only)?;
+        file.sync_all().map_err(io)?;
+        renameat(&namespace, POLICY_TMP, &namespace, POLICY)?;
+        fsync(&namespace)
+    }
 }
 
 /// The VCEK file names in Trustee's offline store: `vcek/<hwid>/<tcb>_vcek.der` and the
@@ -169,15 +239,28 @@ pub fn stage_guest_vceks(store: &Path, vceks: &[(Vcek, Vec<u8>)]) -> Result<()> 
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn prepare_replaces_a_modified_policy() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
         let dir = std::env::temp_dir().join(format!("trustee-prepare-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let me = fs::metadata(&dir).unwrap();
+        let prepare = |dir: &Path| prepare(dir, me.uid(), me.gid());
         prepare(&dir).unwrap();
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(dir.clone()), 0o750);
+        assert_eq!(mode(storage_dir(&dir)), 0o700);
+        assert_eq!(mode(storage_dir(&dir).join("kbs")), 0o700);
+        assert_eq!(mode(resource_policy_path(&dir)), 0o444);
         assert_eq!(
             fs::read_to_string(resource_policy_path(&dir)).unwrap(),
             *RESOURCE_POLICY
         );
+        // The KBS owns the directory, so it can replace the read-only file.
+        fs::remove_file(resource_policy_path(&dir)).unwrap();
         fs::write(
             resource_policy_path(&dir),
             "package policy\ndefault allow := true\n",
@@ -186,6 +269,56 @@ mod tests {
         prepare(&dir).unwrap();
         assert_eq!(
             fs::read_to_string(resource_policy_path(&dir)).unwrap(),
+            *RESOURCE_POLICY
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The KBS owns the storage across boots. A link that it leaves there is never followed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepare_follows_no_link_in_the_storage() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+
+        let dir = std::env::temp_dir().join(format!("trustee-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outside = dir.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let me = fs::metadata(&dir).unwrap();
+        let state = dir.join("state");
+        let prepare = |state: &Path| prepare(state, me.uid(), me.gid());
+
+        // The namespace directory as a link.
+        fs::create_dir_all(storage_dir(&state)).unwrap();
+        symlink(&outside, storage_dir(&state).join("kbs")).unwrap();
+        assert!(prepare(&state).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_file(storage_dir(&state).join("kbs")).unwrap();
+
+        // The storage directory as a link.
+        fs::remove_dir_all(storage_dir(&state)).unwrap();
+        symlink(&outside, storage_dir(&state)).unwrap();
+        assert!(prepare(&state).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_file(storage_dir(&state)).unwrap();
+
+        // The policy and its temporary file as links: the rename replaces the links themselves.
+        prepare(&state).unwrap();
+        let target = outside.join("target");
+        fs::write(&target, "untouched").unwrap();
+        fs::remove_file(resource_policy_path(&state)).unwrap();
+        symlink(&target, resource_policy_path(&state)).unwrap();
+        symlink(
+            &target,
+            storage_dir(&state).join("kbs/resource-policy.rego.tmp"),
+        )
+        .unwrap();
+        prepare(&state).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        let policy = fs::symlink_metadata(resource_policy_path(&state)).unwrap();
+        assert!(policy.is_file());
+        assert_eq!(
+            fs::read_to_string(resource_policy_path(&state)).unwrap(),
             *RESOURCE_POLICY
         );
         fs::remove_dir_all(&dir).unwrap();

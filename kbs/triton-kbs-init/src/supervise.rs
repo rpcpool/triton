@@ -1,8 +1,10 @@
-//! Runs the services (Trustee's AS and KBS) as children and restarts each with bounded backoff.
-//! After repeated failures the caller powers the VM off. tini, PID 1, reaps orphans.
+//! Runs the services (Trustee's AS and KBS, and the writer) as children, each under its own
+//! identity, and restarts each with bounded backoff. After repeated failures the caller powers
+//! the VM off. tini, PID 1, reaps orphans.
 
 use std::time::Duration;
 
+use crate::confine::{self, User};
 use crate::{Error, Result};
 
 /// When to restart the child and when to give up.
@@ -83,26 +85,91 @@ pub fn parse_commands(spec: Option<&str>) -> Result<Vec<Vec<String>>> {
     Ok(services)
 }
 
-/// Runs `argv` until the policy gives up, then returns the reason. The child gets an empty
-/// environment and no stdin; its output goes to the console.
-#[cfg(target_os = "linux")]
-pub async fn run(argv: Vec<String>, policy: Policy) -> Error {
-    use std::process::Stdio;
+/// One supervised command and the identity it runs under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Service {
+    argv: Vec<String>,
+    user: Option<User>,
+}
 
+impl Service {
+    /// A service binary from [`confine::SERVICES`]. Any other command is a configuration error.
+    pub fn new(argv: Vec<String>) -> Result<Self> {
+        let path = argv
+            .first()
+            .ok_or_else(|| Error::Config("empty child command".into()))?;
+        let user = Some(confine::service_user(path)?);
+        Ok(Self { argv, user })
+    }
+
+    /// Any command under `user`, for the test boot's probes.
+    #[cfg(feature = "insecure-test-boot")]
+    pub fn with_user(argv: Vec<String>, user: User) -> Self {
+        Self {
+            argv,
+            user: Some(user),
+        }
+    }
+
+    /// A command that keeps the caller's identity, for unit tests without root.
+    #[cfg(test)]
+    fn unconfined(argv: &[&str]) -> Self {
+        Self {
+            argv: argv.iter().map(|s| (*s).to_owned()).collect(),
+            user: None,
+        }
+    }
+
+    pub fn path(&self) -> &str {
+        self.argv.first().map_or("", String::as_str)
+    }
+
+    pub fn user(&self) -> Option<User> {
+        self.user
+    }
+
+    /// The command with an empty environment and no stdin. It drops to the identity before exec.
+    #[cfg(target_os = "linux")]
+    pub fn command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(self.path());
+        command
+            .args(self.argv.iter().skip(1))
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if let Some(user) = self.user {
+            // SAFETY: drop_to makes only direct system calls, as the fork child requires.
+            unsafe { command.pre_exec(move || confine::drop_to(user)) };
+        }
+        command
+    }
+}
+
+/// The build-time services with their identities. See [`parse_commands`] for the format.
+pub fn services(spec: Option<&str>) -> Result<Vec<Service>> {
+    parse_commands(spec)?
+        .into_iter()
+        .map(Service::new)
+        .collect()
+}
+
+/// Runs `service` until the policy gives up, then returns the reason. Its output goes to the
+/// console.
+#[cfg(target_os = "linux")]
+pub async fn run(service: Service, policy: Policy) -> Error {
     use tokio::time::Instant;
 
-    let Some((path, args)) = argv.split_first() else {
-        return Error::Config("empty child command".into());
-    };
+    let path = service.path();
+    if let Some(user) = service.user {
+        eprintln!(
+            "triton-kbs-init: {path} runs as {} (uid {})",
+            user.name, user.id
+        );
+    }
     let mut restarts = Restarts::new(policy);
     loop {
         let started = Instant::now();
-        let spawned = tokio::process::Command::new(path)
-            .args(args)
-            .env_clear()
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .spawn();
+        let spawned = service.command().spawn();
         let outcome = match spawned {
             Ok(mut child) => match child.wait().await {
                 Ok(status) => format!("exited with {status}"),
@@ -132,11 +199,11 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     config: rustls::ServerConfig,
     router: axum::Router,
-    services: Vec<Vec<String>>,
+    services: Vec<Service>,
 ) -> Error {
     let mut children = tokio::task::JoinSet::new();
-    for argv in services {
-        children.spawn(run(argv, Policy::default()));
+    for service in services {
+        children.spawn(run(service, Policy::default()));
     }
     let service = async {
         match children.join_next().await {
@@ -226,13 +293,13 @@ mod tests {
     #[tokio::test]
     async fn a_failing_child_is_restarted_then_given_up() {
         let started = std::time::Instant::now();
-        let err = run(vec!["/bin/sh".into(), "-c".into(), "exit 3".into()], FAST).await;
+        let err = run(Service::unconfined(&["/bin/sh", "-c", "exit 3"]), FAST).await;
         assert!(
             matches!(&err, Error::Supervise(m) if m.contains("4 failures")),
             "{err}"
         );
         assert!(started.elapsed() >= Duration::from_millis(7));
-        let err = run(vec!["/nonexistent/kbs".into()], FAST).await;
+        let err = run(Service::unconfined(&["/nonexistent/kbs"]), FAST).await;
         assert!(
             matches!(&err, Error::Supervise(m) if m.contains("did not start")),
             "{err}"

@@ -1931,6 +1931,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "p256",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",

@@ -18,7 +18,10 @@ use crate::seal::{Identity, State};
 use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
 use crate::{Error, Result, trustee};
 
+mod confined;
 mod probe;
+
+pub use confined::child_probe;
 
 const _: () = assert!(
     option_env!("TRITON_KBS_RELEASE").is_none(),
@@ -95,7 +98,7 @@ impl DerivedKeySource for FixedPsp {
 pub fn run(
     runtime: &tokio::runtime::Runtime,
     disk: &dyn Storage,
-    services: Vec<Vec<String>>,
+    services: Vec<crate::supervise::Service>,
 ) -> Error {
     // As in the release boot, the VCEK and guest list checks run before genesis touches the disk.
     let probed = endorsed().and_then(|reports| {

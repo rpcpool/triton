@@ -19,6 +19,13 @@ async fn main() {
         "triton-kbs-writer: {}: trusts the test ticket key",
         triton_kbs_writer::MARKER
     );
+    // The admin key stays out of core dumps and out of reach of any other process.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)
+            .unwrap_or_else(|e| fail("PR_SET_DUMPABLE", e));
+    }
     let keys = Keys::compiled().unwrap_or_else(|e| fail("ticket keys", e));
     let pem = std::fs::read_to_string(triton_kbs_writer::ADMIN_KEY)
         .unwrap_or_else(|e| fail(triton_kbs_writer::ADMIN_KEY, e));

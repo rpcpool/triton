@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
 use crate::{Error, Result};
 
-const DEVICE: &str = "/dev/sev-guest";
+/// The guest device. Only root may open it.
+pub const DEVICE: &str = "/dev/sev-guest";
 /// `_IOWR('S', 0x1, struct snp_guest_request_ioctl)` from linux/sev-guest.h.
 const SNP_GET_DERIVED_KEY: libc::Ioctl = 0xc020_5301_u32 as libc::Ioctl;
 /// `_IOWR('S', 0x0, struct snp_guest_request_ioctl)` from linux/sev-guest.h.

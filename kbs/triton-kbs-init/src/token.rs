@@ -93,14 +93,14 @@ pub fn key_pem(keys: &DerivedKeys) -> Result<Zeroizing<String>> {
     keys.token.to_pkcs8_pem(LineEnding::LF).map_err(cert_err)
 }
 
-/// Writes the key (0600) and certificate (0644) into `dir`, which it creates with mode 0700.
-pub fn write(dir: &Path, keys: &DerivedKeys) -> Result<[PathBuf; 2]> {
+/// Writes the key for root and group `gid` (0440) and the public certificate (0444) into `dir`.
+pub fn write(dir: &Path, keys: &DerivedKeys, gid: u32) -> Result<[PathBuf; 2]> {
     let io = |p: &Path| {
         let p = p.display().to_string();
         move |e| Error::Io(p, e)
     };
     fs::create_dir_all(dir).map_err(io(dir))?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(io(dir))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(io(dir))?;
     let key = dir.join(KEY_FILE);
     let cert = dir.join(CERT_FILE);
     let _ = fs::remove_file(&key);
@@ -112,7 +112,10 @@ pub fn write(dir: &Path, keys: &DerivedKeys) -> Result<[PathBuf; 2]> {
         .map_err(io(&key))?;
     file.write_all(key_pem(keys)?.as_bytes())
         .map_err(io(&key))?;
+    crate::confine::share_with(&key, gid, 0o440)?;
+    let _ = fs::remove_file(&cert);
     fs::write(&cert, certificate_pem(keys)?).map_err(io(&cert))?;
+    fs::set_permissions(&cert, fs::Permissions::from_mode(0o444)).map_err(io(&cert))?;
     Ok([key, cert])
 }
 
@@ -176,12 +179,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("token-write-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let keys = DerivedKeys::derive(&[7u8; 32], 0);
-        let [key, cert] = write(&dir, &keys).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(&dir).unwrap());
+        let [key, cert] = write(&dir, &keys, gid).unwrap();
         // A second boot's write replaces both files.
-        write(&dir, &keys).unwrap();
+        write(&dir, &keys, gid).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&key), 0o600);
+        assert_eq!(mode(&dir), 0o755);
+        assert_eq!(mode(&key), 0o440);
+        assert_eq!(mode(&cert), 0o444);
         assert_eq!(fs::read_to_string(&key).unwrap(), *key_pem(&keys).unwrap());
         assert_eq!(
             fs::read_to_string(&cert).unwrap(),

@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use p256::SecretKey;
@@ -22,8 +22,9 @@ pub fn private_path(dir: &Path) -> PathBuf {
     dir.join("writer.key")
 }
 
-/// Makes a new ES256 key pair and writes the public PEM (0444) and the private PKCS#8 PEM (0600).
-pub fn prepare(dir: &Path) -> Result<()> {
+/// Makes a new ES256 key pair and writes the public PEM (0444) and the private PKCS#8 PEM for
+/// root and group `gid` (0440).
+pub fn prepare(dir: &Path, gid: u32) -> Result<()> {
     let key = SecretKey::try_generate().map_err(|e| Error::Config(format!("admin key: {e}")))?;
     let public = key
         .public_key()
@@ -37,26 +38,26 @@ pub fn prepare(dir: &Path) -> Result<()> {
         move |e| Error::Io(p, e)
     };
     fs::create_dir_all(dir).map_err(io(dir))?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).map_err(io(dir))?;
     for (path, text, mode) in [
-        (private_path(dir), private.as_bytes(), 0o600),
+        (private_path(dir), private.as_bytes(), 0o440),
         (public_path(dir), public.as_bytes(), 0o444),
     ] {
         let _ = fs::remove_file(&path);
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(0o600)
             .open(&path)
             .map_err(io(&path))?;
         file.write_all(text).map_err(io(&path))?;
+        crate::confine::share_with(&path, gid, mode)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
 
     use super::*;
@@ -65,15 +66,17 @@ mod tests {
     fn each_boot_gets_a_new_matching_pair() {
         let dir = std::env::temp_dir().join(format!("admin-key-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        prepare(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(&dir).unwrap());
+        prepare(&dir, gid).unwrap();
         let read = |p: PathBuf| fs::read_to_string(p).unwrap();
         let secret = SecretKey::from_pkcs8_pem(&read(private_path(&dir))).unwrap();
         let public = p256::PublicKey::from_public_key_pem(&read(public_path(&dir))).unwrap();
         assert_eq!(secret.public_key(), public);
         let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(private_path(&dir)), 0o600);
+        assert_eq!(mode(private_path(&dir)), 0o440);
         assert_eq!(mode(public_path(&dir)), 0o444);
-        prepare(&dir).unwrap();
+        prepare(&dir, gid).unwrap();
         let again = p256::PublicKey::from_public_key_pem(&read(public_path(&dir))).unwrap();
         assert_ne!(again, public);
         fs::remove_dir_all(&dir).unwrap();
