@@ -139,6 +139,7 @@ fn serve(
         eprintln!("triton-kbs-keyd: wrote {}", path.display());
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
+    boot::check_generation_0_authority(&record.doc)?;
     eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
     let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
     // Nothing below needs TMK. Dropping the Zeroizing copy wipes it.

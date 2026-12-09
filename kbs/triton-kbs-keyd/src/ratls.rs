@@ -314,6 +314,7 @@ impl Issuer {
             generation: 0,
             chain_head: self.chain_head.clone(),
             grants: 0,
+            handoff_authority: hex::encode(triton_attest::authority::descriptor().hash()?),
         };
         let binding_json = binding.canonical_json()?;
         let binding_hash = binding.report_data()?;

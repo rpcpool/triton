@@ -798,6 +798,60 @@ fn the_genesis_record_verifies_and_names_the_tmk_keys() {
 }
 
 #[test]
+fn a_stored_record_keeps_the_authority_of_the_build_that_ran_genesis() {
+    let dir = tempdir();
+    let tmk = [9u8; 32];
+    let reports = FakeReports::new(ReportFields::default());
+    // A record from a build with another authority descriptor, with a report that binds it.
+    let doc = triton_attest::GenesisDoc {
+        handoff_authority: "b8".repeat(64),
+        ..boot::genesis_doc(&tmk, RELEASE).unwrap()
+    };
+    let evidence = reports.report(&doc.hash().unwrap()).unwrap();
+    let stored = triton_attest::GenesisRecord {
+        doc: doc.clone(),
+        report: evidence.report,
+        vcek: Some(evidence.vcek),
+    };
+    std::fs::write(dir.join(GENESIS_RECORD_FILE), stored.to_json().unwrap()).unwrap();
+    // The record is immutable: it loads with its own authority and its own hash.
+    let record = boot::load_genesis_record(&dir, &tmk).unwrap();
+    assert_eq!(record, stored);
+    assert_ne!(
+        record.hash().unwrap(),
+        boot::genesis_doc(&tmk, RELEASE).unwrap().hash().unwrap()
+    );
+    // Another TMK still fails, whatever the authority.
+    assert!(boot::load_genesis_record(&dir, &[8u8; 32]).is_err());
+    // This build serves generation 0 only, so it refuses to serve under another authority.
+    let err = boot::check_generation_0_authority(&record.doc).unwrap_err();
+    assert!(matches!(err, Error::Record(_)), "{err}");
+    boot::check_generation_0_authority(&boot::genesis_doc(&tmk, RELEASE).unwrap()).unwrap();
+    // A verifier refuses a generation 0 leaf whose authority is not the genesis authority.
+    let fields = ReportFields::default();
+    let allow = allowlist(&fields);
+    let none = Revocations::default();
+    let keys = DerivedKeys::derive(&tmk, 0);
+    let issuer = Issuer::new(&keys, 0, &doc.hash().unwrap(), RELEASE, &names()).unwrap();
+    let inst = instance_from(Arc::new(front::Context::new(
+        issuer,
+        Arc::new(FakeReports::new(fields.clone())),
+        testing::roots(),
+        b"{}".to_vec(),
+        front::Limits::default(),
+    )));
+    let err = triton_attest::verify_leaf_for_genesis(
+        &inst.leaf_der,
+        &doc,
+        &expect(&allow, &none),
+        &testing::roots(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("handoff_authority"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_report_that_does_not_bind_the_doc_is_never_stored() {
     struct Unbound(FakeReports);
     impl ReportSource for Unbound {
@@ -840,6 +894,7 @@ fn the_live_leaf_must_come_from_the_genesis_ca() {
     // Genesis is generation 0, and its chain head is the genesis hash.
     assert_eq!(binding.generation, 0);
     assert_eq!(binding.chain_head, hex::encode(doc.hash().unwrap()));
+    assert_eq!(binding.handoff_authority, doc.handoff_authority);
     // The same leaf fails against a genesis doc with another hash.
     let moved = triton_attest::GenesisDoc {
         release: "kbs-v9.9.9".into(),
@@ -1073,7 +1128,12 @@ fn instance_for(reports: &FakeReports, tmk: &[u8; 32], release: &str) -> Instanc
 
 /// Makes a leaf key as the front does and asks the key holder for its leaf over the channel.
 fn instance_with(reports: Arc<dyn ReportSource>, tmk: &[u8; 32], release: &str) -> Instance {
-    let keyd = connect(context(reports, tmk, release));
+    instance_from(context(reports, tmk, release))
+}
+
+/// The same, from a key holder with `context`.
+fn instance_from(context: Arc<front::Context>) -> Instance {
+    let keyd = connect(context);
     let leaf_key = tls::LeafKey::generate().unwrap();
     let leaf = keyd.issue_leaf(&leaf_key.public_sec1().unwrap()).unwrap();
     let cmw = triton_attest::RaTlsEvidence::from_certificate(&leaf.leaf).unwrap();
