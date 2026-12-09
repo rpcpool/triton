@@ -175,7 +175,15 @@ impl Index {
                 fsync(&kind)?;
                 Ok(true)
             }
-            Err(Errno::EXIST) => Ok(false),
+            // A link or a directory in the place of the marker is no marker.
+            Err(Errno::EXIST) => {
+                let stat = rustix::fs::statat(&kind, &*resource.tag, AtFlags::SYMLINK_NOFOLLOW)?;
+                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+                    Ok(false)
+                } else {
+                    Err(invalid("the marker is no regular file"))
+                }
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -221,18 +229,36 @@ impl Index {
         Ok(fsync(&self.root)?)
     }
 
+    /// Calls `each` with the names of one owner after another. It reads the index directory as
+    /// a stream, so the memory it uses is that of one owner.
+    pub fn each_owner(
+        &self,
+        mut each: impl FnMut(&str, Vec<Name>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for entry in Dir::read_from(&self.root)? {
+            let entry = entry?;
+            let Ok(owner) = entry.file_name().to_str() else {
+                continue;
+            };
+            // A name that is no owner, and an owner entry that is no directory, hold no marker.
+            if owner_ok(owner) && subdir(&self.root, owner).is_ok_and(|dir| dir.is_some()) {
+                each(owner, self.list(owner)?)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every name in the index.
     pub fn all(&self) -> io::Result<BTreeSet<Resource>> {
         let mut all = BTreeSet::new();
-        for owner in entries(&self.root, FileType::Directory, owner_ok)? {
-            for name in self.list(&owner)? {
-                all.insert(Resource {
-                    owner: owner.clone(),
-                    kind: name.kind,
-                    tag: name.tag,
-                });
-            }
-        }
+        self.each_owner(|owner, names| {
+            all.extend(names.into_iter().map(|name| Resource {
+                owner: owner.to_owned(),
+                kind: name.kind,
+                tag: name.tag,
+            }));
+            Ok(())
+        })?;
         Ok(all)
     }
 }

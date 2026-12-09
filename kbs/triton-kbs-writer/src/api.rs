@@ -185,31 +185,48 @@ pub struct Reconciled {
 }
 
 /// Sets the index equal to Trustee's list of names: a marker for each stored resource and no
-/// other marker. It holds the write lock, so no put or delete runs between the list and the
-/// change. It fails when Trustee cannot list, and the index stays as it is.
+/// other marker. It reads the list as a stream and the index one owner at a time, so its memory
+/// does not grow with the store. It holds every write lock, so no put or delete runs meanwhile.
+/// When Trustee cannot list, it fails and removes no marker.
 pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Display + Send>> {
     let _writes = app.writes.all().await;
-    let names = match app.trustee.names((app.clock)()).await {
-        Ok(names) => names,
-        Err(e) => return Err(Box::new(e)),
+    // Pass one: each stored name is noted in `seen` and gets its marker when it has none.
+    let mut seen = Seen::new();
+    let (mut stored, mut added) = (0, 0);
+    let index = app.index.clone();
+    let mut each = |name: String| {
+        if let Some(resource) = Resource::from_stored(&name) {
+            seen.add(&name);
+            stored += 1;
+            if !index.contains(&resource)? {
+                added += usize::from(index.mark(&resource)?);
+            }
+        }
+        Ok(())
     };
-    let stored: std::collections::BTreeSet<Resource> = names
-        .iter()
-        .filter_map(|n| Resource::from_stored(n))
-        .collect();
+    if let Err(e) = app.trustee.names((app.clock)(), &mut each).await {
+        return Err(Box::new(e));
+    }
+    // Pass two: a marker whose name was not seen has no resource.
     let changed = app
         .index(move |index| {
-            let marked = index.all()?;
-            let (mut added, mut removed) = (0, 0);
-            for resource in stored.difference(&marked) {
-                added += usize::from(index.mark(resource)?);
-            }
-            for resource in marked.difference(&stored) {
-                removed += usize::from(index.unmark(resource)?);
-            }
+            let mut removed = 0;
+            index.each_owner(|owner, names| {
+                for name in names {
+                    if !seen.has(&format!("{owner}/{}/{}", name.kind, name.tag)) {
+                        let resource = Resource {
+                            owner: owner.to_owned(),
+                            kind: name.kind,
+                            tag: name.tag,
+                        };
+                        removed += usize::from(index.unmark(&resource)?);
+                    }
+                }
+                Ok(())
+            })?;
             index.set_complete()?;
             Ok(Reconciled {
-                stored: stored.len(),
+                stored,
                 added,
                 removed,
             })
@@ -221,6 +238,47 @@ pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Displa
             Ok(changed)
         }
         Err(e) => Err(Box::new(e)),
+    }
+}
+
+/// The stored names that one reconcile saw, as a Bloom filter of a fixed 1 MiB. It never
+/// misses a name that it saw. It can take an unseen name for a seen one, and then a marker
+/// without a resource stays, which is harmless.
+struct Seen {
+    bits: Vec<u64>,
+}
+
+impl Seen {
+    const BITS: u64 = 8 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            bits: vec![0; (Self::BITS / 64) as usize],
+        }
+    }
+
+    /// The four bit positions of `name`.
+    fn places(name: &str) -> [u64; 4] {
+        use std::hash::{Hash as _, Hasher as _};
+        let hash = |salt: u8| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (salt, name).hash(&mut hasher);
+            hasher.finish()
+        };
+        let (a, b) = (hash(0), hash(1) | 1);
+        [0, 1, 2, 3].map(|i| a.wrapping_add(b.wrapping_mul(i)) % Self::BITS)
+    }
+
+    fn add(&mut self, name: &str) {
+        for place in Self::places(name) {
+            self.bits[(place / 64) as usize] |= 1 << (place % 64);
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        Self::places(name)
+            .iter()
+            .all(|place| self.bits[(place / 64) as usize] & (1 << (place % 64)) != 0)
     }
 }
 

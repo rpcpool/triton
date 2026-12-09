@@ -901,6 +901,16 @@ fn audit_line_is_one_line_with_the_error_as_reason() {
 }
 
 #[test]
+fn seen_names_are_never_missed() {
+    let mut seen = Seen::new();
+    let name = |i: u32| format!("{TEST_OWNER}/secret/s{i}");
+    (0..5000).for_each(|i| seen.add(&name(i)));
+    assert!((0..5000).all(|i| seen.has(&name(i))));
+    // A name that was not added is taken for a seen one only by rare chance.
+    assert!((5000..10_000).filter(|i| seen.has(&name(*i))).count() < 5);
+}
+
+#[test]
 fn stored_names_parse_only_as_writer_resources() {
     let ok = Resource::from_stored(&format!("{TEST_OWNER}/registry/auth")).unwrap();
     assert_eq!((ok.kind.as_str(), ok.tag.as_str()), ("registry", "auth"));
