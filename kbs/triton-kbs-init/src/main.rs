@@ -81,7 +81,7 @@ fn serve(
     use triton_kbs_init::endorse::{self, Endorsed};
     use triton_kbs_init::sev_guest::SevGuest;
     use triton_kbs_init::{
-        Error, config, evidence, genesis, keys, proxy, ratls, supervise, tls, token, trustee,
+        Error, admin, config, evidence, genesis, keys, proxy, ratls, supervise, tls, token, trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
@@ -161,10 +161,18 @@ fn serve(
         config::MAX_REPORT_JOBS,
     )?
     .merge(genesis::router(&record)?)
-    .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
+    .merge(proxy::router(
+        proxy::Upstreams {
+            trustee: config::TRUSTEE,
+            writer: config::WRITER,
+        },
+        proxy::Limits::default(),
+    ));
     let config = tls::server_config(&instance)?;
     token::write(std::path::Path::new(config::TOKEN_DIR), &keys)?;
     trustee::prepare(dir)?;
+    // Trustee and the writer read the admin key pair at start, so it exists before both.
+    admin::prepare(std::path::Path::new(config::ADMIN_DIR))?;
     trustee::stage_vcek(
         std::path::Path::new(config::KDS_STORE),
         reports.vcek(),

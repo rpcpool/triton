@@ -7,4 +7,5 @@ members = [
     "kbs/triton-kbs-check",
     "kbs/triton-kbs-init",
     "kbs/triton-kbs-launch",
+    "kbs/triton-kbs-writer",
 ]

@@ -1,0 +1,81 @@
+//! The per-boot admin key for Trustee's loopback admin API. Trustee reads the public PEM and
+//! the writer reads the private key. Both live on tmpfs and never persist.
+
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+
+use p256::SecretKey;
+use p256::elliptic_curve::Generate as _;
+use p256::pkcs8::{EncodePrivateKey as _, EncodePublicKey as _, LineEnding};
+
+use crate::{Error, Result};
+
+/// The public key file, `public_key_uri` in `kbs.toml`.
+pub fn public_path(dir: &Path) -> PathBuf {
+    dir.join("admin.pub")
+}
+
+/// The private key file that `triton-kbs-writer` reads.
+pub fn private_path(dir: &Path) -> PathBuf {
+    dir.join("writer.key")
+}
+
+/// Makes a new ES256 key pair and writes the public PEM (0444) and the private PKCS#8 PEM (0600).
+pub fn prepare(dir: &Path) -> Result<()> {
+    let key = SecretKey::try_generate().map_err(|e| Error::Config(format!("admin key: {e}")))?;
+    let public = key
+        .public_key()
+        .to_public_key_pem(LineEnding::LF)
+        .map_err(|e| Error::Config(format!("admin key: {e}")))?;
+    let private = key
+        .to_pkcs8_pem(LineEnding::LF)
+        .map_err(|e| Error::Config(format!("admin key: {e}")))?;
+    let io = |p: &Path| {
+        let p = p.display().to_string();
+        move |e| Error::Io(p, e)
+    };
+    fs::create_dir_all(dir).map_err(io(dir))?;
+    for (path, text, mode) in [
+        (private_path(dir), private.as_bytes(), 0o600),
+        (public_path(dir), public.as_bytes(), 0o444),
+    ] {
+        let _ = fs::remove_file(&path);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&path)
+            .map_err(io(&path))?;
+        file.write_all(text).map_err(io(&path))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
+
+    use super::*;
+
+    #[test]
+    fn each_boot_gets_a_new_matching_pair() {
+        let dir = std::env::temp_dir().join(format!("admin-key-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        prepare(&dir).unwrap();
+        let read = |p: PathBuf| fs::read_to_string(p).unwrap();
+        let secret = SecretKey::from_pkcs8_pem(&read(private_path(&dir))).unwrap();
+        let public = p256::PublicKey::from_public_key_pem(&read(public_path(&dir))).unwrap();
+        assert_eq!(secret.public_key(), public);
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(private_path(&dir)), 0o600);
+        assert_eq!(mode(public_path(&dir)), 0o444);
+        prepare(&dir).unwrap();
+        let again = p256::PublicKey::from_public_key_pem(&read(public_path(&dir))).unwrap();
+        assert_ne!(again, public);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -268,11 +268,8 @@ mod tests {
             product,
             der: der.to_vec(),
         };
-        let raw = guestvceks::encode(&[
-            entry(Product::Milan, milan),
-            entry(Product::Turin, turin),
-        ])
-        .unwrap();
+        let raw = guestvceks::encode(&[entry(Product::Milan, milan), entry(Product::Turin, turin)])
+            .unwrap();
         let vceks = guest_vceks(Some(&raw), &roots).unwrap();
         let dir = std::env::temp_dir().join(format!("trustee-guest-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -288,8 +285,7 @@ mod tests {
         let golden =
             include_bytes!("../../../crates/triton-attest/tests/data/test-guest-vceks.bin");
         assert!(guest_vceks(Some(golden), &roots).is_err());
-        let relabelled =
-            guestvceks::encode(&[entry(Product::Genoa, milan)]).unwrap();
+        let relabelled = guestvceks::encode(&[entry(Product::Genoa, milan)]).unwrap();
         assert!(guest_vceks(Some(&relabelled), &roots).is_err());
         assert!(guest_vceks(Some(&raw[..raw.len() - 1]), &roots).is_err());
     }
