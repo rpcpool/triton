@@ -1870,8 +1870,39 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "triton-attest",
+ "triton-kbs-front",
  "triton-kbs-keyd",
  "x509-cert 0.3.0",
+]
+
+[[package]]
+name = "triton-kbs-front"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "p256",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "triton-attest",
+ "triton-kbs-ipc",
+ "triton-kbs-keyd",
+ "x509-cert 0.3.0",
+]
+
+[[package]]
+name = "triton-kbs-ipc"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -1883,8 +1914,6 @@ dependencies = [
  "base64",
  "hex",
  "hkdf 0.13.0",
- "hyper",
- "hyper-util",
  "libc",
  "p256",
  "rand_core 0.6.4",
@@ -1898,6 +1927,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "triton-attest",
+ "triton-kbs-front",
+ "triton-kbs-ipc",
  "triton-kbs-writer",
  "x509-cert 0.3.0",
  "zeroize",

@@ -1,0 +1,12 @@
+[package]
+name = "triton-kbs-ipc"
+description = "The typed messages between triton-kbs-keyd and triton-kbs-front, and their strict codec"
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[dependencies]
+
+[dev-dependencies]
+libc = "0.2"

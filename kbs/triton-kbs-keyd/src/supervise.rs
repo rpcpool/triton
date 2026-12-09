@@ -1,5 +1,5 @@
-//! Runs the services (Trustee's AS and KBS, and the writer) as children, each under its own
-//! identity, and restarts each with bounded backoff. After repeated failures the caller powers
+//! Runs the services (Trustee's AS and KBS, the writer and the front) as children, each under its
+//! own identity, and restarts each with bounded backoff. After repeated failures the caller powers
 //! the VM off. tini, PID 1, reaps orphans.
 
 use std::time::Duration;
@@ -86,10 +86,13 @@ pub fn parse_commands(spec: Option<&str>) -> Result<Vec<Vec<String>>> {
 }
 
 /// One supervised command and the identity it runs under.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Service {
     argv: Vec<String>,
     user: Option<User>,
+    /// The front alone: its channel to the key holder and the listener, new at each start.
+    #[cfg(target_os = "linux")]
+    link: Option<std::sync::Arc<crate::front::Link>>,
 }
 
 impl Service {
@@ -99,7 +102,24 @@ impl Service {
             .first()
             .ok_or_else(|| Error::Config("empty child command".into()))?;
         let user = Some(confine::service_user(path)?);
-        Ok(Self { argv, user })
+        Ok(Self {
+            argv,
+            user,
+            #[cfg(target_os = "linux")]
+            link: None,
+        })
+    }
+
+    /// True for the front, the one service that the key holder links to itself.
+    pub fn is_front(&self) -> bool {
+        self.path() == confine::FRONT_BINARY
+    }
+
+    /// Gives the service a channel to the key holder and the listener at every start.
+    #[cfg(target_os = "linux")]
+    pub fn linked(mut self, link: std::sync::Arc<crate::front::Link>) -> Self {
+        self.link = Some(link);
+        self
     }
 
     /// Any command under `user`, for the test boot's probes.
@@ -108,15 +128,18 @@ impl Service {
         Self {
             argv,
             user: Some(user),
+            link: None,
         }
     }
 
     /// A command that keeps the caller's identity, for unit tests without root.
     #[cfg(test)]
-    fn unconfined(argv: &[&str]) -> Self {
+    pub(crate) fn unconfined(argv: &[&str]) -> Self {
         Self {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             user: None,
+            #[cfg(target_os = "linux")]
+            link: None,
         }
     }
 
@@ -145,6 +168,21 @@ impl Service {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl Service {
+    /// Starts the command. A linked service gets a new channel, served from its start to its exit.
+    pub fn start(&self) -> std::io::Result<tokio::process::Child> {
+        let mut command = self.command();
+        let Some(link) = &self.link else {
+            return command.spawn();
+        };
+        let attached = link.attach(&mut command)?;
+        let child = command.spawn()?;
+        attached.serve()?;
+        Ok(child)
+    }
+}
+
 /// The build-time services with their identities. See [`parse_commands`] for the format.
 pub fn services(spec: Option<&str>) -> Result<Vec<Service>> {
     parse_commands(spec)?
@@ -169,8 +207,7 @@ pub async fn run(service: Service, policy: Policy) -> Error {
     let mut restarts = Restarts::new(policy);
     loop {
         let started = Instant::now();
-        let spawned = service.command().spawn();
-        let outcome = match spawned {
+        let outcome = match service.start() {
             Ok(mut child) => match child.wait().await {
                 Ok(status) => format!("exited with {status}"),
                 Err(e) => format!("wait failed: {e}"),
@@ -192,31 +229,43 @@ pub async fn run(service: Service, policy: Policy) -> Error {
     }
 }
 
-/// Serves `router` over TLS on `listener` and supervises every service until one of them stops
-/// for good. Returns the reason; the caller powers off. Dropping the tasks kills the children.
+/// Links the front among `services` to the key holder. A build without the front has no
+/// public listener, so it does not start.
 #[cfg(target_os = "linux")]
-pub async fn serve(
-    listener: tokio::net::TcpListener,
-    config: rustls::ServerConfig,
-    router: axum::Router,
+pub fn link_front(
     services: Vec<Service>,
-) -> Error {
+    link: std::sync::Arc<crate::front::Link>,
+) -> Result<Vec<Service>> {
+    if services.iter().filter(|s| s.is_front()).count() != 1 {
+        return Err(Error::Config(format!(
+            "the services must name {} once",
+            confine::FRONT_BINARY
+        )));
+    }
+    Ok(services
+        .into_iter()
+        .map(|s| {
+            if s.is_front() {
+                s.linked(link.clone())
+            } else {
+                s
+            }
+        })
+        .collect())
+}
+
+/// Supervises every service until one of them stops for good. Returns the reason; the caller
+/// powers off. Dropping the tasks kills the children.
+#[cfg(target_os = "linux")]
+pub async fn run_all(services: Vec<Service>) -> Error {
     let mut children = tokio::task::JoinSet::new();
     for service in services {
         children.spawn(run(service, Policy::default()));
     }
-    let service = async {
-        match children.join_next().await {
-            Some(Ok(failed)) => failed,
-            Some(Err(e)) => Error::Supervise(format!("supervisor task: {e}")),
-            None => std::future::pending().await,
-        }
-    };
-    tokio::select! {
-        served = crate::tls::serve(listener, config, router, crate::tls::Limits::default()) => {
-            served.err().unwrap_or_else(|| Error::Tls("the server stopped".into()))
-        }
-        failed = service => failed,
+    match children.join_next().await {
+        Some(Ok(failed)) => failed,
+        Some(Err(e)) => Error::Supervise(format!("supervisor task: {e}")),
+        None => Error::Supervise("no service to run".into()),
     }
 }
 

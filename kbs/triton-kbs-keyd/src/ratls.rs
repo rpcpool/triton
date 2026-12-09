@@ -1,16 +1,17 @@
-//! The KBS CA certificate and the per-boot RA-TLS leaf. The CA certificate is deterministic
-//! for a TMK and epoch, so every instance with the same TMK serves the same pinned CA.
-//! The leaf carries a CMW with the report, the VCEK chain and the binding doc.
+//! The KBS CA certificate and the RA-TLS leaf. The CA certificate is deterministic for a TMK and
+//! epoch, so every instance with the same TMK serves the same pinned CA. The leaf carries a CMW
+//! with the report, the VCEK chain and the binding doc. The leaf key belongs to the front: the
+//! key holder sees its public half only.
 
 use std::net::IpAddr;
 use std::str::FromStr as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::SecretKey;
 use p256::ecdsa::{DerSignature, SigningKey};
 use p256::elliptic_curve::Generate as _;
 use p256::pkcs8::EncodePublicKey as _;
+use p256::{PublicKey, SecretKey};
 use rand_core::{OsRng, RngCore as _};
 use sha2::{Digest as _, Sha256};
 use triton_attest::ratls::OID_CMW;
@@ -225,13 +226,31 @@ impl ServerNames {
     }
 }
 
-/// One boot of one instance: its ephemeral keys, binding doc, report and certificates.
-pub struct Instance {
-    pub leaf_key: SecretKey,
-    /// The HPKE key (DHKEM(P-256)) a handoff peer seals TMK to.
+/// The key holder's leaf issuer for one boot: the CA key, the per-boot HPKE key and every
+/// binding doc field except the leaf key. It reports generation 0 with no grants, where the
+/// chain head is the hash of the genesis doc.
+pub struct Issuer {
+    ca: SecretKey,
+    epoch: u32,
+    /// The HPKE key (DHKEM(P-256)) a handoff peer seals TMK to. It stays in the key holder.
     pub hpke_key: SecretKey,
+    hpke_pub: String,
+    token_pub: String,
+    reg_pub: String,
+    ca_pub: String,
+    ca_der: Vec<u8>,
+    release: String,
+    state_version: u64,
+    chain_head: String,
+    names: ServerNames,
+}
+
+/// One issued leaf with the binding doc and the report that tie it to this VM.
+pub struct Issued {
     pub binding: BindingDoc,
     pub binding_json: Vec<u8>,
+    /// `REPORT_DATA` of the report in the leaf: the binding doc hash.
+    pub binding_hash: [u8; 64],
     pub ca_der: Vec<u8>,
     pub leaf_der: Vec<u8>,
     /// The report and VCEK in the leaf, with REPORT_DATA = the binding doc hash.
@@ -239,41 +258,66 @@ pub struct Instance {
     pub vcek: Vec<u8>,
 }
 
-impl Instance {
-    /// Makes the per-boot keys, gets a report that binds them, and issues the RA-TLS leaf.
-    /// The binding doc carries `state_version` and the CA epoch of `keys`. It reports
-    /// generation 0 with no grants, where the chain head is the hash of the genesis doc.
-    /// `roots` must accept this chip's VCEK; production passes [`Roots::pinned`].
+impl Issuer {
+    /// Takes the CA key of `keys` and makes the per-boot HPKE key.
     pub fn new(
         keys: &DerivedKeys,
         state_version: u64,
         genesis_hash: &[u8; 64],
         release: &str,
         names: &ServerNames,
+    ) -> Result<Self> {
+        let hpke_key = random_key()?;
+        Ok(Self {
+            ca: keys.ca.clone(),
+            epoch: keys.epoch,
+            hpke_pub: spki_b64(&hpke_key)?,
+            hpke_key,
+            token_pub: spki_b64(&keys.token)?,
+            reg_pub: spki_b64(&keys.registry)?,
+            ca_pub: spki_b64(&keys.ca)?,
+            ca_der: ca_certificate(keys)?,
+            release: release.to_owned(),
+            state_version,
+            chain_head: hex::encode(genesis_hash),
+            names: names.clone(),
+        })
+    }
+
+    /// The self-signed KBS CA certificate, DER.
+    pub fn ca_der(&self) -> &[u8] {
+        &self.ca_der
+    }
+
+    /// Builds the binding doc for `leaf`, gets a report that binds it, and signs the RA-TLS leaf.
+    /// The caller supplies only the public key; every certificate and binding field comes from
+    /// this issuer. `roots` must accept this chip's VCEK; production passes [`Roots::pinned`].
+    pub fn issue(
+        &self,
+        leaf: &PublicKey,
         reports: &dyn ReportSource,
         roots: &Roots,
-    ) -> Result<Self> {
-        let leaf_key = random_key()?;
-        let hpke_key = random_key()?;
-        let leaf_spki = spki(&leaf_key)?;
+    ) -> Result<Issued> {
+        let leaf_spki = SubjectPublicKeyInfoOwned::from_key(leaf).map_err(cert_err)?;
         let spki_der = leaf_spki.to_der().map_err(cert_err)?;
         let binding = BindingDoc {
             v: 1,
             tls_spki_sha256: hex::encode(Sha256::digest(&spki_der)),
-            hpke_pub: spki_b64(&hpke_key)?,
-            token_pub: spki_b64(&keys.token)?,
-            reg_pub: spki_b64(&keys.registry)?,
-            ca_pub: spki_b64(&keys.ca)?,
-            release: release.to_owned(),
+            hpke_pub: self.hpke_pub.clone(),
+            token_pub: self.token_pub.clone(),
+            reg_pub: self.reg_pub.clone(),
+            ca_pub: self.ca_pub.clone(),
+            release: self.release.clone(),
             host_data: 0,
-            state_version,
-            ca_epoch: keys.epoch,
+            state_version: self.state_version,
+            ca_epoch: self.epoch,
             generation: 0,
-            chain_head: hex::encode(genesis_hash),
+            chain_head: self.chain_head.clone(),
             grants: 0,
         };
         let binding_json = binding.canonical_json()?;
-        let evidence = reports.report(&binding.report_data()?)?;
+        let binding_hash = binding.report_data()?;
+        let evidence = reports.report(&binding_hash)?;
 
         // Check our own VCEK and fetch the matching ASK and ARK for the CMW.
         let product = Vcek::from_der(&evidence.vcek)?.chain_to(roots)?;
@@ -291,10 +335,10 @@ impl Instance {
         OsRng.fill_bytes(&mut serial);
         serial[0] &= 0x7f;
         serial[0] |= 0x01;
-        let signer = SigningKey::from(&keys.ca);
+        let signer = SigningKey::from(&self.ca);
         let mut builder = CertificateBuilder::new(
             Profile::Leaf {
-                issuer: ca_name(keys.epoch)?,
+                issuer: ca_name(self.epoch)?,
                 subject: Name::from_str("CN=Triton KBS,O=Triton").map_err(cert_err)?,
             },
             SerialNumber::new(&serial).map_err(cert_err)?,
@@ -303,12 +347,12 @@ impl Instance {
         )
         .map_err(cert_err)?;
         let mut san = Vec::new();
-        for dns in &names.dns {
+        for dns in &self.names.dns {
             san.push(GeneralName::DnsName(
                 Ia5String::new(dns.as_str()).map_err(cert_err)?,
             ));
         }
-        for ip in &names.ips {
+        for ip in &self.names.ips {
             let octets = match ip {
                 IpAddr::V4(v4) => v4.octets().to_vec(),
                 IpAddr::V6(v6) => v6.octets().to_vec(),
@@ -329,12 +373,11 @@ impl Instance {
             .to_der()
             .map_err(cert_err)?;
 
-        Ok(Self {
-            leaf_key,
-            hpke_key,
+        Ok(Issued {
             binding,
             binding_json,
-            ca_der: ca_certificate(keys)?,
+            binding_hash,
+            ca_der: self.ca_der.clone(),
             leaf_der,
             report: evidence.report,
             vcek: evidence.vcek,

@@ -1,11 +1,11 @@
-//! INSECURE TEST BUILD only: serves the TLS listener with test-signed reports, starts Trustee
-//! under the supervisor and checks the public paths, Trustee's admin paths and its stored policy.
+//! INSECURE TEST BUILD only: answers the front with test-signed reports, starts the services
+//! under the supervisor and checks the public paths through the front, Trustee's admin paths,
+//! its stored policy, the service identities and a restart of the front.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::get;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -13,22 +13,26 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use triton_attest::{
-    Allowlist, Expectations, GenesisRecord, Revocations, Vcek, testing, verify_leaf_for_genesis,
+    Allowlist, Expectations, GenesisRecord, Revocations, Vcek, testing, verify_evidence,
+    verify_leaf_for_genesis,
 };
+use triton_kbs_front::config::TRUSTEE;
+use triton_kbs_front::evidence::{self, EvidenceResponse};
+use triton_kbs_front::genesis;
 
 use triton_kbs_writer::testing::{self as writer_testing, Claims};
 
 use super::RELEASE;
 use crate::endorse::Endorsed;
-use crate::evidence::{self, EvidenceResponse};
+use crate::front::{Context, Limits, Link};
 use crate::keys::DerivedKeys;
-use crate::ratls::Instance;
+use crate::ratls::Issuer;
 use crate::seal::State;
 use crate::snp::ReportSource;
-use crate::{Error, Result, config, confine, genesis, proxy, supervise, tls, token, trustee};
+use crate::{Error, Result, config, confine, supervise, token, trustee};
 
-/// A test-only path. The boot smoke runner requests it through the forwarded port.
-const EXTERNAL_PATH: &str = "/.well-known/triton-kbs/test-forwarded";
+/// The evidence nonce that the boot smoke runner sends last through the forwarded port.
+const EXTERNAL_NONCE: [u8; 32] = [0xf0; 32];
 /// How long a passed probe waits for that request before the test boot powers off.
 const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The host port that the boot smoke forwards to the guest listener.
@@ -95,50 +99,46 @@ pub fn serve_and_probe(
     // TCG has no guest device. The stand-in starts open to all, and the lock must close it.
     super::confined::guest_device_stand_in()?;
     confine::lock_dev(crate::mounts::data_device(config::DATA_DEVICE)?)?;
-    let instance = Instance::new(
-        &keys,
-        state.state_version,
-        &record.hash()?,
-        RELEASE,
-        &config::server_names()?,
-        reports.as_ref(),
-        &testing::roots(),
-    )?;
-    // The boot smoke runner fetches through the forwarded port, then calls this path.
+    let names = config::server_names()?;
+    let issuer = |keys: &DerivedKeys| {
+        Issuer::new(keys, state.state_version, &record.hash()?, RELEASE, &names)
+    };
+    let live = issuer(&keys)?;
+    let ca = live.ca_der().to_vec();
+    // The boot smoke runner fetches through the forwarded port, then asks for this nonce.
     let external = Arc::new(Notify::new());
     let called = external.clone();
     let reports: Arc<dyn ReportSource> = reports;
-    let router = evidence::router(reports, &instance.binding_json, config::MAX_REPORT_JOBS)?
-        .merge(genesis::router(record)?)
-        .route(
-            EXTERNAL_PATH,
-            get(move || {
-                called.notify_one();
-                async { "ok" }
-            }),
-        )
-        .merge(proxy::router(
-            proxy::Upstreams {
-                trustee: config::TRUSTEE,
-                writer: config::WRITER,
-            },
-            proxy::Limits::default(),
-        ));
-    let server = tls::server_config(&instance)?;
-    let ca = instance.ca_der.clone();
-    let leaf = instance.leaf_der.clone();
+    let genesis_json = record.to_json()?;
+    let mut context = Context::new(
+        live,
+        reports.clone(),
+        testing::roots(),
+        genesis_json.clone(),
+        Limits::default(),
+    );
+    context.on_evidence = Some(Box::new(move |nonce| {
+        if *nonce == EXTERNAL_NONCE {
+            called.notify_one();
+        }
+    }));
+    let link = Arc::new(Link::bind(config::LISTEN, Arc::new(context))?);
+    // The probe child under the front's identity gets the same listener and its own budget.
+    let probe_context = Context::new(
+        issuer(&keys)?,
+        reports,
+        testing::roots(),
+        genesis_json,
+        super::confined::PROBE_LIMITS,
+    );
+    let probe_link = Arc::new(link.with_context(Arc::new(probe_context))?);
+    let port = link.local_addr()?.port();
+    let services = supervise::link_front(services, link)?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(config::LISTEN)
-            .await
-            .map_err(|e| Error::Io(config::LISTEN.into(), e))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| Error::Io(config::LISTEN.into(), e))?
-            .port();
         tokio::select! {
-            stopped = supervise::serve(listener, server, router, services) => Err(stopped),
+            stopped = supervise::run_all(services) => Err(stopped),
             probed = async {
-                probe(port, &ca, &leaf, state_dir, &keys).await?;
+                probe(port, &ca, state_dir, &keys, probe_link).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => eprintln!("triton-kbs-keyd: test: request over the forwarded port"),
                     Err(_) => eprintln!("triton-kbs-keyd: test: no request over the forwarded port"),
@@ -167,9 +167,9 @@ fn failed(what: &str, response: &Response) -> Error {
 async fn probe(
     port: u16,
     ca: &[u8],
-    leaf: &[u8],
     state_dir: &Path,
     keys: &DerivedKeys,
+    probe_link: Arc<Link>,
 ) -> Result<()> {
     let client = Client::new(port, ca)?;
     let started = Instant::now();
@@ -222,19 +222,21 @@ async fn probe(
         resource.status
     );
 
-    let path = format!("{}?nonce={}", evidence::PATH, "6e".repeat(32));
-    let answer = client.tls("GET", &path, &[], "").await?;
-    let parsed: std::result::Result<EvidenceResponse, _> = serde_json::from_str(&answer.body);
-    if answer.status != 200 || parsed.is_err() {
+    let answer = client.tls("GET", &evidence_path(), &[], "").await?;
+    if answer.status != 200 {
         return Err(failed("evidence", &answer));
     }
-    eprintln!("triton-kbs-keyd: test: evidence {}", answer.status);
+    check_evidence(&answer)?;
+    eprintln!(
+        "triton-kbs-keyd: test: evidence {}, verified for the live leaf",
+        answer.status
+    );
 
     let answer = client.tls("GET", genesis::PATH, &[], "").await?;
     if answer.status != 200 {
         return Err(failed("genesis", &answer));
     }
-    check_genesis(answer.body.as_bytes(), leaf)?;
+    check_genesis(answer.body.as_bytes(), &answer.leaf)?;
     eprintln!(
         "triton-kbs-keyd: test: genesis {}, record and live leaf verified",
         answer.status
@@ -256,7 +258,8 @@ async fn probe(
     tokens(&client, keys).await?;
     writer(&client, state_dir).await?;
     released(&client, keys).await?;
-    super::confined::probe().await?;
+    super::confined::probe(probe_link).await?;
+    restart(&client).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -635,29 +638,118 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Verifies a served genesis record and the live leaf as the CLI does, with the test chain.
-fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
+const PROBE_NONCE: [u8; 32] = [0x6e; 32];
+
+fn evidence_path() -> String {
+    format!("{}?nonce={}", evidence::PATH, hex::encode(PROBE_NONCE))
+}
+
+/// The test chain's allowlist for this build.
+fn allowlist() -> Result<Allowlist> {
     let fields = testing::ReportFields::default();
-    let allow = Allowlist::from_json(
+    Ok(Allowlist::from_json(
         format!(
             r#"{{"version":1,"releases":[{{"release":"{RELEASE}","measurement":"{}","policy":"{:#x}"}}]}}"#,
             hex::encode(fields.measurement),
             fields.policy
         )
         .as_bytes(),
-    )?;
-    let none = Revocations::default();
-    let expect = Expectations {
+    )?)
+}
+
+fn expectations<'a>(allowlist: &'a Allowlist, revocations: &'a Revocations) -> Expectations<'a> {
+    Expectations {
         min_tcb: testing::TCB,
-        allowlist: &allow,
-        revocations: &none,
+        allowlist,
+        revocations,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,
-    };
+    }
+}
+
+/// Verifies a served genesis record and the live leaf as the CLI does, with the test chain.
+fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
+    let allow = allowlist()?;
+    let none = Revocations::default();
+    let expect = expectations(&allow, &none);
     let record = GenesisRecord::from_json(body)?;
     record.verify(&expect, &testing::roots())?;
     verify_leaf_for_genesis(leaf, &record.doc, &expect, &testing::roots())?;
+    Ok(())
+}
+
+/// Verifies an evidence answer as the CLI does: the report binds the nonce and the binding doc,
+/// and the binding doc names the key of the leaf that served it.
+fn check_evidence(answer: &Response) -> Result<()> {
+    use base64::Engine as _;
+    use x509_cert::der::{DecodePem as _, Encode as _};
+    let bad = |e: String| Error::Supervise(format!("test probe: evidence: {e}"));
+    let parsed: EvidenceResponse =
+        serde_json::from_str(&answer.body).map_err(|e| bad(e.to_string()))?;
+    let report = base64::engine::general_purpose::STANDARD
+        .decode(&parsed.report)
+        .map_err(|e| bad(e.to_string()))?;
+    let vcek = x509_cert::Certificate::from_pem(parsed.vcek_pem.as_bytes())
+        .and_then(|c| c.to_der())
+        .map_err(|e| bad(e.to_string()))?;
+    let allow = allowlist()?;
+    let none = Revocations::default();
+    verify_evidence(
+        &report,
+        &vcek,
+        parsed.binding.as_bytes(),
+        &PROBE_NONCE,
+        &answer.leaf,
+        &expectations(&allow, &none),
+        &testing::roots(),
+    )?;
+    Ok(())
+}
+
+/// Kills the front. The supervisor starts a new one, which serves a new leaf from the same CA,
+/// and the genesis record and fresh evidence verify against it.
+async fn restart(client: &Client) -> Result<()> {
+    let before = client.tls("GET", genesis::PATH, &[], "").await?;
+    let pid = super::confined::pid_of(confine::FRONT_BINARY)
+        .ok_or_else(|| Error::Supervise("test probe: the front is not running".into()))?;
+    // SAFETY: kill takes a pid and a signal number.
+    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } != 0 {
+        return Err(Error::Io(
+            "kill the front".into(),
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let started = Instant::now();
+    let after = loop {
+        match client.tls("GET", genesis::PATH, &[], "").await {
+            Ok(r) if r.status == 200 && r.leaf != before.leaf => break r,
+            Ok(_) | Err(_) if started.elapsed() > REQUEST_TIMEOUT => {
+                return Err(Error::Supervise(
+                    "test probe: no new leaf after the front was killed".into(),
+                ));
+            }
+            _ => sleep(Duration::from_millis(200)).await,
+        }
+    };
+    if after.body != before.body {
+        return Err(Error::Supervise(
+            "test probe: the genesis record changed with the front".into(),
+        ));
+    }
+    check_genesis(after.body.as_bytes(), &after.leaf)?;
+    let evidence = client.tls("GET", &evidence_path(), &[], "").await?;
+    if evidence.status != 200 || evidence.leaf != after.leaf {
+        return Err(failed("evidence after the restart", &evidence));
+    }
+    check_evidence(&evidence)?;
+    if super::confined::pid_of(confine::FRONT_BINARY).is_none_or(|new| new == pid) {
+        return Err(Error::Supervise("test probe: no new front process".into()));
+    }
+    eprintln!(
+        "triton-kbs-keyd: test: the front restarted with a new leaf from the same CA; genesis \
+         and evidence verified"
+    );
     Ok(())
 }
 
@@ -665,6 +757,8 @@ struct Response {
     status: u16,
     head: String,
     body: String,
+    /// The leaf certificate of the TLS connection. Empty for a plain request.
+    leaf: Vec<u8>,
 }
 
 impl Response {
@@ -687,7 +781,7 @@ impl Client {
         roots
             .add(CertificateDer::from(ca.to_vec()))
             .map_err(|e| Error::Tls(e.to_string()))?;
-        let config = rustls::ClientConfig::builder_with_provider(tls::provider())
+        let config = rustls::ClientConfig::builder_with_provider(triton_kbs_front::tls::provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::Tls(e.to_string()))?
             .with_root_certificates(roots)
@@ -714,7 +808,16 @@ impl Client {
                 .await
                 .map_err(io)?;
             let stream = self.connector.connect(name, tcp).await.map_err(io)?;
-            exchange(stream, method, path, headers, body).await
+            let leaf = stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|leaf| leaf.to_vec())
+                .ok_or_else(|| Error::Tls("the server sent no certificate".into()))?;
+            let mut response = exchange(stream, method, path, headers, body).await?;
+            response.leaf = leaf;
+            Ok(response)
         };
         timeout(REQUEST_TIMEOUT, exchange)
             .await
@@ -747,7 +850,7 @@ impl Client {
     ) -> Result<Response> {
         let io = |e| Error::Io("test probe".into(), e);
         let exchange = async {
-            let tcp = TcpStream::connect(config::TRUSTEE).await.map_err(io)?;
+            let tcp = TcpStream::connect(TRUSTEE).await.map_err(io)?;
             exchange(tcp, method, path, headers, body).await
         };
         timeout(REQUEST_TIMEOUT, exchange)
@@ -792,5 +895,6 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         status,
         head: head.to_owned(),
         body: body.to_owned(),
+        leaf: Vec::new(),
     })
 }

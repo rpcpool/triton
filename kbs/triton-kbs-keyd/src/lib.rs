@@ -1,7 +1,7 @@
-//! The in-VM core of the Triton confidential KBS. It seals the Triton Master Key (TMK) to the
-//! chip, build and TCB with SNP_GET_DERIVED_KEY, derives the KBS keys from TMK, and serves an
-//! RA-TLS certificate, the evidence endpoint and the genesis record. All key material is
-//! generated in the VM.
+//! The key holder of the Triton confidential KBS VM. It seals the Triton Master Key (TMK) to the
+//! chip, build and TCB with SNP_GET_DERIVED_KEY, derives the KBS keys from TMK, signs the RA-TLS
+//! leaf and makes the evidence for `triton-kbs-front`, and supervises the services. It parses no
+//! TLS and no HTTP. All key material is generated in the VM.
 
 #[cfg(unix)]
 pub mod admin;
@@ -13,16 +13,15 @@ pub mod confine;
 pub mod diag;
 pub mod disk;
 pub mod endorse;
-pub mod evidence;
 #[cfg(target_os = "linux")]
 pub mod fatal;
-pub mod genesis;
+#[cfg(unix)]
+pub mod front;
 pub mod header;
 pub mod keys;
 pub mod mounts;
 #[cfg(target_os = "linux")]
 pub mod net;
-pub mod proxy;
 pub mod ratls;
 pub mod seal;
 #[cfg(target_os = "linux")]
@@ -31,7 +30,6 @@ pub mod snp;
 pub mod supervise;
 #[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
 pub mod test_boot;
-pub mod tls;
 pub mod token;
 pub mod trustee;
 
@@ -72,6 +70,7 @@ pub enum Error {
     Record(String),
     #[error("certificate: {0}")]
     Certificate(String),
+    #[cfg(feature = "insecure-test-boot")]
     #[error("TLS: {0}")]
     Tls(String),
     #[error("{0}: {1}")]

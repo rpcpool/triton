@@ -6,6 +6,7 @@
 # `testInit` is the INSECURE test init; only `testInitrd` uses it, never the measured image.
 # `writer` is the static triton-kbs-writer; `testWriter` also trusts the test ticket key and
 # only `testInitrd` holds it.
+# `front` is the static triton-kbs-front, the public TLS server. Every initrd holds the same bytes.
 # `diagInit` is the SNP diagnostic init; only `diagImage` and `diagMatrix` use it, never the release image.
 # `kata` holds the Kata reference parts (kata.nix); only `diagMatrix` uses them.
 {
@@ -15,6 +16,7 @@
   diagInit,
   writer,
   testWriter,
+  front,
   kata,
   tini,
   dmsetup,
@@ -45,6 +47,7 @@ let
     "/sbin/kbs=${kbs}"
     "/sbin/grpc-as=${grpcAs}"
     "/sbin/triton-kbs-writer=${writer}"
+    "/sbin/triton-kbs-front=${front}"
     "/etc/trustee/kbs.toml=${trusteeConfig}"
     "/etc/trustee/as.json=${trusteeAsConfig}"
   ];
@@ -187,7 +190,7 @@ let
       }
       ''
         # The initrd has no dynamic loader, so every binary must be static.
-        for f in ${tini}/bin/tini ${init} ${writer} ${dmsetup} ${mke2fs} ${kbs} ${grpcAs}; do
+        for f in ${tini}/bin/tini ${init} ${writer} ${front} ${dmsetup} ${mke2fs} ${kbs} ${grpcAs}; do
           readelf -h "$f" > /dev/null
           if readelf -lW "$f" | grep -q 'Requesting program interpreter'; then echo "$f is dynamic"; exit 1; fi
         done
@@ -195,7 +198,8 @@ let
           --replace-fail @dmsetup@ ${dmsetup} --replace-fail @mke2fs@ ${mke2fs} \
           --replace-fail @kbs@ ${kbs} --replace-fail @kbsconfig@ ${trusteeConfig} \
           --replace-fail @grpcas@ ${grpcAs} \
-          --replace-fail @asconfig@ ${trusteeAsConfig} --replace-fail @writer@ ${writer}
+          --replace-fail @asconfig@ ${trusteeAsConfig} --replace-fail @writer@ ${writer} \
+          --replace-fail @front@ ${front}
         mkdir $out
         gen_init_cpio -t 1 list > $out/initrd.cpio
       '';

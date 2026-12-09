@@ -1,7 +1,7 @@
 //! `triton-kbs-keyd`: mounts the VM filesystems, unseals TMK or runs genesis on a blank disk,
-//! opens the encrypted data area, derives the KBS keys, serves the RA-TLS evidence and the
-//! genesis record, and supervises the optional service. Every fatal error powers the VM off.
-//! Logs hold no keys.
+//! opens the encrypted data area, derives the KBS keys, and supervises the services. It signs
+//! the RA-TLS leaf and makes the evidence for the front over one typed channel, and it accepts no
+//! network connection itself. Every fatal error powers the VM off. Logs hold no keys.
 
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::convert::Infallible> {
@@ -84,8 +84,7 @@ fn serve(
     use triton_kbs_keyd::endorse::{self, Endorsed};
     use triton_kbs_keyd::sev_guest::SevGuest;
     use triton_kbs_keyd::{
-        Error, admin, config, confine, evidence, genesis, keys, mounts, proxy, ratls, supervise,
-        tls, token, trustee,
+        admin, config, confine, front, keys, mounts, ratls, supervise, token, trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
@@ -145,34 +144,13 @@ fn serve(
         tmk, state_version, ..
     } = state;
     drop(tmk);
-    let instance = ratls::Instance::new(
+    let issuer = ratls::Issuer::new(
         &keys,
         state_version,
         &record.hash()?,
         config::RELEASE,
         &names,
-        reports.as_ref(),
-        &roots,
     )?;
-    eprintln!(
-        "triton-kbs-keyd: binding {}",
-        String::from_utf8_lossy(&instance.binding_json)
-    );
-
-    let router = evidence::router(
-        reports.clone(),
-        &instance.binding_json,
-        config::MAX_REPORT_JOBS,
-    )?
-    .merge(genesis::router(&record)?)
-    .merge(proxy::router(
-        proxy::Upstreams {
-            trustee: config::TRUSTEE,
-            writer: config::WRITER,
-        },
-        proxy::Limits::default(),
-    ));
-    let config = tls::server_config(&instance)?;
     // Each service reads only its own files: the AS the token key and the VCEK store, the KBS
     // its storage, the writer the admin key.
     token::write(
@@ -188,12 +166,20 @@ fn serve(
     trustee::stage_guest_vceks(store, &guests)?;
     confine::share_tree(store, confine::AS.id, 0o750, 0o440)?;
     confine::lock_dev(mounts::data_device(config::DATA_DEVICE)?)?;
-    runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(config::LISTEN)
-            .await
-            .map_err(|e| Error::Io(config::LISTEN.into(), e))?;
-        Err(supervise::serve(listener, config, router, services).await)
-    })
+    // The issuer keeps the CA key. The token, registry and storage keys end here.
+    drop(keys);
+    let reports: Arc<dyn triton_kbs_keyd::snp::ReportSource> = reports;
+    let context = front::Context::new(
+        issuer,
+        reports,
+        roots,
+        record.to_json()?,
+        front::Limits::default(),
+    );
+    // The key holder binds the public port and never accepts on it. Each front gets the socket.
+    let link = Arc::new(front::Link::bind(config::LISTEN, Arc::new(context))?);
+    let services = supervise::link_front(services, link)?;
+    Err(runtime.block_on(supervise::run_all(services)))
 }
 
 #[cfg(target_os = "linux")]

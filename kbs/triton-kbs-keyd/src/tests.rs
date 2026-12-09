@@ -15,13 +15,14 @@ use x509_cert::der::{Decode as _, Encode as _};
 use crate::boot::{self, FORMAT_FILE, GENESIS_PENDING_FILE, GENESIS_RECORD_FILE, Header, Origin};
 use crate::disk::Storage as _;
 use crate::doubles::{FakeDisk, FakePsp, FakeReports};
-use crate::evidence::{self, EvidenceResponse};
 use crate::header::Slot;
 use crate::keys::DerivedKeys;
-use crate::ratls::{Instance, ServerNames};
+use crate::ratls::{Issuer, ServerNames};
 use crate::seal::{self, Identity, State};
 use crate::snp::{Evidence, ReportSource};
-use crate::{Error, genesis, header, proxy, tls};
+use crate::{Error, front, header};
+use triton_kbs_front::evidence::{self, EvidenceResponse};
+use triton_kbs_front::{genesis, keyd, proxy, tls};
 
 const CHIP: [u8; 32] = [0x5a; 32];
 const RELEASE: &str = "kbs-v0.1.0";
@@ -842,10 +843,10 @@ async fn the_genesis_endpoint_serves_the_stored_record() {
     boot::write_genesis_record(&dir, &tmk, RELEASE, reports.as_ref(), &testing::roots()).unwrap();
     let record = boot::load_genesis_record(&dir, &tmk).unwrap();
     let inst = instance(&reports, &tmk);
-    let router = evidence::router(reports.clone(), &inst.binding_json, 4)
-        .unwrap()
-        .merge(genesis::router(&record).unwrap());
-    let config = tls::server_config(&inst).unwrap();
+    let router = inst
+        .evidence_router(4)
+        .merge(genesis::router(record.to_json().unwrap()));
+    let config = inst.server_config();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(tls::serve(listener, config, router, tls::Limits::default()));
@@ -879,6 +880,86 @@ async fn the_genesis_endpoint_serves_the_stored_record() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The whole path: the front makes its key, gets its leaf and the genesis record over the channel
+/// and serves them over TLS. A second front, as after a crash, gets a new leaf from the same CA.
+#[tokio::test]
+async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_leaf() {
+    let dir = tempdir();
+    let fields = ReportFields::default();
+    let reports = Arc::new(FakeReports::new(fields.clone()));
+    let tmk = [4u8; 32];
+    boot::write_genesis_record(&dir, &tmk, RELEASE, reports.as_ref(), &testing::roots()).unwrap();
+    let record = boot::load_genesis_record(&dir, &tmk).unwrap();
+    let context = Arc::new(front::Context::new(
+        issuer(&tmk, RELEASE),
+        reports,
+        testing::roots(),
+        record.to_json().unwrap(),
+        front::Limits::default(),
+    ));
+    let allow = allowlist(&fields);
+    let none = Revocations::default();
+    let nowhere: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let upstreams = proxy::Upstreams {
+        trustee: nowhere,
+        writer: nowhere,
+    };
+    let ca = context.issuer.ca_der().to_vec();
+    let mut leaves = Vec::new();
+    for _ in 0..2 {
+        let keyd = connect(context.clone());
+        let served =
+            tokio::task::spawn_blocking(move || triton_kbs_front::prepare(keyd, upstreams))
+                .await
+                .unwrap()
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limits = tls::Limits::default();
+        let server = tokio::spawn(tls::serve(listener, served.config, served.router, limits));
+
+        let (leaf, response) = fetch(port, &ca, kbs_name(), genesis::PATH).await;
+        assert_eq!(leaf, served.leaf_der);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        assert_eq!(body.as_bytes(), record.to_json().unwrap());
+        let genesis = triton_attest::GenesisRecord::from_json(body.as_bytes()).unwrap();
+        genesis
+            .verify(&expect(&allow, &none), &testing::roots())
+            .unwrap();
+        let roots = testing::roots();
+        triton_attest::verify_leaf_for_genesis(&leaf, &genesis.doc, &expect(&allow, &none), &roots)
+            .unwrap();
+
+        let nonce = [0x21; 32];
+        let path = format!("{}?nonce={}", evidence::PATH, hex::encode(nonce));
+        let (same_leaf, response) = fetch(port, &ca, kbs_name(), &path).await;
+        assert_eq!(same_leaf, leaf);
+        let body = response.split("\r\n\r\n").nth(1).unwrap();
+        let answer: EvidenceResponse = serde_json::from_str(body).unwrap();
+        let report = STANDARD.decode(&answer.report).unwrap();
+        let vcek = x509_cert::Certificate::load_pem_chain(answer.vcek_pem.as_bytes()).unwrap();
+        verify_evidence(
+            &report,
+            &vcek[0].to_der().unwrap(),
+            answer.binding.as_bytes(),
+            &nonce,
+            &leaf,
+            &expect(&allow, &none),
+            &roots,
+        )
+        .unwrap();
+        // An unknown path and a reserved path get 404 from the front.
+        for path in ["/kbs/v0/resource", "/.well-known/triton-kbs/handoff/nonce"] {
+            let (_, response) = fetch(port, &ca, kbs_name(), path).await;
+            assert!(response.starts_with("HTTP/1.1 404"), "{response}");
+        }
+        server.abort();
+        leaves.push(leaf);
+    }
+    assert_ne!(leaves[0], leaves[1]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 fn tempdir() -> std::path::PathBuf {
     let mut name = [0u8; 8];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut name);
@@ -898,23 +979,91 @@ fn genesis_hash(tmk: &[u8; 32]) -> [u8; 64] {
     boot::genesis_doc(tmk, RELEASE).unwrap().hash().unwrap()
 }
 
+/// One front as the tests see it: its leaf key, the leaf that the key holder issued for it over
+/// a real channel, and the client of that channel.
+struct Instance {
+    leaf_key: tls::LeafKey,
+    binding: triton_attest::BindingDoc,
+    binding_json: Vec<u8>,
+    ca_der: Vec<u8>,
+    leaf_der: Vec<u8>,
+    /// The report in the leaf.
+    report: Vec<u8>,
+    keyd: Arc<keyd::Client>,
+}
+
+/// A connected `SOCK_SEQPACKET` pair.
+fn channel_pair() -> (triton_kbs_ipc::Channel, triton_kbs_ipc::Channel) {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    let mut fds = [0; 2];
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    // SAFETY: socketpair writes two descriptors into the live array.
+    assert_eq!(
+        unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: both descriptors are new and owned here.
+    let [a, b] = fds.map(|fd| triton_kbs_ipc::Channel::new(unsafe { OwnedFd::from_raw_fd(fd) }));
+    (a, b)
+}
+
+fn issuer(tmk: &[u8; 32], release: &str) -> Issuer {
+    let keys = DerivedKeys::derive(tmk, 0);
+    Issuer::new(&keys, 0, &genesis_hash(tmk), release, &names()).unwrap()
+}
+
+fn context(reports: Arc<dyn ReportSource>, tmk: &[u8; 32], release: &str) -> Arc<front::Context> {
+    Arc::new(front::Context::new(
+        issuer(tmk, release),
+        reports,
+        testing::roots(),
+        b"{}".to_vec(),
+        front::Limits::default(),
+    ))
+}
+
+/// Starts the key holder's side of a new channel on its own thread and returns the front's client.
+fn connect(context: Arc<front::Context>) -> Arc<keyd::Client> {
+    let (ours, theirs) = channel_pair();
+    std::thread::spawn(move || front::serve(&ours, context));
+    Arc::new(keyd::Client::new(theirs, |e| panic!("the channel broke: {e}")).unwrap())
+}
+
 fn instance(reports: &FakeReports, tmk: &[u8; 32]) -> Instance {
     instance_for(reports, tmk, RELEASE)
 }
 
 fn instance_for(reports: &FakeReports, tmk: &[u8; 32], release: &str) -> Instance {
-    let keys = DerivedKeys::derive(tmk, 0);
-    let genesis = genesis_hash(tmk);
-    Instance::new(
-        &keys,
-        0,
-        &genesis,
-        release,
-        &names(),
-        reports,
-        &testing::roots(),
-    )
-    .unwrap()
+    let reports = Arc::new(FakeReports::new(reports.fields.lock().unwrap().clone()));
+    instance_with(reports, tmk, release)
+}
+
+/// Makes a leaf key as the front does and asks the key holder for its leaf over the channel.
+fn instance_with(reports: Arc<dyn ReportSource>, tmk: &[u8; 32], release: &str) -> Instance {
+    let keyd = connect(context(reports, tmk, release));
+    let leaf_key = tls::LeafKey::generate().unwrap();
+    let leaf = keyd.issue_leaf(&leaf_key.public_sec1().unwrap()).unwrap();
+    let cmw = triton_attest::RaTlsEvidence::from_certificate(&leaf.leaf).unwrap();
+    assert_eq!(cmw.binding, leaf.binding);
+    Instance {
+        leaf_key,
+        binding: triton_attest::BindingDoc::from_canonical_json(&leaf.binding).unwrap(),
+        binding_json: leaf.binding,
+        ca_der: leaf.ca,
+        leaf_der: leaf.leaf,
+        report: cmw.report,
+        keyd,
+    }
+}
+
+impl Instance {
+    fn server_config(&self) -> rustls::ServerConfig {
+        tls::server_config(&self.leaf_key, &self.leaf_der, &self.ca_der).unwrap()
+    }
+
+    fn evidence_router(&self, max_jobs: usize) -> axum::Router {
+        evidence::router(self.keyd.clone(), &self.binding_json, max_jobs).unwrap()
+    }
 }
 
 fn allowlist(fields: &ReportFields) -> Allowlist {
@@ -1036,13 +1185,12 @@ fn binding_for_another_release_fails() {
 }
 
 async fn start(
-    reports: Arc<dyn ReportSource>,
     inst: &Instance,
     max_jobs: usize,
     limits: tls::Limits,
-) -> (u16, tokio::task::JoinHandle<crate::Result<()>>) {
-    let router = evidence::router(reports, &inst.binding_json, max_jobs).unwrap();
-    let config = tls::server_config(inst).unwrap();
+) -> (u16, tokio::task::JoinHandle<triton_kbs_front::Result<()>>) {
+    let router = inst.evidence_router(max_jobs);
+    let config = inst.server_config();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     (
@@ -1081,12 +1229,15 @@ async fn evidence_requests_beyond_the_limit_get_503() {
     let fields = ReportFields::default();
     let reports = Arc::new(GatedReports {
         inner: FakeReports::new(fields),
-        open: std::sync::Mutex::new(false),
+        open: std::sync::Mutex::new(true),
         opened: std::sync::Condvar::new(),
         entered: tokio::sync::Notify::new(),
     });
-    let inst = instance(&reports.inner, &[3; 32]);
-    let (port, server) = start(reports.clone(), &inst, 1, tls::Limits::default()).await;
+    // The leaf's own report passes the open gate. Then the gate closes for the evidence.
+    let inst = instance_with(reports.clone(), &[3; 32], RELEASE);
+    reports.entered.notified().await;
+    *reports.open.lock().unwrap() = false;
+    let (port, server) = start(&inst, 1, tls::Limits::default()).await;
 
     let ca = inst.ca_der.clone();
     let first = tokio::spawn(async move { fetch(port, &ca, kbs_name(), &evidence_path()).await });
@@ -1113,7 +1264,7 @@ async fn stalled_handshakes_time_out_and_connections_are_bounded() {
         handshake_timeout: std::time::Duration::from_millis(300),
         ..tls::Limits::default()
     };
-    let (port, server) = start(reports, &inst, 4, limits).await;
+    let (port, server) = start(&inst, 4, limits).await;
 
     // A client that never sends a ClientHello holds the only slot, then loses it.
     let mut idle = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -1173,7 +1324,7 @@ async fn evidence_over_tls_round_trips() {
     let fields = ReportFields::default();
     let reports = Arc::new(FakeReports::new(fields.clone()));
     let inst = instance(&reports, &[3; 32]);
-    let (port, server) = start(reports.clone(), &inst, 4, tls::Limits::default()).await;
+    let (port, server) = start(&inst, 4, tls::Limits::default()).await;
 
     let allow = allowlist(&fields);
     let none = Revocations::default();
@@ -1254,8 +1405,8 @@ impl tls::Incoming for FlakyListener {
 async fn accept_errors_do_not_stop_the_server() {
     let reports = Arc::new(FakeReports::new(ReportFields::default()));
     let inst = instance(&reports, &[3; 32]);
-    let router = evidence::router(reports, &inst.binding_json, 4).unwrap();
-    let config = tls::server_config(&inst).unwrap();
+    let router = inst.evidence_router(4);
+    let config = inst.server_config();
     let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = inner.local_addr().unwrap().port();
     // ECONNABORTED, ENFILE and EMFILE on Linux.
@@ -1320,18 +1471,15 @@ async fn start_proxy(
     inst: &Instance,
     upstream: std::net::SocketAddr,
     limits: proxy::Limits,
-) -> (u16, tokio::task::JoinHandle<crate::Result<()>>) {
-    let reports = Arc::new(FakeReports::new(ReportFields::default()));
-    let router = evidence::router(reports, &inst.binding_json, 4)
-        .unwrap()
-        .merge(proxy::router(
-            proxy::Upstreams {
-                trustee: upstream,
-                writer: upstream,
-            },
-            limits,
-        ));
-    let config = tls::server_config(inst).unwrap();
+) -> (u16, tokio::task::JoinHandle<triton_kbs_front::Result<()>>) {
+    let router = inst.evidence_router(4).merge(proxy::router(
+        proxy::Upstreams {
+            trustee: upstream,
+            writer: upstream,
+        },
+        limits,
+    ));
+    let config = inst.server_config();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(tls::serve(listener, config, router, tls::Limits::default()));
@@ -1523,7 +1671,7 @@ async fn slow_heads_and_idle_keep_alive_connections_time_out() {
         header_timeout: std::time::Duration::from_millis(300),
         ..tls::Limits::default()
     };
-    let (port, server) = start(reports, &inst, 4, limits).await;
+    let (port, server) = start(&inst, 4, limits).await;
 
     // A head that never ends.
     let mut partial = tls_connect(port, &inst.ca_der).await;
@@ -1666,17 +1814,12 @@ fn the_leaf_names_every_configured_server_name_and_nothing_else() {
     let names = ServerNames::parse("kbs.ontriton.io kbs.example.org 192.0.2.52").unwrap();
     let keys = DerivedKeys::derive(&[3; 32], 0);
     let genesis = genesis_hash(&[3; 32]);
-    let leaf = Instance::new(
-        &keys,
-        0,
-        &genesis,
-        RELEASE,
-        &names,
-        &reports,
-        &testing::roots(),
-    )
-    .unwrap()
-    .leaf_der;
+    let key = crate::ratls::random_key().unwrap().public_key();
+    let leaf = Issuer::new(&keys, 0, &genesis, RELEASE, &names)
+        .unwrap()
+        .issue(&key, &reports, &testing::roots())
+        .unwrap()
+        .leaf_der;
     for host in [
         "kbs.ontriton.io",
         "KBS.ontriton.io.",

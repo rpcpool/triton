@@ -18,7 +18,6 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
-use crate::ratls::Instance;
 use crate::{Error, Result};
 
 /// The rustls provider for every TLS context in the KBS.
@@ -26,15 +25,39 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// The TLS leaf key of this process. It is made here and never leaves the front.
+pub struct LeafKey(p256::SecretKey);
+
+impl LeafKey {
+    /// A fresh random P-256 key from the system RNG.
+    pub fn generate() -> Result<Self> {
+        use p256::elliptic_curve::Generate as _;
+        p256::SecretKey::try_generate()
+            .map(Self)
+            .map_err(|e| Error::Key(e.to_string()))
+    }
+
+    /// The public key as the uncompressed SEC1 point that the key holder takes.
+    pub fn public_sec1(&self) -> Result<[u8; triton_kbs_ipc::PUBLIC_KEY_LEN]> {
+        use p256::elliptic_curve::sec1::ToSec1Point as _;
+        self.0
+            .public_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .try_into()
+            .map_err(|_| Error::Key("the public key is not an uncompressed point".into()))
+    }
+}
+
 /// A TLS 1.3 server config that presents the leaf and the CA.
-pub fn server_config(instance: &Instance) -> Result<ServerConfig> {
-    let key = instance
-        .leaf_key
+pub fn server_config(key: &LeafKey, leaf_der: &[u8], ca_der: &[u8]) -> Result<ServerConfig> {
+    let key = key
+        .0
         .to_pkcs8_der()
         .map_err(|e| Error::Tls(e.to_string()))?;
     let chain = vec![
-        CertificateDer::from(instance.leaf_der.clone()),
-        CertificateDer::from(instance.ca_der.clone()),
+        CertificateDer::from(leaf_der.to_vec()),
+        CertificateDer::from(ca_der.to_vec()),
     ];
     ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -156,7 +179,7 @@ pub async fn serve<I: Incoming>(
             }
             Err(e) => {
                 let delay = backoff.fail();
-                eprintln!("triton-kbs-keyd: accept: {e}; retrying in {delay:?}");
+                eprintln!("triton-kbs-front: accept: {e}; retrying in {delay:?}");
                 drop(slot);
                 tokio::time::sleep(delay).await;
                 continue;

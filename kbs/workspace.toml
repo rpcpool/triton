@@ -5,6 +5,8 @@ resolver = "3"
 members = [
     "crates/triton-attest",
     "kbs/triton-kbs-check",
+    "kbs/triton-kbs-front",
+    "kbs/triton-kbs-ipc",
     "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
     "kbs/triton-kbs-writer",

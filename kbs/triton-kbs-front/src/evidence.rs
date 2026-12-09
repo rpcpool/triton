@@ -1,5 +1,6 @@
 //! `GET /.well-known/triton-kbs/evidence?nonce=<64 hex>`: a fresh report with
-//! `REPORT_DATA = SHA-512(nonce || binding hash)`, the VCEK PEM and the binding doc.
+//! `REPORT_DATA = SHA-512(nonce || binding hash)`, the VCEK PEM and the binding doc. The key
+//! holder computes REPORT_DATA and makes the report; the front passes the nonce and the answer.
 
 use std::sync::Arc;
 
@@ -12,10 +13,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use triton_attest::evidence_report_data;
-use x509_cert::der::{Decode as _, EncodePem as _, pem::LineEnding};
 
-use crate::snp::ReportSource;
+use crate::keyd::Keyd;
 
 pub const PATH: &str = "/.well-known/triton-kbs/evidence";
 
@@ -30,26 +29,19 @@ pub struct EvidenceResponse {
 }
 
 struct EvidenceState {
-    reports: Arc<dyn ReportSource>,
+    keyd: Arc<dyn Keyd>,
     binding_json: String,
-    binding_hash: [u8; 64],
     jobs: Arc<Semaphore>,
 }
 
-/// The evidence router for one instance's binding doc. At most `max_jobs` report requests
-/// run at once; the endpoint answers 503 to the rest.
-pub fn router(
-    reports: Arc<dyn ReportSource>,
-    binding_json: &[u8],
-    max_jobs: usize,
-) -> crate::Result<Router> {
-    let binding = triton_attest::BindingDoc::from_canonical_json(binding_json)?;
+/// The evidence router for the binding doc of this front's leaf. At most `max_jobs` report
+/// requests wait on the key holder at once; the endpoint answers 503 to the rest.
+pub fn router(keyd: Arc<dyn Keyd>, binding_json: &[u8], max_jobs: usize) -> crate::Result<Router> {
     let state = EvidenceState {
-        reports,
+        keyd,
         jobs: Arc::new(Semaphore::new(max_jobs)),
         binding_json: String::from_utf8(binding_json.to_vec())
-            .map_err(|e| crate::Error::Seal(e.to_string()))?,
-        binding_hash: binding.report_data()?,
+            .map_err(|e| crate::Error::Keyd(format!("binding doc: {e}")))?,
     };
     Ok(Router::new()
         .route(PATH, get(evidence))
@@ -78,11 +70,10 @@ async fn evidence(State(state): State<Arc<EvidenceState>>, RawQuery(query): RawQ
     let Ok(permit) = state.jobs.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let report_data = evidence_report_data(&nonce, &state.binding_hash);
-    let reports = state.reports.clone();
-    // The permit lives until the firmware call returns, even if the client goes away.
+    let keyd = state.keyd.clone();
+    // The permit lives until the key holder answers, even if the client goes away.
     let job = move || {
-        let evidence = reports.report(&report_data);
+        let evidence = keyd.evidence(&nonce);
         drop(permit);
         evidence
     };
@@ -90,15 +81,9 @@ async fn evidence(State(state): State<Arc<EvidenceState>>, RawQuery(query): RawQ
         Ok(Ok(evidence)) => evidence,
         _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let vcek_pem = match x509_cert::Certificate::from_der(&evidence.vcek)
-        .and_then(|c| c.to_pem(LineEnding::LF))
-    {
-        Ok(pem) => pem,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
     Json(EvidenceResponse {
         report: STANDARD.encode(&evidence.report),
-        vcek_pem,
+        vcek_pem: evidence.vcek_pem,
         binding: state.binding_json.clone(),
     })
     .into_response()

@@ -21,7 +21,7 @@ const _: () = assert!(
 #[cfg(feature = "insecure-test-keys")]
 pub const MARKER: &str = "INSECURE TEST BUILD";
 
-/// The writer's plain HTTP listener on loopback. Only the init's TLS proxy reaches it.
+/// The writer's plain HTTP listener on loopback. Only the front's TLS proxy reaches it.
 pub const LISTEN: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8081));
 /// Trustee's plain HTTP listener on loopback.
 pub const TRUSTEE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));

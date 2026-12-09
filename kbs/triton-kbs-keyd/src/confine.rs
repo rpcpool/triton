@@ -31,11 +31,21 @@ pub const WRITER: User = User {
     id: 603,
 };
 
+/// `triton-kbs-front`. It owns no file: it gets the listener and its channel as descriptors.
+pub const FRONT: User = User {
+    name: "front",
+    id: 604,
+};
+
+/// The front's binary. The supervisor links this one service to the key holder.
+pub const FRONT_BINARY: &str = "/sbin/triton-kbs-front";
+
 /// The identity of each service binary. A command outside this table does not start.
-pub const SERVICES: [(&str, User); 3] = [
+pub const SERVICES: [(&str, User); 4] = [
     ("/sbin/grpc-as", AS),
     ("/sbin/kbs", KBS),
     ("/sbin/triton-kbs-writer", WRITER),
+    (FRONT_BINARY, FRONT),
 ];
 
 /// The identity that the service binary `path` runs under.
@@ -248,6 +258,7 @@ mod tests {
         assert_eq!(service_user("/sbin/kbs").unwrap(), KBS);
         assert_eq!(service_user("/sbin/grpc-as").unwrap(), AS);
         assert_eq!(service_user("/sbin/triton-kbs-writer").unwrap(), WRITER);
+        assert_eq!(service_user("/sbin/triton-kbs-front").unwrap(), FRONT);
         for other in ["/sbin/tini", "/bin/sh", "kbs", "/sbin/kbs "] {
             assert!(service_user(other).is_err(), "{other}");
         }
@@ -257,9 +268,11 @@ mod tests {
     #[test]
     fn the_build_starts_only_services_with_an_identity() {
         let spec = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; \
-                    /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer";
+                    /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer; \
+                    /sbin/triton-kbs-front";
         let services = crate::supervise::services(Some(spec)).unwrap();
         assert_eq!(services.len(), SERVICES.len());
+        assert_eq!(services.iter().filter(|s| s.is_front()).count(), 1);
         assert!(crate::supervise::services(Some("/sbin/kbs; /bin/sh")).is_err());
         // A build that sets the services names only binaries from the table.
         crate::supervise::services(crate::config::CHILD_COMMAND).unwrap();

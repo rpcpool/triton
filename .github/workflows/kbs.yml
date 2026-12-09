@@ -51,13 +51,13 @@ jobs:
         run: kbs/sync-lock.sh --check
 
       - name: Check formatting
-        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer --check
+        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc --check
 
       - name: Run clippy
-        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer --all-targets -- -D warnings
+        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer
+        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc
 
       - name: Lint and test the insecure test boot build
         # The boot smoke test image enables this feature. The release image never does.
@@ -89,16 +89,29 @@ jobs:
           CC_x86_64_unknown_linux_musl: cc
         run: |
           rustup target add x86_64-unknown-linux-musl
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-attest -p triton-kbs-keyd -p triton-kbs-writer --all-targets -- -D warnings
+          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-attest -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch -p triton-kbs-check --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-keyd -p triton-kbs-writer
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front
           cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot
           cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-launch
 
       # The Nix build fetches the pinned Trustee commit by hash. These steps check the tag and the default policies.
+      - name: Check that the key holder links no TLS, HTTP or C crypto crate
+        # The front terminates TLS and parses HTTP. The key holder's release build must not.
+        run: |
+          set -euo pipefail
+          cargo tree --locked -e normal --target x86_64-unknown-linux-musl -p triton-kbs-keyd --prefix none | sed 's/ .*//' | sort -u > keyd-crates.txt
+          wc -l < keyd-crates.txt
+          grep -qx triton-kbs-ipc keyd-crates.txt
+          if grep -xE 'rustls.*|tokio-rustls|ring|aws-lc.*|hyper.*|axum.*|http|http-body.*|httparse|h2|tower.*|webpki.*|triton-kbs-front|triton-kbs-writer' keyd-crates.txt; then
+            echo "the key holder links a TLS, HTTP or C crypto crate"; exit 1
+          fi
+          # The channel codec has no dependency at all.
+          test "$(cargo tree --locked -e normal -p triton-kbs-ipc --prefix none | wc -l)" -eq 1
+
       - name: Check that the Trustee tag names the pinned commit
         run: |
           set -euo pipefail
@@ -438,7 +451,7 @@ jobs:
             printf '%s  %s\n' "$in_initrd" "sbin/$tool" >> tools.sha256
           done
           trustee=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-trustee)
-          for f in sbin/triton-kbs-writer:target/kbs/bin/triton-kbs-writer sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
+          for f in sbin/triton-kbs-writer:target/kbs/bin/triton-kbs-writer sbin/triton-kbs-front:target/kbs/bin/triton-kbs-front sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
             in_initrd=$(cpio -i --quiet --to-stdout "${f%%:*}" < result/initrd.cpio | sha256sum | cut -d' ' -f1)
             built=$(sha256sum < "${f#*:}" | cut -d' ' -f1)
             measured=$(jq -r ".initrd_files[\"/${f%%:*}\"]" result/measurements.json)
@@ -456,7 +469,19 @@ jobs:
           test_initrd=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-test-initrd)
           cpio -i --quiet --to-stdout sbin/triton-kbs-writer < "$test_initrd/initrd.cpio" > test-writer.bin
           grep -aqF 'INSECURE TEST BUILD' test-writer.bin
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-keyd /sbin/triton-kbs-writer"
+          # The front has no test build: the test initrd boots the released front.
+          cpio -i --quiet --to-stdout sbin/triton-kbs-front < result/initrd.cpio > front.bin
+          test -s front.bin
+          if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' front.bin; then echo "the release front holds a test or diagnostic marker"; exit 1; fi
+          grep -aqF 'triton-kbs-front: serving with a new leaf' front.bin
+          cpio -i --quiet --to-stdout sbin/triton-kbs-front < "$test_initrd/initrd.cpio" | cmp - front.bin
+          # The services have no read bit, and the key holder is the only init.
+          for svc in triton-kbs-front triton-kbs-writer kbs grpc-as; do
+            cpio -itv < result/initrd.cpio | grep -E "^---x--x--x +[0-9]+ +(0|root) +(0|root) .* sbin/$svc\$"
+          done
+          # The release key holder holds no TLS stack: its only peer is the front's channel.
+          if grep -aqE 'rustls|hyper|axum' init.bin; then echo "the release key holder names a TLS or HTTP crate"; exit 1; fi
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-writer"
           printf '%s  %s\n' "$init_initrd" sbin/triton-kbs-keyd "$tini_initrd" sbin/tini > init.sha256
           cat tools.sha256 >> init.sha256
 
@@ -661,14 +686,19 @@ jobs:
           head -c -1 guests.bin > guests-truncated.bin
           guests() { echo "-fw_cfg name=opt/one.triton/guest-vceks,file=$1"; }
           # Polls the forwarded port while QEMU runs. When the guest answers, it saves the genesis
-          # record and the leaf, then requests the test-only path that ends the probe's wait.
+          # record and the leaf, then requests evidence for the nonce that ends the probe's wait.
+          forwarded_nonce=f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0
           client() {
             local url="https://kbs.ontriton.io:$fwd/.well-known/triton-kbs"
             for _ in $(seq 900); do
               if curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-genesis.json "$url/genesis"; then
                 openssl s_client -connect "127.0.0.1:$fwd" -servername kbs.ontriton.io < /dev/null 2> /dev/null |
                   openssl x509 -noout -ext subjectAltName > fwd-san.txt
-                curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o /dev/null "$url/test-forwarded"
+                # The test key holder waits for this nonce. The front that serves it is the released one.
+                for _ in $(seq 30); do
+                  if curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-evidence.json "$url/evidence?nonce=$forwarded_nonce"; then break; fi
+                  sleep 1
+                done
                 return 0
               fi
               sleep 1
@@ -679,7 +709,7 @@ jobs:
           boot() {
             local initrd=$1 status=0 cpid
             shift
-            rm -f fwd-genesis.json fwd-san.txt
+            rm -f fwd-genesis.json fwd-san.txt fwd-evidence.json
             client & cpid=$!
             local net=("${nic[@]}")
             if [ "${NONIC:-0}" = 1 ]; then net=(); fi
@@ -707,6 +737,7 @@ jobs:
           forwarded() {
             grep -Fx 'triton-kbs-keyd: test: request over the forwarded port' console.log
             grep -Fx 'triton-kbs-keyd: test: outbound connection to the host blocked' console.log
+            jq -e '(.report | length) > 1000 and (.vcek_pem | startswith("-----BEGIN CERTIFICATE-----")) and (.binding | fromjson | .v == 1) and (keys == ["binding", "report", "vcek_pem"])' fwd-evidence.json
             grep -F 'DNS:kbs.ontriton.io' fwd-san.txt
             if grep -F 'IP Address' fwd-san.txt; then exit 1; fi
             hash=$(python3 -c 'import hashlib, json, sys; print(hashlib.sha512(b"triton-kbs/v1 genesis" + json.load(open(sys.argv[1]))["doc"].encode()).hexdigest())' fwd-genesis.json)
@@ -724,7 +755,7 @@ jobs:
             grep -Fx 'triton-kbs-keyd: test: kbs auth 200 with a nonce' console.log
             grep -Fx 'triton-kbs-keyd: test: kbs attest without evidence 401' console.log
             grep -Fx 'triton-kbs-keyd: test: kbs resource without a token 401' console.log
-            grep -Fx 'triton-kbs-keyd: test: evidence 200' console.log
+            grep -Fx 'triton-kbs-keyd: test: evidence 200, verified for the live leaf' console.log
             grep -Fx 'triton-kbs-keyd: test: genesis 200, record and live leaf verified' console.log
             # Every admin path is blocked at the proxy, and Trustee refuses it without the admin token.
             test "$(grep -cE '^triton-kbs-keyd: test: admin [A-Z]+ /kbs/v0/[a-z0-9/_-]+: proxy 404, trustee 401$' console.log)" -eq 8
@@ -754,11 +785,25 @@ jobs:
             # Each service runs under its own identity, and none opens a key device, another
             # identity's files or another process's memory.
             grep -xE 'triton-kbs-keyd: locked [0-9]+ device nodes for root alone' console.log
-            for svc in 'grpc-as runs as as (uid 601)' 'kbs runs as kbs (uid 602)' 'triton-kbs-writer runs as writer (uid 603)'; do
+            for svc in 'grpc-as runs as as (uid 601)' 'kbs runs as kbs (uid 602)' 'triton-kbs-writer runs as writer (uid 603)' 'triton-kbs-front runs as front (uid 604)'; do
               grep -Fx "triton-kbs-keyd: /sbin/$svc" console.log
               grep -Fx "triton-kbs-keyd: test: /sbin/$svc and cannot be dumped" console.log
             done
             test "$(grep -cE '^triton-kbs-keyd: test: confined (as|kbs|writer): uid 60[123] alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, [1-9] of its own paths open, the memory of [0-9]+ processes denied$' console.log)" -eq 3
+            # The front owns no file. It holds its channel and the listener and nothing else, it cannot
+            # bind a port itself, and the key holder answers it only the typed requests.
+            grep -xE 'triton-kbs-keyd: test: confined front: uid 604 alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, 0 of its own paths open, the memory of [0-9]+ processes denied' console.log
+            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listener, no bind; no evidence before a leaf, reserved and unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
+            grep -Fx 'triton-kbs-keyd: front: unknown kind 0x7f; channel closed' console.log
+            # The front serves with a leaf that the key holder issued, and a killed front comes back
+            # with a new leaf from the same CA. The VM stays up.
+            grep -Fx 'triton-kbs-front: serving with a new leaf' console.log
+            grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-front exited with signal: 9 \(SIGKILL\); restart in 1s' console.log
+            grep -Fx 'triton-kbs-keyd: test: the front restarted with a new leaf from the same CA; genesis and evidence verified' console.log
+            test "$(grep -cFx 'triton-kbs-front: serving with a new leaf' console.log)" -eq 2
+            # One binding doc per leaf: the first front, the probe child and the restarted front.
+            test "$(grep -cE '^triton-kbs-keyd: binding \{' console.log)" -eq 3
+            if grep -E '^triton-kbs-front: stopped' console.log; then exit 1; fi
             if grep -F 'FAILED' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-keyd: test: confined probes passed' console.log
             grep -Fx 'triton-kbs-keyd: test: stored resource policy matches the image' console.log

@@ -1,7 +1,7 @@
 //! Build-time configuration. It is compiled into the measured image; nothing here is read
 //! from the host at run time.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::Ipv4Addr;
 
 use triton_attest::{Product, Tcb};
 
@@ -29,23 +29,14 @@ pub const DATA_FSTYPE: &str = match option_env!("TRITON_KBS_DATA_FSTYPE") {
 /// The supervised service as a whitespace-separated argv, from `TRITON_KBS_CHILD`. Unset runs none.
 pub const CHILD_COMMAND: Option<&str> = option_env!("TRITON_KBS_CHILD");
 
-/// The address the TLS server listens on.
+/// The address of the public listener. The key holder binds it and the front accepts on it.
 pub const LISTEN: &str = "0.0.0.0:443";
-
-/// Trustee's plain HTTP listener on loopback. Only the TLS proxy in this init reaches it.
-pub const TRUSTEE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));
-
-/// `triton-kbs-writer`'s plain HTTP listener on loopback. The proxy forwards `/triton/v1/` to it.
-pub const WRITER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8081));
 
 /// The per-boot admin key pair on tmpfs: `admin.pub` for Trustee, `writer.key` for the writer.
 pub const ADMIN_DIR: &str = "/run/triton-kbs/admin";
 
 /// The kernel settings that the init writes at boot. See [`crate::confine::SYSCTLS`].
 pub const SYSCTL_DIR: &str = "/proc/sys";
-
-/// Evidence requests that may wait on the SNP firmware at once.
-pub const MAX_REPORT_JOBS: usize = 4;
 
 /// The lowest TCB that genesis seals under and that an unseal accepts, per product.
 pub use triton_attest::tcb::FLOORS as MIN_SEAL_TCB;
@@ -141,6 +132,10 @@ pub const TOKEN_DIR: &str = "/run/triton-kbs/token";
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use triton_kbs_front::config::TRUSTEE;
+
     use super::*;
 
     #[test]
@@ -279,7 +274,7 @@ mod tests {
     #[cfg(feature = "insecure-test-boot")]
     #[test]
     fn the_writer_matches_the_init() {
-        assert_eq!(triton_kbs_writer::LISTEN, WRITER);
+        assert_eq!(triton_kbs_writer::LISTEN, triton_kbs_front::config::WRITER);
         assert_eq!(triton_kbs_writer::TRUSTEE, TRUSTEE);
         assert_eq!(
             std::path::Path::new(triton_kbs_writer::ADMIN_KEY),
