@@ -1,6 +1,6 @@
 {
   # The confidential KBS build. Its source holds kbs/ and the shared crates only, so a
-  # CLI-only commit leaves every KBS store path unchanged. See kbs/README.md.
+  # CLI-only commit leaves every KBS store path unchanged.
   description = "Triton confidential KBS";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/0dc498bfe49baeb18b0f9891e800b53bb2603193"; # nixos-26.05
@@ -109,12 +109,13 @@
       vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
-      # `features` is only for test and diagnostic builds; the release `kbs` output never sets it.
+      # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
       # `packages` selects the crates; `only` installs one binary; `noRefs` forbids store references.
       mkKbs =
         {
           pname,
           features ? [ ],
+          test ? false,
           packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check",
           only ? null,
           noRefs ? false,
@@ -159,22 +160,18 @@
         '';
         buildPhase = ''
           runHook preBuild
-          cargo build --release --locked --offline ${packages} ${
+          cargo ${if test then "test" else "build"} --release --locked --offline ${packages} ${
             lib.optionalString (features != [ ]) "--features ${lib.concatStringsSep "," features}"
           }
           runHook postBuild
-        '';
-        doCheck = features == [ ];
-        checkPhase = ''
-          runHook preCheck
-          cargo test --release --locked --offline ${packages}
-          runHook postCheck
         '';
         installPhase = ''
           runHook preInstall
           mkdir -p $out/bin
           ${
-            if only == null then
+            if test then
+              "touch $out/tests-passed"
+            else if only == null then
               "find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +"
             else
               "install -m555 -t $out/bin target/${target}/release/${only}"
@@ -185,6 +182,12 @@
       );
 
       kbs = mkKbs { pname = "triton-kbs"; };
+      # The KBS workspace tests. Dev-dependency features such as triton-attest/testing build only here.
+      kbs-tests = mkKbs {
+        pname = "triton-kbs-tests";
+        test = true;
+        packages = "--workspace";
+      };
       # The INSECURE test init for the boot smoke only. It is never released or measured.
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
@@ -219,7 +222,7 @@
     in
     {
       packages.${system} = {
-        inherit kbs;
+        inherit kbs kbs-tests;
         kbs-src = src;
         kbs-tini = tini;
         kbs-image = image.image;
@@ -257,7 +260,7 @@
         SOURCE_DATE_EPOCH = "1";
       };
       checks.${system} = {
-        inherit kbs;
+        inherit kbs kbs-tests;
         kbs-image = image.image;
       };
     };

@@ -1,4 +1,4 @@
-//! `triton-kbs-launch`: runs the KBS VM under SEV-SNP. See `kbs/README.md`.
+//! `triton-kbs-launch`: runs the KBS VM under SEV-SNP.
 
 use std::process::ExitCode;
 

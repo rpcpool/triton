@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::roots::Product;
 
 /// The lowest TCB each product may report: the KBS seal floor and the CLI's default minimum.
-/// kbs/README.md gives the source of each row.
+/// https://docs.triton.one/triton-machines/verify-the-kbs#tcb-floors gives the source of each row.
 #[rustfmt::skip]
 pub const FLOORS: [(Product, Tcb); 3] = [
     //                                fmc        bootloader  tee      snp       microcode
