@@ -4,6 +4,7 @@
 //! It has no I/O, so the CLI and the KBS run the same checks on the same bytes.
 
 pub mod allowlist;
+pub mod authority;
 pub mod binding;
 pub mod certtable;
 pub mod genesis;
@@ -67,6 +68,8 @@ pub enum Error {
     Binding(String),
     #[error("genesis record: {0}")]
     Genesis(String),
+    #[error("handoff authority: {0}")]
+    Authority(String),
     #[error("host certificate table: {0}")]
     CertTable(String),
     #[error("guest VCEK list: {0}")]
