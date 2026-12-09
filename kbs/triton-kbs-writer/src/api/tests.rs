@@ -120,6 +120,7 @@ async fn harness() -> Harness {
         keys: Keys::from_json(testing::TEST_TICKET_KEYS).unwrap(),
         trustee: Trustee::new(trustee_addr, AdminKey::from_signing_key(admin)),
         clock,
+        puts: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let writer = listener.local_addr().unwrap();
@@ -453,6 +454,7 @@ async fn trustee_down_is_502() {
             AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 32]).unwrap()),
         ),
         clock,
+        puts: Default::default(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let writer = listener.local_addr().unwrap();
@@ -511,6 +513,47 @@ async fn delete_works_when_trustee_cannot_list() {
         204
     );
     assert!(h.stored().is_empty());
+    h.check_calls();
+}
+
+#[tokio::test]
+async fn an_owner_has_a_resource_limit() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    {
+        let mut fake = h.shared.0.lock().unwrap();
+        for i in 0..MAX_RESOURCES_PER_OWNER - 1 {
+            fake.store
+                .insert(format!("{TEST_OWNER}/secret/s{i}"), vec![1]);
+        }
+    }
+    let put = |tag: &'static str, auth: String| async move {
+        let p = path(
+            if tag == "other" {
+                OTHER_OWNER
+            } else {
+                TEST_OWNER
+            },
+            "secret",
+            tag,
+        );
+        call(h.writer, "PUT", &p, Some(&auth), b"v").await.status
+    };
+    assert_eq!(put("last", auth.clone()).await, 204);
+    assert_eq!(put("over", auth.clone()).await, 409);
+    // An existing name is still replaced, another owner still writes, and a delete frees a place.
+    assert_eq!(put("last", auth.clone()).await, 204);
+    assert_eq!(put("other", bearer(OTHER_OWNER)).await, 204);
+    let p = path(TEST_OWNER, "secret", "s0");
+    assert_eq!(
+        call(h.writer, "DELETE", &p, Some(&auth), b"").await.status,
+        204
+    );
+    assert_eq!(put("over", auth.clone()).await, 204);
+    assert_eq!(h.stored().len(), MAX_RESOURCES_PER_OWNER + 1);
+    // Without the name list the limit cannot be checked, so the put fails.
+    h.shared.0.lock().unwrap().list_fails = true;
+    assert_eq!(put("last", auth).await, 502);
     h.check_calls();
 }
 
