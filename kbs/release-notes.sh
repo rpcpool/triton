@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Writes VERIFY.md into the release assets folder and the release notes for a kbs-v* tag.
-# Usage: kbs/release-notes.sh <tag> <assets-dir> <notes-file>
+# Usage: kbs/release-notes.sh <tag> <assets-dir> <notes-file>. KBS_VM_IMAGE and KBS_SNP_CHECK_IMAGE name the release images.
 set -euo pipefail
 
 tag=$1 assets=$2 notes=$3
 repo=${GITHUB_REPOSITORY:-rpcpool/triton}
+vm_image=${KBS_VM_IMAGE:-<release image repository>/triton-kbs-vm}
+snp_image=${KBS_SNP_CHECK_IMAGE:-<release image repository>/triton-kbs-snp-check}
+nix_file=$(dirname "$0")/image/default.nix
 workflow=.github/workflows/kbs-release.yml
 identity="https://github.com/$repo/$workflow@refs/tags/$tag"
 issuer=https://token.actions.githubusercontent.com
@@ -23,6 +26,11 @@ host_data=$(jq -r .launch.host_data "$m")
 tool=$(jq -r .tool "$m")
 tool_version=$(sed -n 's/.* \([0-9][0-9.]*\)$/\1/p' <<<"$tool")
 test -n "$tool_version"
+# The sha256 of the sev-snp-measure wheel that the image build pins, in hex for pip.
+test "$(sed -n '/pname = "sev-snp-measure";/{n;s/^ *version = "\(.*\)";$/\1/p}' "$nix_file")" = "$tool_version"
+wheel_sri=$(sed -n '/sev_snp_measure-/{n;s/^ *hash = "sha256-\(.*\)";$/\1/p}' "$nix_file")
+wheel_sha256=$(base64 -d <<<"$wheel_sri" | od -An -v -tx1 | tr -d ' \n')
+[[ $wheel_sha256 =~ ^[0-9a-f]{64}$ ]]
 types=$(jq -r '.launch.vcpu_types | join(" ")' "$m")
 cmdline=$(cat "$assets/cmdline")
 
@@ -36,92 +44,99 @@ measurements_table() {
 cat > "$assets/VERIFY.md" <<EOF
 # Verify triton KBS $tag
 
-Run these steps in a folder that holds the downloaded release assets.
+Run these steps in a folder that holds the release assets: \`gh release download $tag -R $repo\`.
 
-## 1. Check the checksums
-
-\`SHA256SUMS\` covers the image files. \`triton-kbs-checksums.txt\` covers every packaged asset, \`SHA256SUMS\` included.
+## 1. Checksums
 
 \`\`\`bash
 sha256sum -c SHA256SUMS
 sha256sum -c --ignore-missing triton-kbs-checksums.txt
 \`\`\`
 
-## 2. Verify the signatures
+\`SHA256SUMS\` covers the image files. \`triton-kbs-checksums.txt\` adds \`triton-kbs-init\` and \`SHA256SUMS\`. The provenance in step 3 covers every asset, including this file and the image digest files.
 
-The release workflow signs both checksum files with cosign keyless signing. The certificate names the workflow and the tag. Rekor, the public Sigstore transparency log, records each signature.
+## 2. Signatures
 
 \`\`\`bash
 for f in SHA256SUMS triton-kbs-checksums.txt; do
   cosign verify-blob "\$f" --bundle "\$f.sigstore.json" \\
     --certificate-identity '$identity' \\
-    --certificate-oidc-issuer '$issuer'
+    --certificate-oidc-issuer '$issuer' \\
+    --certificate-github-workflow-trigger push
 done
 \`\`\`
 
-## 3. Verify the build provenance
-
-Each asset has a SLSA build provenance attestation from GitHub Actions. \`triton-kbs-provenance.sigstore.json\` holds the same attestation.
+## 3. Provenance
 
 \`\`\`bash
 for f in *; do
-  [ -f "\$f" ] || continue
   case \$f in *.sigstore.json) continue ;; esac
   gh attestation verify "\$f" --repo $repo \\
     --signer-workflow $repo/$workflow --source-ref refs/tags/$tag
 done
 \`\`\`
 
-Add \`--bundle triton-kbs-provenance.sigstore.json\` to check against the bundle from the release instead of the GitHub attestation API.
-
 ## 4. Rebuild from source
 
-The build is reproducible. A rebuild at the tag gives the same bytes. It needs Nix with flakes on x86_64 Linux.
+Needs Nix with flakes on x86_64 Linux.
 
 \`\`\`bash
-git clone --branch $tag https://github.com/$repo.git triton-src
-cd triton-src
-nix --extra-experimental-features 'nix-command flakes' build .#kbs-image
-diff result/SHA256SUMS ../SHA256SUMS
-nix --extra-experimental-features 'nix-command flakes' build .#kbs -o kbs
-test "\$(sha256sum < kbs/bin/triton-kbs-init)" = "\$(sha256sum < ../triton-kbs-init)"
+nix --extra-experimental-features 'nix-command flakes' build github:$repo/$tag#kbs-image
+diff result/SHA256SUMS SHA256SUMS
 \`\`\`
 
-## 5. Recompute the launch measurement
+The release builds every KBS part from source. Unmodified nixpkgs packages, such as tini, OpenSSL and QEMU, can come from the NixOS binary cache. Add \`--option substitute false\` to rebuild those too; it takes many hours.
 
-This step needs Python and no Nix. Use the same \`sev-snp-measure\` version as the release.
+## 5. Launch measurement
+
+Needs Python. The \`sev-snp-measure\` wheel is pinned by sha256 \`$wheel_sha256\`.
 
 \`\`\`bash
-python3 -m pip install sev-snp-measure==$tool_version
+python3 -m venv snp-measure && . snp-measure/bin/activate
+echo 'sev-snp-measure==$tool_version --hash=sha256:$wheel_sha256' > snp-measure.txt
+python3 -m pip install --require-hashes --no-deps -r snp-measure.txt
+python3 -m pip install cryptography
 for t in $types; do
   sev-snp-measure --mode $mode --vcpus $vcpus --vcpu-type "\$t" --vmm-type $vmm --guest-features $features \\
     --ovmf OVMF.fd --kernel bzImage --initrd initrd.cpio --append "\$(cat cmdline)" --output-format hex
 done
 \`\`\`
 
-Each value must equal the entry in \`measurements.json\` and the \`MEASUREMENT\` field of an attestation report from the running KBS.
+Each value must match \`measurements.json\` and the \`MEASUREMENT\` in a report from the running KBS.
 
 $(measurements_table)
 
-## Launch parameters
+Launch parameters: $vcpus vCPUs, guest features \`$features\`, guest policy \`$policy\`, \`HOST_DATA\` \`$host_data\`, VMM $vmm. The policy and \`HOST_DATA\` are checked separately from \`MEASUREMENT\`.
 
-\`launch.json\` holds the launch parameters. The host must launch the VM with exactly these values.
+## 6. Images
 
-| Parameter | Value |
-|---|---|
-| vCPUs | $vcpus |
-| vCPU model | one of: $types |
-| Kernel command line | \`$cmdline\` |
-| Guest features | \`$features\` |
-| Guest policy | \`$policy\` |
-| \`HOST_DATA\` | \`$host_data\` |
-| VMM | $vmm |
+The VM image \`$vm_image\` runs the KBS. The SNP hardware check image \`$snp_image\` checks the KBS on an SNP host. \`kbs-vm-image.txt\` and \`kbs-snp-check-image.txt\` hold their digests. Pull and run them by digest.
 
-The guest policy and \`HOST_DATA\` are not part of \`MEASUREMENT\`. A verifier checks them separately in the attestation report. \`kbs/image/README.md\` in the repository describes the full QEMU command line.
+\`\`\`bash
+for ref in '$vm_image'@\$(cat kbs-vm-image.txt) '$snp_image'@\$(cat kbs-snp-check-image.txt); do
+  cosign verify "\$ref" \\
+    --certificate-identity '$identity' \\
+    --certificate-oidc-issuer '$issuer' \\
+    --certificate-github-workflow-trigger push
+  gh attestation verify "oci://\$ref" --repo $repo \\
+    --signer-workflow $repo/$workflow --source-ref refs/tags/$tag
+done
+\`\`\`
+
+To check that the VM image holds these release files, unpack it with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane):
+
+\`\`\`bash
+ref='$vm_image'@\$(cat kbs-vm-image.txt)
+mkdir vm-root && crane export "\$ref" - | tar -x -C vm-root
+dir=vm-root\$(crane config "\$ref" | jq -r '.config.Entrypoint[3]')
+for f in SHA256SUMS \$(awk '{print \$2}' SHA256SUMS); do cmp "\$dir/\$f" "\$f"; done
+\`\`\`
+
+A rebuild of \`.#kbs-vm\` or \`.#kbs-snp-check-oci\` at the tag gives the same image config and layers (\`crane config\`).
 EOF
 
 cat > "$notes" <<EOF
-Confidential KBS image $tag, built twice from source on clean runners with identical results.
+Confidential KBS image $tag, built twice from source on clean runners with identical results. Unmodified nixpkgs packages can come from the NixOS binary cache; \`VERIFY.md\` describes a full rebuild.
 
 ## Launch measurements
 
@@ -143,7 +158,8 @@ $(cat "$assets/SHA256SUMS")
 sha256sum -c SHA256SUMS
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \\
   --certificate-identity '$identity' \\
-  --certificate-oidc-issuer '$issuer'
+  --certificate-oidc-issuer '$issuer' \\
+  --certificate-github-workflow-trigger push
 gh attestation verify bzImage --repo $repo --signer-workflow $repo/$workflow --source-ref refs/tags/$tag
 \`\`\`
 
