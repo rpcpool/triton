@@ -24,8 +24,8 @@ use triton_attest::{
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
 
-use super::http;
 use super::release::{self, Releases};
+use super::{floor, http};
 use crate::machine::config;
 
 /// The public KBS endpoint.
@@ -251,6 +251,9 @@ pub struct Checked {
     pub nonce: String,
     pub evidence_release: String,
     pub evidence_tcb: String,
+    /// The generation in the evidence binding doc, when the doc carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     /// The genesis CA certificate, PEM. Its key is the genesis `ca_pub`.
     pub ca_certificate: String,
     pub pin: String,
@@ -327,6 +330,9 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
             format!("trusted on first use and saved to {}", path.display())
         }
     };
+    if let Some(generation) = checked.generation {
+        floor::advance(&floor::root()?, &checked.genesis, generation)?;
+    }
     Ok(checked)
 }
 
@@ -419,7 +425,7 @@ pub fn check(
             tcb: v.tcb.to_string(),
         });
     }
-    let evidence = check_evidence(session, &record.doc, policy, roots)
+    let (evidence, generation) = check_evidence(session, &record.doc, policy, roots)
         .context("verify the evidence answer to a fresh nonce")?;
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
@@ -436,19 +442,26 @@ pub fn check(
         nonce: hex::encode(session.nonce),
         evidence_release: evidence.release,
         evidence_tcb: evidence.tcb.to_string(),
+        generation,
         ca_certificate,
         pin: String::new(),
     })
 }
 
+/// The generation a binding doc states. Binding doc v1 states none.
+fn generation(_binding: &BindingDoc) -> Option<u64> {
+    None
+}
+
 /// Verifies the evidence answer: REPORT_DATA commits to the nonce and to the binding doc of one
-/// leaf of this session, and the binding doc names the genesis keys.
+/// leaf of this session, and the binding doc names the genesis keys. It also returns the
+/// generation of that binding doc.
 fn check_evidence(
     session: &Session,
     doc: &GenesisDoc,
     policy: &Policy<'_>,
     roots: &Roots,
-) -> anyhow::Result<Verified> {
+) -> anyhow::Result<(Verified, Option<u64>)> {
     let answer: EvidenceResponse =
         serde_json::from_slice(&session.evidence).context("parse the evidence answer")?;
     let report = STANDARD
@@ -472,7 +485,7 @@ fn check_evidence(
             Ok((v, binding)) => {
                 check_binding_keys(&binding, doc)?;
                 policy.check(&v)?;
-                return Ok(v);
+                return Ok((v, generation(&binding)));
             }
             Err(e) => last = Some(e),
         }
@@ -623,6 +636,9 @@ pub fn render(c: &Checked) -> String {
         "evidence     {} tcb {}: fresh for nonce {}\n",
         c.evidence_release, c.evidence_tcb, c.nonce
     ));
+    if let Some(g) = c.generation {
+        out.push_str(&format!("generation   {g}\n"));
+    }
     out.push_str(&format!("pin          {}\n", c.pin));
     out
 }

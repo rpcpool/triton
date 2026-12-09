@@ -11,8 +11,8 @@ use serde_json::json;
 
 use crate::kbs::verify::{self, TrustArgs};
 use crate::kbs::write::{self, Kind, MAX_VALUE, Writer};
+use crate::machine;
 use crate::machine::api::Client;
-use crate::machine::{self, config};
 
 pub const EXAMPLES: &str = "\
 Examples:
@@ -269,9 +269,7 @@ fn print_json(v: &impl Serialize) -> anyhow::Result<()> {
 
 /// `$XDG_DATA_HOME/triton/kbs`, or `~/.local/share/triton/kbs`.
 fn names_root() -> anyhow::Result<PathBuf> {
-    Ok(config::xdg_dir("XDG_DATA_HOME", ".local/share")?
-        .join("triton")
-        .join("kbs"))
+    crate::kbs::floor::root()
 }
 
 /// The secret names stored under one KBS identity, at `<root>/<genesis>/secrets.json`.
