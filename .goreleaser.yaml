@@ -1,15 +1,19 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
-# Builds the triton binary for x86_64 Linux and archives it as a single file.
+# Builds the triton CLI for Linux on amd64 and arm64 with cargo-zigbuild.
+# .github/workflows/release.yml signs the checksum file and attests every binary.
 version: 2
+
+project_name: triton
 
 builds:
   - id: triton
     builder: rust
-    # Native Linux build on the Ubuntu runner, with default features only.
-    command: build
+    # Default features only. The shreds feature needs the eBPF toolchain and is not released.
+    command: zigbuild
     binary: triton
     targets:
       - x86_64-unknown-linux-gnu
+      - aarch64-unknown-linux-gnu
     flags:
       - --release
       - --locked
@@ -20,7 +24,11 @@ archives:
   - id: triton
     ids: [triton]
     formats: [binary]
-    name_template: "triton-linux-amd64"
+    name_template: "triton-{{ .Os }}-{{ .Arch }}"
+
+checksum:
+  name_template: triton-checksums.txt
+  algorithm: sha256
 
 changelog:
   sort: asc
