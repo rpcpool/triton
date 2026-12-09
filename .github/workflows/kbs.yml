@@ -970,7 +970,17 @@ jobs:
               -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
               -nodefaults -display none -monitor none -no-reboot \
               -kernel "$m/$1" -initrd "$m/initrd.cpio" -append "$(cat "$m/cmdline-$2")" -serial file:raw.log
-            tr -d '\r' < raw.log | sed -e 's/\x1b/^[/g' -e 's/^\[[^]]*\] //' > console.log
+            # The kernel can print a record inside a line of the init. The awk program moves such a record
+            # to its own line and joins the two parts of the init's line again.
+            tr -d '\r' < raw.log | awk '
+              {
+                if (match($0, /\[ *[0-9]+\.[0-9][0-9][0-9][0-9][0-9][0-9]\] /) && RSTART > 1) {
+                  held = held substr($0, 1, RSTART - 1); print substr($0, RSTART); next
+                }
+                if (held != "" && $0 !~ /^\[ *[0-9]+\.[0-9][0-9][0-9][0-9][0-9][0-9]\] /) { $0 = held $0; held = "" }
+                print
+              }
+              END { if (held != "") print held }' | sed -e 's/\x1b/^[/g' -e 's/^\[[^]]*\] //' > console.log
             cat console.log
             grep -Fx 'Run /sbin/tini as init process' console.log
             grep -F 'triton-kbs-diag: SNP DIAGNOSTIC BUILD' console.log
