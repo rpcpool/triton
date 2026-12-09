@@ -242,7 +242,7 @@ pub struct Instance {
 impl Instance {
     /// Makes the per-boot keys, gets a report that binds them, and issues the RA-TLS leaf.
     /// The binding doc carries `state_version` and the CA epoch of `keys`. It reports
-    /// generation 0, where the chain head is the hash of the genesis doc.
+    /// generation 0 with no grants, where the chain head is the hash of the genesis doc.
     /// `roots` must accept this chip's VCEK; production passes [`Roots::pinned`].
     pub fn new(
         keys: &DerivedKeys,
@@ -270,6 +270,7 @@ impl Instance {
             ca_epoch: keys.epoch,
             generation: 0,
             chain_head: hex::encode(genesis_hash),
+            grants: 0,
         };
         let binding_json = binding.canonical_json()?;
         let evidence = reports.report(&binding.report_data()?)?;

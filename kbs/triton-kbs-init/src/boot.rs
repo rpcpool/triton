@@ -321,7 +321,8 @@ fn exists(path: &Path) -> Result<bool> {
         .map_err(|e| Error::Io(path.display().to_string(), e))
 }
 
-/// The genesis doc for TMK: the genesis ID and the epoch 0 CA, token and registry keys.
+/// The genesis doc for TMK: the genesis ID, the epoch 0 CA, token and registry keys, and the
+/// hash of this build's handoff authority descriptor.
 pub fn genesis_doc(tmk: &[u8; 32], release: &str) -> Result<GenesisDoc> {
     let keys = DerivedKeys::derive(tmk, 0);
     let doc = GenesisDoc {
@@ -332,6 +333,7 @@ pub fn genesis_doc(tmk: &[u8; 32], release: &str) -> Result<GenesisDoc> {
         ca_pub: spki_b64(&keys.ca)?,
         token_pub: spki_b64(&keys.token)?,
         reg_pub: spki_b64(&keys.registry)?,
+        handoff_authority: hex::encode(triton_attest::authority::descriptor().hash()?),
     };
     doc.validate()?;
     Ok(doc)
