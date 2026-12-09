@@ -8,7 +8,9 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sha2::{Digest as _, Sha256};
 use triton_attest::certtable::{MAX_CERT_LEN, MAX_TABLE_LEN};
+use triton_attest::guestvceks::{self, Entry};
 use triton_attest::{CertTable, Product, Roots, Tcb, Vcek};
 
 use crate::kds::{self, Fetch};
@@ -19,7 +21,7 @@ use crate::{Result, err, log};
 pub const TABLE: &str = "snp-certs.bin";
 
 /// The chip and TCB that a table must name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Want {
     pub product: Product,
     pub hw_id: Vec<u8>,
@@ -130,6 +132,52 @@ pub async fn certificates(
         folder.display()
     ));
     Ok(path)
+}
+
+/// The cache folder of guest VCEK lists. Each file is named by the SHA-256 of its bytes.
+pub const GUEST_DIR: &str = "guest-vceks";
+
+/// Writes the guest VCEK list for `chips`, each VCEK from the cache or from KDS, and returns
+/// its path. No chips gives `None`.
+pub async fn guest_vceks(
+    cache: &Path,
+    roots: &Roots,
+    chips: &[Want],
+    kds_base: &str,
+    fetch: &impl Fetch,
+) -> Result<Option<PathBuf>> {
+    if chips.is_empty() {
+        return Ok(None);
+    }
+    let mut entries = Vec::with_capacity(chips.len());
+    for want in chips {
+        log(format!(
+            "guest chip {} {} TCB {}",
+            want.product,
+            hex::encode(&want.hw_id),
+            tcb_prefix(&want.tcb)
+        ));
+        let path = certificates(cache, roots, want, kds_base, fetch).await?;
+        let table = read_cached(&path, roots, want)
+            .ok_or_else(|| err!("{} does not read back", path.display()))?;
+        entries.push(Entry {
+            product: want.product,
+            der: table.vcek,
+        });
+    }
+    let raw = guestvceks::encode(&entries).map_err(|e| err!("{e}"))?;
+    // The same check that the init runs, so the guest never powers off on a list from here.
+    guestvceks::parse_and_verify(&raw, roots).map_err(|e| err!("{e}"))?;
+    let folder = cache.join(GUEST_DIR);
+    fs::create_dir_all(&folder).map_err(|e| err!("create {}: {e}", folder.display()))?;
+    let path = folder.join(format!("{}.bin", hex::encode(Sha256::digest(&raw))));
+    write_atomic(&path, &raw)?;
+    log(format!(
+        "{} guest VCEKs in {}",
+        entries.len(),
+        path.display()
+    ));
+    Ok(Some(path))
 }
 
 /// Accepts one DER certificate of at most `MAX_CERT_LEN` bytes.
@@ -393,6 +441,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.0.contains("pinned"), "{e}");
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guest_vceks_come_from_the_cache_and_match_the_golden_list() {
+        let cache = tmp();
+        let roots = testing::roots();
+        let fake = Fake::test_chain();
+        assert_eq!(
+            guest_vceks(&cache, &roots, &[], kds::KDS, &fake)
+                .await
+                .unwrap(),
+            None
+        );
+        let path = guest_vceks(&cache, &roots, &[want()], kds::KDS, &fake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), data("test-guest-vceks.bin"));
+        assert!(path.starts_with(cache.join(GUEST_DIR)));
+        // The second start reads the VCEK from the cache.
+        guest_vceks(&cache, &roots, &[want()], kds::KDS, &fake)
+            .await
+            .unwrap();
+        assert_eq!(fake.calls(), 2);
+        // A chip whose VCEK KDS does not give fails the start.
+        let mut other = want();
+        other.hw_id[0] ^= 1;
+        assert!(
+            guest_vceks(&cache, &roots, &[want(), other], kds::KDS, &fake)
+                .await
+                .is_err()
+        );
         fs::remove_dir_all(cache).unwrap();
     }
 
