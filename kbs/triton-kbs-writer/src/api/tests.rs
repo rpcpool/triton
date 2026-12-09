@@ -11,8 +11,8 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::signature::Verifier as _;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p384::ecdsa::signature::Verifier as _;
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -49,7 +49,7 @@ struct Fake {
 
 type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
 
-/// Trustee's admin check: an ES256 JWT from the admin key, the issuer, audience and role from
+/// Trustee's admin check: an ES384 JWT from the admin key, the issuer, audience and role from
 /// `kbs.toml`, an unexpired `exp`, and the ACL path regex.
 fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
     let Some(token) = request
@@ -66,6 +66,11 @@ fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
         return false;
     };
     if key.verify(format!("{h}.{c}").as_bytes(), &sig).is_err() {
+        return false;
+    }
+    let header: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).unwrap()).unwrap();
+    if header["alg"] != "ES384" {
         return false;
     }
     let claims: serde_json::Value =
@@ -154,7 +159,7 @@ async fn harness() -> Harness {
 
 /// A writer on the index at `index` and a fake Trustee that holds `store`. Not reconciled.
 async fn harness_on(index: std::path::PathBuf, store: BTreeMap<String, Vec<u8>>) -> Harness {
-    let admin = SigningKey::from_slice(&[0x33; 32]).unwrap();
+    let admin = SigningKey::from_slice(&[0x33; 48]).unwrap();
     let fake = Fake {
         store,
         index: index.clone(),
@@ -545,7 +550,7 @@ async fn trustee_down_is_502_for_writes_and_the_list_still_answers() {
         Keys::from_json(testing::TEST_TICKET_KEYS).unwrap(),
         Trustee::new(
             "127.0.0.1:1".parse().unwrap(),
-            AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 32]).unwrap()),
+            AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 48]).unwrap()),
         ),
         clock,
         Index::open(&index).unwrap(),
@@ -888,7 +893,7 @@ fn stored_names_parse_only_as_writer_resources() {
 
 #[test]
 fn admin_tokens_verify_with_the_admin_key() {
-    let key = SigningKey::from_slice(&[0x33; 32]).unwrap();
+    let key = SigningKey::from_slice(&[0x33; 48]).unwrap();
     let token = AdminKey::from_signing_key(key.clone()).token(NOW);
     let request = Request::builder()
         .uri("/kbs/v0/resource")

@@ -19,7 +19,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 base64 = "0.22"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
-p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "pkcs8"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,4 +31,5 @@ libc = "0.2"
 triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
 
 [dev-dependencies]
+p256 = { version = "0.14", features = ["ecdsa"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

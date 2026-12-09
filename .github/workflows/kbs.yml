@@ -767,6 +767,8 @@ jobs:
               'put of 64 KiB + 1 413' 'put of an unknown type 404' 'delete registry/auth 204' 'delete of a missing resource 404'; do
               grep -Fx "triton-kbs-keyd: test: writer $line" console.log
             done
+            # Trustee accepts the ES384 admin token of the per-boot P-384 key.
+            grep -Fx 'triton-kbs-keyd: test: admin token alg ES384, signature 96 bytes' console.log
             grep -Fx 'triton-kbs-keyd: test: admin token GET /kbs/v0/resource: trustee 200' console.log
             test "$(grep -cE '^triton-kbs-keyd: test: admin token [A-Z]+ /kbs/v0/[a-z0-9/_.-]+: trustee 401$' console.log)" -eq 5
             grep -E '^triton-kbs-writer: op=put owner=00000000-0000-4000-8000-000000000001 type=secret tag=probe size=11 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log

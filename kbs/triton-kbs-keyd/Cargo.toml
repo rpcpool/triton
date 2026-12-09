@@ -31,6 +31,7 @@ base64 = "0.22"
 hex = "0.4"
 hkdf = "0.13"
 p256 = { version = "0.14", features = ["ecdsa", "getrandom", "pem", "pkcs8"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "pkcs8"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 # Only the test boot has a TLS client. The release key holder links no TLS and no HTTP crate.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
