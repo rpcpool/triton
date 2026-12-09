@@ -40,9 +40,10 @@ pub fn power_off(reason: &dyn Display) -> ! {
     std::process::abort()
 }
 
-/// Writes one log line and ignores write errors, so a broken console cannot stop the power-off.
+/// Writes one log line in one write and ignores write errors, so a broken console cannot stop
+/// the power-off.
 fn log(out: &mut dyn Write, line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(out, "triton-kbs-init: {line}");
+    let _ = out.write_all(format!("triton-kbs-init: {line}\n").as_bytes());
 }
 
 /// The shutdown signals, registered before any slow or secret-handling step. A signal that

@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::routing::get;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -15,6 +17,8 @@ use tokio_rustls::TlsConnector;
 use triton_attest::{
     Allowlist, Expectations, GenesisRecord, Revocations, Vcek, testing, verify_leaf_for_genesis,
 };
+
+use triton_kbs_writer::testing::{self as writer_testing, Claims};
 
 use super::RELEASE;
 use crate::endorse::Endorsed;
@@ -39,8 +43,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// An RCAR request in KBS protocol 0.4.0, the version Trustee v0.23 accepts.
 const AUTH_BODY: &str = r#"{"version":"0.4.0","tee":"snp","extra-params":""}"#;
 
-/// Paths that Trustee serves only through its admin API. The proxy answers 404 and Trustee 401.
-const ADMIN: [(&str, &str); 7] = [
+/// Paths that Trustee serves only through its admin API. The proxy answers 404, and Trustee
+/// answers 401 to a request without the admin token.
+const ADMIN: [(&str, &str); 8] = [
+    ("GET", "/kbs/v0/resource"),
     ("POST", "/kbs/v0/attestation-policy"),
     ("POST", "/kbs/v0/resource-policy"),
     ("GET", "/kbs/v0/resource-policy"),
@@ -61,6 +67,7 @@ pub fn serve_and_probe(
     services: Vec<Vec<String>>,
 ) -> Result<()> {
     trustee::prepare(state_dir)?;
+    crate::admin::prepare(Path::new(config::ADMIN_DIR))?;
     let store = Path::new(config::KDS_STORE);
     trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
     for path in trustee::vcek_paths(store, reports.vcek()) {
@@ -106,7 +113,13 @@ pub fn serve_and_probe(
                 async { "ok" }
             }),
         )
-        .merge(proxy::router(config::TRUSTEE, proxy::Limits::default()));
+        .merge(proxy::router(
+            proxy::Upstreams {
+                trustee: config::TRUSTEE,
+                writer: config::WRITER,
+            },
+            proxy::Limits::default(),
+        ));
     let server = tls::server_config(&instance)?;
     let ca = instance.ca_der.clone();
     let leaf = instance.leaf_der.clone();
@@ -230,6 +243,7 @@ async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()
             )));
         }
     }
+    writer(&client, state_dir).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -261,6 +275,177 @@ async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()
     std::fs::write(&policy, "package policy\ndefault allow := true\n").map_err(io)?;
     eprintln!("triton-kbs-init: test: tampered with the stored resource policy");
     eprintln!("triton-kbs-init: test: kbs probes passed");
+    Ok(())
+}
+
+fn now() -> i64 {
+    triton_kbs_writer::api::system_clock()
+}
+
+fn bearer(claims: &Claims) -> String {
+    format!("Bearer {}", writer_testing::ticket(claims))
+}
+
+const PROBE_VALUE: &str = "probe value";
+
+/// Checks the writer through the TLS proxy with test tickets, and Trustee's admin ACL with the
+/// per-boot admin token. The disk keeps `secret/probe` for the next boot, which checks its value.
+async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
+    let owner = writer_testing::TEST_OWNER;
+    let list_path = format!("/triton/v1/resource/{owner}");
+    let path = |kind: &str, tag: &str| format!("{list_path}/{kind}/{tag}");
+    let auth = || bearer(&Claims::new(owner, now()));
+    let started = Instant::now();
+    let listed = loop {
+        match client
+            .tls("GET", &list_path, &[("authorization", &auth())], "")
+            .await
+        {
+            Ok(r) if r.status == 200 => break r,
+            Ok(r) if started.elapsed() > READY_TIMEOUT => return Err(failed("writer list", &r)),
+            Err(e) if started.elapsed() > READY_TIMEOUT => return Err(e),
+            _ => sleep(Duration::from_secs(1)).await,
+        }
+    };
+    eprintln!("triton-kbs-init: test: writer list {}", listed.body);
+    if listed.body.contains(r#"{"type":"secret","tag":"probe"}"#) {
+        // Trustee's LocalFs keeps a resource as the file `repository/<owner>\x2F<type>\x2F<tag>`.
+        let file = trustee::storage_dir(state_dir)
+            .join("repository")
+            .join(format!("{owner}\\x2Fsecret\\x2Fprobe"));
+        let stored = std::fs::read(&file).map_err(|e| Error::Io(file.display().to_string(), e))?;
+        if stored != PROBE_VALUE.as_bytes() {
+            return Err(Error::Supervise(
+                "test probe: the stored writer resource lost its value".into(),
+            ));
+        }
+        eprintln!(
+            "triton-kbs-init: test: writer resource from an earlier boot survived the restart"
+        );
+    }
+    let expect = |what: &str, r: &Response, status: u16| {
+        eprintln!("triton-kbs-init: test: writer {what} {}", r.status);
+        if r.status == status {
+            Ok(())
+        } else {
+            Err(failed(what, r))
+        }
+    };
+    let a = auth();
+    let h = [("authorization", a.as_str())];
+    let r = client
+        .tls("PUT", &path("registry", "auth"), &h, r#"{"auths":{}}"#)
+        .await?;
+    expect("put registry/auth", &r, 204)?;
+    let r = client
+        .tls("PUT", &path("secret", "probe"), &h, PROBE_VALUE)
+        .await?;
+    expect("put secret/probe", &r, 204)?;
+    let r = client.tls("GET", &list_path, &h, "").await?;
+    let want =
+        r#"{"resources":[{"type":"registry","tag":"auth"},{"type":"secret","tag":"probe"}]}"#;
+    if r.status != 200 || r.body != want {
+        return Err(failed("writer list after writes", &r));
+    }
+    eprintln!("triton-kbs-init: test: writer list after writes {}", r.body);
+
+    let other = bearer(&Claims::new(writer_testing::OTHER_OWNER, now()));
+    let r = client
+        .tls(
+            "PUT",
+            &path("secret", "probe"),
+            &[("authorization", &other)],
+            "x",
+        )
+        .await?;
+    expect("put with another owner's ticket", &r, 403)?;
+    let forged = format!(
+        "Bearer {}",
+        writer_testing::sign(
+            &writer_testing::forged_key(),
+            &writer_testing::header(writer_testing::TEST_KID),
+            &Claims::new(owner, now()).to_value(),
+        )
+    );
+    let r = client
+        .tls(
+            "PUT",
+            &path("secret", "probe"),
+            &[("authorization", &forged)],
+            "x",
+        )
+        .await?;
+    expect("put with a forged ticket", &r, 401)?;
+    let expired = bearer(&Claims::new(owner, now() - 3600));
+    let r = client
+        .tls(
+            "PUT",
+            &path("secret", "probe"),
+            &[("authorization", &expired)],
+            "x",
+        )
+        .await?;
+    expect("put with an expired ticket", &r, 401)?;
+    let r = client
+        .tls("PUT", &path("secret", "probe"), &[], "x")
+        .await?;
+    expect("put without a ticket", &r, 401)?;
+    let big = "a".repeat(64 * 1024 + 1);
+    let r = client.tls("PUT", &path("secret", "big"), &h, &big).await?;
+    expect("put of 64 KiB + 1", &r, 413)?;
+    let r = client.tls("PUT", &path("image-kek", "k"), &h, "x").await?;
+    expect("put of an unknown type", &r, 404)?;
+
+    // The admin token writes and lists, but reads no value and reaches no other admin path.
+    let pem = std::fs::read_to_string(Path::new(config::ADMIN_DIR).join("writer.key"))
+        .map_err(|e| Error::Io("writer.key".into(), e))?;
+    let admin = triton_kbs_writer::admin::AdminKey::from_pem(&pem).map_err(Error::Config)?;
+    let token = admin.token(now());
+    // Trustee verifies this token with the per-boot P-384 key. The 200 below proves ES384.
+    let (head, sig) = (token.split('.').next(), token.rsplit('.').next());
+    let decode = |part: Option<&str>| URL_SAFE_NO_PAD.decode(part.unwrap_or_default());
+    let alg = decode(head)
+        .ok()
+        .and_then(|h| serde_json::from_slice::<serde_json::Value>(&h).ok())
+        .and_then(|h| h["alg"].as_str().map(str::to_owned));
+    if alg.as_deref() != Some("ES384") || decode(sig).map(|s| s.len()).ok() != Some(96) {
+        return Err(Error::Supervise(
+            "test probe: the admin token is not ES384".into(),
+        ));
+    }
+    eprintln!("triton-kbs-init: test: admin token alg ES384, signature 96 bytes");
+    let token = format!("Bearer {token}");
+    for (method, p, status) in [
+        ("GET", "/kbs/v0/resource".to_string(), 200),
+        ("GET", format!("/kbs/v0/resource/{owner}/secret/probe"), 401),
+        ("POST", "/kbs/v0/resource-policy".to_string(), 401),
+        ("GET", "/kbs/v0/resource-policy".to_string(), 401),
+        ("POST", "/kbs/v0/attestation-policy".to_string(), 401),
+        ("POST", "/kbs/v0/reference-value".to_string(), 401),
+    ] {
+        let r = client.trustee_with(method, &p, &token, "{}").await?;
+        eprintln!(
+            "triton-kbs-init: test: admin token {method} {p}: trustee {}",
+            r.status
+        );
+        if r.status != status {
+            return Err(failed("admin token", &r));
+        }
+    }
+
+    let r = client
+        .tls("DELETE", &path("registry", "auth"), &h, "")
+        .await?;
+    expect("delete registry/auth", &r, 204)?;
+    let r = client
+        .tls("DELETE", &path("registry", "auth"), &h, "")
+        .await?;
+    expect("delete of a missing resource", &r, 404)?;
+    let r = client.tls("GET", &list_path, &h, "").await?;
+    if r.status != 200 || r.body != r#"{"resources":[{"type":"secret","tag":"probe"}]}"# {
+        return Err(failed("writer list after delete", &r));
+    }
+    eprintln!("triton-kbs-init: test: writer probes passed");
     Ok(())
 }
 
@@ -352,10 +537,32 @@ impl Client {
 
     /// One plain HTTP request straight to Trustee on loopback.
     async fn trustee(&self, method: &str, path: &str, body: &str) -> Result<Response> {
+        self.trustee_headers(method, path, &[], body).await
+    }
+
+    /// One plain HTTP request to Trustee on loopback with an `Authorization` header.
+    async fn trustee_with(
+        &self,
+        method: &str,
+        path: &str,
+        auth: &str,
+        body: &str,
+    ) -> Result<Response> {
+        self.trustee_headers(method, path, &[("authorization", auth)], body)
+            .await
+    }
+
+    async fn trustee_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> Result<Response> {
         let io = |e| Error::Io("test probe".into(), e);
         let exchange = async {
             let tcp = TcpStream::connect(config::TRUSTEE).await.map_err(io)?;
-            exchange(tcp, method, path, &[], body).await
+            exchange(tcp, method, path, headers, body).await
         };
         timeout(REQUEST_TIMEOUT, exchange)
             .await

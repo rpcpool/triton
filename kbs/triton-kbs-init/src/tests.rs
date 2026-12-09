@@ -1217,7 +1217,13 @@ async fn start_proxy(
     let reports = Arc::new(FakeReports::new(ReportFields::default()));
     let router = evidence::router(reports, &inst.binding_json, 4)
         .unwrap()
-        .merge(proxy::router(upstream, limits));
+        .merge(proxy::router(
+            proxy::Upstreams {
+                trustee: upstream,
+                writer: upstream,
+            },
+            limits,
+        ));
     let config = tls::server_config(inst).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
