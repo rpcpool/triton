@@ -188,6 +188,27 @@ The genesis hash is SHA-512 of `triton-kbs/v1 genesis` followed by the canonical
 
 `--kbs-url` (or `--url`, or `TRITON_KBS_URL`) sets the KBS address. The default is `https://kbs.ontriton.io`, and the URL must be `https://`. `--json` prints the result as JSON.
 
+## Registry
+
+`triton registry` gives Docker access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.
+
+```bash
+ln -s "$(command -v triton)" "$(dirname "$(command -v triton)")/docker-credential-triton"
+triton registry login
+docker push registry.ontriton.io/<account>/app:v1
+```
+
+- `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key and removes a stored `auths` entry for the registry.
+- `docker-credential-triton` is the `triton` binary under another name. Docker runs it for each push and pull. It mints a short-lived push token and never writes it to disk.
+- `login` first checks that the API issues a token and that `docker-credential-triton` is on `PATH`. If the helper is missing, it prints the `ln -s` command and leaves the Docker config as it is.
+- `login --static` stores a 12-hour push token in `auths` instead, and prints the expiry to stderr.
+- `logout` removes the registry's `credHelpers` and `auths` entries.
+- `triton registry token` prints one token on stdout, for CI. The user name is your account ID. `--scope pull` mints a pull token. `--ttl` sets the lifetime, such as `30m`, `12h` or `7d`: at most 12 hours for push and 30 days for pull. `--json` prints the whole answer, with `username`, `expires_at` and `repository_prefix`.
+
+```bash
+triton registry token | docker login registry.ontriton.io -u <account> --password-stdin
+```
+
 ## The XDP health check
 
 The XDP program counts UDP packets to the shreds port. It passes every packet untouched, so the validator still receives all shreds. The only exception is the verify round:
