@@ -772,7 +772,7 @@ async fn an_empty_index_is_rebuilt_from_the_store_before_it_serves() {
 async fn a_put_that_waited_uses_a_fresh_admin_token() {
     let h = harness().await;
     let auth = bearer(TEST_OWNER);
-    let queue = h.app.writes.lock().await;
+    let queue = h.app.writes.owner(TEST_OWNER).await;
     let p = path(TEST_OWNER, "secret", "x");
     let writer = h.writer;
     let put = tokio::spawn(async move { call(writer, "PUT", &p, Some(&auth), b"v").await.status });
@@ -784,6 +784,31 @@ async fn a_put_that_waited_uses_a_fresh_admin_token() {
     drop(queue);
     assert_eq!(put.await.unwrap(), 204);
     h.check_calls();
+}
+
+/// A put that waits holds up its own owner and no other.
+#[tokio::test]
+async fn owners_do_not_wait_for_each_other() {
+    let h = Arc::new(harness().await);
+    let mine = Writes::lock_of(TEST_OWNER);
+    let other = (0..99)
+        .map(|i| format!("00000000-0000-4000-8000-0000000009{i:02}"))
+        .find(|o| Writes::lock_of(o) != mine)
+        .unwrap();
+    let held = h.app.writes.owner(TEST_OWNER).await;
+    let waiting = {
+        let h = h.clone();
+        tokio::spawn(async move { h.put(TEST_OWNER, "x").await })
+    };
+    assert_eq!(h.put(&other, "x").await, 204);
+    assert_eq!(h.delete(&other, "x").await, 204);
+    assert_eq!(h.list(TEST_OWNER).await.status, 200);
+    assert!(!waiting.is_finished());
+    assert!(!h.stored().contains_key(&format!("{TEST_OWNER}/secret/x")));
+    drop(held);
+    assert_eq!(waiting.await.unwrap(), 204);
+    // The set of locks is fixed: any number of owners shares it.
+    assert!((0..10_000).all(|i| Writes::lock_of(&i.to_string()) < Writes::LOCKS));
 }
 
 /// The names of other owners cost a request nothing: with more than 4 MiB of them in the
