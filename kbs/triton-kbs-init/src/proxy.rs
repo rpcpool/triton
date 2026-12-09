@@ -31,6 +31,11 @@ const RESPONSE_HEADERS: [header::HeaderName; 3] = [
     header::WWW_AUTHENTICATE,
 ];
 
+/// Paths reserved for the handoff routes and the release chain. The proxy answers 404 for
+/// them and never forwards them, so no upstream can take these names.
+pub const RESERVED_HANDOFF_PREFIX: &str = "/.well-known/triton-kbs/handoff";
+pub const RESERVED_CHAIN_PATH: &str = "/.well-known/triton-kbs/chain";
+
 /// Bounds on the forwarded requests.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -97,6 +102,16 @@ fn segment_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// True for a reserved path: the handoff prefix and anything under it, or the chain path.
+pub fn reserved(uri: &Uri) -> bool {
+    let path = uri.path();
+    let under = |prefix: &str| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    under(RESERVED_HANDOFF_PREFIX) || under(RESERVED_CHAIN_PATH)
+}
+
 /// The KBS protocol requests that Trustee may see: the RCAR handshake and resource reads.
 /// No admin path, no query string and no other method passes.
 pub fn allowed(method: &Method, uri: &Uri) -> bool {
@@ -145,6 +160,9 @@ fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[header::HeaderNam
 }
 
 async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
+    if reserved(request.uri()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     if writer_allowed(request.method(), request.uri()) {
         let op = writer_op(request.method());
         let limit = proxy.limits.max_writer_body;
@@ -349,6 +367,50 @@ mod tests {
         }
     }
 
+    /// No allowlist takes a reserved path, and the writer prefix cannot shadow one.
+    #[test]
+    fn reserved_paths_match_no_allowlist() {
+        let methods = [Method::GET, Method::POST, Method::PUT, Method::DELETE];
+        for path in [
+            "/.well-known/triton-kbs/handoff",
+            "/.well-known/triton-kbs/handoff/",
+            "/.well-known/triton-kbs/handoff/offer",
+            "/.well-known/triton-kbs/handoff/a/b/c",
+            "/.well-known/triton-kbs/chain",
+            "/.well-known/triton-kbs/chain/1",
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            assert!(reserved(&uri), "{path}");
+            for method in &methods {
+                assert!(!allowed(method, &uri), "{method} {path}");
+                assert!(!writer_allowed(method, &uri), "{method} {path}");
+            }
+        }
+        for path in [
+            "/.well-known/triton-kbs/genesis",
+            "/.well-known/triton-kbs/evidence",
+            "/.well-known/triton-kbs/chains",
+            "/kbs/v0/auth",
+            "/triton/v1/resource/a",
+        ] {
+            assert!(!reserved(&path.parse().unwrap()), "{path}");
+        }
+        assert!(!RESERVED_HANDOFF_PREFIX.starts_with("/triton/v1/"));
+        assert!(!RESERVED_CHAIN_PATH.starts_with("/triton/v1/"));
+        // A writer path that names a reserved path in its segments stays a writer path or a 404.
+        for path in [
+            "/triton/v1/resource/.well-known/triton-kbs/chain",
+            "/triton/v1/resource/../../.well-known/triton-kbs/chain",
+            "/triton/v1/../.well-known/triton-kbs/handoff/offer",
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            for method in &methods {
+                assert!(!allowed(method, &uri), "{method} {path}");
+            }
+            assert!(!writer_allowed(&Method::GET, &uri), "{path}");
+        }
+    }
+
     #[test]
     fn a_proxy_refusal_logs_the_writer_audit_line() {
         assert_eq!(
@@ -408,6 +470,18 @@ mod tests {
         assert!(r.ends_with("writer 0"), "{r}");
         let r = call("POST", "/kbs/v0/auth".into(), 10).await;
         assert!(r.ends_with("trustee 10"), "{r}");
+        // The reserved handoff and chain paths get 404 here and reach neither upstream.
+        for method in ["GET", "POST", "PUT", "DELETE"] {
+            for path in [
+                format!("{RESERVED_HANDOFF_PREFIX}/offer"),
+                format!("{RESERVED_HANDOFF_PREFIX}/grant/1"),
+                RESERVED_CHAIN_PATH.to_string(),
+            ] {
+                let r = call(method, path.clone(), 1).await;
+                assert!(r.starts_with("HTTP/1.1 404"), "{method} {path}: {r}");
+                assert!(!r.contains("trustee") && !r.contains("writer"), "{r}");
+            }
+        }
         for (method, path) in [
             ("GET", "/kbs/v0/resource".to_string()),
             ("POST", "/kbs/v0/resource/a/b/c".into()),
