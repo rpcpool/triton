@@ -15,6 +15,7 @@ fn doc() -> GenesisDoc {
         ca_pub: "Y2E".into(),
         token_pub: "dG9rZW4".into(),
         reg_pub: "cmVn".into(),
+        handoff_authority: "a7".repeat(64),
     }
 }
 

@@ -96,6 +96,7 @@ pub fn serve_and_probe(
     let instance = Instance::new(
         &keys,
         state.state_version,
+        &record.hash()?,
         RELEASE,
         &config::server_names()?,
         reports.as_ref(),

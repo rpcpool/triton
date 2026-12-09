@@ -21,6 +21,64 @@ use crate::{Error, Result};
 pub const GENESIS_RECORD_FILE: &str = "genesis.json";
 /// Written before the genesis slot and removed once `genesis.json` is durable.
 pub const GENESIS_PENDING_FILE: &str = "genesis-pending";
+/// The layout marker on the data area: `{"release":..,"v":..}`, written at genesis.
+pub const FORMAT_FILE: &str = "format.json";
+/// The data area layout that this build reads and writes.
+pub const LAYOUT_VERSION: u32 = 1;
+/// The largest layout marker a boot reads.
+const MAX_FORMAT_LEN: u64 = 4096;
+
+/// The layout marker. `release` names the build that wrote it. A later minor revision may add
+/// fields, so unknown fields are ignored.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Format {
+    release: String,
+    v: u32,
+}
+
+fn write_format(dir: &Path, release: &str) -> Result<()> {
+    let format = Format {
+        release: release.to_owned(),
+        v: LAYOUT_VERSION,
+    };
+    let json = serde_json::to_vec(&format).map_err(|e| Error::Disk(e.to_string()))?;
+    write_atomic(&dir.join(FORMAT_FILE), &json, false)
+}
+
+/// Checks the layout marker of an open data area and returns its version. A newer version is
+/// fatal. A data area without a marker has layout 1, and this writes the marker.
+pub fn check_format(dir: &Path, release: &str) -> Result<u32> {
+    let path = dir.join(FORMAT_FILE);
+    let io = |e| Error::Io(path.display().to_string(), e);
+    if !exists(&path)? {
+        eprintln!("triton-kbs-init: no {FORMAT_FILE}: the data area has layout 1");
+        write_format(dir, release)?;
+        return Ok(1);
+    }
+    let mut raw = Vec::new();
+    // One byte past the limit shows an oversized marker, which stops the boot.
+    fs::File::open(&path)
+        .and_then(|f| f.take(MAX_FORMAT_LEN + 1).read_to_end(&mut raw))
+        .map_err(io)?;
+    if raw.len() as u64 > MAX_FORMAT_LEN {
+        return Err(Error::Disk(format!(
+            "{FORMAT_FILE} is larger than {MAX_FORMAT_LEN} bytes"
+        )));
+    }
+    let format: Format = serde_json::from_slice(&raw)
+        .map_err(|e| Error::Disk(format!("{FORMAT_FILE} is not a layout marker: {e}")))?;
+    if format.v == 0 {
+        return Err(Error::Disk(format!("{FORMAT_FILE} has layout version 0")));
+    }
+    if format.v > LAYOUT_VERSION {
+        return Err(Error::Disk(format!(
+            "data area layout version {} from {:?} is newer than version {LAYOUT_VERSION} of \
+             this build; start the release that wrote it",
+            format.v, format.release
+        )));
+    }
+    Ok(format.v)
+}
 
 /// How this boot obtained TMK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +168,7 @@ pub fn start(
                 ignored: Vec::new(),
             })
         }
-        Header::Sealed(slots) => boot(disk, slots, psp, me, min_tcb),
+        Header::Sealed(slots) => boot_checked(disk, slots, psp, me, min_tcb, Some(release)),
     }
 }
 
@@ -143,14 +201,26 @@ fn open_slot(
     Ok(unsealed)
 }
 
-/// Unseals the newest slot that opens and meets `min_tcb`, reseals into the other slot if the
-/// committed TCB moved, and opens the data area.
+/// Unseals the newest slot that opens and meets `min_tcb`, opens the data area, and reseals into
+/// the other slot if the committed TCB moved.
 pub fn boot(
     disk: &dyn Storage,
     slots: &Slots,
     psp: &dyn DerivedKeySource,
     me: &Identity,
     min_tcb: &Tcb,
+) -> Result<Booted> {
+    boot_checked(disk, slots, psp, me, min_tcb, None)
+}
+
+/// [`boot`], with the layout check for `release` before any slot write.
+fn boot_checked(
+    disk: &dyn Storage,
+    slots: &Slots,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+    release: Option<&str>,
 ) -> Result<Booted> {
     let mut ignored: Vec<(Slot, String)> = Vec::new();
     let mut candidates: Vec<(Slot, u64, &[u8])> = Vec::new();
@@ -187,11 +257,15 @@ pub fn boot(
     eprintln!("triton-kbs-init: data disk slot {slot} generation {generation}");
     let state = unsealed.state;
     let resealed = unsealed.tcb_moved;
+    // A data area that this build refuses keeps both header slots as they are.
+    disk.open(&disk_key(&state.tmk), false)?;
+    if let Some(release) = release {
+        check_format(disk.state_dir(), release)?;
+    }
     if resealed {
         (slot, generation) = commit(disk, psp, me, &state, slot, generation)?;
         eprintln!("triton-kbs-init: resealed into data disk slot {slot} generation {generation}");
     }
-    disk.open(&disk_key(&state.tmk), false)?;
     let origin = if exists(&disk.state_dir().join(GENESIS_PENDING_FILE))? {
         Origin::Genesis
     } else {
@@ -253,6 +327,7 @@ pub fn genesis(
     };
     let sector = header::encode(1, &seal::seal(psp, me, &state, 1)?)?;
     disk.open(&disk_key(&state.tmk), true)?;
+    write_format(disk.state_dir(), release)?;
     write_atomic(&disk.state_dir().join(GENESIS_PENDING_FILE), b"", false)?;
     disk.write_slot(Slot::B, &[0; header::SECTOR])?;
     disk.write_slot(Slot::A, &sector)?;
@@ -264,7 +339,8 @@ fn exists(path: &Path) -> Result<bool> {
         .map_err(|e| Error::Io(path.display().to_string(), e))
 }
 
-/// The genesis doc for TMK: the genesis ID and the epoch 0 CA, token and registry keys.
+/// The genesis doc for TMK: the genesis ID, the epoch 0 CA, token and registry keys, and the
+/// hash of this build's handoff authority descriptor.
 pub fn genesis_doc(tmk: &[u8; 32], release: &str) -> Result<GenesisDoc> {
     let keys = DerivedKeys::derive(tmk, 0);
     let doc = GenesisDoc {
@@ -275,6 +351,7 @@ pub fn genesis_doc(tmk: &[u8; 32], release: &str) -> Result<GenesisDoc> {
         ca_pub: spki_b64(&keys.ca)?,
         token_pub: spki_b64(&keys.token)?,
         reg_pub: spki_b64(&keys.registry)?,
+        handoff_authority: hex::encode(triton_attest::authority::descriptor().hash()?),
     };
     doc.validate()?;
     Ok(doc)
@@ -321,7 +398,8 @@ pub fn write_genesis_record(
     Ok(path)
 }
 
-/// Reads `genesis.json` and checks that it names the keys of this TMK.
+/// Reads `genesis.json` and checks that it names the keys of this TMK. The record keeps the
+/// handoff authority of the build that ran genesis, which may differ from this build's.
 pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> {
     let path = dir.join(GENESIS_RECORD_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
@@ -330,10 +408,28 @@ pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> 
         .and_then(|f| f.take(MAX_RECORD_LEN as u64 + 1).read_to_end(&mut raw))
         .map_err(io)?;
     let record = GenesisRecord::from_json(&raw)?;
-    if record.doc != genesis_doc(tmk, &record.doc.release)? {
+    let expected = GenesisDoc {
+        handoff_authority: record.doc.handoff_authority.clone(),
+        ..genesis_doc(tmk, &record.doc.release)?
+    };
+    if record.doc != expected {
         return Err(Error::Record("the stored record names other keys".into()));
     }
     Ok(record)
+}
+
+/// Checks the genesis record against the generation that this build serves. This build serves
+/// generation 0 only, where the handoff authority is the one that the genesis doc names.
+pub fn check_generation_0_authority(doc: &GenesisDoc) -> Result<()> {
+    let own = hex::encode(triton_attest::authority::descriptor().hash()?);
+    if doc.handoff_authority != own {
+        return Err(Error::Record(format!(
+            "the genesis record names handoff authority {} and this build has {own}; \
+             generation 0 runs only on a build with the genesis authority",
+            doc.handoff_authority
+        )));
+    }
+    Ok(())
 }
 
 fn tmp_name(name: &str) -> String {

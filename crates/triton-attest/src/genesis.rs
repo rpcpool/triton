@@ -36,9 +36,9 @@ pub const DOMAIN: &[u8] = b"triton-kbs/v1 genesis";
 /// `ecdsa-with-SHA256`, the only signature the KBS CA makes.
 const ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 
-/// `{v:1, genesis_id, release, ca_epoch:0, ca_pub, token_pub, reg_pub}`. Public keys are
-/// unpadded base64url of DER SubjectPublicKeyInfo. The doc holds no time: the VM has no
-/// trusted clock. The MEASUREMENT and TCB come from the report, not from the doc.
+/// `{v:1, genesis_id, release, ca_epoch:0, ca_pub, token_pub, reg_pub, handoff_authority}`.
+/// Public keys are unpadded base64url of DER SubjectPublicKeyInfo. The doc holds no time: the VM
+/// has no trusted clock. The MEASUREMENT and TCB come from the report, not from the doc.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisDoc {
@@ -51,6 +51,9 @@ pub struct GenesisDoc {
     pub ca_pub: String,
     pub token_pub: String,
     pub reg_pub: String,
+    /// 128 lowercase hex characters: the hash of the [`crate::authority::Descriptor`] of the
+    /// build that ran genesis. It names who may authorise a successor build for this identity.
+    pub handoff_authority: String,
 }
 
 impl GenesisDoc {
@@ -65,6 +68,9 @@ impl GenesisDoc {
         }
         if self.genesis_id.len() != 32 || !is_lower_hex(&self.genesis_id) {
             return bad("genesis_id must be 32 lowercase hex characters".into());
+        }
+        if self.handoff_authority.len() != 128 || !is_lower_hex(&self.handoff_authority) {
+            return bad("handoff_authority must be 128 lowercase hex characters".into());
         }
         for (name, value) in [
             ("ca_pub", &self.ca_pub),
@@ -87,10 +93,11 @@ impl GenesisDoc {
     pub fn canonical_json(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let json = format!(
-            r#"{{"ca_epoch":{},"ca_pub":"{}","genesis_id":"{}","reg_pub":"{}","release":"{}","token_pub":"{}","v":{}}}"#,
+            r#"{{"ca_epoch":{},"ca_pub":"{}","genesis_id":"{}","handoff_authority":"{}","reg_pub":"{}","release":"{}","token_pub":"{}","v":{}}}"#,
             self.ca_epoch,
             self.ca_pub,
             self.genesis_id,
+            self.handoff_authority,
             self.reg_pub,
             self.release,
             self.token_pub,
@@ -289,7 +296,8 @@ pub fn kds_vcek_urls(report: &[u8]) -> Result<Vec<String>> {
 pub const KDS: &str = "https://kdsintf.amd.com";
 
 /// Verifies a live RA-TLS leaf as [`verify_leaf`] does, then requires the genesis identity:
-/// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys.
+/// the CA key in `doc` signed the leaf, and the binding doc names the genesis keys. At
+/// generation 0 it also names the genesis hash and the genesis handoff authority.
 pub fn verify_leaf_for_genesis(
     leaf_der: &[u8],
     doc: &GenesisDoc,
@@ -309,6 +317,8 @@ pub fn verify_leaf_for_genesis(
             )));
         }
     }
+    binding.check_chain_start(&doc.hash()?)?;
+    binding.check_authority_start(&doc.handoff_authority)?;
     Ok((verified, binding))
 }
 
@@ -370,6 +380,7 @@ mod tests {
             ca_pub: "Y2E".into(),
             token_pub: "dG9rZW4".into(),
             reg_pub: "cmVn".into(),
+            handoff_authority: "a7".repeat(64),
         }
     }
 
@@ -380,7 +391,10 @@ mod tests {
             String::from_utf8(json.clone()).unwrap(),
             concat!(
                 r#"{"ca_epoch":0,"ca_pub":"Y2E","genesis_id":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","#,
-                r#""reg_pub":"cmVn","release":"kbs-v0.1.0","token_pub":"dG9rZW4","v":1}"#
+                r#""handoff_authority":""#,
+                "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+                "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+                r#"","reg_pub":"cmVn","release":"kbs-v0.1.0","token_pub":"dG9rZW4","v":1}"#
             )
         );
         assert_eq!(GenesisDoc::from_canonical_json(&json).unwrap(), doc());
@@ -419,6 +433,10 @@ mod tests {
                 reg_pub: "cmVo".into(),
                 ..doc()
             },
+            GenesisDoc {
+                handoff_authority: "a8".repeat(64),
+                ..doc()
+            },
         ] {
             assert_ne!(changed.hash().unwrap(), base, "{changed:?}");
         }
@@ -435,6 +453,12 @@ mod tests {
             json.replace(r#""ca_pub":"Y2E""#, r#""ca_pub":"Y2E=""#),
             json.replace("kbs-v0.1.0", "v0.1.0"),
             json.replace("0f0f", "0F0F"),
+            json.replace("a7a7", "A7A7"),
+            json.replace(
+                &format!(r#""handoff_authority":"{}","#, "a7".repeat(64)),
+                "",
+            ),
+            json.replace(&"a7".repeat(64), &"a7".repeat(63)),
             format!(r#"{{"ca_epoch":0,{}"#, &json[1..]),
             "a".repeat(MAX_DOC_LEN + 1),
         ] {
