@@ -16,7 +16,7 @@ use crate::disk::Storage;
 use crate::endorse::{self, Endorsed};
 use crate::seal::{Identity, State};
 use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
-use crate::{Error, Result};
+use crate::{Error, Result, trustee};
 
 mod probe;
 
@@ -97,8 +97,13 @@ pub fn run(
     disk: &dyn Storage,
     services: Vec<Vec<String>>,
 ) -> Error {
-    // As in the release boot, the VCEK check runs before genesis touches the disk.
+    // As in the release boot, the VCEK and guest list checks run before genesis touches the disk.
     let probed = endorsed().and_then(|reports| {
+        let raw = endorse::read_fw_cfg_bounded(
+            endorse::FW_CFG_GUEST_VCEKS,
+            triton_attest::guestvceks::MAX_LEN,
+        )?;
+        let guests = trustee::guest_vceks(raw.as_deref(), &testing::roots())?;
         let (state, record) = boot_once(disk)?;
         if services.is_empty() {
             return Ok(());
@@ -109,6 +114,7 @@ pub fn run(
             &state,
             &record,
             reports,
+            &guests,
             services,
         )
     });

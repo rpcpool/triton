@@ -30,8 +30,10 @@ const ROOT_KEY_VMRK: u32 = 1;
 const ROOT_KEY_DEFAULT: u32 = 0;
 const ROOT_KEY_VLEK: u32 = 2 << 1;
 
+/// Writes one log line in one write, so a kernel message cannot land inside it.
 fn say(line: std::fmt::Arguments<'_>) {
-    eprintln!("triton-kbs-diag: {line}");
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(format!("triton-kbs-diag: {line}\n").as_bytes());
 }
 
 /// Runs the diagnostic and returns the reason to power off.
