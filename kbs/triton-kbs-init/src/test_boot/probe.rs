@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use triton_attest::{
-    Allowlist, Expectations, GenesisRecord, Revocations, testing, verify_leaf_for_genesis,
+    Allowlist, Expectations, GenesisRecord, Revocations, Vcek, testing, verify_leaf_for_genesis,
 };
 
 use super::RELEASE;
@@ -57,6 +57,7 @@ pub fn serve_and_probe(
     state: &State,
     record: &GenesisRecord,
     reports: Arc<Endorsed>,
+    guests: &[(Vcek, Vec<u8>)],
     services: Vec<Vec<String>>,
 ) -> Result<()> {
     trustee::prepare(state_dir)?;
@@ -69,6 +70,20 @@ pub fn serve_and_probe(
         }
     }
     eprintln!("triton-kbs-init: test: staged the VCEK for Trustee");
+    trustee::stage_guest_vceks(store, guests)?;
+    for (vcek, der) in guests {
+        let [path, _] = trustee::vcek_paths(store, vcek);
+        let io = |e| Error::Io(path.display().to_string(), e);
+        if &std::fs::read(&path).map_err(io)? != der {
+            return Err(Error::Supervise(
+                "test probe: staged guest VCEK differs".into(),
+            ));
+        }
+    }
+    eprintln!(
+        "triton-kbs-init: test: staged {} guest VCEKs for Trustee",
+        guests.len()
+    );
     let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
     let instance = Instance::new(
         &keys,

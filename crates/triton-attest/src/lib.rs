@@ -7,6 +7,7 @@ pub mod allowlist;
 pub mod binding;
 pub mod certtable;
 pub mod genesis;
+pub mod guestvceks;
 pub mod policy;
 pub mod ratls;
 pub mod report;
@@ -68,6 +69,8 @@ pub enum Error {
     Genesis(String),
     #[error("host certificate table: {0}")]
     CertTable(String),
+    #[error("guest VCEK list: {0}")]
+    GuestVceks(String),
     #[error("the RA-TLS certificate does not name {0}")]
     ServerName(String),
     #[error("RA-TLS CMW: {0}")]

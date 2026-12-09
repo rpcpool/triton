@@ -1,7 +1,7 @@
 //! The QEMU command line for the measured launch in `launch.json`.
 
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use triton_attest::Product;
@@ -10,6 +10,8 @@ use crate::{Result, err};
 
 /// The fw_cfg file that the init reads the certificate table from.
 pub const FW_CFG_NAME: &str = "opt/one.triton/snp-certs";
+/// The fw_cfg file that the init reads the guest VCEK list from.
+pub const FW_CFG_GUEST_VCEKS: &str = "opt/one.triton/guest-vceks";
 
 /// `launch.json`: the launch parameters that the measurement assumes.
 #[derive(Debug, Clone, Deserialize)]
@@ -41,13 +43,15 @@ impl Launch {
     }
 }
 
-/// The host-side choices: memory, the forwarded port and the QEMU binary.
+/// The host-side choices: memory, the forwarded port, the QEMU binary and the guest VCEK list.
+/// fw_cfg files are not part of the launch measurement, so none of these changes the identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub memory: u32,
     pub host_port: u16,
     pub bind: Option<Ipv4Addr>,
     pub qemu: String,
+    pub guest_vceks: Option<PathBuf>,
 }
 
 /// The vCPU model for each product. `launch.json` lists the measured ones.
@@ -119,6 +123,11 @@ pub fn argv(
     let image_dir = check_path("image", image)?;
     let certs = check_path("certificate table", certs)?;
     let disk = check_path("disk", disk)?;
+    let guest_vceks = opts
+        .guest_vceks
+        .as_deref()
+        .map(|p| check_path("guest VCEK list", p))
+        .transpose()?;
     let cmdline_path = image.join("cmdline");
     let cmdline = std::fs::read_to_string(&cmdline_path)
         .map_err(|e| err!("read {}: {e}", cmdline_path.display()))?;
@@ -132,7 +141,7 @@ pub fn argv(
     let bind = opts.bind.map(|a| a.to_string()).unwrap_or_default();
     let (vcpus, memory) = (launch.vcpus, opts.memory);
     let file = |n: &str| Path::new(image_dir).join(n).to_string_lossy().into_owned();
-    Ok([
+    let mut argv: Vec<String> = [
         opts.qemu.as_str(),
         "-enable-kvm",
         "-nodefaults",
@@ -181,7 +190,14 @@ pub fn argv(
         "stdio",
     ]
     .map(String::from)
-    .to_vec())
+    .to_vec();
+    if let Some(path) = guest_vceks {
+        argv.extend([
+            "-fw_cfg".into(),
+            format!("name={FW_CFG_GUEST_VCEKS},file={path}"),
+        ]);
+    }
+    Ok(argv)
 }
 
 #[cfg(test)]
@@ -233,6 +249,7 @@ mod tests {
             host_port: 443,
             bind: None,
             qemu: "qemu-system-x86_64".into(),
+            guest_vceks: None,
         }
     }
 
@@ -286,6 +303,22 @@ mod tests {
     }
 
     #[test]
+    fn the_guest_vcek_list_is_a_second_fw_cfg_file() {
+        let f = Fixture::new("guest");
+        assert_eq!(f.argv().iter().filter(|a| *a == "-fw_cfg").count(), 1);
+        let mut o = opts();
+        o.guest_vceks = Some("/c/guest-vceks/ab.bin".into());
+        let argv = f.argv_with(&o).unwrap();
+        assert_eq!(
+            argv[argv.len() - 2..],
+            [
+                "-fw_cfg".to_owned(),
+                "name=opt/one.triton/guest-vceks,file=/c/guest-vceks/ab.bin".to_owned()
+            ]
+        );
+    }
+
+    #[test]
     fn a_changed_cmdline_host_data_or_policy_fails() {
         let mut f = Fixture::new("changed");
         fs::write(f.image.join("cmdline"), format!("{} x", f.launch.cmdline)).unwrap();
@@ -324,6 +357,9 @@ mod tests {
             .unwrap_err();
             assert!(e.0.contains("no comma"), "{e}");
         }
+        let mut o = opts();
+        o.guest_vceks = Some("/c/a,b.bin".into());
+        assert!(f.argv_with(&o).unwrap_err().0.contains("no comma"));
         assert!(check_path("image", Path::new("/nix/store/x,y")).is_err());
         assert!(check_path("image", Path::new("/nix/store/x-y")).is_ok());
     }
