@@ -1,5 +1,5 @@
 //! Writes owner resources to the KBS over TLS that ends inside the attested KBS VM. The
-//! connection accepts only a leaf that the verified genesis CA signed for the KBS host.
+//! connection accepts only a leaf that the same run verified against the release policy.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,7 +79,7 @@ pub struct Writer {
 
 impl Writer {
     /// Connects to the KBS that [`super::verify::establish`] checked. TLS accepts only a leaf
-    /// that the genesis CA signed and that names the KBS host. Only the attested VM holds that CA key.
+    /// that `checked` verified, so an instance that fails the policy never receives a value.
     pub fn connect(checked: &Checked) -> anyhow::Result<Self> {
         let base = check_url(&checked.url)?;
         let host = reqwest::Url::parse(&base)
@@ -90,6 +90,7 @@ impl Writer {
         let verifier = Arc::new(GenesisLeaf {
             ca_pub: ca_pub(&checked.ca_certificate)?,
             host,
+            leaves: checked.leaves.clone(),
             algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
         });
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -248,11 +249,13 @@ fn ca_pub(pem: &str) -> anyhow::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(spki))
 }
 
-/// Accepts a leaf only if the genesis CA key signed it and it names the KBS host.
+/// Accepts a leaf only if the genesis CA key signed it, it names the KBS host and it is one of
+/// the leaves that the verification run checked against the release policy.
 #[derive(Debug)]
 struct GenesisLeaf {
     ca_pub: String,
     host: String,
+    leaves: Vec<Vec<u8>>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -261,7 +264,15 @@ impl GenesisLeaf {
         check_issued_by(leaf, &self.ca_pub)
             .map_err(|e| rustls::Error::General(format!("the KBS leaf: {e}")))?;
         check_server_name(leaf, &self.host)
-            .map_err(|e| rustls::Error::General(format!("the KBS leaf: {e}")))
+            .map_err(|e| rustls::Error::General(format!("the KBS leaf: {e}")))?;
+        if !self.leaves.iter().any(|l| l == leaf) {
+            return Err(rustls::Error::General(
+                "the KBS presented a certificate that this run did not verify; run the command \
+                 again"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -525,6 +536,7 @@ mod tests {
         let good = GenesisLeaf {
             ca_pub: record.doc.ca_pub.clone(),
             host: "kbs.ontriton.io".into(),
+            leaves: vec![LEAF.to_vec()],
             algorithms,
         };
         good.check(LEAF).unwrap();
@@ -539,13 +551,22 @@ mod tests {
             ..other_host
         };
         assert!(other_ca.check(LEAF).is_err());
-        let good = GenesisLeaf {
+        let mut good = GenesisLeaf {
             ca_pub: record.doc.ca_pub,
             ..other_ca
         };
-        assert!(
-            good.check(include_bytes!("testdata/other-leaf.der"))
-                .is_err()
-        );
+        let other_leaf: &[u8] = include_bytes!("testdata/other-leaf.der");
+        assert!(good.check(other_leaf).is_err());
+        // A genesis leaf for the host that this run did not verify is refused.
+        for leaves in [vec![], vec![other_leaf.to_vec()]] {
+            let unverified = GenesisLeaf { leaves, ..good };
+            let err = unverified.check(LEAF).unwrap_err().to_string();
+            assert!(err.contains("did not verify"), "{err}");
+            good = GenesisLeaf {
+                leaves: vec![LEAF.to_vec()],
+                ..unverified
+            };
+        }
+        good.check(LEAF).unwrap();
     }
 }
