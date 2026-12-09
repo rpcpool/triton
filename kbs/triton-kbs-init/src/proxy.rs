@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -163,17 +164,18 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
     if reserved(request.uri()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if writer_allowed(request.method(), request.uri()) {
+    if writer_namespace(request.uri()) {
         let op = writer_op(request.method());
+        if !writer_allowed(request.method(), request.uri()) {
+            log_line(writer_refusal(op, StatusCode::NOT_FOUND));
+            return StatusCode::NOT_FOUND.into_response();
+        }
         let limit = proxy.limits.max_writer_body;
         return match relay(&proxy, proxy.upstreams.writer, limit, request).await {
             Ok(response) => response,
-            Err(status) => {
-                // One write, so the line stays whole next to the writer's own lines.
-                use std::io::Write as _;
-                let line = writer_refusal(op, status) + "\n";
-                let _ = std::io::stderr().write_all(line.as_bytes());
-                status.into_response()
+            Err(e) => {
+                log_line(writer_failure(op, e));
+                e.status.into_response()
             }
         };
     }
@@ -183,18 +185,26 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
     let limit = proxy.limits.max_request_body;
     relay(&proxy, proxy.upstreams.trustee, limit, request)
         .await
-        .unwrap_or_else(IntoResponse::into_response)
+        .unwrap_or_else(|e| e.status.into_response())
+}
+
+/// True for every path under the writer API, allowed or not. Each such request gets an audit line.
+fn writer_namespace(uri: &Uri) -> bool {
+    uri.path()
+        .strip_prefix("/triton/v1")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn writer_op(method: &Method) -> &'static str {
     match *method {
         Method::PUT => "put",
         Method::DELETE => "delete",
-        _ => "list",
+        Method::GET => "list",
+        _ => "-",
     }
 }
 
-/// The writer's audit line for a request that the proxy answers itself. The writer logs the rest.
+/// The writer's audit line for a request that never reaches the writer. The writer logs the rest.
 fn writer_refusal(op: &str, status: StatusCode) -> String {
     format!(
         "triton-kbs-writer: op={op} owner=- type=- tag=- size=0 jti=- status={}",
@@ -202,25 +212,58 @@ fn writer_refusal(op: &str, status: StatusCode) -> String {
     )
 }
 
-/// Reads the body, forwards the request to `upstream` and returns its answer. `Err` is the
-/// status of a request that the proxy answers itself.
+/// The log line of a failed writer request. A request that was sent on may have the writer's
+/// own audit line, so its line is a proxy line and not a second audit line.
+fn writer_failure(op: &str, e: RelayError) -> String {
+    if e.dispatched {
+        let status = e.status.as_u16();
+        format!(
+            "triton-kbs-init: proxy: writer request {op} failed after dispatch, answered {status}"
+        )
+    } else {
+        writer_refusal(op, e.status)
+    }
+}
+
+/// Writes one log line in one write, so it stays whole next to the writer's own lines.
+fn log_line(line: String) {
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all((line + "\n").as_bytes());
+}
+
+/// A request that the proxy answers itself. `dispatched` is true when the request was sent on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RelayError {
+    status: StatusCode,
+    dispatched: bool,
+}
+
+/// A refusal before the request leaves the proxy.
+fn refused(status: StatusCode) -> RelayError {
+    RelayError {
+        status,
+        dispatched: false,
+    }
+}
+
+/// Reads the body, forwards the request to `upstream` and returns its answer.
 async fn relay(
     proxy: &Proxy,
     upstream: SocketAddr,
     max_body: usize,
     request: Request,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, RelayError> {
     let (parts, body) = request.into_parts();
     let body = match timeout(proxy.limits.body_timeout, to_bytes(body, max_body)).await {
         Ok(Ok(body)) => body,
-        Ok(Err(_)) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
-        Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
+        Ok(Err(_)) => return Err(refused(StatusCode::PAYLOAD_TOO_LARGE)),
+        Err(_) => return Err(refused(StatusCode::REQUEST_TIMEOUT)),
     };
     let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return Err(refused(StatusCode::SERVICE_UNAVAILABLE));
     };
     let Ok(uri) = Uri::builder().path_and_query(parts.uri.path()).build() else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(refused(StatusCode::BAD_REQUEST));
     };
     let mut request = Request::new(Body::from(body));
     *request.method_mut() = parts.method;
@@ -229,18 +272,25 @@ async fn relay(
     if let Ok(host) = HeaderValue::from_str(&upstream.to_string()) {
         request.headers_mut().insert(header::HOST, host);
     }
-    timeout(
+    let dispatched = AtomicBool::new(false);
+    let sent = timeout(
         proxy.limits.response_timeout,
-        send(proxy, upstream, request),
+        send(proxy, upstream, request, &dispatched),
     )
     .await
-    .unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT))
+    .unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT));
+    sent.map_err(|status| RelayError {
+        status,
+        dispatched: dispatched.load(Ordering::Relaxed),
+    })
 }
 
+/// Sets `dispatched` just before the request goes to the upstream.
 async fn send(
     proxy: &Proxy,
     upstream: SocketAddr,
     request: Request,
+    dispatched: &AtomicBool,
 ) -> Result<Response, StatusCode> {
     let tcp = timeout(proxy.limits.connect_timeout, TcpStream::connect(upstream))
         .await
@@ -251,6 +301,7 @@ async fn send(
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let conn = tokio::spawn(conn);
     let result = async {
+        dispatched.store(true, Ordering::Relaxed);
         let response = sender
             .send_request(request)
             .await
@@ -422,6 +473,43 @@ mod tests {
         );
         assert_eq!(writer_op(&Method::DELETE), "delete");
         assert_eq!(writer_op(&Method::GET), "list");
+        assert_eq!(writer_op(&Method::POST), "-");
+        // A failure after dispatch is a proxy line, so the writer's own line stays the only audit line.
+        let late = RelayError {
+            status: StatusCode::BAD_GATEWAY,
+            dispatched: true,
+        };
+        let line = writer_failure("list", late);
+        assert!(line.starts_with("triton-kbs-init: proxy: ") && !line.contains("op="));
+        assert_eq!(
+            writer_failure("list", refused(StatusCode::SERVICE_UNAVAILABLE)),
+            "triton-kbs-writer: op=list owner=- type=- tag=- size=0 jti=- status=503"
+        );
+    }
+
+    #[test]
+    fn the_writer_namespace_covers_every_refused_writer_path() {
+        for path in [
+            "/triton/v1",
+            "/triton/v1/",
+            "/triton/v1/resource",
+            "/triton/v1/resource/o/secret/x?x=1",
+            "/triton/v1/resource/o/secret",
+            "/triton/v1/resource/o/../x",
+            "/triton/v1/other",
+        ] {
+            let uri: Uri = path.parse().unwrap();
+            assert!(writer_namespace(&uri), "{path}");
+            assert!(!writer_allowed(&Method::PUT, &uri), "{path}");
+        }
+        for path in [
+            "/triton/v10/x",
+            "/triton/v2/resource/o",
+            "/kbs/v0/auth",
+            "/",
+        ] {
+            assert!(!writer_namespace(&path.parse().unwrap()), "{path}");
+        }
     }
 
     /// The proxy forwards the writer API to the writer, caps its bodies at 64 KiB and still
