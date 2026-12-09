@@ -145,24 +145,61 @@ fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[header::HeaderNam
 }
 
 async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response {
-    let (upstream, max_body) = if writer_allowed(request.method(), request.uri()) {
-        (proxy.upstreams.writer, proxy.limits.max_writer_body)
-    } else if allowed(request.method(), request.uri()) {
-        (proxy.upstreams.trustee, proxy.limits.max_request_body)
-    } else {
+    if writer_allowed(request.method(), request.uri()) {
+        let op = writer_op(request.method());
+        let limit = proxy.limits.max_writer_body;
+        return match relay(&proxy, proxy.upstreams.writer, limit, request).await {
+            Ok(response) => response,
+            Err(status) => {
+                eprintln!("{}", writer_refusal(op, status));
+                status.into_response()
+            }
+        };
+    }
+    if !allowed(request.method(), request.uri()) {
         return StatusCode::NOT_FOUND.into_response();
-    };
+    }
+    let limit = proxy.limits.max_request_body;
+    relay(&proxy, proxy.upstreams.trustee, limit, request)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+
+fn writer_op(method: &Method) -> &'static str {
+    match *method {
+        Method::PUT => "put",
+        Method::DELETE => "delete",
+        _ => "list",
+    }
+}
+
+/// The writer's audit line for a request that the proxy answers itself. The writer logs the rest.
+fn writer_refusal(op: &str, status: StatusCode) -> String {
+    format!(
+        "triton-kbs-writer: op={op} owner=- type=- tag=- size=0 jti=- status={}",
+        status.as_u16()
+    )
+}
+
+/// Reads the body, forwards the request to `upstream` and returns its answer. `Err` is the
+/// status of a request that the proxy answers itself.
+async fn relay(
+    proxy: &Proxy,
+    upstream: SocketAddr,
+    max_body: usize,
+    request: Request,
+) -> Result<Response, StatusCode> {
     let (parts, body) = request.into_parts();
     let body = match timeout(proxy.limits.body_timeout, to_bytes(body, max_body)).await {
         Ok(Ok(body)) => body,
-        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+        Ok(Err(_)) => return Err(StatusCode::PAYLOAD_TOO_LARGE),
+        Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
     };
     let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
     };
     let Ok(uri) = Uri::builder().path_and_query(parts.uri.path()).build() else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Err(StatusCode::BAD_REQUEST);
     };
     let mut request = Request::new(Body::from(body));
     *request.method_mut() = parts.method;
@@ -171,16 +208,12 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
     if let Ok(host) = HeaderValue::from_str(&upstream.to_string()) {
         request.headers_mut().insert(header::HOST, host);
     }
-    match timeout(
+    timeout(
         proxy.limits.response_timeout,
-        send(&proxy, upstream, request),
+        send(proxy, upstream, request),
     )
     .await
-    {
-        Ok(Ok(response)) => response,
-        Ok(Err(status)) => status.into_response(),
-        Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
-    }
+    .unwrap_or(Err(StatusCode::GATEWAY_TIMEOUT))
 }
 
 async fn send(
@@ -314,6 +347,16 @@ mod tests {
                 "{method} {uri}"
             );
         }
+    }
+
+    #[test]
+    fn a_proxy_refusal_logs_the_writer_audit_line() {
+        assert_eq!(
+            writer_refusal(writer_op(&Method::PUT), StatusCode::PAYLOAD_TOO_LARGE),
+            "triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- status=413"
+        );
+        assert_eq!(writer_op(&Method::DELETE), "delete");
+        assert_eq!(writer_op(&Method::GET), "list");
     }
 
     /// The proxy forwards the writer API to the writer, caps its bodies at 64 KiB and still

@@ -7,7 +7,7 @@ use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{Map, Value, json};
 
-/// The `kid` of the test key, in the scheduler's `<transit key>-v<version>` form.
+/// The `kid` of the test key, in the scheduler's `<key name>-v<version>` form.
 pub const TEST_KID: &str = "triton-kbs-test-ticket-v1";
 /// The public test key set that test builds add to the compiled keys.
 pub const TEST_TICKET_KEYS: &str = include_str!("../tests/data/test-ticket-keys.json");
