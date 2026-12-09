@@ -1,0 +1,25 @@
+[package]
+name = "triton-kbs-relverify"
+description = "The one-run release verifier of the Triton confidential KBS VM: it checks one Sigstore bundle under a sandbox with no file and no network, answers the key holder once and exits"
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[[bin]]
+name = "triton-kbs-relverify"
+path = "src/main.rs"
+
+[dependencies]
+sha2 = "0.10"
+triton-kbs-ipc = { path = "../triton-kbs-ipc" }
+triton-release = { path = "../../crates/triton-release" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
+
+[dev-dependencies]
+hex = "0.4"
+libc = "0.2"
+triton-attest = { path = "../../crates/triton-attest" }

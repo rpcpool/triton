@@ -227,8 +227,8 @@ impl ServerNames {
 }
 
 /// The key holder's leaf issuer for one boot: the CA key, the per-boot HPKE key and every
-/// binding doc field except the leaf key. It reports generation 0 with no grants, where the
-/// chain head is the hash of the genesis doc.
+/// binding doc field except the leaf key. Its chain position is generation 0 with no grants
+/// and the genesis hash as the chain head, unless [`Issuer::with_chain`] sets another.
 pub struct Issuer {
     ca: SecretKey,
     epoch: u32,
@@ -241,7 +241,7 @@ pub struct Issuer {
     ca_der: Vec<u8>,
     release: String,
     state_version: u64,
-    chain_head: String,
+    chain: std::sync::Arc<crate::handoff::Chain>,
     names: ServerNames,
 }
 
@@ -279,9 +279,20 @@ impl Issuer {
             ca_der: ca_certificate(keys)?,
             release: release.to_owned(),
             state_version,
-            chain_head: hex::encode(genesis_hash),
+            chain: std::sync::Arc::new(crate::handoff::Chain {
+                generation: 0,
+                grants: 0.into(),
+                head: *genesis_hash,
+            }),
             names: names.clone(),
         })
+    }
+
+    /// The same issuer at the chain position `chain`. The sender raises its grant count, and
+    /// each leaf carries the count at its issue.
+    pub fn with_chain(mut self, chain: std::sync::Arc<crate::handoff::Chain>) -> Self {
+        self.chain = chain;
+        self
     }
 
     /// The self-signed KBS CA certificate, DER.
@@ -321,9 +332,9 @@ impl Issuer {
             host_data: 0,
             state_version: self.state_version,
             ca_epoch: self.epoch,
-            generation: 0,
-            chain_head: self.chain_head.clone(),
-            grants: 0,
+            generation: self.chain.generation,
+            chain_head: hex::encode(self.chain.head),
+            grants: self.chain.grants.load(std::sync::atomic::Ordering::SeqCst),
             handoff_authority: hex::encode(triton_attest::authority::descriptor().hash()?),
         };
         let binding_json = binding.canonical_json()?;

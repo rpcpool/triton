@@ -2,6 +2,7 @@
 # Fails when P-256 or ES256 returns to the KBS or to the CLI's KBS code. The KBS signs and
 # verifies with ECDSA P-384 and SHA-384 only. Tests may name P-256 to assert a refusal.
 # A source line outside a test may name it only with a `p256-ok:` reason on it or above it.
+# Sigstore's own algorithms are the exception: the release check and its one-run verifier.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -24,6 +25,8 @@ builds=(
     "-p triton-kbs-launch"
     "-p triton-kbs-launch --features triton-kbs-launch/insecure-tcg"
     "-p triton-kbs-check"
+    "-p triton-release"
+    "-p triton-kbs-relverify"
     "-p triton"
 )
 for build in "${builds[@]}"; do
@@ -55,9 +58,10 @@ while IFS= read -r -d '' file; do
         END { exit found }
     ' "$file" || bad=1
 done < <(git ls-files -z -- \
-    kbs crates/triton-attest crates/triton/src/kbs crates/triton/src/machine/attest.rs \
+    kbs crates/triton-attest crates/triton-release crates/triton/src/kbs \
+    crates/triton/src/machine/attest.rs \
     ':!*.lock' ':!*tests.rs' ':!*/tests/*' ':!*/testdata/*' ':!*.jwt' \
-    ':!crates/triton/src/kbs/sigstore/*' ':!kbs/trustee/*.patch' ':!kbs/check-no-p256.sh')
+    ':!crates/triton-release/src/sigstore/*' ':!kbs/trustee/*.patch' ':!kbs/check-no-p256.sh')
 
 if [ "$bad" -ne 0 ]; then
     echo "P-256 or ES256 is back in the KBS"

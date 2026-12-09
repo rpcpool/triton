@@ -1,7 +1,8 @@
 //! The sealed TMK blob: `header | AES-256-GCM(SK, state)`, with the header as AAD.
 //! Header: magic, version, root key select, field mask, VMPL, TCB used, policy, measurement,
 //! disk slot generation, nonce.
-//! State: TMK, state_version, min_release and ca_epoch. SK is the SNP derived key for the TCB used.
+//! State: TMK, state_version, min_release, ca_epoch, generation, grants and the chain head.
+//! SK is the SNP derived key for the TCB used.
 
 use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -13,7 +14,7 @@ use crate::snp::{DerivedKeySource, KeyRequest, ROOT_KEY_VCEK, SEAL_FIELDS};
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"TKBSSEAL";
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const HEADER_LEN: usize = 8 + 2 + 4 + 8 + 4 + 8 + 8 + 48 + 8 + 12;
 const NONCE_LEN: usize = 12;
 
@@ -25,6 +26,14 @@ pub struct State {
     /// The lowest release that may receive TMK. It travels with TMK and only rises.
     pub min_release: String,
     pub ca_epoch: u32,
+    /// The count of handoffs from genesis to this instance. Genesis is 0.
+    pub generation: u64,
+    /// The count of handoffs that this identity granted on the path to this instance and here.
+    /// It rises before a grant leaves.
+    pub grants: u64,
+    /// The hash of the handoff record that made this instance. All zero at generation 0, where
+    /// the chain head is the genesis hash.
+    pub chain_head: [u8; 64],
 }
 
 impl std::fmt::Debug for State {
@@ -34,32 +43,62 @@ impl std::fmt::Debug for State {
             .field("state_version", &self.state_version)
             .field("min_release", &self.min_release)
             .field("ca_epoch", &self.ca_epoch)
+            .field("generation", &self.generation)
+            .field("grants", &self.grants)
             .finish()
     }
 }
 
+/// The state bytes after the tag: ca_epoch, generation, grants and the chain head.
+const STATE_TAIL: usize = 4 + 8 + 8 + 64;
+
 impl State {
-    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+    /// The state of a new identity under `release`: generation 0 with no grant.
+    pub fn genesis(tmk: Zeroizing<[u8; 32]>, release: &str) -> Self {
+        Self {
+            tmk,
+            state_version: 0,
+            min_release: release.to_owned(),
+            ca_epoch: 0,
+            generation: 0,
+            grants: 0,
+            chain_head: [0; 64],
+        }
+    }
+
+    /// The bytes that a seal encrypts and that a handoff payload carries.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         triton_attest::allowlist::check_release_tag(&self.min_release)?;
+        if (self.generation == 0) != (self.chain_head == [0; 64]) {
+            return Err(Error::Seal(
+                "only generation 0 has no handoff record".into(),
+            ));
+        }
         let tag = self.min_release.as_bytes();
-        let len =
-            u8::try_from(tag.len()).map_err(|_| Error::Seal("min_release too long".into()))?;
-        let mut out = Zeroizing::new(Vec::with_capacity(32 + 8 + 1 + tag.len() + 4));
+        if tag.len() > triton_attest::handoff::MAX_TAG_LEN {
+            return Err(Error::Seal("min_release too long".into()));
+        }
+        let len = tag.len() as u8;
+        let mut out = Zeroizing::new(Vec::with_capacity(32 + 8 + 1 + tag.len() + STATE_TAIL));
         out.extend_from_slice(self.tmk.as_ref());
         out.extend_from_slice(&self.state_version.to_le_bytes());
         out.push(len);
         out.extend_from_slice(tag);
         out.extend_from_slice(&self.ca_epoch.to_le_bytes());
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.grants.to_le_bytes());
+        out.extend_from_slice(&self.chain_head);
         Ok(out)
     }
 
-    fn decode(raw: &[u8]) -> Result<Self> {
+    /// Parses [`State::encode`]. Any other byte string is an error.
+    pub fn decode(raw: &[u8]) -> Result<Self> {
         let bad = || Error::Seal("malformed sealed state".into());
-        if raw.len() < 32 + 8 + 1 + 4 {
+        if raw.len() < 32 + 8 + 1 + STATE_TAIL {
             return Err(bad());
         }
         let len = raw[40] as usize;
-        if raw.len() != 32 + 8 + 1 + len + 4 {
+        if len > triton_attest::handoff::MAX_TAG_LEN || raw.len() != 32 + 8 + 1 + len + STATE_TAIL {
             return Err(bad());
         }
         let mut tmk = Zeroizing::new([0u8; 32]);
@@ -68,12 +107,23 @@ impl State {
             .map_err(|_| bad())?
             .to_owned();
         triton_attest::allowlist::check_release_tag(&min_release)?;
-        Ok(Self {
+        let tail = &raw[41 + len..];
+        let u64_at = |at: usize| u64::from_le_bytes(tail[at..at + 8].try_into().expect("8 bytes"));
+        let mut chain_head = [0u8; 64];
+        chain_head.copy_from_slice(&tail[20..]);
+        let state = Self {
             tmk,
             state_version: u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes")),
             min_release,
-            ca_epoch: u32::from_le_bytes(raw[41 + len..].try_into().expect("4 bytes")),
-        })
+            ca_epoch: u32::from_le_bytes(tail[..4].try_into().expect("4 bytes")),
+            generation: u64_at(4),
+            grants: u64_at(12),
+            chain_head,
+        };
+        if (state.generation == 0) != (state.chain_head == [0; 64]) {
+            return Err(bad());
+        }
+        Ok(state)
     }
 }
 

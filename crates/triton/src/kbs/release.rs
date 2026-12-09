@@ -12,9 +12,7 @@ use sha2::{Digest as _, Sha256};
 use triton_attest::allowlist::check_release_tag;
 use triton_attest::{Allowlist, AllowlistEntry, GuestPolicy, Product};
 
-use sigstore_verify::trust_root::TrustedRoot;
-
-use super::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer};
+use triton_release::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer, TrustedRoot};
 
 /// The repository whose `kbs-release.yml` workflow signs KBS releases.
 pub const REPOSITORY: &str = triton_attest::authority::REPOSITORY;
@@ -374,10 +372,12 @@ mod tests {
             hex::encode(Sha256::digest(&json))
         );
         // A real GitHub Actions bundle from another repository and workflow.
-        let bundle = include_bytes!("testdata/sigstore/goreleaser-checksums.txt.sigstore.json");
+        let bundle = include_bytes!(
+            "../../../triton-release/testdata/goreleaser-checksums.txt.sigstore.json"
+        );
         let err = verify_assets(TAG, sums.as_bytes(), bundle, json.as_bytes(), &root).unwrap_err();
         assert!(format!("{err:#}").contains("cosign bundle"), "{err:#}");
-        let blob = include_bytes!("testdata/sigstore/goreleaser-checksums.txt");
+        let blob = include_bytes!("../../../triton-release/testdata/goreleaser-checksums.txt");
         assert!(verify_assets(TAG, blob, bundle, json.as_bytes(), &root).is_err());
         assert_eq!(
             signer(TAG).san(),
@@ -390,11 +390,10 @@ mod tests {
         use triton_attest::authority::{self, Authority};
         // The descriptor is recomputed here from the files and constants that the checks use.
         let workflow = include_str!("../../../../.github/workflows/kbs-release.yml");
-        let root = include_bytes!("sigstore/trusted_root.json");
         let pipeline = authority::pipeline();
         assert_eq!(
             pipeline.trusted_root_sha256,
-            hex::encode(Sha256::digest(root))
+            hex::encode(sigstore::trusted_root_sha256())
         );
         assert!(workflow.contains(&format!("re='{}'\n", pipeline.tag_pattern)));
         assert_eq!(pipeline.issuer, GITHUB_ACTIONS_ISSUER);
@@ -406,8 +405,13 @@ mod tests {
         );
         let descriptor = authority::descriptor();
         assert_eq!(
-            descriptor.require,
-            [Authority::SigstoreGithubRelease(pipeline)]
+            descriptor.require[0],
+            Authority::SigstoreGithubRelease(pipeline)
+        );
+        // An approval key adds one entry. Without it the sender refuses every upgrade.
+        assert_eq!(
+            descriptor.require.len(),
+            1 + usize::from(authority::APPROVAL_KEY.is_some())
         );
         // The test genesis record carries the hash of this descriptor.
         let record =

@@ -51,6 +51,13 @@ mod linux {
         unsafe { libc::_exit(1) }
     }
 
+    /// The leaf names the grant count before the grant. The key holder starts a new front.
+    fn after_grant() {
+        eprintln!("triton-kbs-front: a handoff grant ends this leaf");
+        // SAFETY: _exit takes a status and does not return.
+        unsafe { libc::_exit(0) }
+    }
+
     pub fn run() -> Result<std::convert::Infallible> {
         let mut args = std::env::args().skip(1);
         let channel = take(args.next(), libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
@@ -74,7 +81,7 @@ mod linux {
             trustee: config::TRUSTEE,
             writer: config::WRITER,
         };
-        let front = triton_kbs_front::prepare(keyd, upstreams)?;
+        let front = triton_kbs_front::prepare(keyd, upstreams, after_grant)?;
         let listener = std::net::TcpListener::from(listener);
         let io = |e| Error::Io("listener".into(), e);
         listener.set_nonblocking(true).map_err(io)?;

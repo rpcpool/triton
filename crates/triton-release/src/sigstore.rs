@@ -1,11 +1,14 @@
 //! Offline check of a cosign keyless bundle (`*.sigstore.json`) made by a GitHub Actions release
 //! workflow. `sigstore-verify` checks the bundle against the pinned trusted root in
-//! `sigstore/trusted_root.json`; this module adds the workflow identity and Fulcio CI claims.
+//! `sigstore/trusted_root.json`; this module adds the workflow identity, the Fulcio CI claims
+//! and the time rule: every validity window is checked against the bundle's signed time.
 
 use anyhow::{Context as _, ensure};
+use sha2::{Digest as _, Sha256};
+use sigstore_verify::VerificationResult;
 use sigstore_verify::crypto::FulcioCiClaims;
-use sigstore_verify::trust_root::TrustedRoot;
-use sigstore_verify::types::Bundle;
+pub use sigstore_verify::trust_root::TrustedRoot;
+use sigstore_verify::types::{Bundle, TimeRange};
 use sigstore_verify::{IdentityMatcher, VerificationPolicy};
 
 /// The Sigstore public-good trusted root. `sigstore/README.md` says how to update it.
@@ -15,6 +18,11 @@ const TRUSTED_ROOT: &str = include_str!("sigstore/trusted_root.json");
 pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// The largest bundle the parser reads.
 pub const MAX_BUNDLE_LEN: usize = 64 * 1024;
+
+/// SHA-256 of the pinned trusted root file.
+pub fn trusted_root_sha256() -> [u8; 32] {
+    Sha256::digest(TRUSTED_ROOT).into()
+}
 
 /// The pinned trusted root: Fulcio CAs, Rekor and CT log keys, and timestamp authorities.
 pub fn trusted_root() -> anyhow::Result<TrustedRoot> {
@@ -44,14 +52,58 @@ impl Signer<'_> {
     }
 }
 
+/// What a verified bundle proves about time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verified {
+    /// The earliest signed time of the bundle, in Unix seconds: a Rekor signed entry timestamp
+    /// or an RFC 3161 timestamp. The signing certificate was valid at every signed time.
+    pub signed_time: i64,
+}
+
+/// `root` without each key, log and authority whose validity window leaves out one of `times`.
+fn root_valid_at(root: &TrustedRoot, times: &[i64]) -> TrustedRoot {
+    let valid = |range: Option<&TimeRange>| {
+        range.is_none_or(|r| {
+            times
+                .iter()
+                .all(|t| *t >= r.start.as_second() && r.end.is_none_or(|end| *t <= end.as_second()))
+        })
+    };
+    let mut root = root.clone();
+    root.certificate_authorities
+        .retain(|ca| valid(ca.valid_for.as_ref()));
+    root.timestamp_authorities
+        .retain(|tsa| valid(tsa.valid_for.as_ref()));
+    root.tlogs
+        .retain(|log| valid(log.public_key.valid_for.as_ref()));
+    root.ctlogs
+        .retain(|log| valid(log.public_key.valid_for.as_ref()));
+    root
+}
+
+fn signed_times(result: &VerificationResult) -> Vec<i64> {
+    let mut times: Vec<i64> = result
+        .verified_timestamps()
+        .iter()
+        .map(|t| t.as_second())
+        .collect();
+    times.sort_unstable();
+    times.dedup();
+    times
+}
+
 /// Verifies that `bundle_json` signs `blob` for `signer`: the Fulcio chain, SCT, transparency
 /// log entry and timestamps through `sigstore-verify`, then the SAN, issuer and CI claims.
+///
+/// Time comes from the bundle. The library checks the certificate against each signed time.
+/// A second pass uses only the root entries whose validity window holds every signed time.
+/// The system clock is an upper bound alone: a signed time in the clock's future is refused.
 pub fn verify_blob(
     blob: &[u8],
     bundle_json: &[u8],
     signer: &Signer<'_>,
     root: &TrustedRoot,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Verified> {
     ensure!(
         bundle_json.len() <= MAX_BUNDLE_LEN,
         "the bundle is larger than {MAX_BUNDLE_LEN} bytes"
@@ -59,8 +111,16 @@ pub fn verify_blob(
     let json = std::str::from_utf8(bundle_json).context("the bundle is not UTF-8")?;
     let bundle = Bundle::from_json(json).context("parse the bundle")?;
     let policy = VerificationPolicy::new(IdentityMatcher::Uri(signer.san()), signer.issuer);
-    let result = sigstore_verify::verify(blob, &bundle, &policy, root)
+    let first = sigstore_verify::verify(blob, &bundle, &policy, root)
         .context("verify the cosign bundle")?;
+    let times = signed_times(&first);
+    ensure!(!times.is_empty(), "the bundle carries no signed time");
+    let result = sigstore_verify::verify(blob, &bundle, &policy, &root_valid_at(root, &times))
+        .context("verify the cosign bundle with the keys valid at its signed time")?;
+    ensure!(
+        signed_times(&result) == times,
+        "the signed times changed between the passes"
+    );
     ensure!(
         result.certificate_verified()
             && result.sct_verified()
@@ -71,7 +131,10 @@ pub fn verify_blob(
     let cert = result
         .certificate()
         .context("the bundle has no signing certificate")?;
-    check_claims(&cert.ci_claims, signer)
+    check_claims(&cert.ci_claims, signer)?;
+    Ok(Verified {
+        signed_time: times[0],
+    })
 }
 
 /// Checks the Fulcio CI claims: runner `.1.11`, ref `.1.14`, repository ID `.1.15`, trigger `.1.20`.
@@ -110,9 +173,8 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
 
     /// goreleaser's v2.20.5 release: a cosign keyless bundle from a GitHub Actions tag push.
-    const BLOB: &[u8] = include_bytes!("testdata/sigstore/goreleaser-checksums.txt");
-    const BUNDLE: &[u8] =
-        include_bytes!("testdata/sigstore/goreleaser-checksums.txt.sigstore.json");
+    const BLOB: &[u8] = include_bytes!("../testdata/goreleaser-checksums.txt");
+    const BUNDLE: &[u8] = include_bytes!("../testdata/goreleaser-checksums.txt.sigstore.json");
     const SIGNER: Signer<'static> = Signer {
         repository: "goreleaser/goreleaser",
         repository_id: "77071454",
@@ -122,7 +184,7 @@ mod tests {
     };
     const ENTRY: &str = "/verificationMaterial/tlogEntries/0";
 
-    fn check(blob: &[u8], bundle: &[u8], signer: &Signer<'_>) -> anyhow::Result<()> {
+    fn check(blob: &[u8], bundle: &[u8], signer: &Signer<'_>) -> anyhow::Result<Verified> {
         verify_blob(blob, bundle, signer, &trusted_root().unwrap())
     }
 

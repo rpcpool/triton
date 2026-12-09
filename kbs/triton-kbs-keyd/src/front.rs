@@ -1,7 +1,7 @@
-//! The key holder's side of the channel to `triton-kbs-front`. It answers three typed requests
-//! and nothing else: it signs one leaf per channel for the public key that the front sends,
-//! makes reports over a nonce and the binding doc of that leaf, and hands out the genesis
-//! record. It offers no call that signs or reports over bytes of the front's choice.
+//! The key holder's side of the channel to `triton-kbs-front`. It answers five typed requests
+//! and nothing else: one leaf per channel for the front's public key, reports over a nonce and
+//! the binding doc of that leaf, the genesis record, a handoff nonce, and a handoff grant.
+//! It offers no call that signs or reports over bytes of the front's choice.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,6 +84,8 @@ pub struct Context {
     /// The stored genesis record, as the front serves it.
     pub genesis_json: Vec<u8>,
     evidence: Mutex<Bucket>,
+    /// The handoff sender. Without one, the key holder refuses both handoff requests.
+    pub handoff: Option<Arc<crate::handoff::Sender>>,
     /// Test boots only: called with each evidence nonce.
     #[cfg(feature = "insecure-test-boot")]
     pub on_evidence: Option<NonceHook>,
@@ -107,9 +109,16 @@ impl Context {
                 limits.evidence_per_second,
                 Instant::now(),
             )),
+            handoff: None,
             #[cfg(feature = "insecure-test-boot")]
             on_evidence: None,
         }
+    }
+
+    /// The same context with a handoff sender.
+    pub fn with_handoff(mut self, sender: Arc<crate::handoff::Sender>) -> Self {
+        self.handoff = Some(sender);
+        self
     }
 }
 
@@ -125,6 +134,8 @@ pub struct Session {
     context: Arc<Context>,
     /// The binding doc hash of the leaf issued on this channel.
     binding_hash: Option<[u8; 64]>,
+    /// Set by a grant: the leaf names the grant count before it, so it gets no more evidence.
+    spent: bool,
 }
 
 impl Session {
@@ -132,19 +143,15 @@ impl Session {
         Self {
             context,
             binding_hash: None,
+            spent: false,
         }
     }
 
     /// Answers one frame at `now`. A frame that does not decode gets `Malformed` and closes the
-    /// channel; a reserved kind gets `Unsupported`.
+    /// channel.
     pub fn handle(&mut self, frame: &[u8], now: Instant) -> Step {
         let (id, response, close) = match Request::decode(frame) {
             Ok((id, request)) => (id, self.answer(request, now), None),
-            Err(DecodeError::Reserved(_)) => (
-                frame_id(frame),
-                Response::Refused(Refusal::Unsupported),
-                None,
-            ),
             Err(e) => (
                 frame_id(frame),
                 Response::Refused(Refusal::Malformed),
@@ -196,6 +203,9 @@ impl Session {
                 let Some(binding_hash) = &self.binding_hash else {
                     return Response::Refused(Refusal::NoLeaf);
                 };
+                if self.spent {
+                    return Response::Refused(Refusal::Spent);
+                }
                 let allowed = context.evidence.lock().is_ok_and(|mut b| b.take(now));
                 if !allowed {
                     return Response::Refused(Refusal::Busy);
@@ -222,7 +232,49 @@ impl Session {
             Request::Documents => Response::Documents {
                 genesis: context.genesis_json.clone(),
             },
+            Request::HandoffNonce => {
+                let Some(sender) = &context.handoff else {
+                    return Response::Refused(Refusal::Unsupported);
+                };
+                match sender.nonce(now) {
+                    Ok(nonce) => Response::HandoffNonce { nonce },
+                    Err(why) => Response::Refused(refusal(&why)),
+                }
+            }
+            Request::Grant(request) => {
+                let Some(sender) = &context.handoff else {
+                    return Response::Refused(Refusal::Unsupported);
+                };
+                match sender.grant(&request, now) {
+                    Ok(granted) => {
+                        self.spent = true;
+                        eprintln!(
+                            "triton-kbs-keyd: handoff: granted {}",
+                            String::from_utf8_lossy(&granted.record)
+                        );
+                        Response::Grant {
+                            record: granted.record,
+                            report: granted.report,
+                            vcek: granted.vcek,
+                            sealed: granted.sealed,
+                        }
+                    }
+                    Err(why) => {
+                        eprintln!("triton-kbs-keyd: handoff: no grant: {why}");
+                        Response::Refused(refusal(&why))
+                    }
+                }
+            }
         }
+    }
+}
+
+fn refusal(why: &crate::handoff::Refused) -> Refusal {
+    use crate::handoff::Refused;
+    match why {
+        Refused::Busy => Refusal::Busy,
+        Refused::Denied(_) => Refusal::Denied,
+        Refused::Failed(_) => Refusal::Failed,
     }
 }
 
@@ -249,7 +301,7 @@ pub fn serve(channel: &Channel, context: Arc<Context>) {
 }
 
 #[cfg(target_os = "linux")]
-pub use link::{Link, inherit};
+pub use link::{Link, inherit, pair};
 
 #[cfg(test)]
 mod tests;
@@ -280,7 +332,7 @@ mod link {
     }
 
     /// A new `SOCK_SEQPACKET` pair. Both ends close on exec until [`inherit`] clears one.
-    fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
         let mut fds: [RawFd; 2] = [-1; 2];
         let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
         // SAFETY: socketpair writes two descriptors into the live array.

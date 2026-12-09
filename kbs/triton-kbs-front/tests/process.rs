@@ -159,9 +159,12 @@ async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
     triton_attest::verify_evidence(&report, &vcek, binding, &nonce, &leaf, &expect, &roots)
         .unwrap();
 
-    // The reserved paths and Trustee's admin paths end at the front.
+    // The reserved paths and Trustee's admin paths end at the front. This key holder has no
+    // sender, so the handoff routes answer as a reserved path does.
     for path in [
         "/.well-known/triton-kbs/handoff/grant",
+        "/.well-known/triton-kbs/handoff/nonce",
+        "/.well-known/triton-kbs/handoff/offer",
         "/.well-known/triton-kbs/chain",
         "/kbs/v0/resource-policy",
     ] {

@@ -12,7 +12,28 @@ fn requests() -> Vec<Request> {
             nonce: [0x6e; NONCE_LEN],
         },
         Request::Documents,
+        Request::HandoffNonce,
+        Request::Grant(Box::new(Grant {
+            offer: b"{}".to_vec(),
+            report: vec![3; 1184],
+            vcek: vec![4; 1400],
+            ..Grant::default()
+        })),
+        Request::Grant(Box::new(full_grant())),
     ]
+}
+
+fn full_grant() -> Grant {
+    Grant {
+        offer: vec![1; MAX_OFFER],
+        report: vec![2; MAX_REPORT],
+        vcek: vec![3; MAX_VCEK_DER],
+        entry: vec![4; MAX_ENTRY],
+        approval: vec![5; MAX_APPROVAL],
+        sums: vec![6; MAX_SUMS],
+        bundle: vec![7; MAX_BUNDLE],
+        measurements: vec![8; MAX_MEASUREMENTS],
+    }
 }
 
 fn responses() -> Vec<Response> {
@@ -51,6 +72,23 @@ fn responses() -> Vec<Response> {
         Response::Refused(Refusal::AlreadyIssued),
         Response::Refused(Refusal::NoLeaf),
         Response::Refused(Refusal::BadKey),
+        Response::Refused(Refusal::Denied),
+        Response::Refused(Refusal::Spent),
+        Response::HandoffNonce {
+            nonce: [0x4e; NONCE_LEN],
+        },
+        Response::Grant {
+            record: b"{}".to_vec(),
+            report: vec![3; 1184],
+            vcek: vec![4; 1400],
+            sealed: vec![5; 97 + 200],
+        },
+        Response::Grant {
+            record: vec![1; MAX_RECORD],
+            report: vec![2; MAX_REPORT],
+            vcek: vec![3; MAX_VCEK_DER],
+            sealed: vec![4; MAX_SEALED],
+        },
     ]
 }
 
@@ -91,7 +129,39 @@ fn every_message_round_trips_with_its_id() {
 #[test]
 fn the_frame_sizes_are_fixed_for_requests() {
     let sizes: Vec<usize> = requests().iter().map(|r| r.encode(0).len()).collect();
-    assert_eq!(sizes, [HEAD_LEN + 97, HEAD_LEN + 32, HEAD_LEN]);
+    assert_eq!(
+        sizes[..4],
+        [HEAD_LEN + 97, HEAD_LEN + 32, HEAD_LEN, HEAD_LEN]
+    );
+    assert!(sizes.iter().all(|size| *size <= MAX_FRAME));
+}
+
+#[test]
+fn a_grant_field_over_its_bound_never_decodes() {
+    assert!(full_grant().fits());
+    assert!(full_grant().is_upgrade());
+    assert!(!Grant::default().is_upgrade());
+    type Field = fn(&mut Grant) -> &mut Vec<u8>;
+    let fields: [Field; 8] = [
+        |g| &mut g.offer,
+        |g| &mut g.report,
+        |g| &mut g.vcek,
+        |g| &mut g.entry,
+        |g| &mut g.approval,
+        |g| &mut g.sums,
+        |g| &mut g.bundle,
+        |g| &mut g.measurements,
+    ];
+    for (i, field) in fields.iter().enumerate() {
+        let mut grant = Grant::default();
+        field(&mut grant).push(1);
+        assert_eq!(grant.is_upgrade(), i >= 3, "field {i}");
+        let mut grant = full_grant();
+        field(&mut grant).push(0);
+        assert!(!grant.fits(), "field {i}");
+        let frame = Request::Grant(Box::new(grant)).encode(1);
+        assert!(Request::decode(&frame).is_err(), "field {i}");
+    }
 }
 
 #[test]
@@ -207,15 +277,16 @@ fn only_the_defined_kinds_and_version_decode() {
                 kind::ISSUE_LEAF => assert_eq!(request.is_ok(), body == PUBLIC_KEY_LEN),
                 kind::EVIDENCE => assert_eq!(request.is_ok(), body == NONCE_LEN),
                 kind::DOCUMENTS => assert_eq!(request.is_ok(), body == 0),
-                kind::HANDOFF_NONCE | kind::GRANT => {
-                    assert_eq!(request, Err(DecodeError::Reserved(k)));
-                }
+                kind::HANDOFF_NONCE => assert_eq!(request.is_ok(), body == 0),
+                kind::GRANT => assert_eq!(request.is_ok(), body == NONCE_LEN),
                 _ => assert_eq!(request, Err(DecodeError::UnknownKind(k))),
             }
             let known = [
                 kind::LEAF,
                 kind::EVIDENCE_REPLY,
                 kind::DOCUMENTS_REPLY,
+                kind::HANDOFF_NONCE_REPLY,
+                kind::GRANT_REPLY,
                 kind::REFUSED,
             ];
             if !known.contains(&k) {
@@ -240,7 +311,7 @@ fn only_the_defined_refusals_decode() {
             Ok((0, Response::Refused(why))) => assert_eq!(why as u8, code),
             Err(DecodeError::UnknownRefusal(c)) => {
                 assert_eq!(c, code);
-                assert!(!(1..=7).contains(&code));
+                assert!(!(1..=9).contains(&code));
             }
             other => panic!("{other:?}"),
         }

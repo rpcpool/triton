@@ -9,7 +9,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
-use triton_kbs_ipc::{Channel, Refusal, Request, Response, kind};
+use triton_kbs_ipc::{Channel, Refusal, Request, Response};
 
 use crate::confine::{self, User};
 use crate::front::Link;
@@ -173,15 +173,19 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
     };
     let evidence = Request::Evidence { nonce: [0x5c; 32] }.encode(1);
     expect("evidence before a leaf", &evidence, Refusal::NoLeaf)?;
-    // The handoff kinds are reserved: no answer but a refusal, with or without a body.
+    // The key holder of this channel has no sender: both handoff requests get a refusal.
     expect(
         "handoff nonce",
-        &[triton_kbs_ipc::VERSION, kind::HANDOFF_NONCE, 2, 0, 0, 0],
+        &Request::HandoffNonce.encode(2),
         Refusal::Unsupported,
     )?;
-    let mut grant = vec![triton_kbs_ipc::VERSION, kind::GRANT, 3, 0, 0, 0];
-    grant.extend_from_slice(&[0x41; 512]);
-    expect("grant", &grant, Refusal::Unsupported)?;
+    let grant = Request::Grant(Box::new(triton_kbs_ipc::Grant {
+        offer: vec![0x41; 512],
+        report: vec![0; triton_kbs_ipc::MAX_REPORT],
+        vcek: vec![0x30; 64],
+        ..Default::default()
+    }));
+    expect("grant", &grant.encode(3), Refusal::Unsupported)?;
     match ask(&channel, &Request::Documents.encode(4))? {
         Response::Documents { genesis } => {
             triton_attest::GenesisRecord::from_json(&genesis).map_err(|e| e.to_string())?;
@@ -248,8 +252,8 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
         return Err("the closed channel still answers".into());
     }
     Ok(format!(
-        "only its channel and the listener, no bind; no evidence before a leaf, reserved and \
-         unknown kinds refused, one leaf for its key, {answered} evidence answers then busy, \
+        "only its channel and the listener, no bind; no evidence before a leaf, no handoff \
+         without a sender, unknown kinds refused, one leaf for its key, {answered} evidence answers then busy, \
          closed after a malformed frame"
     ))
 }
@@ -508,6 +512,7 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
     let own = match &index {
         Some(index) => own_layer_of_the_writer(index.as_fd()),
         None if user == confine::FRONT => own_layer_of_the_front(),
+        None if user == confine::RELVERIFY => own_layer_of_the_verifier(),
         None => return 0,
     };
     match own {
@@ -518,9 +523,46 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
         }
     }
     // A call outside the allow filter. The kernel kills this process here, and the parent
-    // checks the signal.
-    raw(libc::SYS_execve, 0, 0, 0);
+    // checks the signal. The verifier ends at a new socket, the others at an exec.
+    if user == confine::RELVERIFY {
+        let kind = (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64;
+        raw(libc::SYS_socket, libc::AF_UNIX as u64, kind, 0);
+    } else {
+        raw(libc::SYS_execve, 0, 0, 0);
+    }
     3
+}
+
+/// Enters the release verifier's own rules and filter around a socket pair, as the verifier
+/// does before it reads its question.
+fn own_layer_of_the_verifier() -> std::result::Result<String, String> {
+    use std::os::fd::AsRawFd as _;
+    let (ours, theirs) = crate::front::pair().map_err(|e| format!("socket pair: {e}"))?;
+    triton_kbs_sandbox::verifier::fence().map_err(|e| format!("Landlock: {e}"))?;
+    let mut denied = 0;
+    for path in [
+        SELF,
+        confine::RELVERIFY_BINARY,
+        "/",
+        "/dev/null",
+        "/proc/self/status",
+    ] {
+        match open(Path::new(path)) {
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => denied += 1,
+            other => return Err(format!("open {path}: {other:?}")),
+        }
+    }
+    let summary = ports(&[], &[])?;
+    let fd = ours.as_raw_fd() as u32;
+    // Both ends stay open to the end: a close-time check would be a call outside the list.
+    let channel = std::mem::ManuallyDrop::new(Channel::new(ours));
+    let _peer = std::mem::ManuallyDrop::new(theirs);
+    triton_kbs_sandbox::verifier::seal(fd).map_err(|e| format!("seccomp: {e}"))?;
+    channel.send(b"answer").map_err(|e| format!("send: {e}"))?;
+    Ok(format!(
+        "{denied} opens denied; {summary}; its socket still sends; any call outside its list \
+         kills it"
+    ))
 }
 
 /// Enters the front's own rules and filter, as the front does after its start.
@@ -764,7 +806,7 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
             "test probe: ptrace scope {scope:?}"
         )));
     }
-    for (binary, user) in confine::SERVICES {
+    for (binary, user) in confine::supervised() {
         running(binary, user)?;
     }
     for (_, user) in confine::SERVICES {
@@ -788,9 +830,9 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
         let io = |e| Error::Io(format!("sandboxed probe as {}", user.name), e);
         let service = Service::as_service(argv, user);
         let status = service.start().map_err(io)?.wait().await.map_err(io)?;
-        // The front and the writer end at a call that their own allow filter kills.
+        // The front, the writer and the verifier end at a call that their own allow filter kills.
         use std::os::unix::process::ExitStatusExt as _;
-        let own = user == confine::FRONT || user == confine::WRITER;
+        let own = [confine::FRONT, confine::WRITER, confine::RELVERIFY].contains(&user);
         let passed = if own {
             status.signal() == Some(libc::SIGSYS)
         } else {

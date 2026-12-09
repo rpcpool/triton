@@ -270,20 +270,30 @@ fn the_documents_are_the_stored_genesis_record() {
 }
 
 #[test]
-fn reserved_kinds_are_refused_and_other_frames_close_the_channel() {
+fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_channel() {
     let mut session = Session::new(context());
-    for reserved in [kind::HANDOFF_NONCE, kind::GRANT] {
-        for body in [0usize, 32, 4096] {
-            let mut frame = vec![VERSION, reserved, 7, 0, 0, 0];
-            frame.resize(6 + body, 0x41);
-            let step = session.handle(&frame, Instant::now());
-            assert_eq!(step.close, None);
-            assert_eq!(
-                Response::decode(&step.answer).unwrap(),
-                (7, Response::Refused(Refusal::Unsupported))
-            );
-        }
+    let grant = Request::Grant(Box::new(triton_kbs_ipc::Grant {
+        offer: vec![0x41; 32],
+        report: vec![0; triton_kbs_ipc::MAX_REPORT],
+        vcek: vec![0x30; 16],
+        ..Default::default()
+    }));
+    for request in [Request::HandoffNonce, grant] {
+        assert_eq!(
+            ask(&mut session, &request, Instant::now()),
+            Response::Refused(Refusal::Unsupported)
+        );
     }
+    // A handoff frame outside its format closes the channel like any other.
+    for body in [1usize, 32, 4096] {
+        let mut frame = vec![VERSION, kind::HANDOFF_NONCE, 7, 0, 0, 0];
+        frame.resize(6 + body, 0x41);
+        let step = Session::new(context()).handle(&frame, Instant::now());
+        assert_eq!(step.close, Some(DecodeError::Trailing));
+    }
+    let step = Session::new(context())
+        .handle(&[VERSION, kind::GRANT, 7, 0, 0, 0, 1, 2, 3], Instant::now());
+    assert!(step.close.is_some());
     let evidence = Request::Evidence { nonce: [0; 32] }.encode(3);
     let mut long = evidence.clone();
     long.push(0);
@@ -425,7 +435,7 @@ fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
         (1, Response::Documents { .. })
     ));
     assert_eq!(
-        call(&[VERSION, kind::GRANT, 2, 0, 0, 0, 1, 2, 3]),
+        call(&Request::HandoffNonce.encode(2)),
         (2, Response::Refused(Refusal::Unsupported))
     );
     assert_eq!(
