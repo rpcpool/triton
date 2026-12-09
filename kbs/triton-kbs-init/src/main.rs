@@ -101,6 +101,19 @@ fn serve(
         hex::encode(reports.vcek().hw_id()),
         reports.vcek().tcb()
     );
+    // Host input, checked before the disk opens: each guest VCEK must chain to its product ASK.
+    let raw = endorse::read_fw_cfg_bounded(
+        endorse::FW_CFG_GUEST_VCEKS,
+        triton_attest::guestvceks::MAX_LEN,
+    )?;
+    let guests = trustee::guest_vceks(raw.as_deref(), &roots)?;
+    for (vcek, _) in &guests {
+        eprintln!(
+            "triton-kbs-init: guest VCEK chip {} tcb {}",
+            hex::encode(vcek.hw_id()),
+            vcek.tcb()
+        );
+    }
     let me = boot::identity(reports.as_ref())?;
     // The product comes from the VCEK that chains to a pinned ASK.
     let min_tcb = config::min_seal_tcb(reports.product());
@@ -156,6 +169,7 @@ fn serve(
         reports.vcek(),
         reports.vcek_der(),
     )?;
+    trustee::stage_guest_vceks(std::path::Path::new(config::KDS_STORE), &guests)?;
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(config::LISTEN)
             .await

@@ -14,6 +14,10 @@ use crate::{Error, Result};
 /// The fw_cfg file `opt/one.triton/snp-certs` as the kernel's qemu_fw_cfg driver shows it.
 pub const FW_CFG_CERTS: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/snp-certs/raw";
 
+/// The fw_cfg file `opt/one.triton/guest-vceks`: VCEKs for the chips that guests attest from.
+pub const FW_CFG_GUEST_VCEKS: &str =
+    "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/guest-vceks/raw";
+
 /// Where the verified VCEK came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -32,6 +36,11 @@ impl std::fmt::Display for Source {
 
 /// Reads a fw_cfg certificate table. A missing file is `None`; the size is bounded.
 pub fn read_fw_cfg(path: &str) -> Result<Option<Vec<u8>>> {
+    read_fw_cfg_bounded(path, MAX_TABLE_LEN)
+}
+
+/// Reads at most `limit + 1` bytes of a fw_cfg file, so the parser sees an oversized file.
+pub fn read_fw_cfg_bounded(path: &str, limit: usize) -> Result<Option<Vec<u8>>> {
     let io = |e| Error::Io(path.into(), e);
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -39,7 +48,7 @@ pub fn read_fw_cfg(path: &str) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(io(e)),
     };
     let mut raw = Vec::new();
-    file.take(MAX_TABLE_LEN as u64 + 1)
+    file.take(limit as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(io)?;
     Ok(Some(raw))
