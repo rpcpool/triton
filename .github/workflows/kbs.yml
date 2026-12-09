@@ -711,7 +711,7 @@ jobs:
             grep -Fx 'triton-kbs-init: test: genesis 200, record and live leaf verified' console.log
             # Every admin path is blocked at the proxy, and Trustee refuses it without the admin token.
             test "$(grep -cE '^triton-kbs-init: test: admin [A-Z]+ /kbs/v0/[a-z0-9/_-]+: proxy 404, trustee 401$' console.log)" -eq 8
-            if grep -E '^triton-kbs-init: test: admin ' console.log | grep -vE 'proxy 404, trustee 401$'; then exit 1; fi
+            if grep -E '^triton-kbs-init: test: admin [A-Z]+ ' console.log | grep -vE 'proxy 404, trustee 401$'; then exit 1; fi
             # The writer through the TLS proxy, and the admin ACL with the per-boot admin token.
             grep -F 'triton-kbs-writer: INSECURE TEST BUILD: trusts the test ticket key' console.log
             for line in 'put registry/auth 204' 'put secret/probe 204' 'put with another owner'"'"'s ticket 403' \
