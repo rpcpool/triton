@@ -112,6 +112,10 @@ jobs:
           # The channel codec has no dependency at all.
           test "$(cargo tree --locked -e normal -p triton-kbs-ipc --prefix none | wc -l)" -eq 1
 
+      - name: Check that the KBS links and names no P-256 and no ES256
+        # The KBS signs and verifies with ECDSA P-384 and SHA-384 only. Tests may name P-256 to assert a refusal.
+        run: kbs/check-no-p256.sh
+
       - name: Check that the Trustee tag names the pinned commit
         run: |
           set -euo pipefail
@@ -126,8 +130,8 @@ jobs:
           test -n "$rev"
           test "$rev" = "$tagged"
 
-      - name: Check that Trustee's default policies read only signed SNP claims
-        # The SNP signature does not cover these claims.
+      - name: Check Trustee's default policies and the pinned source patch
+        # The SNP signature does not cover these claims. The build applies exactly one patch.
         run: |
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
@@ -137,6 +141,17 @@ jobs:
             test "$attempt" -lt 3 && sleep $((attempt * 10))
           done
           git -C trustee checkout -q FETCH_HEAD
+          # The patch is the pinned file, it is the only one, and it applies to the pinned commit.
+          patch=kbs/trustee/es384-token-signer.patch
+          pinned=$(sed -n 's/^ *patchSha256 = "\([0-9a-f]\{64\}\)";$/\1/p' kbs/trustee/default.nix)
+          test -n "$pinned"
+          echo "$pinned  $patch" | sha256sum -c -
+          test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$patch"
+          grep -Fx '  patch = ./es384-token-signer.patch;' kbs/trustee/default.nix
+          grep -Fx '      patches = [ patch ];' kbs/trustee/default.nix
+          test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 1
+          git -C trustee apply --check "../$patch"
+          test "$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs "
           ls trustee/attestation-service/src/ear_token/*.rego
           if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
@@ -786,6 +801,11 @@ jobs:
             grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-writer exited with signal: 9 \(SIGKILL\); restart in 1s' console.log
             grep -Fx 'triton-kbs-writer: index: reconciled with Trustee: 1 names, 1 added, 1 removed' console.log
             grep -Fx 'triton-kbs-keyd: test: the writer restarted and reconciled its index: the marker without a resource is gone and the resource without a marker is listed' console.log
+            # The AS holds the P-384 token key for ES384. The KBS takes its tokens under ES384 alone.
+            grep -Fx 'triton-kbs-keyd: test: the AS signs ES384 with the P-384 token key alone' console.log
+            for line in 'a foreign signer: 401' 'a signer on another curve: 401' 'the token key under another algorithm: 401' 'another owner: 403' 'the owner: 404'; do
+              grep -Fx "triton-kbs-keyd: test: resource with a token from $line" console.log
+            done
             # The writer's secret through Trustee's policy, with tokens shaped as the AS issues them.
             for line in 'its owner: 200' 'another owner: 403' 'its owner, missing tag: 404' 'a foreign signer: 401'; do
               grep -Fx "triton-kbs-keyd: test: stored secret for $line" console.log
