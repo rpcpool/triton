@@ -254,10 +254,15 @@ impl Descriptor {
     }
 
     /// The RFC 8785 canonical JSON bytes: sorted keys, no whitespace, entries in list order.
+    /// At most [`MAX_DESCRIPTOR_LEN`] bytes, so the parser reads back every result.
     pub fn canonical_json(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let entries: Vec<String> = self.require.iter().map(Authority::canonical_json).collect();
-        Ok(format!(r#"{{"require":[{}],"v":{}}}"#, entries.join(","), self.v).into_bytes())
+        let json = format!(r#"{{"require":[{}],"v":{}}}"#, entries.join(","), self.v).into_bytes();
+        if json.len() > MAX_DESCRIPTOR_LEN {
+            return bad("the descriptor is too long");
+        }
+        Ok(json)
     }
 
     /// Parses a descriptor and requires the input to be exactly its canonical form.
@@ -412,6 +417,21 @@ mod tests {
         }
         let extra = json.replace(r#""alg":"#, r#""a":1,"alg":"#);
         assert!(Descriptor::from_canonical_json(extra.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_descriptor_over_the_size_limit_never_serializes() {
+        // The largest descriptor that serializes also parses back.
+        let fixed = descriptor().canonical_json().unwrap().len() - pipeline().workflow.len();
+        let fits = with(|p| p.workflow = "w".repeat(MAX_DESCRIPTOR_LEN - fixed));
+        let json = fits.canonical_json().unwrap();
+        assert_eq!(json.len(), MAX_DESCRIPTOR_LEN);
+        assert_eq!(Descriptor::from_canonical_json(&json).unwrap(), fits);
+        let long = with(|p| p.workflow = "w".repeat(MAX_DESCRIPTOR_LEN - fixed + 1));
+        long.validate().unwrap();
+        for err in [long.canonical_json().map(drop), long.hash().map(drop)] {
+            assert!(err.unwrap_err().to_string().contains("too long"));
+        }
     }
 
     #[test]
