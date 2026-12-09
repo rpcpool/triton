@@ -487,6 +487,7 @@ fn check_binding_keys(binding: &BindingDoc, doc: &GenesisDoc) -> anyhow::Result<
         );
     }
     binding.check_chain_start(&doc.hash()?)?;
+    binding.check_authority_start(&doc.handoff_authority)?;
     Ok(())
 }
 
@@ -826,8 +827,15 @@ pub(crate) mod tests {
 
     /// An evidence answer for `nonce` from the instance that holds `leaf`.
     fn evidence(leaf: &[u8], nonce: [u8; 32]) -> Vec<u8> {
+        evidence_with(leaf, nonce, |_| {})
+    }
+
+    /// [`evidence`] with the leaf's binding doc changed by `edit` before the report binds it.
+    fn evidence_with(leaf: &[u8], nonce: [u8; 32], edit: impl Fn(&mut BindingDoc)) -> Vec<u8> {
         let binding = RaTlsEvidence::from_certificate(leaf).unwrap().binding;
-        let doc = BindingDoc::from_canonical_json(&binding).unwrap();
+        let mut doc = BindingDoc::from_canonical_json(&binding).unwrap();
+        edit(&mut doc);
+        let binding = doc.canonical_json().unwrap();
         let report = testing::signed_report(&testing::ReportFields {
             report_data: evidence_report_data(&nonce, &doc.report_data().unwrap()),
             ..Default::default()
@@ -1004,6 +1012,25 @@ pub(crate) mod tests {
         let mut s = session(GENESIS, &[LEAF]);
         s.evidence = b"{}".to_vec();
         assert!(run_with(&s, &good_releases(), test_floor).is_err());
+    }
+
+    #[test]
+    fn generation_0_evidence_must_name_the_genesis_authority_and_chain_head() {
+        // A signed answer for this nonce and TLS key, with another authority at generation 0.
+        let mut s = session(GENESIS, &[LEAF]);
+        s.evidence = evidence_with(LEAF, NONCE, |b| b.handoff_authority = "b8".repeat(64));
+        let err = run_with(&s, &good_releases(), test_floor).unwrap_err();
+        assert!(format!("{err:#}").contains("handoff_authority"), "{err:#}");
+        s.evidence = evidence_with(LEAF, NONCE, |b| b.chain_head = "ef".repeat(64));
+        let err = run_with(&s, &good_releases(), test_floor).unwrap_err();
+        assert!(format!("{err:#}").contains("chain_head"), "{err:#}");
+        // After a handoff the evidence may name a successor's authority.
+        s.evidence = evidence_with(LEAF, NONCE, |b| {
+            b.generation = 1;
+            b.chain_head = "ef".repeat(64);
+            b.handoff_authority = "b8".repeat(64);
+        });
+        run_with(&s, &good_releases(), test_floor).unwrap();
     }
 
     #[test]
