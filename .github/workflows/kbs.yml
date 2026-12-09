@@ -734,12 +734,15 @@ jobs:
             done
             grep -Fx 'triton-kbs-init: test: admin token GET /kbs/v0/resource: trustee 200' console.log
             test "$(grep -cE '^triton-kbs-init: test: admin token [A-Z]+ /kbs/v0/[a-z0-9/_.-]+: trustee 401$' console.log)" -eq 5
-            grep -E '^triton-kbs-writer: op=put owner=00000000-0000-4000-8000-000000000001 type=secret tag=probe size=11 jti=[0-9a-f]{32} status=204$' console.log
+            grep -E '^triton-kbs-writer: op=put owner=00000000-0000-4000-8000-000000000001 type=secret tag=probe size=11 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log
             if grep -F 'probe value' console.log; then echo "a value reached the log"; exit 1; fi
             # The proxy answers the oversized put itself and logs the writer's audit line for it.
-            grep -Fx 'triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- status=413' console.log
+            grep -Ex 'triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- rid=[0-9a-f]+ status=413' console.log
             # Every writer request is exactly one audit line that ends in its status.
-            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|list|-) owner=[0-9a-f-]+ type=[a-z-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
+            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|list|-) owner=[0-9a-f-]+ type=[a-z-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+ rid=[0-9a-f]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
+            # Each request has its own ID, and no request failed after the proxy sent it on.
+            test -z "$(grep -oE '^triton-kbs-writer: op=.* rid=[0-9a-f]+' console.log | sed 's/.* rid=//' | sort | uniq -d)"
+            if grep -F 'failed after dispatch' console.log; then exit 1; fi
             if grep -E '^triton-kbs-writer: (put|delete|list): ' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-init: test: writer probes passed' console.log
             grep -Fx 'triton-kbs-init: test: stored resource policy matches the image' console.log
