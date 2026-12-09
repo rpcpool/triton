@@ -226,7 +226,7 @@ async fn probe(port: u16, ca: &[u8], leaf: &[u8], state_dir: &Path) -> Result<()
             )));
         }
     }
-    writer(&client).await?;
+    writer(&client, state_dir).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -269,9 +269,11 @@ fn bearer(claims: &Claims) -> String {
     format!("Bearer {}", writer_testing::ticket(claims))
 }
 
+const PROBE_VALUE: &str = "probe value";
+
 /// Checks the writer through the TLS proxy with test tickets, and Trustee's admin ACL with the
-/// per-boot admin token. The disk keeps `secret/probe` for the next boot.
-async fn writer(client: &Client) -> Result<()> {
+/// per-boot admin token. The disk keeps `secret/probe` for the next boot, which checks its value.
+async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     let owner = writer_testing::TEST_OWNER;
     let list_path = format!("/triton/v1/resource/{owner}");
     let path = |kind: &str, tag: &str| format!("{list_path}/{kind}/{tag}");
@@ -290,6 +292,16 @@ async fn writer(client: &Client) -> Result<()> {
     };
     eprintln!("triton-kbs-init: test: writer list {}", listed.body);
     if listed.body.contains(r#"{"type":"secret","tag":"probe"}"#) {
+        // Trustee's LocalFs keeps a resource as the file `repository/<owner>\x2F<type>\x2F<tag>`.
+        let file = trustee::storage_dir(state_dir)
+            .join("repository")
+            .join(format!("{owner}\\x2Fsecret\\x2Fprobe"));
+        let stored = std::fs::read(&file).map_err(|e| Error::Io(file.display().to_string(), e))?;
+        if stored != PROBE_VALUE.as_bytes() {
+            return Err(Error::Supervise(
+                "test probe: the stored writer resource lost its value".into(),
+            ));
+        }
         eprintln!(
             "triton-kbs-init: test: writer resource from an earlier boot survived the restart"
         );
@@ -309,7 +321,7 @@ async fn writer(client: &Client) -> Result<()> {
         .await?;
     expect("put registry/auth", &r, 204)?;
     let r = client
-        .tls("PUT", &path("secret", "probe"), &h, "probe value")
+        .tls("PUT", &path("secret", "probe"), &h, PROBE_VALUE)
         .await?;
     expect("put secret/probe", &r, 204)?;
     let r = client.tls("GET", &list_path, &h, "").await?;
