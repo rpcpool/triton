@@ -69,6 +69,25 @@ pub fn serve_and_probe(
         }
     }
     eprintln!("triton-kbs-init: test: staged the VCEK for Trustee");
+    let raw = crate::endorse::read_fw_cfg_bounded(
+        crate::endorse::FW_CFG_GUEST_VCEKS,
+        triton_attest::guestvceks::MAX_LEN,
+    )?;
+    let guests = trustee::guest_vceks(raw.as_deref(), &testing::roots())?;
+    trustee::stage_guest_vceks(store, &guests)?;
+    for (vcek, der) in &guests {
+        let [path, _] = trustee::vcek_paths(store, vcek);
+        let io = |e| Error::Io(path.display().to_string(), e);
+        if &std::fs::read(&path).map_err(io)? != der {
+            return Err(Error::Supervise(
+                "test probe: staged guest VCEK differs".into(),
+            ));
+        }
+    }
+    eprintln!(
+        "triton-kbs-init: test: staged {} guest VCEKs for Trustee",
+        guests.len()
+    );
     let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
     let instance = Instance::new(
         &keys,

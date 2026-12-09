@@ -59,6 +59,18 @@ The genesis record, the RA-TLS leaf and the evidence endpoint each carry the VCE
 
 The init logs `VCEK from <source>: <product> chip <hwID> tcb <TCB>`.
 
+## Guest VCEKs
+
+Trustee's AS reads VCEKs only from its offline store, and Kata guests send no certificate table. The launcher therefore passes the VCEKs of the chips that guests attest from.
+
+1. `--guest-chip <product>:<hwid>:<tcb>` names one chip. Repeat it for more chips, up to 16. Without the flag, `TRITON_KBS_GUEST_CHIPS` gives the list, separated by commas or white space. `hwid` is lowercase hex: 64 bytes on Milan and Genoa, the first 8 bytes of the chip ID on Turin. `tcb` is the store name, for example `bl10_tee00_snp30_ucode88`, with `_fmcNN` on Turin.
+2. The launcher fetches and verifies each VCEK with the same KDS client and cache as its own. It writes them to `<cache>/guest-vceks/<sha256>.bin` and passes the file as `-fw_cfg name=opt/one.triton/guest-vceks,file=<list>`.
+3. The list is `TKBSVCK1`, a little-endian u16 count from 1 to 16, then for each VCEK a product byte (1 Milan, 2 Genoa, 3 Turin), a little-endian u16 length from 1 to 4096 and the DER bytes. `triton_attest::guestvceks` parses it strictly.
+4. Before the disk opens, the init checks that each VCEK chains to the pinned ASK of its listed product and that no chip and TCB repeats. Any failure powers the VM off. The host controls the list, but it can only make guest verification fail.
+5. The init writes each guest VCEK to `vcek/<hwid>/<tcb>_vcek.der` in the offline store. The flat `vcek.der` stays the KBS's own. It logs `guest VCEK chip <hwID> tcb <TCB>`.
+
+fw_cfg files are not in the launch measurement, so a new guest TCB needs only a new `--guest-chip` value and a restart. The VM unseals with the same identity.
+
 ## Launcher
 
 `triton-kbs-launch` (`kbs/triton-kbs-launch`) runs on the host side, in the [VM image](#vm-image) next to QEMU. It is one static musl binary with no runtime dependencies.
@@ -73,7 +85,8 @@ The init logs `VCEK from <source>: <product> chip <hwID> tcb <TCB>`.
 - **Exit codes.** 0 is a clean guest power-off. 1 is a launcher error. 2 is a usage error. 70 is a guest failure after QEMU exit 0. 75 is a TCB change. 128+N means signal N stopped QEMU. Other values are QEMU's own exit code.
 - **Certificates only.** `certs` prints the path of the verified table for this chip and TCB.
 - **Test helper.** `blob --vcek --ask --ark -o` writes a certificate table from DER or PEM files. Its unit test checks the bytes against `crates/triton-attest/tests/data/test-cert-table.bin`, which the boot smoke uses.
-- **Environment.** `TRITON_KBS_DISK` sets the default `--disk`. `TRITON_KBS_CACHE` sets the default `--cache`.
+- **Guest chips.** `--guest-chip` adds the VCEK of another chip in a second fw_cfg file. See [Guest VCEKs](#guest-vceks).
+- **Environment.** `TRITON_KBS_DISK` sets the default `--disk`. `TRITON_KBS_CACHE` sets the default `--cache`. `TRITON_KBS_GUEST_CHIPS` sets the default guest chips.
 
 The guest still does its own trust checks on the table.
 
@@ -197,7 +210,7 @@ The image runs vanilla Trustee: `kbs` and the gRPC attestation service `grpc-as`
 - **Config.** `kbs.toml`, `as.json` and `no-token-signer.pem` are in the initrd under `/etc/trustee`, so the measurement covers them. Nothing comes from the host. `kbs` serves plain HTTP on loopback. `[admin]` is `DenyAll`, so every admin path answers 401 on loopback, and the proxy never forwards one. Trustee trusts one attestation token signer, `no-token-signer.pem`, whose private key was destroyed when it was made. It is a temporary placeholder: no token verifies, so every resource request fails before the policy runs, until the triton plugin brings a token key derived from TMK.
 - **Storage.** The KBS resource policy and resources are under `/var/lib/triton-kbs/trustee` on the encrypted data disk (LocalFs). RCAR sessions, the AS policies and reference values stay in memory, so each AS start loads Trustee's built-in policies.
 - **Policy.** The resource policy denies every request until the triton plugin exists. Its `platform_ok` rule holds the platform rules for later allow rules: an affirming SNP EAR, no debug, no migration agent, and a reported TCB at or above `min_tcb`. Trustee's claims name no product and no policy may read `fmc`, so `min_tcb` is the lowest value of each component of the [seal TCB floor](#seal-tcb-floor). A unit test keeps them in sync. Trustee keeps a stored policy and never replaces it, so before each start the init writes the image's `resource-policy.rego` over the stored copy.
-- **VCEKs.** The VM has no outbound network, so the AS cannot reach AMD KDS. `as.json` sets the SNP verifier's `vcek_sources` to one `OfflineStore` at `/run/triton-kbs/kds-store`. Before Trustee starts, the init writes its own verified VCEK there as `vcek/<hwid>/<tcb>_vcek.der` and `vcek/<hwid>/vcek.der`, the names Trustee v0.23.0 looks up. Trustee then verifies guests on the same chip and TCB. A guest on another chip must send its certificate chain in its evidence, which Trustee checks against its own AMD roots. A shared store for other chips is a follow-up.
+- **VCEKs.** The VM has no outbound network, so the AS cannot reach AMD KDS. `as.json` sets the SNP verifier's `vcek_sources` to one `OfflineStore` at `/run/triton-kbs/kds-store`. Before Trustee starts, the init writes its own verified VCEK there as `vcek/<hwid>/<tcb>_vcek.der` and `vcek/<hwid>/vcek.der`, the names Trustee v0.23.0 looks up. Trustee then verifies guests on the same chip and TCB. It also writes the [guest VCEKs](#guest-vceks) under their TCB names, so Trustee verifies guests on those chips.
 - **Start.** The init starts Trustee only after it has unsealed TMK, opened the data disk, written the policy and the VCEK, and bound port 443. It configures the network at boot.
 
 ### One TLS listener
