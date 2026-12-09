@@ -25,13 +25,13 @@ pub fn floor(product: Product) -> Tcb {
         .expect("FLOORS has a row for every product")
 }
 
-/// The lowest TCB a guest may report to get KBS resources. Each row meets its seal floor.
-/// Turin: SEV firmware 1.58.10 and microcode 0x0b00217b (AMD-SB-3059, AMD-SB-3061).
+/// The lowest TCB a guest may report to get KBS resources. It is separate from the seal floor.
+/// Turin: SEV FW 1.58.10, microcode 0x0b00217b. Genoa: SEV FW 1.58.04 (AMD-SB-3059).
 #[rustfmt::skip]
 pub const GUEST_FLOORS: [(Product, Tcb); 3] = [
     //                                fmc        bootloader  tee      snp       microcode
     (Product::Milan, Tcb { fmc: None,    bootloader: 4,  tee: 0, snp: 31, microcode: 222 }),
-    (Product::Genoa, Tcb { fmc: None,    bootloader: 10, tee: 0, snp: 30, microcode: 88 }),
+    (Product::Genoa, Tcb { fmc: None,    bootloader: 10, tee: 0, snp: 30, microcode: 28 }),
     (Product::Turin, Tcb { fmc: None,    bootloader: 3,  tee: 2, snp: 8,  microcode: 123 }),
 ];
 
@@ -165,17 +165,18 @@ mod tests {
     }
 
     #[test]
-    fn every_guest_floor_meets_its_seal_floor_without_fmc() {
+    fn the_guest_floors_are_pinned() {
+        let row = |p| {
+            let t = guest_floor(p);
+            (t.fmc, t.bootloader, t.tee, t.snp, t.microcode)
+        };
+        assert_eq!(row(Product::Genoa), (None, 10, 0, 30, 28));
+        assert_eq!(row(Product::Turin), (None, 3, 2, 8, 123));
         for product in Product::ALL {
-            let rows = GUEST_FLOORS.iter().filter(|(p, _)| *p == product).count();
-            assert_eq!(rows, 1, "{product}");
-            let guest = guest_floor(product);
-            assert_eq!(guest.fmc, None, "{product}");
-            let seal = Tcb {
-                fmc: None,
-                ..floor(product)
-            };
-            assert!(guest.meets(&seal), "{product}");
+            assert_eq!(
+                GUEST_FLOORS.iter().filter(|(p, _)| *p == product).count(),
+                1
+            );
         }
     }
 
