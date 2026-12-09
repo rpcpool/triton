@@ -45,7 +45,7 @@ pub struct PodTemplate {
     pub template: String,
 }
 
-/// The owner header. The CLI sends it only without a token.
+/// The internal-caller header for direct tailnet calls. It applies only without a token.
 const OWNER_HEADER: &str = "x-triton-machine-owner";
 
 /// The header the API gateway authenticates. It also sets the owner from the token.
@@ -66,7 +66,7 @@ impl Client {
             bail!("owner {o:?} must be a label value: [a-z0-9]([-a-z0-9]*[a-z0-9])?, at most 63");
         }
         if token.is_none() && owner.is_none() {
-            bail!("no credentials: set a token, or pass --owner");
+            bail!("no credentials: set a token, or --owner for direct tailnet calls");
         }
         let http = reqwest::Client::builder()
             .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))

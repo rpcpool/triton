@@ -35,8 +35,7 @@ pub struct Opts {
     /// Triton Machines API base URL. The config file may also set `api`.
     #[arg(long, env = "TRITON_API", global = true)]
     pub api: Option<String>,
-    /// Owner account ID: the init-data owner claim and the registry prefix. Without a token, the
-    /// CLI sends it in the owner header.
+    /// Owner account ID for internal callers on the tailnet. Makes the token optional.
     #[arg(long, env = "TRITON_OWNER", global = true)]
     pub owner: Option<String>,
     /// Print JSON instead of a table.
