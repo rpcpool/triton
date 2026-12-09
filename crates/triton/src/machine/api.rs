@@ -58,6 +58,22 @@ pub struct RegistryToken {
     pub token: String,
 }
 
+/// A short-lived ticket that lets the KBS accept writes to the caller's resources.
+#[derive(Deserialize)]
+pub struct KbsTicket {
+    pub ticket: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for KbsTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KbsTicket(<redacted>, expires_at {})", self.expires_at)
+    }
+}
+
+/// The longest pull token the API issues: 30 days.
+pub const MAX_PULL_TTL_SECONDS: u64 = 30 * 24 * 3600;
+
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
 
@@ -94,6 +110,24 @@ impl Client {
         let body = serde_json::json!({ "scope": "push" });
         self.must(Method::POST, "/v1/registry/token", Some(&body))
             .await
+    }
+
+    /// A pull-only token for the caller's repositories, valid for `ttl_seconds`.
+    pub async fn registry_pull_token(&self, ttl_seconds: u64) -> anyhow::Result<RegistryToken> {
+        let body = serde_json::json!({ "scope": "pull", "ttl_seconds": ttl_seconds });
+        self.must(Method::POST, "/v1/registry/token", Some(&body))
+            .await
+    }
+
+    /// A KBS write ticket for the caller's account. It is valid for five minutes.
+    pub async fn kbs_ticket(&self) -> anyhow::Result<KbsTicket> {
+        let t: KbsTicket = self
+            .must(Method::POST, "/v1/kbs/ticket", None::<&()>)
+            .await?;
+        if t.ticket.is_empty() || !t.ticket.bytes().all(|b| b.is_ascii_graphic()) {
+            bail!("the API answered an invalid KBS write ticket");
+        }
+        Ok(t)
     }
 
     async fn call<T: DeserializeOwned>(
@@ -234,6 +268,76 @@ fn snippet(body: &[u8]) -> String {
     match words.char_indices().nth(200) {
         Some((i, _)) => format!("{}...", &words[..i]),
         None => words,
+    }
+}
+
+/// A mock Triton API for the account, the KBS write ticket and registry tokens.
+#[cfg(test)]
+pub(crate) mod mock {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    use super::{Client, Token};
+
+    pub(crate) const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+
+    /// Each call: its name and its JSON body.
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    fn authed(h: &HeaderMap) -> bool {
+        h.get("x-token").is_some_and(|v| v == "tok-1")
+    }
+
+    /// Serves the API for [`OWNER`]. Registry tokens name `registry`.
+    pub(crate) async fn serve(registry: &'static str) -> (Client, Seen) {
+        let seen = Seen::default();
+        let (s1, s2) = (seen.clone(), seen.clone());
+        let app = axum::Router::new()
+            .route(
+                "/v1/account",
+                get(|h: HeaderMap| async move {
+                    authed(&h)
+                        .then(|| Json(json!({ "owner": OWNER })))
+                        .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                }),
+            )
+            .route(
+                "/v1/kbs/ticket",
+                post(move |h: HeaderMap| async move {
+                    s1.lock().unwrap().push(("kbs-ticket".into(), Value::Null));
+                    authed(&h)
+                        .then(|| {
+                            Json(json!({
+                                "ticket": crate::kbs::write::double::ticket(OWNER),
+                                "expires_at": 1_900_000_000,
+                            }))
+                        })
+                        .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                }),
+            )
+            .route(
+                "/v1/registry/token",
+                post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+                    s2.lock().unwrap().push(("registry-token".into(), b));
+                    authed(&h)
+                        .then(|| {
+                            Json(json!({
+                                "registry": registry, "username": OWNER, "token": "pull-jwt",
+                                "expires_at": "2027-01-08T12:00:00Z",
+                            }))
+                        })
+                        .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let client = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
+        (client, seen)
     }
 }
 
@@ -415,14 +519,33 @@ mod tests {
         assert_eq!(c.account().await.unwrap(), OWNER);
         let t = c.registry_push_token().await.unwrap();
         assert_eq!((t.username.as_str(), t.token.as_str()), (OWNER, "jwt-1"));
+        c.registry_pull_token(MAX_PULL_TTL_SECONDS).await.unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].0, "account");
         assert_eq!(seen[1].0, "registry-token");
         assert_eq!(seen[1].4, json!({"scope": "push"}));
+        assert_eq!(seen[2].4, json!({"scope": "pull", "ttl_seconds": 2592000}));
         for (what, tok, auth, owner, _) in seen.iter() {
             assert_eq!(tok.as_deref(), Some("tok-1"), "{what}");
             assert_eq!((auth, owner), (&None, &None), "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_kbs_ticket_comes_from_the_token_and_never_prints() {
+        let (c, seen) = mock::serve("registry.ontriton.io").await;
+        let t = c.kbs_ticket().await.unwrap();
+        assert_eq!(t.ticket, format!("ticket:{}", mock::OWNER));
+        assert!(!format!("{t:?}").contains("ticket:"));
+        assert_eq!(seen.lock().unwrap()[0].0, "kbs-ticket");
+        let bad = Client::new(&c.base, Token::new("wrong").unwrap()).unwrap();
+        assert!(
+            bad.kbs_ticket()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("401")
+        );
     }
 
     #[tokio::test]

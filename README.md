@@ -1,6 +1,6 @@
 # triton
 
-`triton` is the Triton customer CLI. It is one binary with no daemon. `triton machine` handles Triton machines.
+`triton` is the Triton customer CLI. It is one binary with no daemon. `triton machine` handles Triton machines. `triton secret` stores secrets for them in the confidential KBS.
 
 `triton shreds` handles shred delivery. It is an optional feature, and the default build and the released binary leave it out. Build it with `cargo build --release -p triton --features shreds`, which also needs `bpf-linker` (see [Building](#building)).
 
@@ -62,7 +62,7 @@ triton machine --owner <account> image push oci:./app-layout --name app --tag v1
 
 The source is a Docker image name or `docker:<ref>`, which `docker save` exports (Docker 25 or newer). `oci:<path>` reads an OCI image layout directory or tar. An existing path also counts as `oci:`. An image index resolves to its linux/amd64 manifest.
 
-The target is `<registry>/<owner>/<name>:<tag>`. `--registry` (or `TRITON_REGISTRY`) sets the registry. The default is `registry.ontriton.io`, the scheduler's default `--owner-registry`. `--name` defaults to the last path part of the source name, and `--tag` to the source tag or `latest`. `--plain-http` uses HTTP, for the in-cluster registry `10.43.0.50:5000`.
+The target is `<registry>/<owner>/<name>:<tag>`. `--registry` (or `TRITON_REGISTRY`) sets the registry. The default is `registry.ontriton.io`, the scheduler's default `--owner-registry`. `--name` defaults to the last path part of the source name, and `--tag` to the source tag or `latest`. `--plain-http` uses HTTP. Use it only for a local development registry.
 
 Push needs `--owner`, because the registry scopes each account to `<owner>/`. It uses the registry credentials in `~/.docker/config.json` first. Otherwise it sends the owner and the API token as Basic auth.
 
@@ -89,7 +89,7 @@ The first `create` downloads `kata-tools-static-4.2.0-amd64.tar.zst` from the Ka
 
 ### KBS
 
-The guest attests to a Trustee KBS and fetches secrets from it. `create` puts these keys in the init-data `[data]` table:
+The guest attests to the confidential KBS at `https://kbs.ontriton.io` and fetches secrets from it. The scheduler accepts only that KBS URL in the init-data. `create` puts these keys in the init-data `[data]` table:
 
 | Key | Content |
 |---|---|
@@ -100,7 +100,7 @@ The guest attests to a Trustee KBS and fetches secrets from it. `create` puts th
 
 Before `create` writes these keys, it runs every `triton kbs verify` check against the KBS and takes the same flags: `--kbs-url`, `--release`, `--revocations` or `--no-revocations`, `--genesis` and `--min-tcb`. The default KBS is `https://kbs.ontriton.io`. The URL must be `https://`. The `cert` and `kbs_cert` values are the genesis CA certificate that the KBS sends with its leaf. Its key must equal the verified genesis `ca_pub`. `--no-kbs` leaves out both TOML files. With a KBS, `create` needs `--owner`.
 
-`--kbs-registry-auth` adds `[image] authenticated_registry_credentials_uri = "kbs:///<owner>/registry/auth"` to `cdh.toml`, so the guest pulls with credentials from the KBS. It also marks the in-cluster registry `10.43.0.50:5000` as plain HTTP. Store the credentials in the KBS first, or the pull fails.
+By default `cdh.toml` also gets `[image] authenticated_registry_credentials_uri = "kbs:///<owner>/registry/auth"` and a `registry_config` entry for `registry.ontriton.io`, so the guest pulls your private images with credentials from the KBS. Before `create` calls the scheduler, it gets a 30-day pull-only token from `POST /v1/registry/token` and a KBS write ticket from `POST /v1/kbs/ticket`. It then stores `{"auths":{"registry.ontriton.io":{"auth":"<base64 owner:token>"}}}` at `<owner>/registry/auth` through the KBS writer API. Each `create` refreshes the token. `--no-registry-auth` leaves out the `[image]` table and writes nothing; the guest then pulls only public images.
 
 The init-data is not secret. The host sees it in the Pod annotation, so it must hold no credentials.
 
@@ -122,7 +122,7 @@ The files have no trailing newline. `triton machine verify` and `triton machine 
 triton machine policy <id> --release kbs-v0.1.0 --revocations revocations.json
 ```
 
-`policy` shows the init-data that the scheduler runs the machine with, and the policy inside it. It then runs the same steps as `create` for the machine's spec and ID, and compares the two documents key by key. A changed key shows a line diff. Pass the same KBS flags and `--kbs-registry-auth` as at create. `policy` verifies the KBS again to get its genesis CA. The command exits non-zero when a key differs, when the two HOST_DATA values differ, or when the stored `host-data.hex` differs from the running init-data.
+`policy` shows the init-data that the scheduler runs the machine with, and the policy inside it. It then runs the same steps as `create` for the machine's spec and ID, and compares the two documents key by key. A changed key shows a line diff. Pass the same KBS flags and `--no-registry-auth` as at create. `policy` verifies the KBS again to get its genesis CA. The command exits non-zero when a key differs, when the two HOST_DATA values differ, or when the stored `host-data.hex` differs from the running init-data.
 
 The scheduler can lie about what it runs. `policy` shows what the scheduler reports. `verify` proves what the guest runs.
 
@@ -151,6 +151,25 @@ The guest attests to the Trustee KBS when it fetches a secret. The KBS then sign
 The broker verifies the AMD certificate chain from the ARK to the VCEK. `verify` trusts the broker for that step and checks the claims itself. A failed signature fails every check. The command prints the chip ID, TCB, measurement, init-data digest, owner and image, and exits non-zero on any failure.
 
 `--init-data` names the init-data file when another computer created the machine. `--vcpus` skips the scheduler lookup. `crates/triton/src/machine/snp-measurements-kata-4.2.0.json` holds the launch measurements that the scheduler also uses.
+
+## Secrets
+
+```bash
+triton secret put db-password --from-file ./db-password.txt --no-revocations
+printf '%s' "$API_KEY" | triton secret put api-key --no-revocations
+triton secret ls --no-revocations
+triton secret rm api-key --no-revocations
+```
+
+`triton secret` stores values in the confidential KBS for your machines. A machine reads a secret at `kbs:///<owner>/secret/<name>`. Inside the guest, the Confidential Data Hub serves it at `http://127.0.0.1:8006/cdh/resource/<owner>/secret/<name>`. The KBS releases it only to an attested machine whose init-data names your account.
+
+Each command runs every `triton kbs verify` check first and takes the same flags. It then gets a five-minute write ticket from `POST /v1/kbs/ticket` and calls the KBS writer API at `/triton/v1/resource/<owner>/...`. The TLS connection accepts only a leaf that the verified genesis CA signed for the KBS host, so the value is decrypted only inside the KBS VM. The writer API never returns a value: `ls` shows names only.
+
+- Names match `[a-z0-9][a-z0-9._-]{0,62}`.
+- A value is 1 byte to 64 KiB. `put` reads it from `--from-file` or stdin and replaces an existing value.
+- Every command takes `--json`.
+
+The CLI keeps the secret names, never the values, per KBS identity in `~/.local/share/triton/kbs/<genesis>/secrets.json`. A new KBS release with a new genesis starts empty. `put` and `ls` then list the names that you stored under an earlier identity of the same KBS URL and account, so you know what to put again. The registry credentials refresh at the next `machine create`.
 
 ## KBS verification
 
@@ -282,6 +301,18 @@ TRITON_KATA_TARBALL=/path/to/kata-tools-static-4.2.0-amd64.tar.zst \
 ## Releasing
 
 `.goreleaser.yaml` describes the CLI release build. The `GoReleaser config check` workflow checks it on each pull request that changes it. Only maintainers can push `v*` tags.
+
+The `CLI release` workflow (`.github/workflows/release.yml`) publishes the CLI. A maintainer pushes a signed annotated `vMAJOR.MINOR.PATCH` tag on a commit in `main`. A tag with a suffix, such as `v0.4.0-rc.1`, gives a pre-release. GoReleaser builds `triton` for Linux on amd64 and arm64 and writes `triton-checksums.txt`. The workflow signs the checksum file with cosign keyless signing, attests the build provenance of every binary, and creates the GitHub release. A manual run and a pull request that changes the workflow or `.goreleaser.yaml` run the same build as a dry run and publish nothing.
+
+To verify a CLI release:
+
+```bash
+sha256sum -c --ignore-missing triton-checksums.txt
+cosign verify-blob triton-checksums.txt --bundle triton-checksums.txt.sigstore.json \
+  --certificate-identity https://github.com/rpcpool/triton/.github/workflows/release.yml@refs/tags/<tag> \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify triton-linux-amd64 --repo rpcpool/triton --signer-workflow rpcpool/triton/.github/workflows/release.yml
+```
 
 The `KBS release` workflow (`.github/workflows/kbs-release.yml`) publishes the KBS image. A maintainer pushes a signed annotated `kbs-vMAJOR.MINOR.PATCH` tag on a commit in `main`. A tag with a suffix, such as `kbs-v0.1.0-rc1`, gives a pre-release. The workflow builds the image twice on clean runners, with no build cache, and stops if the two builds differ. Then it signs the checksum files with cosign keyless signing, attests the build provenance of every asset, and creates the GitHub release. A manual run of the workflow and a pull request that changes it run the same builds as a dry run. A dry run uploads the assets as a workflow artifact and signs and publishes nothing.
 
