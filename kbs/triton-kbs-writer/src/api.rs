@@ -18,7 +18,7 @@ use crate::trustee::Trustee;
 /// The largest resource value.
 pub const MAX_VALUE: usize = 64 * 1024;
 /// The most resources that one owner may store. A put of a new name beyond it gets 409.
-pub const MAX_RESOURCES_PER_OWNER: usize = 100;
+pub const MAX_RESOURCES_PER_OWNER: usize = 1000;
 /// The resource types that the writer accepts.
 pub const TYPES: [&str; 2] = ["registry", "secret"];
 
