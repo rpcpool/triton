@@ -2,7 +2,9 @@
 
 use triton_attest::genesis::{MAX_RECORD_LEN, parse_pin};
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Error, Expectations, GenesisDoc, GenesisRecord, Revocations};
+use triton_attest::{
+    Allowlist, Error, Expectations, GenesisDoc, GenesisRecord, Revocations, Roots,
+};
 
 const MEASUREMENT: [u8; 48] = [0x11; 48];
 
@@ -227,4 +229,30 @@ fn kds_urls_name_the_chip_and_tcb() {
             ),
         ]
     );
+}
+
+#[test]
+fn the_origin_check_ignores_releases_and_still_binds_the_report() {
+    // A MEASUREMENT that no allowlist holds: the origin check passes, the full check fails.
+    let old = record_with(ReportFields {
+        report_data: doc().hash().unwrap(),
+        measurement: [0x33; 48],
+        ..ReportFields::default()
+    });
+    let vcek = testing::VCEK_DER;
+    let o = old.verify_origin(vcek, &testing::roots()).unwrap();
+    assert_eq!(o.measurement, [0x33; 48]);
+    assert_eq!(o.tcb, testing::TCB);
+    assert_eq!(o.chip_id, testing::chip_id());
+    assert!(check(&old, &allowlist(MEASUREMENT, "0x30000")).is_err());
+    // The chain, the signature and REPORT_DATA still hold.
+    let err = old.verify_origin(vcek, &Roots::pinned().unwrap());
+    assert!(err.is_err());
+    let unbound = record_with(ReportFields::default());
+    let err = unbound.verify_origin(vcek, &testing::roots()).unwrap_err();
+    assert!(matches!(err, Error::ReportData), "{err}");
+    let mut forged = old.clone();
+    forged.report[0x90] ^= 1;
+    let err = forged.verify_origin(vcek, &testing::roots()).unwrap_err();
+    assert!(matches!(err, Error::BadSignature), "{err}");
 }
