@@ -70,7 +70,12 @@ pub fn serve_and_probe(
 ) -> Result<()> {
     trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
     crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
-    confine::own_dir(state_dir, confine::WRITER_INDEX, confine::WRITER.id)?;
+    confine::own_dir(
+        state_dir,
+        confine::WRITER_INDEX,
+        confine::WRITER.id,
+        confine::WRITER.id,
+    )?;
     let store = Path::new(config::KDS_STORE);
     trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
     for path in trustee::vcek_paths(store, reports.vcek()) {

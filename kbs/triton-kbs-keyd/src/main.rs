@@ -163,7 +163,12 @@ fn serve(
     trustee::prepare(dir, confine::KBS.id, confine::KBS.id)?;
     // Trustee and the writer read the admin key pair at start, so it exists before both.
     admin::prepare(std::path::Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
-    confine::own_dir(dir, confine::WRITER_INDEX, confine::WRITER.id)?;
+    confine::own_dir(
+        dir,
+        confine::WRITER_INDEX,
+        confine::WRITER.id,
+        confine::WRITER.id,
+    )?;
     let store = std::path::Path::new(config::KDS_STORE);
     trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
     trustee::stage_guest_vceks(store, &guests)?;
