@@ -74,7 +74,10 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         let writer = Writer::connect(&r.checked)?;
         kbs::store_registry_auth(client, &writer, &owner)
             .await
-            .context("store the registry pull credentials in the KBS")?;
+            .context(
+                "store the registry pull credentials in the KBS (--no-registry-auth creates a \
+                 machine that pulls public images only)",
+            )?;
     }
 
     let spec = Spec {
