@@ -2,7 +2,7 @@
 # `init` is the static triton-kbs-init from the flake's `kbs` output and becomes /sbin/triton-kbs-init.
 # `tini` is the static tini package (PID 1). `dmsetup` and `mke2fs` are static binaries for the data disk.
 # `trustee` holds Trustee's static `kbs` and `grpc-as`; the init runs them with `trusteeConfig`
-# and `trusteeAsConfig`. `trusteeSigner` is the token signer certificate that config trusts.
+# and `trusteeAsConfig`. The init writes the token signer key and certificate to tmpfs.
 # `testInit` is the INSECURE test init; only `testInitrd` uses it, never the measured image.
 # `writer` is the static triton-kbs-writer; `testWriter` also trusts the test ticket key and
 # only `testInitrd` holds it.
@@ -22,7 +22,6 @@
   trustee,
   trusteeConfig,
   trusteeAsConfig,
-  trusteeSigner,
 }:
 assert tini.version == "0.19.0";
 assert builtins.hashFile "sha256" ./kernel-kata-4.2.0.config == kata.kernelConfigSha256;
@@ -48,7 +47,6 @@ let
     "/sbin/triton-kbs-writer=${writer}"
     "/etc/trustee/kbs.toml=${trusteeConfig}"
     "/etc/trustee/as.json=${trusteeAsConfig}"
-    "/etc/trustee/no-token-signer.pem=${trusteeSigner}"
   ];
 
   sev-snp-measure = pkgs.python3Packages.buildPythonApplication rec {
@@ -196,7 +194,7 @@ let
         substitute ${./initramfs.list} list --replace-fail @init@ ${init} --replace-fail @tini@ ${tini}/bin/tini \
           --replace-fail @dmsetup@ ${dmsetup} --replace-fail @mke2fs@ ${mke2fs} \
           --replace-fail @kbs@ ${kbs} --replace-fail @kbsconfig@ ${trusteeConfig} \
-          --replace-fail @kbssigner@ ${trusteeSigner} --replace-fail @grpcas@ ${grpcAs} \
+          --replace-fail @grpcas@ ${grpcAs} \
           --replace-fail @asconfig@ ${trusteeAsConfig} --replace-fail @writer@ ${writer}
         mkdir $out
         gen_init_cpio -t 1 list > $out/initrd.cpio

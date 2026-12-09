@@ -25,6 +25,25 @@ pub fn floor(product: Product) -> Tcb {
         .expect("FLOORS has a row for every product")
 }
 
+/// The lowest TCB a guest may report to get KBS resources. It is separate from the seal floor.
+/// Turin: SEV FW 1.58.10, microcode 0x0b00217b. Genoa: SEV FW 1.58.04 (AMD-SB-3059).
+#[rustfmt::skip]
+pub const GUEST_FLOORS: [(Product, Tcb); 3] = [
+    //                                fmc        bootloader  tee      snp       microcode
+    (Product::Milan, Tcb { fmc: None,    bootloader: 4,  tee: 0, snp: 31, microcode: 222 }),
+    (Product::Genoa, Tcb { fmc: None,    bootloader: 10, tee: 0, snp: 30, microcode: 28 }),
+    (Product::Turin, Tcb { fmc: None,    bootloader: 3,  tee: 2, snp: 8,  microcode: 123 }),
+];
+
+/// The guest floor for `product`. Trustee's claims carry no FMC SVN, so no row has one.
+pub fn guest_floor(product: Product) -> Tcb {
+    GUEST_FLOORS
+        .iter()
+        .find(|(p, _)| *p == product)
+        .map(|(_, tcb)| *tcb)
+        .expect("GUEST_FLOORS has a row for every product")
+}
+
 /// The SVNs in a TCB_VERSION. `fmc` exists on Turin only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Tcb {
@@ -142,6 +161,22 @@ mod tests {
             let rows = FLOORS.iter().filter(|(p, _)| *p == product).count();
             assert_eq!(rows, 1, "{product}");
             assert_eq!(floor(product).fmc.is_some(), product.has_fmc(), "{product}");
+        }
+    }
+
+    #[test]
+    fn the_guest_floors_are_pinned() {
+        let row = |p| {
+            let t = guest_floor(p);
+            (t.fmc, t.bootloader, t.tee, t.snp, t.microcode)
+        };
+        assert_eq!(row(Product::Genoa), (None, 10, 0, 30, 28));
+        assert_eq!(row(Product::Turin), (None, 3, 2, 8, 123));
+        for product in Product::ALL {
+            assert_eq!(
+                GUEST_FLOORS.iter().filter(|(p, _)| *p == product).count(),
+                1
+            );
         }
     }
 

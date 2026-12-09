@@ -30,6 +30,7 @@ pub mod supervise;
 #[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
 pub mod test_boot;
 pub mod tls;
+pub mod token;
 pub mod trustee;
 
 #[cfg(all(feature = "insecure-test-boot", feature = "snp-diag"))]
@@ -37,6 +38,8 @@ compile_error!("insecure-test-boot and snp-diag are separate builds");
 
 #[cfg(test)]
 mod doubles;
+#[cfg(test)]
+mod policy_tests;
 #[cfg(test)]
 mod tests;
 
