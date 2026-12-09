@@ -866,11 +866,14 @@ jobs:
           echo '::endgroup::'
 
           echo '::group::Test initrd, a malformed guest VCEK list'
+          # The guest list check runs before the disk opens, so a bad list leaves the disk as it was.
           cp data.img guests.img
           # shellcheck disable=SC2046
           boot $test $(disk guests.img) $(guests guests-truncated.bin)
           fatal 'attestation: guest VCEK list: truncated'
+          if grep -E 'EXT4-fs|device-mapper: (integrity|crypt)|data disk slot|test: (genesis|unsealed|resealed|boot count)|header is blank' console.log; then exit 1; fi
           no_trustee
+          cmp guests.img data.img
           echo '::endgroup::'
 
           echo '::group::Test initrd, both slots corrupted'
