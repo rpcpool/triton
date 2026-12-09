@@ -1,6 +1,6 @@
 //! The host-side launcher of the KBS VM. It checks the image files against `SHA256SUMS`, reads
 //! the chip ID and REPORTED_TCB from `/dev/sev`, fetches and verifies the VCEK chain from AMD KDS,
-//! writes it as a GHCB certificate table and supervises QEMU. See `kbs/README.md`.
+//! writes it as a GHCB certificate table and supervises QEMU.
 
 pub mod app;
 pub mod args;
