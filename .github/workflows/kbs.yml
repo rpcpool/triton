@@ -108,7 +108,7 @@ jobs:
           test "$rev" = "$tagged"
 
       - name: Check that Trustee's default policies read only signed SNP claims
-        # The SNP signature does not cover these claims; see "SNP verifier" in kbs/README.md.
+        # The SNP signature does not cover these claims.
         run: |
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)

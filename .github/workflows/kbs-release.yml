@@ -91,7 +91,7 @@ jobs:
   build:
     name: Build ${{ matrix.leg }}
     # Two clean runners build every KBS part from source. They use no GitHub Actions cache and no artifact of the KBS workflow.
-    # Unmodified nixpkgs packages and toolchains may come from cache.nixos.org; kbs/README.md lists them.
+    # Unmodified nixpkgs packages and toolchains may come from cache.nixos.org.
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 330

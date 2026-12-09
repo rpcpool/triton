@@ -1,6 +1,6 @@
 {
   # The confidential KBS build. Its source holds kbs/ and the shared crates only, so a
-  # CLI-only commit leaves every KBS store path unchanged. See kbs/README.md.
+  # CLI-only commit leaves every KBS store path unchanged.
   description = "Triton confidential KBS";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/0dc498bfe49baeb18b0f9891e800b53bb2603193"; # nixos-26.05

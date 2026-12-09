@@ -25,4 +25,4 @@ Include the affected component (`triton shreds`, `triton machine`, `triton kbs`,
 
 ## Scope
 
-This repository holds the `triton` CLI, the SEV-SNP attestation crate and the confidential key broker (KBS) image. The KBS threat model is in `kbs/README.md`. Its "Not built yet" and "Known limitations" sections list gaps that are known and not vulnerabilities.
+This repository holds the `triton` CLI, the SEV-SNP attestation crate and the confidential key broker (KBS) image. The KBS trust model and its current limitations are at https://docs.triton.one/triton-machines. The limitations listed there are known and are not vulnerabilities.

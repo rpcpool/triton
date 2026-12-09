@@ -1,6 +1,6 @@
 # Body of kbs-snp-check (snp-check.nix sets $release, $diag, $matrix, $kata, $launcher, $verifier,
 # $kata_qemu_wrapper and $kbs_host). Boots SNP launches that each change one layer and prints every
-# console log. $verifier (triton-kbs-check) makes every pass/fail decision. See kbs/image/README.md.
+# console log. $verifier (triton-kbs-check) makes every pass/fail decision.
 work=${KBS_CHECK_WORK:-/work}
 run_timeout=${KBS_CHECK_RUN_TIMEOUT:-120}
 release_timeout=${KBS_CHECK_RELEASE_TIMEOUT:-300}
