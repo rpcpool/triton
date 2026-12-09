@@ -610,8 +610,8 @@ pub fn render(c: &Checked) -> String {
     );
     for l in &c.live {
         out.push_str(&format!(
-            "live         {} measurement {} tcb {} generation {} grants {}: signed by the genesis CA\n",
-            l.release, l.measurement, l.tcb, l.generation, l.grants
+            "live         {} measurement {} tcb {} generation {} chain head {} grants {}: signed by the genesis CA\n",
+            l.release, l.measurement, l.tcb, l.generation, l.chain_head, l.grants
         ));
     }
     out.push_str(&format!(
@@ -870,7 +870,10 @@ pub(crate) mod tests {
             "authority    {} (the release workflow)\n",
             c.handoff_authority
         )));
-        assert!(text.contains("generation 0 grants 0: signed"));
+        assert!(text.contains(&format!(
+            "generation 0 chain head {} grants 0: signed",
+            c.genesis
+        )));
     }
 
     #[test]

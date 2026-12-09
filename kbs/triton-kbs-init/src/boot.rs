@@ -56,9 +56,15 @@ pub fn check_format(dir: &Path, release: &str) -> Result<u32> {
         return Ok(1);
     }
     let mut raw = Vec::new();
+    // One byte past the limit shows an oversized marker, which stops the boot.
     fs::File::open(&path)
-        .and_then(|f| f.take(MAX_FORMAT_LEN).read_to_end(&mut raw))
+        .and_then(|f| f.take(MAX_FORMAT_LEN + 1).read_to_end(&mut raw))
         .map_err(io)?;
+    if raw.len() as u64 > MAX_FORMAT_LEN {
+        return Err(Error::Disk(format!(
+            "{FORMAT_FILE} is larger than {MAX_FORMAT_LEN} bytes"
+        )));
+    }
     let format: Format = serde_json::from_slice(&raw)
         .map_err(|e| Error::Disk(format!("{FORMAT_FILE} is not a layout marker: {e}")))?;
     if format.v == 0 {

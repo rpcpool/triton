@@ -305,6 +305,18 @@ fn genesis_writes_the_layout_marker_and_later_boots_check_it() {
             .to_string()
             .starts_with("data disk: ")
     );
+    // A valid marker padded past the size limit, with or without trailing garbage, stops too.
+    for tail in ["", "garbage"] {
+        let padded = format!("{marker}{}{tail}", " ".repeat(4096));
+        std::fs::write(&path, &padded).unwrap();
+        let err = start(RELEASE).unwrap_err();
+        assert!(err.to_string().contains("larger than 4096 bytes"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), padded);
+    }
+    // A marker of exactly the limit still reads.
+    let full = format!("{marker}{}", " ".repeat(4096 - marker.len()));
+    std::fs::write(&path, &full).unwrap();
+    assert_eq!(boot::check_format(&disk.dir, RELEASE).unwrap(), 1);
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
