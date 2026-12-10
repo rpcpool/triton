@@ -42,6 +42,9 @@ struct Fake {
     list_fails: bool,
     /// Answers every write and delete with 500 and changes nothing.
     writes_fail: bool,
+    /// Sends the name list in pieces of this size, with a short wait before each, as a large
+    /// list arrives from Trustee.
+    list_pieces: Option<usize>,
     /// The writer's index directory, and for each write or delete whether the marker was there.
     index: std::path::PathBuf,
     marked: Vec<(Method, bool)>,
@@ -88,7 +91,55 @@ fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
         && acl
 }
 
-async fn fake_trustee(State(shared): State<Shared>, request: Request) -> (StatusCode, Bytes) {
+/// A body that sends its pieces one at a time, with a wait of 2 ms before each.
+struct Pieces {
+    pieces: std::collections::VecDeque<Bytes>,
+    wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl hyper::body::Body for Pieces {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        use std::future::Future as _;
+        let this = &mut *self;
+        let wait = this.wait.get_or_insert_with(|| {
+            Box::pin(tokio::time::sleep(std::time::Duration::from_millis(2)))
+        });
+        if wait.as_mut().poll(cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        this.wait = None;
+        std::task::Poll::Ready(
+            this.pieces
+                .pop_front()
+                .map(|p| Ok(hyper::body::Frame::data(p))),
+        )
+    }
+}
+
+async fn fake_trustee(State(shared): State<Shared>, request: Request) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let pieces = {
+        let (fake, _) = &*shared;
+        fake.lock().unwrap().list_pieces
+    };
+    let (status, body) = fake_answer(shared, request).await;
+    match pieces {
+        Some(size) if status == StatusCode::OK && body.len() > size => {
+            let pieces = body.chunks(size).map(Bytes::copy_from_slice).collect();
+            let body = axum::body::Body::new(Pieces { pieces, wait: None });
+            (status, body).into_response()
+        }
+        _ => (status, body).into_response(),
+    }
+}
+
+async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
     let (fake, key) = &*shared;
     let admin = admin_ok(key, &request);
     let method = request.method().clone();
@@ -159,6 +210,15 @@ async fn harness() -> Harness {
 
 /// A writer on the index at `index` and a fake Trustee that holds `store`. Not reconciled.
 async fn harness_on(index: std::path::PathBuf, store: BTreeMap<String, Vec<u8>>) -> Harness {
+    harness_with(index, store, std::time::Duration::from_secs(10)).await
+}
+
+/// The same with a Trustee time limit of `limit`.
+async fn harness_with(
+    index: std::path::PathBuf,
+    store: BTreeMap<String, Vec<u8>>,
+    limit: std::time::Duration,
+) -> Harness {
     let admin = SigningKey::from_slice(&[0x33; 48]).unwrap();
     let fake = Fake {
         store,
@@ -174,7 +234,7 @@ async fn harness_on(index: std::path::PathBuf, store: BTreeMap<String, Vec<u8>>)
     tokio::spawn(async move { axum::serve(trustee, fake).await.unwrap() });
     let app = App::new(
         Keys::from_json(testing::TEST_TICKET_KEYS).unwrap(),
-        Trustee::new(trustee_addr, AdminKey::from_signing_key(admin)),
+        Trustee::new(trustee_addr, AdminKey::from_signing_key(admin)).with_timeout(limit),
         clock,
         Index::open(&index).unwrap(),
     );
@@ -920,6 +980,56 @@ async fn a_put_after_a_failed_sync_syncs_the_marker_first() {
     );
     assert_eq!(h.stored().len(), 2);
     h.check_calls();
+}
+
+/// A store of `n` names of one owner, none in the index yet.
+fn big_store(n: usize) -> BTreeMap<String, Vec<u8>> {
+    (0..n)
+        .map(|i| (format!("{TEST_OWNER}/secret/s{i:04}"), vec![1]))
+        .collect()
+}
+
+/// A rebuild on a slow disk takes longer than the Trustee time limit, which bounds each wait
+/// for Trustee and not the work on the index.
+#[tokio::test]
+async fn a_rebuild_slower_than_the_trustee_limit_completes() {
+    let limit = std::time::Duration::from_millis(300);
+    let h = harness_with(index_dir(), big_store(60), limit).await;
+    h.shared.0.lock().unwrap().list_pieces = Some(256);
+    h.app.index.slow_syncs(std::time::Duration::from_millis(10));
+    let started = std::time::Instant::now();
+    let done = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+    assert!(started.elapsed() > limit);
+    assert_eq!((done.stored, done.added, done.removed), (60, 60, 0));
+    assert_eq!(h.markers().len(), 60);
+}
+
+/// The index work of a rebuild runs off the request threads: a timer on the same runtime fires
+/// on time while the rebuild runs.
+#[tokio::test]
+async fn a_rebuild_does_not_hold_up_the_runtime() {
+    let h = harness_with(
+        index_dir(),
+        big_store(60),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    h.shared.0.lock().unwrap().list_pieces = Some(1024);
+    h.app.index.slow_syncs(std::time::Duration::from_millis(10));
+    let app = h.app.clone();
+    let rebuild = tokio::spawn(async move { reconcile(&app).await.map_err(|e| e.to_string()) });
+    let mut late = std::time::Duration::ZERO;
+    while !rebuild.is_finished() {
+        let started = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        late = late.max(started.elapsed());
+    }
+    rebuild.await.unwrap().unwrap();
+    assert_eq!(h.markers().len(), 60);
+    assert!(
+        late < std::time::Duration::from_millis(200),
+        "a timer fired {late:?} late"
+    );
 }
 
 #[test]

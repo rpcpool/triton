@@ -190,23 +190,32 @@ pub struct Reconciled {
 /// When Trustee cannot list, it fails and removes no marker.
 pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Display + Send>> {
     let _writes = app.writes.all().await;
-    // Pass one: each stored name is noted in `seen` and gets its marker when it has none.
-    let mut seen = Seen::new();
-    let (mut stored, mut added) = (0, 0);
+    // Pass one: a blocking thread takes each stored name from a bounded queue, notes it in
+    // `seen`, and marks it when it has no marker.
+    let (names, mut queue) = tokio::sync::mpsc::channel::<String>(NAME_QUEUE);
     let index = app.index.clone();
-    let mut each = |name: String| {
-        if let Some(resource) = Resource::from_stored(&name) {
-            seen.add(&name);
-            stored += 1;
-            if !index.contains(&resource)? {
-                added += usize::from(index.mark(&resource)?);
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut seen = Seen::new();
+        let (mut stored, mut added) = (0, 0);
+        while let Some(name) = queue.blocking_recv() {
+            if let Some(resource) = Resource::from_stored(&name) {
+                seen.add(&name);
+                stored += 1;
+                if !index.contains(&resource)? {
+                    added += usize::from(index.mark(&resource)?);
+                }
             }
         }
-        Ok(())
+        Ok::<_, std::io::Error>((seen, stored, added))
+    });
+    let listed = app.trustee.names((app.clock)(), names).await;
+    let worked = worker.await.map_err(std::io::Error::other).and_then(|r| r);
+    // An index error stops the worker, and Trustee's list then fails as `Stopped`.
+    let (seen, stored, added) = match (listed, worked) {
+        (_, Err(e)) => return Err(Box::new(e)),
+        (Err(e), Ok(_)) => return Err(Box::new(e)),
+        (Ok(()), Ok(done)) => done,
     };
-    if let Err(e) = app.trustee.names((app.clock)(), &mut each).await {
-        return Err(Box::new(e));
-    }
     // Pass two: a marker whose name was not seen has no resource.
     let changed = app
         .index(move |index| {
@@ -240,6 +249,9 @@ pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Displa
         Err(e) => Err(Box::new(e)),
     }
 }
+
+/// The stored names that wait for the reconcile worker. It bounds the memory of a long list.
+const NAME_QUEUE: usize = 256;
 
 /// The stored names that one reconcile saw, as a Bloom filter of a fixed 1 MiB. It never
 /// misses a name that it saw. It can take an unseen name for a seen one, and then a marker

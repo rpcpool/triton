@@ -43,6 +43,7 @@ pub struct Index {
 struct TestHooks {
     syncs: std::sync::atomic::AtomicU64,
     faults: Mutex<(u32, Option<(u64, u64)>)>,
+    delay: Mutex<std::time::Duration>,
 }
 
 /// The file in the index directory that says the index covers the store. No owner has this name.
@@ -143,6 +144,7 @@ impl Index {
             self.test
                 .syncs
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(*self.test.delay.lock().unwrap());
             let mut faults = self.test.faults.lock().unwrap();
             let (left, target) = *faults;
             let hit = match (dir, target) {
@@ -194,6 +196,12 @@ impl Index {
     #[cfg(test)]
     pub(crate) fn syncs(&self) -> u64 {
         self.test.syncs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Makes every sync take `delay`, as a slow disk does.
+    #[cfg(test)]
+    pub(crate) fn slow_syncs(&self, delay: std::time::Duration) {
+        *self.test.delay.lock().unwrap() = delay;
     }
 
     /// Fails the next `n` syncs of the directory at `target` with `EIO`, and the syncs of the

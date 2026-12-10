@@ -29,12 +29,9 @@ pub enum StoreError {
     Status(StatusCode),
     #[error("Trustee answered a bad name list")]
     BadList,
-    #[error("index: {0}")]
-    Index(std::io::Error),
+    #[error("the index stopped taking names")]
+    Stopped,
 }
-
-/// Takes one stored name at a time from [`Trustee::names`].
-pub type NameSink<'a> = &'a mut (dyn FnMut(String) -> std::io::Result<()> + Send);
 
 pub struct Trustee {
     addr: SocketAddr,
@@ -49,6 +46,13 @@ impl Trustee {
             admin,
             timeout: Duration::from_secs(10),
         }
+    }
+
+    /// The same with another time limit, for the tests.
+    #[cfg(test)]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Stores `value` under `resource`, replacing any stored value.
@@ -69,32 +73,36 @@ impl Trustee {
         .await
     }
 
-    /// Gives every stored name to `each`, as Trustee lists them. Only [`crate::api::reconcile`]
-    /// calls this, when the writer starts. The answer is read as a stream, and one name is in
-    /// memory at a time.
-    pub async fn names(&self, now: i64, each: NameSink<'_>) -> Result<(), StoreError> {
-        let mut names = NameFilter::new("");
-        names.sink = Some(each);
+    /// Sends every stored name to `names`, as Trustee lists them. Only [`crate::api::reconcile`]
+    /// calls this, when the writer starts. The answer is read as a stream, and the names of one
+    /// piece wait in memory until `names` takes them.
+    pub async fn names(
+        &self,
+        now: i64,
+        names: tokio::sync::mpsc::Sender<String>,
+    ) -> Result<(), StoreError> {
+        let mut filter = NameFilter::new("");
         self.call(
             Method::GET,
             "/kbs/v0/resource",
             Bytes::new(),
             now,
-            Some(&mut names),
+            Some((&mut filter, &names)),
         )
         .await?;
-        names.finish().map(drop)
+        filter.finish().map(drop)
     }
 
-    /// Sends one admin request. With `names` the answer goes through the filter; without, it
-    /// is at most `MAX_REPLY` bytes and dropped.
+    /// Sends one admin request. With `names` the answer goes through the filter to the channel;
+    /// without, it is at most `MAX_REPLY` bytes and dropped. The time limit bounds the whole
+    /// call, or with `names` each wait for Trustee, so a slow reader does not fail the list.
     async fn call(
         &self,
         method: Method,
         path: &str,
         body: Bytes,
         now: i64,
-        names: Option<&mut NameFilter<'_>>,
+        names: Option<(&mut NameFilter, &tokio::sync::mpsc::Sender<String>)>,
     ) -> Result<(), StoreError> {
         let request = Request::builder()
             .method(method)
@@ -107,37 +115,59 @@ impl Trustee {
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(Body::from(body))
             .map_err(|e| StoreError::Unreachable(e.to_string()))?;
-        timeout(self.timeout, self.send(request, names))
+        if names.is_some() {
+            return self.send(request, names).await;
+        }
+        self.step(self.send(request, None)).await?
+    }
+
+    /// Waits for `future` for at most the time limit.
+    async fn step<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T, StoreError> {
+        timeout(self.timeout, future)
             .await
-            .map_err(|_| StoreError::Unreachable("timeout".into()))?
+            .map_err(|_| StoreError::Unreachable("timeout".into()))
     }
 
     async fn send(
         &self,
         request: Request<Body>,
-        names: Option<&mut NameFilter<'_>>,
+        names: Option<(&mut NameFilter, &tokio::sync::mpsc::Sender<String>)>,
     ) -> Result<(), StoreError> {
         let err = |e: &dyn std::fmt::Display| StoreError::Unreachable(e.to_string());
-        let tcp = TcpStream::connect(self.addr).await.map_err(|e| err(&e))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-            .await
+        let tcp = self
+            .step(TcpStream::connect(self.addr))
+            .await?
+            .map_err(|e| err(&e))?;
+        let (mut sender, conn) = self
+            .step(hyper::client::conn::http1::handshake(TokioIo::new(tcp)))
+            .await?
             .map_err(|e| err(&e))?;
         let conn = tokio::spawn(conn);
         let result = async {
-            let response = sender.send_request(request).await.map_err(|e| err(&e))?;
+            let response = self
+                .step(sender.send_request(request))
+                .await?
+                .map_err(|e| err(&e))?;
             if response.status() != StatusCode::OK {
                 return Err(StoreError::Status(response.status()));
             }
             let mut body = response.into_body();
-            let Some(names) = names else {
+            let Some((filter, names)) = names else {
                 return to_bytes(Body::new(body), MAX_REPLY)
                     .await
                     .map(drop)
                     .map_err(|e| err(&e));
             };
-            while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+            while let Some(frame) = self
+                .step(poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)))
+                .await?
+            {
                 if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
-                    names.feed(data)?;
+                    filter.feed(data)?;
+                }
+                for name in filter.take() {
+                    let taken = self.step(names.send(name)).await?;
+                    taken.map_err(|_| StoreError::Stopped)?;
                 }
             }
             Ok(())
@@ -151,11 +181,9 @@ impl Trustee {
 /// Reads a JSON array of strings in pieces and keeps the strings that start with a prefix:
 /// `<owner>/` for one owner, or nothing for every name. A string longer than a resource name
 /// is dropped as it is read.
-pub(crate) struct NameFilter<'a> {
+pub(crate) struct NameFilter {
     prefix: String,
     kept: Vec<String>,
-    /// Takes each name in place of `kept`.
-    sink: Option<NameSink<'a>>,
     /// The bytes of the string being read. `None` between strings.
     name: Option<Vec<u8>>,
     /// The string being read cannot be a resource name: it has an escape or is too long.
@@ -165,7 +193,7 @@ pub(crate) struct NameFilter<'a> {
     closed: bool,
 }
 
-impl NameFilter<'_> {
+impl NameFilter {
     /// A filter for the names of `owner`. An empty owner keeps every name.
     pub(crate) fn new(owner: &str) -> Self {
         let prefix = if owner.is_empty() {
@@ -176,7 +204,6 @@ impl NameFilter<'_> {
         Self {
             prefix,
             kept: Vec::new(),
-            sink: None,
             name: None,
             skip: false,
             escape: false,
@@ -209,11 +236,7 @@ impl NameFilter<'_> {
             } else if b == b'"' {
                 if !self.skip && name.starts_with(self.prefix.as_bytes()) {
                     let name = String::from_utf8(std::mem::take(name));
-                    let name = name.map_err(|_| StoreError::BadList)?;
-                    match &mut self.sink {
-                        Some(sink) => sink(name).map_err(StoreError::Index)?,
-                        None => self.kept.push(name),
-                    }
+                    self.kept.push(name.map_err(|_| StoreError::BadList)?);
                 }
                 self.name = None;
             } else if !self.skip {
@@ -225,6 +248,11 @@ impl NameFilter<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The names kept so far. The filter keeps none of them.
+    pub(crate) fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.kept)
     }
 
     pub(crate) fn finish(self) -> Result<Vec<String>, StoreError> {
