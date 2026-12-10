@@ -1,8 +1,8 @@
 //! `triton-kbs-keyd`: mounts the VM filesystems, unseals TMK or runs genesis on a blank disk,
 //! opens the encrypted data area, derives the KBS keys, and supervises the services. It signs
-//! the RA-TLS leaf and makes the evidence for the front over one typed channel, and it accepts no
-//! network connection itself: once the services run, a seccomp filter refuses it every network
-//! call. Every fatal error powers the VM off. Logs hold no keys.
+//! the RA-TLS leaf, makes the evidence and decides each handoff for the front over one typed
+//! channel. It accepts no network connection itself: once the services run, a seccomp filter
+//! refuses it every network call. Every fatal error powers the VM off. Logs hold no keys.
 
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::convert::Infallible> {
@@ -23,7 +23,11 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
         return diag();
     }
     let device = mounts::data_device(config::DATA_DEVICE)?;
-    let disk = disk::Dm::new(device, config::DATA_FSTYPE, config::STATE_DIR)?;
+    let disk = std::sync::Arc::new(disk::Dm::new(
+        device,
+        config::DATA_FSTYPE,
+        config::STATE_DIR,
+    )?);
     mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
     // Before any other process exists: no ptrace attach and no core dump for the life of the VM.
     confine::apply_sysctls(std::path::Path::new(config::SYSCTL_DIR))?;
@@ -38,15 +42,15 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     let services = supervise::services(config::CHILD_COMMAND)?;
 
     if cfg!(feature = "insecure-test-boot") {
-        return test_boot(runtime, &disk, services);
+        return test_boot(runtime, disk, services);
     }
-    serve(runtime, &disk, services)
+    serve(runtime, disk, services)
 }
 
 #[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
 fn test_boot(
     runtime: &tokio::runtime::Runtime,
-    disk: &dyn triton_kbs_keyd::disk::Storage,
+    disk: std::sync::Arc<triton_kbs_keyd::disk::Dm>,
     services: Vec<triton_kbs_keyd::supervise::Service>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     Err(triton_kbs_keyd::test_boot::run(runtime, disk, services))
@@ -55,7 +59,7 @@ fn test_boot(
 #[cfg(all(target_os = "linux", not(feature = "insecure-test-boot")))]
 fn test_boot(
     _: &tokio::runtime::Runtime,
-    _: &dyn triton_kbs_keyd::disk::Storage,
+    _: std::sync::Arc<triton_kbs_keyd::disk::Dm>,
     _: Vec<triton_kbs_keyd::supervise::Service>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     Err(triton_kbs_keyd::Error::Config("not a test build".into()))
@@ -76,22 +80,23 @@ fn diag() -> triton_kbs_keyd::Result<std::convert::Infallible> {
 #[cfg(target_os = "linux")]
 fn serve(
     runtime: &tokio::runtime::Runtime,
-    disk: &dyn triton_kbs_keyd::disk::Storage,
+    disk: std::sync::Arc<triton_kbs_keyd::disk::Dm>,
     services: Vec<triton_kbs_keyd::supervise::Service>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     use std::sync::Arc;
 
     use triton_kbs_keyd::boot::{self, Origin};
+    use triton_kbs_keyd::disk::Storage as _;
     use triton_kbs_keyd::endorse::{self, Endorsed};
     use triton_kbs_keyd::sev_guest::SevGuest;
     use triton_kbs_keyd::{
-        Error, admin, config, confine, front, keys, mounts, ratls, sandbox, supervise, token,
-        trustee,
+        Error, admin, config, confine, front, handoff, keys, mounts, ratls, sandbox, supervise,
+        token, trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
     // before the firmware is touched.
-    let header = boot::read_header(disk)?;
+    let header = boot::read_header(disk.as_ref())?;
     let names = config::server_names()?;
     let guest = Arc::new(SevGuest::open()?);
     let roots = triton_attest::Roots::pinned()?;
@@ -123,7 +128,7 @@ fn serve(
     // The product comes from the VCEK that chains to a pinned ASK.
     let min_tcb = config::min_seal_tcb(reports.product());
     let boot::Booted { state, origin, .. } = boot::start(
-        disk,
+        disk.as_ref(),
         &header,
         guest.as_ref(),
         &me,
@@ -139,9 +144,26 @@ fn serve(
         eprintln!("triton-kbs-keyd: wrote {}", path.display());
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
-    boot::check_generation_0_authority(&record.doc)?;
+    boot::check_authority(&record.doc, state.generation)?;
     eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
     let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
+    // The sender unseals the state again for each grant. It keeps no copy of TMK.
+    let sealed = Arc::new(handoff::OnDisk {
+        disk: disk.clone(),
+        psp: guest.clone(),
+        me,
+        min_tcb,
+    });
+    let verifier = Arc::new(handoff::relverify::Spawned::new(runtime.handle().clone())?);
+    let (sender, chain) = handoff::Sender::start(
+        handoff::Build::compiled(config::RELEASE)?,
+        &state,
+        &record,
+        sealed,
+        reports.clone(),
+        roots.clone(),
+        verifier,
+    )?;
     // Nothing below needs TMK. Dropping the Zeroizing copy wipes it.
     let triton_kbs_keyd::seal::State {
         tmk, state_version, ..
@@ -153,7 +175,8 @@ fn serve(
         &record.hash()?,
         config::RELEASE,
         &names,
-    )?;
+    )?
+    .with_chain(chain);
     // Each service reads only its own files: the AS the token key and the VCEK store, the KBS
     // its storage, the writer the admin key.
     token::write(
@@ -184,7 +207,8 @@ fn serve(
         roots,
         record.to_json()?,
         front::Limits::default(),
-    );
+    )
+    .with_handoff(sender);
     // The key holder binds the public port and never accepts on it. Each front gets the socket.
     let link = Arc::new(front::Link::bind(config::LISTEN, Arc::new(context))?);
     let services = supervise::link_front(services, link)?;

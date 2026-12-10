@@ -1,6 +1,6 @@
 //! INSECURE TEST BUILD only: answers the front with test-signed reports, starts the services
 //! under the supervisor and checks the public paths through the front, Trustee's admin paths,
-//! its stored policy, the service identities and a restart of the front.
+//! its stored policy, the service identities, a restart of the front and a handoff.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -59,15 +59,38 @@ const ADMIN: [(&str, &str); 8] = [
 ];
 
 /// Serves as the release init does, starts `argv` and probes until done.
+/// What the boot found on the data disk.
+pub struct Instance<'a> {
+    pub state_dir: &'a Path,
+    pub state: &'a State,
+    pub record: &'a GenesisRecord,
+}
+
+/// The handoff sender of the boot, its chain position and its release verifier.
+pub struct Handoff {
+    pub sender: Arc<crate::handoff::Sender>,
+    pub chain: Arc<crate::handoff::Chain>,
+    pub verifier: Arc<crate::handoff::relverify::Spawned>,
+}
+
 pub fn serve_and_probe(
     runtime: &tokio::runtime::Runtime,
-    state_dir: &Path,
-    state: &State,
-    record: &GenesisRecord,
+    instance: Instance<'_>,
     reports: Arc<Endorsed>,
     guests: &[(Vcek, Vec<u8>)],
     services: Vec<supervise::Service>,
+    handoff: Handoff,
 ) -> Result<()> {
+    let Instance {
+        state_dir,
+        state,
+        record,
+    } = instance;
+    let Handoff {
+        sender,
+        chain,
+        verifier,
+    } = handoff;
     trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
     crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
     confine::own_dir(
@@ -109,7 +132,7 @@ pub fn serve_and_probe(
     let issuer = |keys: &DerivedKeys| {
         Issuer::new(keys, state.state_version, &record.hash()?, RELEASE, &names)
     };
-    let live = issuer(&keys)?;
+    let live = issuer(&keys)?.with_chain(chain);
     let ca = live.ca_der().to_vec();
     // The boot smoke runner fetches through the forwarded port, then asks for this nonce.
     let external = Arc::new(Notify::new());
@@ -122,7 +145,8 @@ pub fn serve_and_probe(
         testing::roots(),
         genesis_json.clone(),
         Limits::default(),
-    );
+    )
+    .with_handoff(sender);
     context.on_evidence = Some(Box::new(move |nonce| {
         if *nonce == EXTERNAL_NONCE {
             called.notify_one();
@@ -144,6 +168,7 @@ pub fn serve_and_probe(
     // thread that starts before this one enters the key holder filter.
     let (done, probed) = tokio::sync::oneshot::channel();
     let state_dir = state_dir.to_owned();
+    let record = record.clone();
     let probes = move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -151,7 +176,7 @@ pub fn serve_and_probe(
             .map_err(|e| Error::Io("probe runtime".into(), e));
         let result = runtime.and_then(|runtime| {
             runtime.block_on(async {
-                probe(port, &ca, &state_dir, &keys, probe_link).await?;
+                probe(port, &ca, &state_dir, &keys, probe_link, &record, verifier).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => eprintln!("triton-kbs-keyd: test: request over the forwarded port"),
                     Err(_) => {
@@ -216,6 +241,8 @@ async fn probe(
     state_dir: &Path,
     keys: &DerivedKeys,
     probe_link: Arc<Link>,
+    record: &GenesisRecord,
+    verifier: Arc<crate::handoff::relverify::Spawned>,
 ) -> Result<()> {
     let client = Client::new(port, ca)?;
     let started = Instant::now();
@@ -308,6 +335,8 @@ async fn probe(
     released(&client, keys).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
+    super::handoff::verifier_probe(verifier).await?;
+    super::handoff::probe(&client, record).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -851,7 +880,7 @@ async fn writer_index(client: &Client, state_dir: &Path) -> Result<()> {
 
 const PROBE_NONCE: [u8; 32] = [0x6e; 32];
 
-fn evidence_path() -> String {
+pub(super) fn evidence_path() -> String {
     format!("{}?nonce={}", evidence::PATH, hex::encode(PROBE_NONCE))
 }
 
@@ -892,7 +921,7 @@ fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
 
 /// Verifies an evidence answer as the CLI does: the report binds the nonce and the binding doc,
 /// and the binding doc names the key of the leaf that served it.
-fn check_evidence(answer: &Response) -> Result<()> {
+pub(super) fn check_evidence(answer: &Response) -> Result<()> {
     use base64::Engine as _;
     use x509_cert::der::{DecodePem as _, Encode as _};
     let bad = |e: String| Error::Supervise(format!("test probe: evidence: {e}"));
@@ -964,12 +993,12 @@ async fn restart(client: &Client) -> Result<()> {
     Ok(())
 }
 
-struct Response {
-    status: u16,
+pub(super) struct Response {
+    pub(super) status: u16,
     head: String,
-    body: String,
+    pub(super) body: String,
     /// The leaf certificate of the TLS connection. Empty for a plain request.
-    leaf: Vec<u8>,
+    pub(super) leaf: Vec<u8>,
 }
 
 impl Response {
@@ -981,7 +1010,7 @@ impl Response {
     }
 }
 
-struct Client {
+pub(super) struct Client {
     port: u16,
     connector: TlsConnector,
 }
@@ -1004,7 +1033,7 @@ impl Client {
     }
 
     /// One request over TLS to the public listener, checked against the KBS CA.
-    async fn tls(
+    pub(super) async fn tls(
         &self,
         method: &str,
         path: &str,

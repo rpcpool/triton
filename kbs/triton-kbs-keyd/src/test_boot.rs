@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use hkdf::Hkdf;
 use sha2::Sha256;
-use triton_attest::{GenesisRecord, Tcb, testing};
+use triton_attest::{GenesisRecord, testing};
 use zeroize::Zeroizing;
 
 use crate::boot::{self, Header, Origin};
@@ -19,6 +19,7 @@ use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
 use crate::{Error, Result, trustee};
 
 mod confined;
+mod handoff;
 mod probe;
 
 pub use confined::child_probe;
@@ -97,7 +98,7 @@ impl DerivedKeySource for FixedPsp {
 /// probes it, then returns the reason to power off.
 pub fn run(
     runtime: &tokio::runtime::Runtime,
-    disk: &dyn Storage,
+    disk: Arc<crate::disk::Dm>,
     services: Vec<crate::supervise::Service>,
 ) -> Error {
     // As in the release boot, the VCEK and guest list checks run before genesis touches the disk.
@@ -107,18 +108,48 @@ pub fn run(
             triton_attest::guestvceks::MAX_LEN,
         )?;
         let guests = trustee::guest_vceks(raw.as_deref(), &testing::roots())?;
-        let (state, record) = boot_once(disk)?;
+        let (state, record) = boot_once(disk.as_ref())?;
         if services.is_empty() {
             return Ok(());
         }
-        probe::serve_and_probe(
-            runtime,
-            disk.state_dir(),
+        let verifier = Arc::new(crate::handoff::relverify::Spawned::new(
+            runtime.handle().clone(),
+        )?);
+        // The test chain's TCB is below every release floor, so this sender has none.
+        let build = crate::handoff::Build {
+            floors: vec![(reports.product(), handoff::ZERO_TCB)],
+            ..crate::handoff::Build::compiled(RELEASE)?
+        };
+        let sealed = Arc::new(crate::handoff::OnDisk {
+            disk: disk.clone(),
+            psp: Arc::new(FixedPsp),
+            me: IDENTITY,
+            min_tcb: handoff::ZERO_TCB,
+        });
+        let (sender, chain) = crate::handoff::Sender::start(
+            build,
             &state,
             &record,
+            sealed,
+            reports.clone(),
+            testing::roots(),
+            verifier.clone(),
+        )?;
+        probe::serve_and_probe(
+            runtime,
+            probe::Instance {
+                state_dir: disk.state_dir(),
+                state: &state,
+                record: &record,
+            },
             reports,
             &guests,
             services,
+            probe::Handoff {
+                sender,
+                chain,
+                verifier,
+            },
         )
     });
     match probed {
@@ -127,21 +158,18 @@ pub fn run(
     }
 }
 
+/// The identity that every test boot seals to.
+const IDENTITY: Identity = Identity {
+    policy: 0x30000,
+    measurement: [0; 48],
+    committed_tcb: [0; 8],
+    turin: false,
+};
+
 fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
     eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
-    let me = Identity {
-        policy: 0x30000,
-        measurement: [0; 48],
-        committed_tcb: [0; 8],
-        turin: false,
-    };
-    let min = Tcb {
-        bootloader: 0,
-        tee: 0,
-        snp: 0,
-        microcode: 0,
-        fmc: None,
-    };
+    let me = IDENTITY;
+    let min = handoff::ZERO_TCB;
     // The same header rules as the release boot: only a blank header runs genesis.
     let header = boot::read_header(disk)?;
     let booted = boot::start(disk, &header, &FixedPsp, &me, RELEASE, &min)?;
@@ -174,7 +202,7 @@ fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
         eprintln!("triton-kbs-keyd: test: wrote the genesis record");
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
-    boot::check_generation_0_authority(&record.doc)?;
+    boot::check_authority(&record.doc, state.generation)?;
     eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);

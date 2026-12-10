@@ -10,6 +10,10 @@ use sha2::{Digest as _, Sha512};
 
 use crate::{Error, Result};
 
+mod approval_key;
+
+pub use approval_key::APPROVAL_KEY;
+
 /// Domain separator hashed before the canonical descriptor.
 pub const DOMAIN: &[u8] = b"triton-kbs/v1 handoff-authority";
 /// The descriptor format version.
@@ -101,11 +105,25 @@ pub fn pipeline() -> SigstoreGithubRelease {
     }
 }
 
-/// The descriptor of this build. It requires [`pipeline`] and nothing else.
+/// The descriptor of this build: [`pipeline`], then the approval key when [`APPROVAL_KEY`] sets one.
 pub fn descriptor() -> Descriptor {
+    descriptor_with(APPROVAL_KEY)
+}
+
+/// The descriptor that requires [`pipeline`] and, when given, the approval key
+/// `(key_id, public_key)`.
+pub fn descriptor_with(approval_key: Option<(&str, &str)>) -> Descriptor {
+    let mut require = vec![Authority::SigstoreGithubRelease(pipeline())];
+    if let Some((key_id, public_key)) = approval_key {
+        require.push(Authority::StaticPublicKey(StaticPublicKey {
+            alg: ALG_ECDSA_P384_SHA384.into(),
+            key_id: key_id.into(),
+            public_key: public_key.into(),
+        }));
+    }
     Descriptor {
         v: VERSION,
-        require: vec![Authority::SigstoreGithubRelease(pipeline())],
+        require,
     }
 }
 
@@ -234,6 +252,31 @@ impl Authority {
 }
 
 impl Descriptor {
+    /// The release pipeline of a sender descriptor: exactly one, and the first entry.
+    pub fn release_pipeline(&self) -> Result<&SigstoreGithubRelease> {
+        let mut pipelines = self.require.iter().filter_map(|a| match a {
+            Authority::SigstoreGithubRelease(p) => Some(p),
+            Authority::StaticPublicKey(_) => None,
+        });
+        match (pipelines.next(), pipelines.next(), self.require.first()) {
+            (Some(p), None, Some(Authority::SigstoreGithubRelease(_))) => Ok(p),
+            _ => bad("the descriptor does not start with exactly one release pipeline"),
+        }
+    }
+
+    /// The approval key of a sender descriptor. `None` is a pipeline-only descriptor, which
+    /// authorises no upgrade. More than one static key is an error.
+    pub fn approval_key(&self) -> Result<Option<&StaticPublicKey>> {
+        let mut keys = self.require.iter().filter_map(|a| match a {
+            Authority::StaticPublicKey(k) => Some(k),
+            Authority::SigstoreGithubRelease(_) => None,
+        });
+        match (keys.next(), keys.next()) {
+            (key, None) => Ok(key),
+            _ => bad("the descriptor names more than one approval key"),
+        }
+    }
+
     /// Checks the version, the entry count, every entry, and that no entry repeats.
     pub fn validate(&self) -> Result<()> {
         if self.v != VERSION {
@@ -326,7 +369,7 @@ mod tests {
     fn with_key(f: impl FnOnce(&mut StaticPublicKey)) -> Descriptor {
         let mut key = test_key();
         f(&mut key);
-        let mut d = descriptor();
+        let mut d = descriptor_with(None);
         d.require.push(Authority::StaticPublicKey(key));
         d
     }
@@ -342,11 +385,11 @@ mod tests {
 
     #[test]
     fn canonical_json_is_sorted_and_round_trips() {
-        let json = descriptor().canonical_json().unwrap();
+        let json = descriptor_with(None).canonical_json().unwrap();
         assert_eq!(String::from_utf8(json.clone()).unwrap(), CANONICAL);
         assert_eq!(
             Descriptor::from_canonical_json(&json).unwrap(),
-            descriptor()
+            descriptor_with(None)
         );
         // A JSON serializer with sorted keys gives the same bytes.
         let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
@@ -354,22 +397,57 @@ mod tests {
             serde_json::from_value(value).unwrap();
         assert_eq!(sorted["require"][0]["type"], "sigstore-github-release");
         assert_eq!(
-            descriptor().require[0].type_name(),
+            descriptor_with(None).require[0].type_name(),
             "sigstore-github-release"
         );
     }
 
+    /// The build's descriptor follows the one constant, in both states.
+    #[test]
+    fn the_approval_key_constant_selects_the_descriptor() {
+        assert_eq!(descriptor(), descriptor_with(APPROVAL_KEY));
+        descriptor().validate().unwrap();
+        let none = descriptor_with(None);
+        assert_eq!(hex::encode(none.hash().unwrap()), HASH);
+        assert_eq!(none.approval_key().unwrap(), None);
+        none.release_pipeline().unwrap();
+        let key = test_key();
+        let some = descriptor_with(Some((&key.key_id, &key.public_key)));
+        assert_eq!(some, with_key(|_| ()));
+        assert_eq!(hex::encode(some.hash().unwrap()), TWO_HASH);
+        assert_eq!(some.approval_key().unwrap(), Some(&key));
+        assert_eq!(some.release_pipeline().unwrap(), &pipeline());
+        // A descriptor with two keys, or with the key first, is no sender descriptor.
+        let mut two = some.clone();
+        two.require
+            .push(Authority::StaticPublicKey(StaticPublicKey {
+                key_id: "test-only:v2".into(),
+                ..key
+            }));
+        assert!(two.approval_key().is_err());
+        let mut swapped = some;
+        swapped.require.swap(0, 1);
+        assert!(swapped.release_pipeline().is_err());
+        match APPROVAL_KEY {
+            None => assert_eq!(descriptor(), none),
+            Some(_) => assert!(descriptor().approval_key().unwrap().is_some()),
+        }
+    }
+
     #[test]
     fn hash_known_answer() {
-        assert_eq!(hex::encode(descriptor().hash().unwrap()), HASH);
+        assert_eq!(hex::encode(descriptor_with(None).hash().unwrap()), HASH);
         let mut h = Sha512::new_with_prefix(b"triton-kbs/v1 handoff-authority");
         h.update(CANONICAL);
-        assert_eq!(descriptor().hash().unwrap(), <[u8; 64]>::from(h.finalize()));
+        assert_eq!(
+            descriptor_with(None).hash().unwrap(),
+            <[u8; 64]>::from(h.finalize())
+        );
     }
 
     #[test]
     fn every_field_changes_the_hash() {
-        let base = descriptor().hash().unwrap();
+        let base = descriptor_with(None).hash().unwrap();
         for changed in [
             with(|p| p.issuer = "https://accounts.google.com".into()),
             with(|p| p.repository = "rpcpool/other".into()),
@@ -399,7 +477,7 @@ mod tests {
         assert_eq!(two.require[1].type_name(), "static-public-key");
         key.key().unwrap();
         let base = two.hash().unwrap();
-        assert_ne!(base, descriptor().hash().unwrap());
+        assert_ne!(base, descriptor_with(None).hash().unwrap());
         // The list order is part of the hash.
         let mut swapped = two.clone();
         swapped.require.swap(0, 1);
@@ -455,7 +533,8 @@ mod tests {
     #[test]
     fn a_descriptor_over_the_size_limit_never_serializes() {
         // The largest descriptor that serializes also parses back.
-        let fixed = descriptor().canonical_json().unwrap().len() - pipeline().workflow.len();
+        let fixed =
+            descriptor_with(None).canonical_json().unwrap().len() - pipeline().workflow.len();
         let fits = with(|p| p.workflow = "w".repeat(MAX_DESCRIPTOR_LEN - fixed));
         let json = fits.canonical_json().unwrap();
         assert_eq!(json.len(), MAX_DESCRIPTOR_LEN);
@@ -471,7 +550,7 @@ mod tests {
     fn invalid_descriptors_are_rejected() {
         let twice = Descriptor {
             v: VERSION,
-            require: vec![descriptor().require[0].clone(); 2],
+            require: vec![descriptor_with(None).require[0].clone(); 2],
         };
         let many = Descriptor {
             v: VERSION,
@@ -482,7 +561,7 @@ mod tests {
         for bad in [
             Descriptor {
                 v: 2,
-                ..descriptor()
+                ..descriptor_with(None)
             },
             Descriptor {
                 v: VERSION,

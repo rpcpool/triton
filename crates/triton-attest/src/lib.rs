@@ -9,8 +9,10 @@ pub mod binding;
 pub mod certtable;
 pub mod genesis;
 pub mod guestvceks;
+pub mod handoff;
 pub mod policy;
 pub mod ratls;
+pub mod release;
 pub mod report;
 pub mod roots;
 pub mod tcb;
@@ -70,6 +72,10 @@ pub enum Error {
     Genesis(String),
     #[error("handoff authority: {0}")]
     Authority(String),
+    #[error("handoff: {0}")]
+    Handoff(String),
+    #[error("release assets: {0}")]
+    Release(String),
     #[error("host certificate table: {0}")]
     CertTable(String),
     #[error("guest VCEK list: {0}")]

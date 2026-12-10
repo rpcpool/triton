@@ -57,6 +57,9 @@ fn state() -> State {
         state_version: 7,
         min_release: RELEASE.into(),
         ca_epoch: 0,
+        generation: 0,
+        grants: 0,
+        chain_head: [0; 64],
     }
 }
 
@@ -578,9 +581,26 @@ fn the_largest_state_fits_a_slot() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
     let state = State {
-        min_release: format!("kbs-v{}", "9".repeat(250)),
+        min_release: format!("kbs-v{}", "9".repeat(59)),
+        generation: u64::MAX,
+        grants: u64::MAX,
+        chain_head: [0xff; 64],
         ..state()
     };
+    let long = State {
+        min_release: format!("kbs-v{}", "9".repeat(60)),
+        ..state.clone()
+    };
+    assert!(seal::seal(&psp, &me, &long, 1).is_err());
+    // Only generation 0 has no handoff record.
+    for (generation, chain_head) in [(0, [1; 64]), (1, [0; 64])] {
+        let odd = State {
+            generation,
+            chain_head,
+            ..state.clone()
+        };
+        assert!(seal::seal(&psp, &me, &odd, 1).is_err());
+    }
     let blob = seal::seal(&psp, &me, &state, u64::MAX).unwrap();
     assert!(blob.len() <= header::MAX_BLOB, "{}", blob.len());
     let sector = header::encode(u64::MAX, &blob).unwrap();
@@ -823,10 +843,12 @@ fn a_stored_record_keeps_the_authority_of_the_build_that_ran_genesis() {
     );
     // Another TMK still fails, whatever the authority.
     assert!(boot::load_genesis_record(&dir, &[8u8; 32]).is_err());
-    // This build serves generation 0 only, so it refuses to serve under another authority.
-    let err = boot::check_generation_0_authority(&record.doc).unwrap_err();
+    // At generation 0 the genesis doc names this build's authority, or the boot stops.
+    let err = boot::check_authority(&record.doc, 0).unwrap_err();
     assert!(matches!(err, Error::Record(_)), "{err}");
-    boot::check_generation_0_authority(&boot::genesis_doc(&tmk, RELEASE).unwrap()).unwrap();
+    boot::check_authority(&boot::genesis_doc(&tmk, RELEASE).unwrap(), 0).unwrap();
+    // A later generation may run a build with another authority.
+    boot::check_authority(&record.doc, 1).unwrap();
     // A verifier refuses a generation 0 leaf whose authority is not the genesis authority.
     let fields = ReportFields::default();
     let allow = allowlist(&fields);
@@ -997,7 +1019,7 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
     for _ in 0..2 {
         let keyd = connect(context.clone());
         let served =
-            tokio::task::spawn_blocking(move || triton_kbs_front::prepare(keyd, upstreams))
+            tokio::task::spawn_blocking(move || triton_kbs_front::prepare(keyd, upstreams, || {}))
                 .await
                 .unwrap()
                 .unwrap();

@@ -201,6 +201,78 @@ fn open_slot(
     Ok(unsealed)
 }
 
+/// A non-blank slot that did not open, and why.
+type Skipped = Vec<(Slot, String)>;
+
+/// The newest slot that opens and meets `min_tcb`, unsealed, and the non-blank slots it skipped.
+fn newest(
+    slots: &Slots,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+) -> Result<(Slot, seal::Unsealed, Skipped)> {
+    let mut ignored: Skipped = Vec::new();
+    let mut candidates: Vec<(Slot, u64, &[u8])> = Vec::new();
+    for s in &slots.0 {
+        match &s.parsed {
+            Ok(Some((generation, blob))) => candidates.push((s.slot, *generation, blob)),
+            Ok(None) => {}
+            Err(e) => ignored.push((s.slot, e.clone())),
+        }
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
+    for (slot, generation, blob) in candidates {
+        match open_slot(psp, me, min_tcb, generation, blob) {
+            Ok(unsealed) => return Ok((slot, unsealed, ignored)),
+            // A firmware failure says nothing about the slot, so it never falls back.
+            Err(e @ Error::Firmware(_)) => return Err(e),
+            Err(e) => ignored.push((slot, e.to_string())),
+        }
+    }
+    for (slot, reason) in &ignored {
+        eprintln!("triton-kbs-keyd: data disk slot {slot} unusable: {reason}");
+    }
+    Err(Error::NoUsableSlot)
+}
+
+/// Raises the grant counter of a running instance: unseals the newest slot that opens, adds
+/// one grant and seals the result into the other slot. Returns the state with the new count.
+/// `held` is the identity and the chain position that the instance holds in memory.
+pub fn count_grant(
+    disk: &dyn Storage,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+    held: &crate::handoff::Held,
+) -> Result<State> {
+    let Header::Sealed(slots) = read_header(disk)? else {
+        return Err(Error::NoUsableSlot);
+    };
+    let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb)?;
+    let mut state = unsealed.state;
+    // A header that moved under a running instance gets no new count and no ciphertext.
+    held.check(&state)?;
+    state.grants = state
+        .grants
+        .checked_add(1)
+        .ok_or_else(|| Error::Handoff("grant counter overflow".into()))?;
+    commit(disk, psp, me, &state, slot, unsealed.generation)?;
+    Ok(state)
+}
+
+/// The state in the newest header slot that opens, as a running instance reads it back.
+pub fn sealed_state(
+    disk: &dyn Storage,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+) -> Result<State> {
+    let Header::Sealed(slots) = read_header(disk)? else {
+        return Err(Error::NoUsableSlot);
+    };
+    Ok(newest(&slots, psp, me, min_tcb)?.1.state)
+}
+
 /// Unseals the newest slot that opens and meets `min_tcb`, opens the data area, and reseals into
 /// the other slot if the committed TCB moved.
 pub fn boot(
@@ -222,34 +294,7 @@ fn boot_checked(
     min_tcb: &Tcb,
     release: Option<&str>,
 ) -> Result<Booted> {
-    let mut ignored: Vec<(Slot, String)> = Vec::new();
-    let mut candidates: Vec<(Slot, u64, &[u8])> = Vec::new();
-    for s in &slots.0 {
-        match &s.parsed {
-            Ok(Some((generation, blob))) => candidates.push((s.slot, *generation, blob)),
-            Ok(None) => {}
-            Err(e) => ignored.push((s.slot, e.clone())),
-        }
-    }
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
-    let mut chosen = None;
-    for (slot, generation, blob) in candidates {
-        match open_slot(psp, me, min_tcb, generation, blob) {
-            Ok(unsealed) => {
-                chosen = Some((slot, unsealed));
-                break;
-            }
-            // A firmware failure says nothing about the slot, so it never falls back.
-            Err(e @ Error::Firmware(_)) => return Err(e),
-            Err(e) => ignored.push((slot, e.to_string())),
-        }
-    }
-    let Some((mut slot, unsealed)) = chosen else {
-        for (slot, reason) in &ignored {
-            eprintln!("triton-kbs-keyd: data disk slot {slot} unusable: {reason}");
-        }
-        return Err(Error::NoUsableSlot);
-    };
+    let (mut slot, unsealed, ignored) = newest(slots, psp, me, min_tcb)?;
     for (slot, reason) in &ignored {
         eprintln!("triton-kbs-keyd: data disk slot {slot} ignored: {reason}");
     }
@@ -319,12 +364,7 @@ pub fn genesis(
             "committed TCB {committed} is below the minimum {min_tcb}"
         )));
     }
-    let state = State {
-        tmk: generate_tmk()?,
-        state_version: 0,
-        min_release: release.to_owned(),
-        ca_epoch: 0,
-    };
+    let state = State::genesis(generate_tmk()?, release);
     let sector = header::encode(1, &seal::seal(psp, me, &state, 1)?)?;
     disk.open(&disk_key(&state.tmk), true)?;
     write_format(disk.state_dir(), release)?;
@@ -418,11 +458,12 @@ pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> 
     Ok(record)
 }
 
-/// Checks the genesis record against the generation that this build serves. This build serves
-/// generation 0 only, where the handoff authority is the one that the genesis doc names.
-pub fn check_generation_0_authority(doc: &GenesisDoc) -> Result<()> {
+/// Checks the genesis record against the generation that this instance serves. Generation 0
+/// runs on a build with the authority that the genesis doc names. A later generation got the
+/// identity through a handoff that an earlier authority approved, and its build may name another.
+pub fn check_authority(doc: &GenesisDoc, generation: u64) -> Result<()> {
     let own = hex::encode(triton_attest::authority::descriptor().hash()?);
-    if doc.handoff_authority != own {
+    if generation == 0 && doc.handoff_authority != own {
         return Err(Error::Record(format!(
             "the genesis record names handoff authority {} and this build has {own}; \
              generation 0 runs only on a build with the genesis authority",

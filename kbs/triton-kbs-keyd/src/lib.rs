@@ -17,6 +17,7 @@ pub mod endorse;
 pub mod fatal;
 #[cfg(unix)]
 pub mod front;
+pub mod handoff;
 pub mod header;
 pub mod keys;
 pub mod mounts;
@@ -70,6 +71,8 @@ pub enum Error {
     Genesis(String),
     #[error("genesis record: {0}")]
     Record(String),
+    #[error("handoff: {0}")]
+    Handoff(String),
     #[error("certificate: {0}")]
     Certificate(String),
     #[cfg(feature = "insecure-test-boot")]

@@ -16,6 +16,7 @@ file /sbin/tini @tini@ 0555 0 0
 file /sbin/triton-kbs-keyd @init@ 0555 0 0
 file /sbin/triton-kbs-writer @writer@ 0111 0 0
 file /sbin/triton-kbs-front @front@ 0111 0 0
+file /sbin/triton-kbs-relverify @relverify@ 0111 0 0
 file /sbin/dmsetup @dmsetup@ 0555 0 0
 file /sbin/mke2fs @mke2fs@ 0555 0 0
 file /sbin/kbs @kbs@ 0111 0 0
