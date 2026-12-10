@@ -430,3 +430,51 @@ impl Station {
         Ok(())
     }
 }
+
+/// How long the VM stays up after an acceptance, so the answer reaches the driver.
+#[cfg(target_os = "linux")]
+const AFTER_ACCEPT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Runs a VM in receive mode: the front alone, with the offer and accept routes, until one
+/// grant is accepted. Returns the reason to power off.
+#[cfg(target_os = "linux")]
+pub fn serve(
+    runtime: &tokio::runtime::Runtime,
+    services: Vec<crate::supervise::Service>,
+    station: Station,
+    names: &crate::ratls::ServerNames,
+) -> Error {
+    let station = Arc::new(station);
+    let started = || -> Result<Vec<crate::supervise::Service>> {
+        let reception = crate::front::Reception {
+            station: station.clone(),
+            tls: crate::ratls::Unattested::new(names)?,
+        };
+        let served = crate::front::Served::Receive(Arc::new(reception));
+        let link = Arc::new(crate::front::Link::bind_for(crate::config::LISTEN, served)?);
+        // A receiver holds nothing for Trustee or the writer to serve.
+        let front = services.into_iter().filter(|s| s.is_front()).collect();
+        let services = crate::supervise::link_front(front, link)?;
+        crate::sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
+        eprintln!(
+            "triton-kbs-keyd: receive mode: no identity and no data disk; waiting for a grant"
+        );
+        Ok(services)
+    };
+    let services = match started() {
+        Ok(services) => services,
+        Err(e) => return e,
+    };
+    runtime.block_on(async {
+        let accepted = async {
+            while !station.accepted() {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            tokio::time::sleep(AFTER_ACCEPT).await;
+        };
+        tokio::select! {
+            failed = crate::supervise::run_all(services) => failed,
+            () = accepted => Error::Shutdown("the accepted handoff"),
+        }
+    })
+}

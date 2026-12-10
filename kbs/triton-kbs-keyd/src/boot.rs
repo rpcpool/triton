@@ -159,6 +159,40 @@ pub fn check_genesis_tag(release: &str, prerelease_ok: bool) -> Result<()> {
     Ok(())
 }
 
+/// The fw_cfg file with the boot mode. The host picks the mode, and no mode gives it a key.
+pub const FW_CFG_BOOT_MODE: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/boot-mode/raw";
+
+/// What this boot does. Without the file the VM serves the identity of its data disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootMode {
+    /// Unseal or adopt the identity of the data disk, or run genesis on a blank disk.
+    Serve,
+    /// [`BootMode::Serve`], and genesis may run under a pre-release tag.
+    GenesisPrerelease,
+    /// Hold no identity and no disk: wait for one handoff grant, seal it and power off.
+    Receive,
+}
+
+impl BootMode {
+    /// Parses the file content: one word, with or without a line end.
+    pub fn parse(raw: Option<&[u8]>) -> Result<Self> {
+        let Some(raw) = raw else {
+            return Ok(Self::Serve);
+        };
+        match raw.strip_suffix(b"\n").unwrap_or(raw) {
+            b"serve" => Ok(Self::Serve),
+            b"genesis-prerelease" => Ok(Self::GenesisPrerelease),
+            b"receive" => Ok(Self::Receive),
+            _ => Err(Error::Config("unknown boot mode".into())),
+        }
+    }
+
+    /// Reads the mode that the host passed.
+    pub fn read() -> Result<Self> {
+        Self::parse(crate::endorse::read_fw_cfg_bounded(FW_CFG_BOOT_MODE, 32)?.as_deref())
+    }
+}
+
 /// How this boot obtained TMK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {

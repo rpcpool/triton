@@ -21,6 +21,13 @@ const MAX_SEAL: usize = crate::header::MAX_BLOB;
 /// The largest adoption file.
 pub const MAX_LEN: usize = MAGIC.len() + 4 + MAX_SEAL + MAX_CHAIN_LEN;
 
+/// Reads the adoption file that the host passed, if any.
+pub fn read() -> Result<Option<Adopt>> {
+    crate::endorse::read_fw_cfg_bounded(FW_CFG_ADOPT, MAX_LEN)?
+        .map(|raw| Adopt::parse(&raw))
+        .transpose()
+}
+
 fn bad<T>(m: impl Into<String>) -> Result<T> {
     Err(Error::Handoff(m.into()))
 }

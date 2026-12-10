@@ -64,7 +64,16 @@ pub struct Instance<'a> {
     pub state_dir: &'a Path,
     pub state: &'a State,
     pub record: &'a GenesisRecord,
+    /// The handoff chain of the instance.
+    pub chain: &'a triton_attest::handoff::chain::Chain,
+    /// Serve without probes until the runner asks for evidence over [`STOP_NONCE`].
+    pub serve_only: bool,
 }
+
+/// The evidence nonce that ends an instance that only serves.
+const STOP_NONCE: [u8; 32] = [0xe0; 32];
+/// The longest that an instance only serves.
+const SERVE_TIMEOUT: Duration = Duration::from_secs(480);
 
 /// The handoff sender of the boot, its chain position and its release verifier.
 pub struct Handoff {
@@ -85,6 +94,8 @@ pub fn serve_and_probe(
         state_dir,
         state,
         record,
+        chain: chain_doc,
+        serve_only,
     } = instance;
     let Handoff {
         sender,
@@ -146,9 +157,15 @@ pub fn serve_and_probe(
         genesis_json.clone(),
         Limits::default(),
     )
-    .with_handoff(sender);
+    .with_handoff(sender)
+    .with_chain(chain_doc)?;
+    let stop = if serve_only {
+        STOP_NONCE
+    } else {
+        EXTERNAL_NONCE
+    };
     context.on_evidence = Some(Box::new(move |nonce| {
-        if *nonce == EXTERNAL_NONCE {
+        if *nonce == stop {
             called.notify_one();
         }
     }));
@@ -176,6 +193,18 @@ pub fn serve_and_probe(
             .map_err(|e| Error::Io("probe runtime".into(), e));
         let result = runtime.and_then(|runtime| {
             runtime.block_on(async {
+                if serve_only {
+                    eprintln!("triton-kbs-keyd: test: serving until the runner stops this boot");
+                    return match timeout(SERVE_TIMEOUT, external.notified()).await {
+                        Ok(()) => {
+                            // The answer to the stop request leaves before the power-off.
+                            sleep(Duration::from_secs(2)).await;
+                            eprintln!("triton-kbs-keyd: test: the runner stopped this boot");
+                            Ok(())
+                        }
+                        Err(_) => Err(Error::Supervise("test: no stop request".into())),
+                    };
+                }
                 probe(port, &ca, &state_dir, &keys, probe_link, &record, verifier).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => eprintln!("triton-kbs-keyd: test: request over the forwarded port"),

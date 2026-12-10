@@ -1,5 +1,6 @@
 //! The receiver of a VM in receive mode against the sender, and the adopting boot.
 
+use triton_attest::Report;
 use triton_attest::handoff::chain::{Chain as Records, Link};
 use triton_kbs_ipc::Accept;
 
@@ -653,4 +654,180 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
     assert_eq!(served, adopt.chain);
     assert_eq!(served.head().unwrap(), booted.state.chain_head);
     served.records[0].verify_reports(&testing::roots()).unwrap();
+}
+
+/// A walk over the fixture's genesis that knows `authorities` and the signed files `signed`.
+fn walk_end(
+    f: &Fixture,
+    chain: &Records,
+    authorities: &[Descriptor],
+    signed: Option<(&str, triton_attest::handoff::chain::SignedRelease)>,
+) -> triton_attest::Result<triton_attest::handoff::chain::End> {
+    let release = move |tag: &str| {
+        signed
+            .as_ref()
+            .filter(|(t, _)| *t == tag)
+            .map(|(_, s)| s.clone())
+    };
+    let genesis = Report::from_bytes(&f.genesis.report).unwrap();
+    triton_attest::handoff::chain::Walk {
+        genesis: &f.genesis.doc,
+        genesis_measurement: *genesis.measurement(),
+        genesis_chip: *genesis.chip_id(),
+        roots: &testing::roots(),
+        authorities,
+        release: &release,
+    }
+    .verify(chain)
+}
+
+#[test]
+fn a_client_walks_a_same_build_chain() {
+    let f = fixture(Setup::default());
+    let (_, _, adopt) = moved(&f);
+    let end = walk_end(&f, &adopt.chain, &[], None).unwrap();
+    assert_eq!(end.generation, 1);
+    assert_eq!(end.head, adopt.chain.head().unwrap());
+    assert_eq!(end.release, RELEASE);
+    assert_eq!(end.handoff_authority, f.genesis.doc.handoff_authority);
+    assert!(!end.steps[0].upgrade);
+    // The empty chain ends at genesis.
+    let empty = Records {
+        genesis: adopt.chain.genesis,
+        records: Vec::new(),
+    };
+    let start = walk_end(&f, &empty, &[], None).unwrap();
+    assert_eq!((start.generation, start.head), (0, adopt.chain.genesis));
+
+    // A record whose receiver names another authority, signed for both reports.
+    let mut record = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    record.to.handoff_authority = "cd".repeat(64);
+    let resigned = resign(&record);
+    let other = Records {
+        records: vec![resigned],
+        ..adopt.chain.clone()
+    };
+    let err = walk_end(&f, &other, &[], None).unwrap_err();
+    assert!(err.to_string().contains("another build"), "{err}");
+    // A sender that is not the genesis instance.
+    record = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    record.from.release = "kbs-v9.0.0".into();
+    record.to.release = "kbs-v9.0.0".into();
+    let other = Records {
+        records: vec![resign(&record)],
+        ..adopt.chain.clone()
+    };
+    let err = walk_end(&f, &other, &[], None).unwrap_err();
+    assert!(err.to_string().contains("not the instance"), "{err}");
+    // The chain of another genesis.
+    let foreign = Records {
+        genesis: [5; 64],
+        ..adopt.chain.clone()
+    };
+    assert!(walk_end(&f, &foreign, &[], None).is_err());
+}
+
+/// The link of `record` with both reports from the test chain over it.
+fn resign(record: &Record) -> Link {
+    let report = |data: [u8; 64]| {
+        testing::signed_report(&ReportFields {
+            report_data: data,
+            ..ReportFields::default()
+        })
+    };
+    Link {
+        accept_report: report(record.accept_report_data().unwrap()),
+        accept_vcek: testing::VCEK_DER.to_vec(),
+        approval: Vec::new(),
+        entry: Vec::new(),
+        record: record.canonical_json().unwrap(),
+        report: report(record.grant_report_data().unwrap()),
+        vcek: testing::VCEK_DER.to_vec(),
+    }
+}
+
+#[test]
+fn a_client_walks_an_upgrade_only_with_both_signatures() {
+    let f = fixture(Setup::default());
+    let successor = f.next();
+    let fields = ReportFields {
+        measurement: NEXT_MEASUREMENT,
+        ..ReportFields::default()
+    };
+    let old = ReportFields::default().measurement;
+    let station = station_with(
+        &f,
+        NEXT,
+        &fields,
+        Build {
+            predecessors: vec![(Product::Milan, old)],
+            ..plain()
+        },
+    );
+    let request = Grant {
+        entry: successor.entry.canonical_json().unwrap(),
+        approval: sign(&f.approval, &successor.entry),
+        sums: successor.sums.clone(),
+        bundle: b"{\"a bundle\":1}".to_vec(),
+        measurements: successor.measurements.clone(),
+        ..request(&f, &station)
+    };
+    let granted = f.grant(&request).unwrap();
+    let accepted = station
+        .accept(&Accept {
+            entry: request.entry.clone(),
+            ..accept_of(&f, &granted)
+        })
+        .unwrap();
+    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
+    let descriptor = f.sender.build.descriptor.clone();
+    let signed = triton_attest::handoff::chain::SignedRelease {
+        sums_sha256: Sha256::digest(&successor.sums).into(),
+        measurements: triton_attest::release::listed_measurements(
+            &successor.sums,
+            &successor.measurements,
+        )
+        .unwrap(),
+    };
+    let good = || Some((NEXT, signed.clone()));
+    let end = walk_end(&f, &adopt.chain, std::slice::from_ref(&descriptor), good()).unwrap();
+    assert!(end.steps[0].upgrade);
+    assert_eq!(end.release, NEXT);
+    assert_eq!(end.measurement, hex::encode(NEXT_MEASUREMENT));
+
+    let err = |chain: &Records, authorities: &[Descriptor], signed| {
+        walk_end(&f, chain, authorities, signed)
+            .unwrap_err()
+            .to_string()
+    };
+    // An authority that this client does not know, or one without an approval key.
+    assert!(err(&adopt.chain, &[], good()).contains("unknown"));
+    let pipeline_only = authority::descriptor_with(None);
+    assert!(err(&adopt.chain, &[pipeline_only], good()).contains("unknown"));
+    // The release files: missing, or another SHA256SUMS.
+    assert!(err(&adopt.chain, std::slice::from_ref(&descriptor), None).contains("missing"));
+    let other = triton_attest::handoff::chain::SignedRelease {
+        sums_sha256: [1; 32],
+        ..signed.clone()
+    };
+    assert!(
+        err(
+            &adopt.chain,
+            std::slice::from_ref(&descriptor),
+            Some((NEXT, other))
+        )
+        .contains("another SHA256SUMS")
+    );
+    // An approval by another key.
+    let mut forged = adopt.chain.clone();
+    let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
+    forged.records[0].approval = sign(&stranger, &successor.entry);
+    assert!(err(&forged, std::slice::from_ref(&descriptor), good()).contains("does not verify"));
+    // An entry swapped out of the link.
+    let mut swapped = adopt.chain.clone();
+    swapped.records[0].entry = super::successor(&f, NEXT, [0x33; 48])
+        .entry
+        .canonical_json()
+        .unwrap();
+    assert!(err(&swapped, std::slice::from_ref(&descriptor), good()).contains("another entry"));
 }
