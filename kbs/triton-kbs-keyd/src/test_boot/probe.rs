@@ -415,7 +415,7 @@ async fn signer(keys: &DerivedKeys) -> Result<()> {
 /// The curve of a guest's TEE key. The guest's `aa.toml` selects it, and Trustee encrypts to it.
 const GUEST_TEE_CURVE: &str = "P-521";
 
-/// A token from a P-256 key with its own certificate. p256-ok: the KBS must refuse it.
+/// A token from a P-256 key with its own certificate. The KBS must refuse it.
 const OTHER_CURVE_TOKEN: &str = include_str!("p256-token.jwt");
 
 /// Reads a resource with tokens shaped as the AS issues them. Only the token key verifies, and
@@ -594,7 +594,7 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
     }))
 }
 
-/// The JWS algorithm of a P-256 key. p256-ok: the KBS must refuse it for the token key.
+/// The JWS algorithm of a P-256 key. The KBS must refuse it for the token key.
 const OTHER_ALG: &str = "ES256";
 
 /// A JWT with the AS's header: the public key as `jwk` with the certificate as `x5c`. The AS
