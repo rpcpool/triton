@@ -2,7 +2,7 @@
 name = "triton-kbs-init"
 description = "The core of the Triton confidential KBS VM, run by tini: sealing, genesis, RA-TLS and the evidence endpoint"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 publish = false
 version = "0.1.0"
 

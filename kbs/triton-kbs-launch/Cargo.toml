@@ -2,7 +2,7 @@
 name = "triton-kbs-launch"
 description = "The host-side launcher of the Triton confidential KBS VM: image check, AMD KDS certificates and QEMU supervision"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 publish = false
 version = "0.1.0"
 

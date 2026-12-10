@@ -2,7 +2,7 @@
 name = "triton-kbs-check"
 description = "The verdict of the KBS SNP hardware check; never released"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 publish = false
 version = "0.1.0"
 
