@@ -14,7 +14,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use rustix::fs::{
@@ -30,8 +30,10 @@ pub struct Index {
     /// One owner's change holds that owner's lock, so no change removes a directory that
     /// another one fills. The owners share the locks by hash, as [`Writes`] does.
     changes: [Mutex<()>; Writes::LOCKS],
-    /// Set by a failed sync. See the module header.
-    closed: AtomicBool,
+    /// The failed syncs, and how many of them a later sync of the whole file system covers.
+    /// The index is closed while the two differ. See the module header.
+    failures: AtomicU64,
+    recovered: AtomicU64,
     #[cfg(test)]
     test: TestHooks,
 }
@@ -44,6 +46,8 @@ struct TestHooks {
     syncs: std::sync::atomic::AtomicU64,
     faults: Mutex<(u32, Option<(u64, u64)>)>,
     delay: Mutex<std::time::Duration>,
+    /// Counts one failed sync after the next successful sync of the whole file system.
+    fail_after_recovery: std::sync::atomic::AtomicBool,
 }
 
 /// The file in the index directory that says the index covers the store. No owner has this name.
@@ -124,7 +128,8 @@ impl Index {
         Ok(Self {
             root,
             changes: std::array::from_fn(|_| Mutex::new(())),
-            closed: AtomicBool::new(false),
+            failures: AtomicU64::new(0),
+            recovered: AtomicU64::new(0),
             #[cfg(test)]
             test: TestHooks::default(),
         })
@@ -169,20 +174,30 @@ impl Index {
             .test_sync(Some(dir.as_fd()))
             .and_then(|()| Ok(fsync(dir)?));
         if synced.is_err() {
-            self.closed.store(true, Ordering::SeqCst);
+            self.failed();
         }
         synced
     }
 
+    /// Records one failed sync.
+    fn failed(&self) {
+        self.failures.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Fails while the index is closed. A closed index first tries a sync of the whole file
-    /// system, and opens again when it succeeds.
+    /// system. A success covers the failures counted before it began, and no later one.
     fn usable(&self) -> io::Result<()> {
-        if !self.closed.load(Ordering::SeqCst) {
+        let failures = self.failures.load(Ordering::SeqCst);
+        if self.recovered.load(Ordering::SeqCst) == failures {
             return Ok(());
         }
         self.test_sync(None)
             .and_then(|()| Ok(syncfs(&self.root)?))?;
-        self.closed.store(false, Ordering::SeqCst);
+        #[cfg(test)]
+        if self.test.fail_after_recovery.swap(false, Ordering::SeqCst) {
+            self.failed();
+        }
+        self.recovered.fetch_max(failures, Ordering::SeqCst);
         Ok(())
     }
 
