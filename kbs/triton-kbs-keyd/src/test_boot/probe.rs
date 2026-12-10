@@ -66,12 +66,10 @@ pub struct Instance<'a> {
     pub record: &'a GenesisRecord,
     /// The handoff chain of the instance.
     pub chain: &'a triton_attest::handoff::chain::Chain,
-    /// Serve without probes until the runner asks for evidence over [`STOP_NONCE`].
+    /// Serve without probes until the runner asks for evidence over the forwarded nonce.
     pub serve_only: bool,
 }
 
-/// The evidence nonce that ends an instance that only serves.
-const STOP_NONCE: [u8; 32] = [0xe0; 32];
 /// The longest that an instance only serves.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(480);
 
@@ -159,13 +157,8 @@ pub fn serve_and_probe(
     )
     .with_handoff(sender)
     .with_chain(chain_doc)?;
-    let stop = if serve_only {
-        STOP_NONCE
-    } else {
-        EXTERNAL_NONCE
-    };
     context.on_evidence = Some(Box::new(move |nonce| {
-        if *nonce == stop {
+        if *nonce == EXTERNAL_NONCE {
             called.notify_one();
         }
     }));
