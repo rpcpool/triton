@@ -2290,3 +2290,21 @@ fn genesis_under_a_pre_release_needs_the_named_boot_mode() {
 fn floor_name(me: &Identity) -> String {
     format!("seal-floor-{}.json", hex::encode(&me.measurement[..16]))
 }
+
+#[test]
+fn the_boot_mode_is_one_known_word() {
+    use crate::boot::BootMode;
+    assert_eq!(BootMode::parse(None).unwrap(), BootMode::Serve);
+    assert_eq!(BootMode::parse(Some(b"serve")).unwrap(), BootMode::Serve);
+    assert_eq!(
+        BootMode::parse(Some(b"receive\n")).unwrap(),
+        BootMode::Receive
+    );
+    assert_eq!(
+        BootMode::parse(Some(b"genesis-prerelease")).unwrap(),
+        BootMode::GenesisPrerelease
+    );
+    for bad in [&b"Receive"[..], b"receive\n\n", b"", b"receive serve"] {
+        assert!(BootMode::parse(Some(bad)).is_err());
+    }
+}
