@@ -92,6 +92,8 @@ pub struct FakeDisk {
     pub slots: std::cell::RefCell<[[u8; crate::header::SECTOR]; 2]>,
     /// The next slot write stops after 128 bytes, inside the blob, and fails like a crash.
     pub torn: std::cell::Cell<bool>,
+    /// The next slot write lands in full and then fails, like a flush error after the write.
+    pub unsynced: std::cell::Cell<bool>,
     /// Every slot write, in order.
     pub writes: std::cell::RefCell<Vec<crate::header::Slot>>,
     /// A slot whose reads fail with an I/O error.
@@ -107,6 +109,7 @@ impl FakeDisk {
         Self {
             slots: std::cell::RefCell::new([[0; crate::header::SECTOR]; 2]),
             torn: std::cell::Cell::new(false),
+            unsynced: std::cell::Cell::new(false),
             writes: std::cell::RefCell::new(Vec::new()),
             unreadable: std::cell::Cell::new(None),
             dir,
@@ -140,6 +143,9 @@ impl crate::disk::Storage for FakeDisk {
             return Err(Error::Disk("torn write".into()));
         }
         slots[slot as usize] = *sector;
+        if self.unsynced.replace(false) {
+            return Err(Error::Disk("flush failed".into()));
+        }
         Ok(())
     }
 

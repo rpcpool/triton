@@ -150,12 +150,44 @@ impl Me {
     }
 }
 
+/// The identity and the chain position that a running instance holds in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub genesis_id: String,
+    pub genesis_hash: [u8; 64],
+    pub generation: u64,
+    pub grants: u64,
+    pub head: [u8; 64],
+}
+
+impl Held {
+    /// Refuses a sealed state of another identity or at another chain position.
+    pub fn check(&self, state: &State) -> Result<()> {
+        if crate::keys::genesis_id(&state.tmk) != self.genesis_id {
+            return Err(Error::Handoff(
+                "the data disk header holds another identity than this instance".into(),
+            ));
+        }
+        let head = Chain::of(state, &self.genesis_hash).head;
+        if (state.generation, state.grants) != (self.generation, self.grants) || head != self.head {
+            return Err(Error::Handoff(format!(
+                "the data disk header holds generation {} with {} grants, and this instance \
+                 holds generation {} with {} grants",
+                state.generation, state.grants, self.generation, self.grants
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The sealed state of this instance on its data disk.
 pub trait Sealed: Send + Sync {
     /// Unseals the state, adds one grant, seals the result and waits until it is durable.
-    /// Returns the state with the new count. `held` is the generation and the grant count of
-    /// the running instance, and a disk that holds another position is refused.
-    fn count_grant(&self, held: (u64, u64)) -> Result<State>;
+    /// Returns the state with the new count. A disk that holds another identity or position
+    /// than `held` is refused.
+    fn count_grant(&self, held: &Held) -> Result<State>;
+    /// Reads the sealed state back.
+    fn read(&self) -> Result<State>;
 }
 
 /// The sealed state in the header slots of `disk`, under the keys of `psp`.
@@ -171,8 +203,12 @@ where
     D: crate::disk::Storage + Send + Sync,
     P: crate::snp::DerivedKeySource + Send + Sync,
 {
-    fn count_grant(&self, held: (u64, u64)) -> Result<State> {
+    fn count_grant(&self, held: &Held) -> Result<State> {
         crate::boot::count_grant(&*self.disk, &*self.psp, &self.me, &self.min_tcb, held)
+    }
+
+    fn read(&self) -> Result<State> {
+        crate::boot::sealed_state(&*self.disk, &*self.psp, &self.me, &self.min_tcb)
     }
 }
 
@@ -410,14 +446,39 @@ impl Sender {
             live.last_grant = Some(now);
         }
         // Counter first: the sealed count rises before any ciphertext exists.
-        let held = (
-            self.chain.generation,
-            self.chain.grants.load(Ordering::SeqCst),
-        );
-        let state = self.sealed.count_grant(held).map_err(failed)?;
+        let held = Held {
+            genesis_id: self.me.genesis_id.clone(),
+            genesis_hash: self.me.genesis_hash,
+            generation: self.chain.generation,
+            grants: self.chain.grants.load(Ordering::SeqCst),
+            head: self.chain.head,
+        };
+        let state = match self.sealed.count_grant(&held) {
+            Ok(state) => state,
+            Err(e) => {
+                self.adopt_landed_count(held);
+                return Err(failed(e));
+            }
+        };
         self.chain.grants.store(state.grants, Ordering::SeqCst);
         self.seal_grant(state, to, &accept, &receiver_key)
             .map_err(failed)
+    }
+
+    /// A slot write may land and still report a failure. If the header now holds this identity
+    /// at one more grant, the sender names that count, and no leaf names less.
+    fn adopt_landed_count(&self, held: Held) {
+        let Some(grants) = held.grants.checked_add(1) else {
+            return;
+        };
+        let landed = Held { grants, ..held };
+        if self
+            .sealed
+            .read()
+            .is_ok_and(|state| landed.check(&state).is_ok())
+        {
+            self.chain.grants.store(grants, Ordering::SeqCst);
+        }
     }
 
     /// The grant count that the binding doc of a new leaf names.

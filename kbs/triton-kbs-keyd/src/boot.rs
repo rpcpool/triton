@@ -237,13 +237,13 @@ fn newest(
 
 /// Raises the grant counter of a running instance: unseals the newest slot that opens, adds
 /// one grant and seals the result into the other slot. Returns the state with the new count.
-/// `held` is the handoff generation and the grant count that the instance holds in memory.
+/// `held` is the identity and the chain position that the instance holds in memory.
 pub fn count_grant(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
     me: &Identity,
     min_tcb: &Tcb,
-    held: (u64, u64),
+    held: &crate::handoff::Held,
 ) -> Result<State> {
     let Header::Sealed(slots) = read_header(disk)? else {
         return Err(Error::NoUsableSlot);
@@ -251,19 +251,26 @@ pub fn count_grant(
     let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb)?;
     let mut state = unsealed.state;
     // A header that moved under a running instance gets no new count and no ciphertext.
-    if (state.generation, state.grants) != held {
-        return Err(Error::Handoff(format!(
-            "the data disk header holds generation {} with {} grants, and this instance holds \
-             generation {} with {} grants",
-            state.generation, state.grants, held.0, held.1
-        )));
-    }
+    held.check(&state)?;
     state.grants = state
         .grants
         .checked_add(1)
         .ok_or_else(|| Error::Handoff("grant counter overflow".into()))?;
     commit(disk, psp, me, &state, slot, unsealed.generation)?;
     Ok(state)
+}
+
+/// The state in the newest header slot that opens, as a running instance reads it back.
+pub fn sealed_state(
+    disk: &dyn Storage,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+) -> Result<State> {
+    let Header::Sealed(slots) = read_header(disk)? else {
+        return Err(Error::NoUsableSlot);
+    };
+    Ok(newest(&slots, psp, me, min_tcb)?.1.state)
 }
 
 /// Unseals the newest slot that opens and meets `min_tcb`, opens the data area, and reseals into

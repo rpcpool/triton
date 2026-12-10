@@ -36,13 +36,24 @@ struct Disk {
     me: Identity,
     /// The next count fails after the firmware gave the key, as a disk error would.
     torn: std::sync::atomic::AtomicBool,
+    /// The next slot write lands in full and then reports a flush failure.
+    unsynced: std::sync::atomic::AtomicBool,
 }
 
 impl Sealed for Disk {
-    fn count_grant(&self, held: (u64, u64)) -> Result<State> {
+    fn count_grant(&self, held: &Held) -> Result<State> {
         let inner = self.inner.lock().unwrap();
         inner.0.torn.set(self.torn.swap(false, Ordering::SeqCst));
+        inner
+            .0
+            .unsynced
+            .set(self.unsynced.swap(false, Ordering::SeqCst));
         boot::count_grant(&inner.0, &inner.1, &self.me, &ZERO_TCB, held)
+    }
+
+    fn read(&self) -> Result<State> {
+        let inner = self.inner.lock().unwrap();
+        boot::sealed_state(&inner.0, &inner.1, &self.me, &ZERO_TCB)
     }
 }
 
@@ -228,6 +239,7 @@ fn fixture(setup: Setup) -> Fixture {
         inner: Mutex::new((disk, psp)),
         me: identity,
         torn: false.into(),
+        unsynced: false.into(),
     });
     let verifier = Arc::new(FakeVerifier {
         mode: Mutex::new(Verifier::Signed),
@@ -1419,6 +1431,64 @@ fn a_header_replayed_under_a_running_sender_gets_no_grant() {
     assert_eq!(f.disk.writes(), writes);
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
     assert_eq!(*f.disk.inner.lock().unwrap().0.slots.borrow(), before);
+}
+
+#[test]
+fn a_header_of_another_identity_under_a_running_sender_gets_no_grant() {
+    let f = fixture(Setup::default());
+    // Another identity on the same chip and build, at the same generation and grant count.
+    let dir = f.dir.join("other");
+    std::fs::create_dir(&dir).unwrap();
+    let other = FakeDisk::new(dir);
+    let psp = FakePsp::new([0x5a; 32], &f.disk.me);
+    let header = boot::read_header(&other).unwrap();
+    let booted = boot::start(&other, &header, &psp, &f.disk.me, RELEASE, &ZERO_TCB).unwrap();
+    assert_ne!(*booted.state.tmk, f.tmk);
+    assert_eq!((booted.state.generation, booted.state.grants), (0, 0));
+    // The host puts that authentic header under the running instance.
+    let swapped = *other.slots.borrow();
+    *f.disk.inner.lock().unwrap().0.slots.borrow_mut() = swapped;
+    let writes = f.disk.writes();
+    match f.grant(&f.same_build().request) {
+        Err(Refused::Failed(why)) => assert!(why.contains("holds another identity"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // No slot write, no count and no ciphertext of the other key.
+    assert_eq!(f.disk.writes(), writes);
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
+    assert_eq!(*f.disk.inner.lock().unwrap().0.slots.borrow(), swapped);
+}
+
+#[test]
+fn a_count_that_lands_with_a_flush_failure_is_adopted() {
+    let f = fixture(Setup::default());
+    f.disk.unsynced.store(true, Ordering::SeqCst);
+    match f.grant(&f.same_build().request) {
+        Err(Refused::Failed(why)) => assert!(why.contains("flush failed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // The header holds one grant. The sender names it, so the old leaf is spent.
+    assert_eq!(f.disk.read().unwrap().grants, 1);
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    // The next grant counts from the header.
+    let peer = f.same_build();
+    f.sender
+        .grant(&peer.request, f.start + GRANT_INTERVAL * 2)
+        .unwrap();
+    assert_eq!(f.disk.read().unwrap().grants, 2);
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_torn_count_is_not_adopted() {
+    let f = fixture(Setup::default());
+    f.disk.torn.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.grant(&f.same_build().request),
+        Err(Refused::Failed(_))
+    ));
+    assert_eq!(f.disk.read().unwrap().grants, 0);
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
 }
 
 #[test]
