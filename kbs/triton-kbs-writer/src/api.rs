@@ -595,28 +595,31 @@ async fn store(
     if !app.ready.load(Ordering::Acquire) {
         return not_ready("put", &owner, Some(&resource), &ticket.jti);
     }
-    let _writes = app.writes.owner(&owner).await;
-    // Read after the wait for the lock, so the admin token of this put is fresh.
-    let now = (app.clock)();
-    // The marker first. If the write below fails or the VM stops, the marker stays and the
-    // name reads as missing until a delete or the next start removes it.
-    let marked = resource.clone();
-    let (status, error): (_, Option<Failure>) = match app
-        .index(move |index| mark_within_limit(index, &marked))
-        .await
-    {
-        Ok(false) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
-        Ok(true) => match app.trustee.put(&resource, value, now).await {
-            Ok(()) => (StatusCode::NO_CONTENT, None),
-            Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
-        },
-        Err(e) => index_failed(e),
-    };
-    drop(_writes);
-    let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
-    let jti = &ticket.jti;
-    audit("put", &owner, Some(&resource), size, jti, error, status);
-    status.into_response()
+    to_the_end(async move {
+        let _writes = app.writes.owner(&owner).await;
+        // Read after the wait for the lock, so the admin token of this put is fresh.
+        let now = (app.clock)();
+        // The marker first. If the write below fails or the VM stops, the marker stays and the
+        // name reads as missing until a delete or the next start removes it.
+        let marked = resource.clone();
+        let (status, error): (_, Option<Failure>) = match app
+            .index(move |index| mark_within_limit(index, &marked))
+            .await
+        {
+            Ok(false) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
+            Ok(true) => match app.trustee.put(&resource, value, now).await {
+                Ok(()) => (StatusCode::NO_CONTENT, None),
+                Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+            },
+            Err(e) => index_failed(e),
+        };
+        drop(_writes);
+        let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
+        let jti = &ticket.jti;
+        audit("put", &owner, Some(&resource), size, jti, error, status);
+        status.into_response()
+    })
+    .await
 }
 
 async fn remove(
@@ -637,31 +640,45 @@ async fn remove(
     if !app.ready.load(Ordering::Acquire) {
         return not_ready("delete", &owner, Some(&resource), &ticket.jti);
     }
-    let _writes = app.writes.owner(&owner).await;
-    let now = (app.clock)();
-    let marked = resource.clone();
-    let (status, error): (_, Option<Failure>) =
-        match app.index(move |index| index.contains(&marked)).await {
-            Ok(false) => (StatusCode::NOT_FOUND, None),
-            // The resource first, then the marker. If the VM stops between the two, the
-            // marker stays and a second delete removes it.
-            Ok(true) => match app.trustee.delete(&resource, now).await {
-                Ok(()) => {
-                    let marked = resource.clone();
-                    match app.index(move |index| index.unmark(&marked)).await {
-                        Ok(_) => (StatusCode::NO_CONTENT, None),
-                        Err(e) => index_failed(e),
+    to_the_end(async move {
+        let _writes = app.writes.owner(&owner).await;
+        let now = (app.clock)();
+        let marked = resource.clone();
+        let (status, error): (_, Option<Failure>) =
+            match app.index(move |index| index.contains(&marked)).await {
+                Ok(false) => (StatusCode::NOT_FOUND, None),
+                // The resource first, then the marker. If the VM stops between the two, the
+                // marker stays and a second delete removes it.
+                Ok(true) => match app.trustee.delete(&resource, now).await {
+                    Ok(()) => {
+                        let marked = resource.clone();
+                        match app.index(move |index| index.unmark(&marked)).await {
+                            Ok(_) => (StatusCode::NO_CONTENT, None),
+                            Err(e) => index_failed(e),
+                        }
                     }
-                }
-                Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
-            },
-            Err(e) => index_failed(e),
-        };
-    drop(_writes);
-    let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
-    let jti = &ticket.jti;
-    audit("delete", &owner, Some(&resource), 0, jti, error, status);
-    status.into_response()
+                    Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+                },
+                Err(e) => index_failed(e),
+            };
+        drop(_writes);
+        let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
+        let jti = &ticket.jti;
+        audit("delete", &owner, Some(&resource), 0, jti, error, status);
+        status.into_response()
+    })
+    .await
+}
+
+/// Runs a put or delete in its own task, so it ends even when its client goes away. Its owner
+/// lock then stays held from the Trustee call to the end of the index change.
+async fn to_the_end(change: impl Future<Output = Response> + Send + 'static) -> Response {
+    let rid = REQUEST_ID
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "-".into());
+    tokio::spawn(REQUEST_ID.scope(rid, change))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[cfg(test)]
