@@ -1,0 +1,339 @@
+//! The messages between `triton-kbs-keyd` (the key holder) and `triton-kbs-front` (the public
+//! TLS server), over one `SOCK_SEQPACKET` socket pair. One frame is one packet. The decoder
+//! accepts exactly the frames below and nothing else. This crate has no dependencies.
+//!
+//! Frame: `version u8 | kind u8 | id u32 LE | body`. A byte string in a body is `len u32 LE`
+//! and then `len` bytes, with a fixed bound per field. The answer carries the request's `id`.
+
+mod channel;
+
+pub use channel::Channel;
+
+/// The protocol version in every frame.
+pub const VERSION: u8 = 1;
+/// The largest frame in either direction.
+pub const MAX_FRAME: usize = 64 * 1024;
+/// The frame head: version, kind and id.
+pub const HEAD_LEN: usize = 6;
+
+/// An uncompressed SEC1 P-256 point: `0x04 | X | Y`.
+pub const PUBLIC_KEY_LEN: usize = 65;
+pub const NONCE_LEN: usize = 32;
+
+/// Bounds on the byte strings in the answers.
+pub const MAX_LEAF: usize = 32 * 1024;
+pub const MAX_CA: usize = 2 * 1024;
+pub const MAX_BINDING: usize = 4 * 1024;
+pub const MAX_REPORT: usize = 4 * 1024;
+pub const MAX_VCEK_PEM: usize = 8 * 1024;
+pub const MAX_GENESIS: usize = 16 * 1024;
+
+// The largest answer of each kind fits one frame.
+const _: () = assert!(HEAD_LEN + 12 + MAX_LEAF + MAX_CA + MAX_BINDING <= MAX_FRAME);
+const _: () = assert!(HEAD_LEN + 8 + MAX_REPORT + MAX_VCEK_PEM <= MAX_FRAME);
+const _: () = assert!(HEAD_LEN + 4 + MAX_GENESIS <= MAX_FRAME);
+
+/// The message kinds. Requests have the high bit clear, answers have it set.
+pub mod kind {
+    pub const ISSUE_LEAF: u8 = 0x01;
+    pub const EVIDENCE: u8 = 0x02;
+    pub const DOCUMENTS: u8 = 0x03;
+    /// Reserved for the handoff sender. The decoder names it and refuses it.
+    pub const HANDOFF_NONCE: u8 = 0x04;
+    /// Reserved for the handoff sender. The decoder names it and refuses it.
+    pub const GRANT: u8 = 0x05;
+
+    pub const LEAF: u8 = 0x81;
+    pub const EVIDENCE_REPLY: u8 = 0x82;
+    pub const DOCUMENTS_REPLY: u8 = 0x83;
+    pub const REFUSED: u8 = 0xff;
+}
+
+/// Why a frame does not decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Shorter than its kind requires.
+    Truncated,
+    /// Longer than [`MAX_FRAME`].
+    Oversized,
+    /// Not [`VERSION`].
+    Version(u8),
+    /// A kind that this version does not define.
+    UnknownKind(u8),
+    /// A kind that is reserved and not served yet.
+    Reserved(u8),
+    /// A byte string longer than its bound.
+    FieldTooLong,
+    /// Bytes after the last field.
+    Trailing,
+    /// A refusal code that this version does not define.
+    UnknownRefusal(u8),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Truncated => write!(f, "truncated frame"),
+            Self::Oversized => write!(f, "frame over {MAX_FRAME} bytes"),
+            Self::Version(v) => write!(f, "version {v}"),
+            Self::UnknownKind(k) => write!(f, "unknown kind {k:#04x}"),
+            Self::Reserved(k) => write!(f, "reserved kind {k:#04x}"),
+            Self::FieldTooLong => write!(f, "field over its bound"),
+            Self::Trailing => write!(f, "trailing bytes"),
+            Self::UnknownRefusal(c) => write!(f, "unknown refusal {c}"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// What the front asks of the key holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Issue the RA-TLS leaf for this public key. The key holder builds every other field.
+    IssueLeaf { public_key: [u8; PUBLIC_KEY_LEN] },
+    /// A fresh report over this nonce and the binding doc of the issued leaf.
+    Evidence { nonce: [u8; NONCE_LEN] },
+    /// The static documents: the genesis record.
+    Documents,
+}
+
+/// Why the key holder refuses a request that decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The frame did not decode. The key holder closes the channel after this answer.
+    Malformed = 1,
+    /// A reserved kind.
+    Unsupported = 2,
+    /// Over the rate limit. Ask again later.
+    Busy = 3,
+    /// The key holder could not serve the request.
+    Failed = 4,
+    /// This channel already has its leaf.
+    AlreadyIssued = 5,
+    /// Evidence needs an issued leaf.
+    NoLeaf = 6,
+    /// The public key is not a P-256 point.
+    BadKey = 7,
+}
+
+impl Refusal {
+    fn from_code(code: u8) -> Result<Self, DecodeError> {
+        Ok(match code {
+            1 => Self::Malformed,
+            2 => Self::Unsupported,
+            3 => Self::Busy,
+            4 => Self::Failed,
+            5 => Self::AlreadyIssued,
+            6 => Self::NoLeaf,
+            7 => Self::BadKey,
+            other => return Err(DecodeError::UnknownRefusal(other)),
+        })
+    }
+}
+
+/// What the key holder answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Response {
+    /// The leaf and CA certificates (DER) and the canonical binding doc that the leaf's report binds.
+    Leaf {
+        leaf: Vec<u8>,
+        ca: Vec<u8>,
+        binding: Vec<u8>,
+    },
+    /// A raw report and the PEM VCEK that signs it.
+    Evidence {
+        report: Vec<u8>,
+        vcek_pem: Vec<u8>,
+    },
+    /// The genesis record as stored.
+    Documents {
+        genesis: Vec<u8>,
+    },
+    Refused(Refusal),
+}
+
+fn head(kind: u8, id: u32, body_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEAD_LEN + body_len);
+    out.push(VERSION);
+    out.push(kind);
+    out.extend_from_slice(&id.to_le_bytes());
+    out
+}
+
+fn put(out: &mut Vec<u8>, field: &[u8]) {
+    // Every field is bounded far below u32::MAX by the encoder's caller and the decoder.
+    out.extend_from_slice(&(field.len() as u32).to_le_bytes());
+    out.extend_from_slice(field);
+}
+
+/// Splits a frame into its kind, id and body after the version check.
+fn open(frame: &[u8]) -> Result<(u8, u32, &[u8]), DecodeError> {
+    if frame.len() > MAX_FRAME {
+        return Err(DecodeError::Oversized);
+    }
+    let Some((&[version, kind, a, b, c, d], body)) = frame.split_first_chunk::<HEAD_LEN>() else {
+        return Err(DecodeError::Truncated);
+    };
+    if version != VERSION {
+        return Err(DecodeError::Version(version));
+    }
+    Ok((kind, u32::from_le_bytes([a, b, c, d]), body))
+}
+
+/// Reads byte strings off the front of a body.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn bytes(&mut self, max: usize) -> Result<Vec<u8>, DecodeError> {
+        let Some((len, rest)) = self.0.split_first_chunk::<4>() else {
+            return Err(DecodeError::Truncated);
+        };
+        let len = u32::from_le_bytes(*len) as usize;
+        if len > max {
+            return Err(DecodeError::FieldTooLong);
+        }
+        let Some((field, rest)) = rest.split_at_checked(len) else {
+            return Err(DecodeError::Truncated);
+        };
+        self.0 = rest;
+        Ok(field.to_vec())
+    }
+
+    fn end(self) -> Result<(), DecodeError> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(DecodeError::Trailing)
+        }
+    }
+}
+
+/// A body of exactly `N` bytes.
+fn exact<const N: usize>(body: &[u8]) -> Result<[u8; N], DecodeError> {
+    match body.len().cmp(&N) {
+        std::cmp::Ordering::Less => Err(DecodeError::Truncated),
+        std::cmp::Ordering::Greater => Err(DecodeError::Trailing),
+        std::cmp::Ordering::Equal => {
+            let mut out = [0u8; N];
+            out.copy_from_slice(body);
+            Ok(out)
+        }
+    }
+}
+
+/// The request id of a frame whose head is whole, for the refusal of a frame that does not decode.
+pub fn frame_id(frame: &[u8]) -> u32 {
+    match frame.get(2..HEAD_LEN) {
+        Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
+        _ => 0,
+    }
+}
+
+impl Request {
+    pub fn encode(&self, id: u32) -> Vec<u8> {
+        match self {
+            Self::IssueLeaf { public_key } => {
+                let mut out = head(kind::ISSUE_LEAF, id, PUBLIC_KEY_LEN);
+                out.extend_from_slice(public_key);
+                out
+            }
+            Self::Evidence { nonce } => {
+                let mut out = head(kind::EVIDENCE, id, NONCE_LEN);
+                out.extend_from_slice(nonce);
+                out
+            }
+            Self::Documents => head(kind::DOCUMENTS, id, 0),
+        }
+    }
+
+    /// Decodes one request frame into its id and message. Any other byte string is an error.
+    pub fn decode(frame: &[u8]) -> Result<(u32, Self), DecodeError> {
+        let (kind, id, body) = open(frame)?;
+        let request = match kind {
+            kind::ISSUE_LEAF => Self::IssueLeaf {
+                public_key: exact(body)?,
+            },
+            kind::EVIDENCE => Self::Evidence {
+                nonce: exact(body)?,
+            },
+            kind::DOCUMENTS => {
+                exact::<0>(body)?;
+                Self::Documents
+            }
+            kind::HANDOFF_NONCE | kind::GRANT => return Err(DecodeError::Reserved(kind)),
+            other => return Err(DecodeError::UnknownKind(other)),
+        };
+        Ok((id, request))
+    }
+}
+
+impl Response {
+    /// Encodes the answer to request `id`. `None` when a field is over its bound.
+    pub fn encode(&self, id: u32) -> Option<Vec<u8>> {
+        let fits = |field: &[u8], max: usize| (field.len() <= max).then_some(());
+        Some(match self {
+            Self::Leaf { leaf, ca, binding } => {
+                fits(leaf, MAX_LEAF)?;
+                fits(ca, MAX_CA)?;
+                fits(binding, MAX_BINDING)?;
+                let mut out = head(kind::LEAF, id, 12 + leaf.len() + ca.len() + binding.len());
+                put(&mut out, leaf);
+                put(&mut out, ca);
+                put(&mut out, binding);
+                out
+            }
+            Self::Evidence { report, vcek_pem } => {
+                fits(report, MAX_REPORT)?;
+                fits(vcek_pem, MAX_VCEK_PEM)?;
+                let mut out = head(kind::EVIDENCE_REPLY, id, 8 + report.len() + vcek_pem.len());
+                put(&mut out, report);
+                put(&mut out, vcek_pem);
+                out
+            }
+            Self::Documents { genesis } => {
+                fits(genesis, MAX_GENESIS)?;
+                let mut out = head(kind::DOCUMENTS_REPLY, id, 4 + genesis.len());
+                put(&mut out, genesis);
+                out
+            }
+            Self::Refused(why) => {
+                let mut out = head(kind::REFUSED, id, 1);
+                out.push(*why as u8);
+                out
+            }
+        })
+    }
+
+    /// Decodes one answer frame into its id and message. Any other byte string is an error.
+    pub fn decode(frame: &[u8]) -> Result<(u32, Self), DecodeError> {
+        let (kind, id, body) = open(frame)?;
+        let mut fields = Fields(body);
+        let response = match kind {
+            kind::LEAF => {
+                let leaf = fields.bytes(MAX_LEAF)?;
+                let ca = fields.bytes(MAX_CA)?;
+                let binding = fields.bytes(MAX_BINDING)?;
+                fields.end()?;
+                Self::Leaf { leaf, ca, binding }
+            }
+            kind::EVIDENCE_REPLY => {
+                let report = fields.bytes(MAX_REPORT)?;
+                let vcek_pem = fields.bytes(MAX_VCEK_PEM)?;
+                fields.end()?;
+                Self::Evidence { report, vcek_pem }
+            }
+            kind::DOCUMENTS_REPLY => {
+                let genesis = fields.bytes(MAX_GENESIS)?;
+                fields.end()?;
+                Self::Documents { genesis }
+            }
+            kind::REFUSED => Self::Refused(Refusal::from_code(exact::<1>(body)?[0])?),
+            other => return Err(DecodeError::UnknownKind(other)),
+        };
+        Ok((id, response))
+    }
+}
+
+#[cfg(test)]
+mod tests;

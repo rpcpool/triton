@@ -72,12 +72,14 @@
         inherit pkgs tini trustee kata;
         trusteeConfig = ./kbs/trustee/kbs.toml;
         trusteeAsConfig = ./kbs/trustee/as.json;
-        init = "${kbs}/bin/triton-kbs-init";
-        testInit = "${kbs-test}/bin/triton-kbs-init";
-        diagInit = "${kbs-diag}/bin/triton-kbs-init";
+        init = "${kbs}/bin/triton-kbs-keyd";
+        testInit = "${kbs-test}/bin/triton-kbs-keyd";
+        diagInit = "${kbs-diag}/bin/triton-kbs-keyd";
         writer = "${kbs}/bin/triton-kbs-writer";
         # kbs-test builds the writer with the test ticket key; only the test initrd holds it.
         testWriter = "${kbs-test}/bin/triton-kbs-writer";
+        # The front has no test build: the test initrd boots the released bytes.
+        front = "${kbs}/bin/triton-kbs-front";
         dmsetup = "${dmsetup}/libexec/dmsetup";
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
@@ -143,7 +145,7 @@
           TRITON_KBS_DATA_DEVICE = "/dev/vda";
           TRITON_KBS_DATA_FSTYPE = "ext4";
           # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
-          TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer";
+          TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer; /sbin/triton-kbs-front";
           TRITON_KBS_SERVER_NAMES = serverNames;
         };
         configurePhase = ''
@@ -194,12 +196,12 @@
       # The INSECURE test init for the boot smoke only. It is never released or measured.
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
-        features = [ "triton-kbs-init/insecure-test-boot" ];
+        features = [ "triton-kbs-keyd/insecure-test-boot" ];
       };
       # The SNP diagnostic init for the SNP hardware check only. It is never released or part of kbs-image.
       kbs-diag = mkKbs {
         pname = "triton-kbs-diag";
-        features = [ "triton-kbs-init/snp-diag" ];
+        features = [ "triton-kbs-keyd/snp-diag" ];
       };
       # The SNP hardware check verdict, triton-kbs-check. It is never released.
       kbs-check = mkKbs {

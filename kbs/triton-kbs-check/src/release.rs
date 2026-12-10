@@ -11,8 +11,8 @@ use triton_attest::{
     Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Revocations, Roots,
     check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
-use triton_kbs_init::config::{RELEASE, lowest_seal_tcb, min_seal_tcb};
-use triton_kbs_init::evidence::EvidenceResponse;
+use triton_kbs_front::evidence::EvidenceResponse;
+use triton_kbs_keyd::config::{RELEASE, lowest_seal_tcb, min_seal_tcb};
 use x509_cert::der::{DecodePem as _, Encode as _};
 
 /// A release `measurements.json`: one MEASUREMENT per vCPU type and the launch policy.

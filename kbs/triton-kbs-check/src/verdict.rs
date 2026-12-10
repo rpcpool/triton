@@ -251,7 +251,7 @@ fn release_items(cx: &mut Ctx<'_>) {
         && logs::has_line(&launcher, &verified)
         && logs::has_line(
             &console,
-            "triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2",
+            "triton-kbs-keyd: network eth0 10.0.2.15/24 via 10.0.2.2",
         );
     cx.item(
         "item1-release-boot",
@@ -269,7 +269,7 @@ fn release_items(cx: &mut Ctx<'_>) {
         "triton-kbs-launch: certificates from AMD KDS into ",
     )
     .or_else(|| logs::line_with(&launcher, "triton-kbs-launch: certificates from the cache "));
-    let vcek = logs::line_with(&console, "triton-kbs-init: VCEK from fw_cfg: ").filter(|l| {
+    let vcek = logs::line_with(&console, "triton-kbs-keyd: VCEK from fw_cfg: ").filter(|l| {
         let w: Vec<_> = l.split(' ').collect();
         w.len() >= 9
             && w[4].bytes().all(|b| b.is_ascii_alphabetic())
@@ -281,14 +281,14 @@ fn release_items(cx: &mut Ctx<'_>) {
     let pass = from.is_some() && vcek.is_some();
     let detail = match vcek {
         Some(l) if pass => {
-            l.trim_start_matches("triton-kbs-init: ")
+            l.trim_start_matches("triton-kbs-keyd: ")
                 .chars()
                 .take(48)
                 .collect::<String>()
                 + "..."
         }
-        _ => logs::line_with(&console, "triton-kbs-init: VCEK")
-            .or_else(|| logs::line_with(&console, "triton-kbs-init: fatal"))
+        _ => logs::line_with(&console, "triton-kbs-keyd: VCEK")
+            .or_else(|| logs::line_with(&console, "triton-kbs-keyd: fatal"))
             .unwrap_or("no VCEK line")
             .to_owned(),
     };
@@ -311,8 +311,8 @@ fn release_items(cx: &mut Ctx<'_>) {
     if let Some(e) = &v.error {
         cx.info(format!("verify: FAIL {e}"));
     }
-    let logged = logs::line_with(&console, "triton-kbs-init: genesis ")
-        .map(|l| l.trim_start_matches("triton-kbs-init: genesis ").to_owned())
+    let logged = logs::line_with(&console, "triton-kbs-keyd: genesis ")
+        .map(|l| l.trim_start_matches("triton-kbs-keyd: genesis ").to_owned())
         .filter(|h| logs::is_hex(h, 128))
         .unwrap_or_default();
     let served = v.genesis.clone().unwrap_or_default();
@@ -322,13 +322,13 @@ fn release_items(cx: &mut Ctx<'_>) {
         .is_ok()
         && &header == b"TKBSDISK";
     let tmk = console.lines().map(str::trim_end).any(|l| {
-        l.strip_prefix("triton-kbs-init: ")
+        l.strip_prefix("triton-kbs-keyd: ")
             .and_then(|r| r.split_once(' '))
             .is_some_and(|(release, rest)| !release.is_empty() && rest == "TMK: Genesis")
     });
     let pass = logs::has_line(
         &console,
-        "triton-kbs-init: data disk header is blank: genesis",
+        "triton-kbs-keyd: data disk header is blank: genesis",
     ) && tmk
         && formatted
         && logs::is_hex(&served, 128)
@@ -605,8 +605,8 @@ mod tests {
         fs::create_dir_all(&image).unwrap();
         fs::write(image.join("SHA256SUMS"), "x").unwrap();
         let sums = sha256_file(&image.join("SHA256SUMS")).unwrap();
-        let console = "triton-kbs-init: network eth0 10.0.2.15/24 via 10.0.2.2\n\
-                       triton-kbs-init: VCEK from fw_cfg: Turin chip 0102030405060708 tcb bl=1 tee=0 snp=3 ucode=4 fmc=1\n";
+        let console = "triton-kbs-keyd: network eth0 10.0.2.15/24 via 10.0.2.2\n\
+                       triton-kbs-keyd: VCEK from fw_cfg: Turin chip 0102030405060708 tcb bl=1 tee=0 snp=3 ucode=4 fmc=1\n";
         let mut r = run(&d, "release-blank", None, console);
         let good = format!(
             "triton-kbs-launch: image {} matches SHA256SUMS {sums}\ntriton-kbs-launch: certificates from AMD KDS into /c\n",

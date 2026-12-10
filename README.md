@@ -3,7 +3,7 @@
 The Triton Machines client and the confidential key broker (KBS). Triton Machines runs OCI images as AMD SEV-SNP guests, and the KBS holds their secrets and image keys.
 
 - `crates/triton`: the `triton` CLI. `triton machine` creates and checks machines, and `triton kbs` verifies the KBS. `triton shreds` is an optional build feature.
-- `kbs/`: the KBS VM image, its in-VM init, its resource writer and its Trustee configuration, built reproducibly with Nix.
+- `kbs/`: the KBS VM image, its in-VM key holder, its public TLS front, its resource writer and its Trustee configuration, built reproducibly with Nix.
 - `kbs/triton-kbs-launch`: the static host launcher for the KBS VM.
 - `crates/triton-attest`: the SNP report, certificate chain, TCB floor, RA-TLS and genesis record checks that the CLI and the KBS share.
 

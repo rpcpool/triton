@@ -1,6 +1,6 @@
 # The KBS resource policy: a guest reads `<owner>/<type>/<tag>` only for the owner in its init-data.
 # It checks signed SNP claims and AS-checked init-data directly, never the EAR status.
-# triton-kbs-init appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
+# triton-kbs-keyd appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
 package policy
 
 import rego.v1

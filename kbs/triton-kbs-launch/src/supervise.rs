@@ -28,8 +28,8 @@ const FAILURE_MARKERS: [&str; 5] = [
     "Kernel panic",
     "Attempted to kill init",
     "reboot: Restarting system",
-    "triton-kbs-init: fatal:",
-    "triton-kbs-init: power off failed",
+    "triton-kbs-keyd: fatal:",
+    "triton-kbs-keyd: power off failed",
 ];
 /// The kernel's last line on a clean power-off.
 const POWER_DOWN: &str = "reboot: Power down";
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(exit_code(status(0), None, &clean).0, 0);
         let panic = console("Kernel panic - not syncing: x\nreboot: Restarting system\n");
         assert_eq!(exit_code(status(0), None, &panic).0, EXIT_GUEST_FAILED);
-        let fatal = console("triton-kbs-init: fatal: no disk; powering off\nreboot: Power down\n");
+        let fatal = console("triton-kbs-keyd: fatal: no disk; powering off\nreboot: Power down\n");
         assert_eq!(exit_code(status(0), None, &fatal).0, EXIT_GUEST_FAILED);
         assert_eq!(
             exit_code(status(0), None, &Console::default()).0,

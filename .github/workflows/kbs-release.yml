@@ -173,24 +173,32 @@ jobs:
         run: |
           set -euo pipefail
           cpio() { nix shell --inputs-from . nixpkgs#cpio -c cpio "$@"; }
-          cpio -i --quiet --to-stdout sbin/triton-kbs-init < result/initrd.cpio > "$RUNNER_TEMP/init.bin"
+          cpio -i --quiet --to-stdout sbin/triton-kbs-keyd < result/initrd.cpio > "$RUNNER_TEMP/init.bin"
           test -s "$RUNNER_TEMP/init.bin"
           init_initrd=$(sha256sum < "$RUNNER_TEMP/init.bin" | cut -d' ' -f1)
-          init_built=$(sha256sum < target/kbs/bin/triton-kbs-init | cut -d' ' -f1)
-          init_measured=$(jq -r '.initrd_files["/sbin/triton-kbs-init"]' result/measurements.json)
-          released=$(awk '$2 == "triton-kbs-init" {print $1}' dist/triton-kbs-checksums.txt)
+          init_built=$(sha256sum < target/kbs/bin/triton-kbs-keyd | cut -d' ' -f1)
+          init_measured=$(jq -r '.initrd_files["/sbin/triton-kbs-keyd"]' result/measurements.json)
+          released=$(awk '$2 == "triton-kbs-keyd" {print $1}' dist/triton-kbs-checksums.txt)
           echo "init initrd $init_initrd built $init_built measured $init_measured released $released"
           test "$init_built" = "$init_initrd"
           test "$init_measured" = "$init_initrd"
           test "$released" = "$init_initrd"
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-init /sbin/triton-kbs-writer"
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-writer"
           # The measured writer is the built writer.
           cpio -i --quiet --to-stdout sbin/triton-kbs-writer < result/initrd.cpio > "$RUNNER_TEMP/writer.bin"
           test -s "$RUNNER_TEMP/writer.bin"
           writer_initrd=$(sha256sum < "$RUNNER_TEMP/writer.bin" | cut -d' ' -f1)
           test "$(sha256sum < target/kbs/bin/triton-kbs-writer | cut -d' ' -f1)" = "$writer_initrd"
           test "$(jq -r '.initrd_files["/sbin/triton-kbs-writer"]' result/measurements.json)" = "$writer_initrd"
-          for f in target/kbs/bin/triton-kbs-init target/kbs/bin/triton-kbs-writer target/kbs/image/*; do
+          # The measured front is the built front.
+          cpio -i --quiet --to-stdout sbin/triton-kbs-front < result/initrd.cpio > "$RUNNER_TEMP/front.bin"
+          test -s "$RUNNER_TEMP/front.bin"
+          front_initrd=$(sha256sum < "$RUNNER_TEMP/front.bin" | cut -d' ' -f1)
+          test "$(sha256sum < target/kbs/bin/triton-kbs-front | cut -d' ' -f1)" = "$front_initrd"
+          test "$(jq -r '.initrd_files["/sbin/triton-kbs-front"]' result/measurements.json)" = "$front_initrd"
+          # The key holder holds no TLS stack.
+          if grep -aqE 'rustls|hyper|axum' "$RUNNER_TEMP/init.bin"; then echo "the release key holder names a TLS or HTTP crate"; exit 1; fi
+          for f in target/kbs/bin/triton-kbs-keyd target/kbs/bin/triton-kbs-writer target/kbs/bin/triton-kbs-front target/kbs/image/*; do
             if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' "$f"; then echo "$f holds a test or diagnostic build"; exit 1; fi
           done
           if grep -E 'earlycon|earlyprintk|ignore_loglevel|triton.diag' result/cmdline; then echo "the command line has a diagnostic option"; exit 1; fi
@@ -199,7 +207,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out/assets
-          cp target/kbs/bin/triton-kbs-init out/assets/
+          cp target/kbs/bin/triton-kbs-keyd out/assets/
           cp target/kbs/image/* dist/triton-kbs-checksums.txt out/assets/
           cd out/assets
           sha256sum -c SHA256SUMS

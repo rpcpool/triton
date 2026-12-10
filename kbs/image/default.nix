@@ -1,11 +1,12 @@
 # The KBS VM image: OVMF (AmdSev), kernel, initrd, command line and the expected SNP measurement.
-# `init` is the static triton-kbs-init from the flake's `kbs` output and becomes /sbin/triton-kbs-init.
+# `init` is the static triton-kbs-keyd from the flake's `kbs` output and becomes /sbin/triton-kbs-keyd.
 # `tini` is the static tini package (PID 1). `dmsetup` and `mke2fs` are static binaries for the data disk.
 # `trustee` holds Trustee's static `kbs` and `grpc-as`; the init runs them with `trusteeConfig`
 # and `trusteeAsConfig`. The init writes the token signer key and certificate to tmpfs.
 # `testInit` is the INSECURE test init; only `testInitrd` uses it, never the measured image.
 # `writer` is the static triton-kbs-writer; `testWriter` also trusts the test ticket key and
 # only `testInitrd` holds it.
+# `front` is the static triton-kbs-front, the public TLS server. Every initrd holds the same bytes.
 # `diagInit` is the SNP diagnostic init; only `diagImage` and `diagMatrix` use it, never the release image.
 # `kata` holds the Kata reference parts (kata.nix); only `diagMatrix` uses them.
 {
@@ -15,6 +16,7 @@
   diagInit,
   writer,
   testWriter,
+  front,
   kata,
   tini,
   dmsetup,
@@ -32,7 +34,7 @@ let
   linux = pkgs.linux_6_18;
 
   # measurements.json records this label for the init.
-  initLabel = "triton-kbs-init";
+  initLabel = "triton-kbs-keyd";
 
   kbs = "${trustee.kbs}/bin/kbs";
   grpcAs = "${trustee.as}/bin/grpc-as";
@@ -45,6 +47,7 @@ let
     "/sbin/kbs=${kbs}"
     "/sbin/grpc-as=${grpcAs}"
     "/sbin/triton-kbs-writer=${writer}"
+    "/sbin/triton-kbs-front=${front}"
     "/etc/trustee/kbs.toml=${trusteeConfig}"
     "/etc/trustee/as.json=${trusteeAsConfig}"
   ];
@@ -187,7 +190,7 @@ let
       }
       ''
         # The initrd has no dynamic loader, so every binary must be static.
-        for f in ${tini}/bin/tini ${init} ${writer} ${dmsetup} ${mke2fs} ${kbs} ${grpcAs}; do
+        for f in ${tini}/bin/tini ${init} ${writer} ${front} ${dmsetup} ${mke2fs} ${kbs} ${grpcAs}; do
           readelf -h "$f" > /dev/null
           if readelf -lW "$f" | grep -q 'Requesting program interpreter'; then echo "$f is dynamic"; exit 1; fi
         done
@@ -195,7 +198,8 @@ let
           --replace-fail @dmsetup@ ${dmsetup} --replace-fail @mke2fs@ ${mke2fs} \
           --replace-fail @kbs@ ${kbs} --replace-fail @kbsconfig@ ${trusteeConfig} \
           --replace-fail @grpcas@ ${grpcAs} \
-          --replace-fail @asconfig@ ${trusteeAsConfig} --replace-fail @writer@ ${writer}
+          --replace-fail @asconfig@ ${trusteeAsConfig} --replace-fail @writer@ ${writer} \
+          --replace-fail @front@ ${front}
         mkdir $out
         gen_init_cpio -t 1 list > $out/initrd.cpio
       '';
@@ -216,7 +220,7 @@ let
         mkdir $out
         python3 ${./measure.py} ${./launch.json} ${ovmf}/OVMF.fd ${kernel}/bzImage \
           ${initrd}/initrd.cpio ${initLabel} v${trustee.version} ${trustee.rev} \
-          /sbin/triton-kbs-init=${init} ${sharedFiles} > $out/measurements.json
+          /sbin/triton-kbs-keyd=${init} ${sharedFiles} > $out/measurements.json
       '';
 
   # The diagnostic image: the release OVMF and kernel with the diagnostic initrd. Variant `a` uses
@@ -247,7 +251,7 @@ let
         mkdir $out
         python3 ${./measure.py} $launchPath ${ovmf}/OVMF.fd ${kernel}/bzImage \
           ${diagInitrd}/initrd.cpio triton-kbs-diag v${trustee.version} ${trustee.rev} \
-          /sbin/triton-kbs-init=${diagInit} ${sharedFiles} > $out/measurements.json
+          /sbin/triton-kbs-keyd=${diagInit} ${sharedFiles} > $out/measurements.json
       ''
   ) diagLaunch;
 
