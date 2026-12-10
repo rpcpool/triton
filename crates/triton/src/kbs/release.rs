@@ -1,15 +1,13 @@
 //! KBS release measurements from signed release assets. `measurements.json` counts only when
 //! `SHA256SUMS` lists its hash and the release workflow of this repository signed `SHA256SUMS`.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail, ensure};
-use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
+use anyhow::{Context as _, ensure};
 use triton_attest::allowlist::check_release_tag;
+use triton_attest::release::{Measurements, listed_measurements};
 use triton_attest::{Allowlist, AllowlistEntry, GuestPolicy, Product};
 
 use triton_release::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer, TrustedRoot};
@@ -81,77 +79,22 @@ impl Releases {
     }
 }
 
-/// A release's `measurements.json`: one MEASUREMENT per vCPU type and the launch policy.
-#[derive(Deserialize)]
-struct ImageMeasurements {
-    measurements: BTreeMap<String, String>,
-    launch: Launch,
-}
-
-#[derive(Deserialize)]
-struct Launch {
-    policy: GuestPolicy,
-}
-
-/// The CPU product of a measured vCPU type. The launcher runs `EPYC-<product>` on each product.
-fn product(vcpu_type: &str) -> Option<Product> {
-    match vcpu_type {
-        "EPYC-Milan" => Some(Product::Milan),
-        "EPYC-Genoa" => Some(Product::Genoa),
-        "EPYC-Turin" => Some(Product::Turin),
-        _ => None,
-    }
-}
-
 /// Parses a `measurements.json` that is already verified for `tag`.
 pub fn parse_measurements(tag: &str, raw: &[u8]) -> anyhow::Result<Vec<(Measured, GuestPolicy)>> {
     check_release_tag(tag)?;
-    let image: ImageMeasurements =
-        serde_json::from_slice(raw).context("parse measurements.json")?;
-    image.launch.policy.check_confidential()?;
-    let mut out = Vec::new();
-    for (cpu, m) in &image.measurements {
-        let Some(product) = product(cpu) else {
-            continue;
-        };
-        let mut measurement = [0u8; 48];
-        if m.len() != 96 || m.bytes().any(|b| b.is_ascii_uppercase()) {
-            bail!("the {cpu} MEASUREMENT is not 96 lowercase hex characters");
-        }
-        hex::decode_to_slice(m, &mut measurement)
-            .with_context(|| format!("the {cpu} MEASUREMENT"))?;
-        let measured = Measured {
-            release: tag.to_owned(),
-            product,
-            measurement,
-        };
-        out.push((measured, image.launch.policy));
-    }
-    ensure!(
-        !out.is_empty(),
-        "measurements.json holds no MEASUREMENT for a known CPU"
-    );
-    Ok(out)
-}
-
-/// The hash that `SHA256SUMS` lists for `name`. It must list the name exactly once.
-fn listed_sha256(sums: &[u8], name: &str) -> anyhow::Result<String> {
-    let text = std::str::from_utf8(sums).context("SHA256SUMS is not text")?;
-    let mut found = None;
-    for line in text.lines() {
-        let Some((hash, file)) = line.split_once("  ").or_else(|| line.split_once(" *")) else {
-            continue;
-        };
-        if file == name {
-            ensure!(found.is_none(), "SHA256SUMS lists {name} twice");
-            ensure!(
-                hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-                "SHA256SUMS has a bad hash for {name}"
-            );
-            found = Some(hash.to_owned());
-        }
-    }
-    found.with_context(|| format!("SHA256SUMS does not list {name}"))
+    let parsed = Measurements::parse(raw)?;
+    Ok(parsed
+        .products
+        .into_iter()
+        .map(|(product, measurement)| {
+            let measured = Measured {
+                release: tag.to_owned(),
+                product,
+                measurement,
+            };
+            (measured, parsed.policy)
+        })
+        .collect())
 }
 
 /// Verifies the three release assets of `tag` and returns its MEASUREMENTs.
@@ -165,11 +108,8 @@ pub fn verify_assets(
     check_release_tag(tag)?;
     sigstore::verify_blob(sums, bundle, &signer(tag), root)
         .with_context(|| format!("the cosign bundle of {tag} SHA256SUMS"))?;
-    let want = listed_sha256(sums, "measurements.json")?;
-    ensure!(
-        hex::encode(Sha256::digest(measurements)) == want,
-        "the {tag} measurements.json does not match its signed SHA256SUMS"
-    );
+    listed_measurements(sums, measurements)
+        .with_context(|| format!("the {tag} measurements.json and its signed SHA256SUMS"))?;
     parse_measurements(tag, measurements)
 }
 
@@ -320,6 +260,7 @@ fn verifies(folder: &Path, tag: &str, root: &TrustedRoot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest as _, Sha256};
     use triton_attest::testing;
 
     pub(crate) const TAG: &str = "kbs-v0.1.0";
@@ -346,21 +287,6 @@ mod tests {
         assert!(parse_measurements(TAG, debug.as_bytes()).is_err());
         let none = r#"{"launch":{"policy":"0x30000"},"measurements":{"EPYC-v4":"00"}}"#;
         assert!(parse_measurements(TAG, none.as_bytes()).is_err());
-    }
-
-    #[test]
-    fn sha256sums_must_list_the_file_once() {
-        let h = "ab".repeat(32);
-        let sums = format!("{h}  OVMF.fd\n{h}  measurements.json\n");
-        assert_eq!(
-            listed_sha256(sums.as_bytes(), "measurements.json").unwrap(),
-            h
-        );
-        let twice = format!("{sums}{h}  measurements.json\n");
-        assert!(listed_sha256(twice.as_bytes(), "measurements.json").is_err());
-        assert!(listed_sha256(format!("{h}  x.json\n").as_bytes(), "measurements.json").is_err());
-        let upper = format!("{}  measurements.json\n", h.to_uppercase());
-        assert!(listed_sha256(upper.as_bytes(), "measurements.json").is_err());
     }
 
     #[test]
