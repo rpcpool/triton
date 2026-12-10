@@ -194,3 +194,67 @@ fn a_file_is_no_index() {
     let file = std::fs::File::open(dir.0.join("f")).unwrap();
     assert!(Index::new(file.into()).is_err());
 }
+
+/// A marker whose sync failed is synced again before any call counts on it.
+#[test]
+fn a_marker_whose_sync_failed_is_synced_before_it_counts() {
+    let (dir, index) = Temp::new("sync-again");
+    let r = resource(OWNER, "secret", "a");
+    index.mark(&resource(OWNER, "secret", "other")).unwrap();
+    // The sync of the directory that holds the new marker fails.
+    index.fail_syncs(&dir.0.join(OWNER).join("secret"), 1);
+    assert!(index.mark(&r).is_err());
+    let before = index.syncs();
+    assert!(!index.mark(&r).unwrap());
+    assert!(index.syncs() > before, "the marker counted without a sync");
+    // The put path: a name that is there already is marked again before its write.
+    let before = index.syncs();
+    assert!(!index.mark(&r).unwrap());
+    assert!(index.syncs() >= before + 2);
+}
+
+/// After a failed sync no call answers from the index until a sync of the whole file system
+/// succeeds: a later sync of one directory does not prove that the earlier change is on disk.
+#[test]
+fn a_failed_sync_closes_the_index_until_the_file_system_syncs() {
+    let (dir, index) = Temp::new("closed");
+    let r = resource(OWNER, "secret", "a");
+    index.mark(&resource(OWNER, "secret", "other")).unwrap();
+    // The marker's sync fails, then four syncs of the whole file system.
+    index.fail_syncs(&dir.0.join(OWNER).join("secret"), 5);
+    assert!(index.mark(&r).is_err());
+    assert!(index.contains(&r).is_err());
+    assert!(index.list(OWNER).is_err());
+    assert!(index.unmark(&r).is_err() && index.complete().is_err());
+    // The faults are spent: the next call syncs the file system and answers again.
+    assert!(index.contains(&r).unwrap());
+    assert_eq!(tags(&index, OWNER), ["secret/a", "secret/other"]);
+}
+
+/// A change for one owner holds up that owner alone.
+#[test]
+fn a_slow_change_for_one_owner_does_not_hold_up_another() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    let (_dir, index) = Temp::new("owners-lock");
+    let index = Arc::new(index);
+    let start = |owner: String| {
+        let (tx, rx) = mpsc::channel();
+        let index = index.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(index.mark(&resource(&owner, "secret", "a")).map(drop));
+        });
+        rx
+    };
+    let held = index.lock_owner(OWNER);
+    let other = (0..99)
+        .map(|i| format!("00000000-0000-4000-8000-0000000009{i:02}"))
+        .find(|o| crate::api::Writes::lock_of(o) != crate::api::Writes::lock_of(OWNER))
+        .unwrap();
+    let wait = Duration::from_secs(5);
+    assert!(start(other).recv_timeout(wait).unwrap().is_ok());
+    let same = start(OWNER.to_owned());
+    assert!(same.recv_timeout(Duration::from_millis(300)).is_err());
+    drop(held);
+    assert!(same.recv_timeout(wait).unwrap().is_ok());
+}

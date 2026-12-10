@@ -900,6 +900,28 @@ fn audit_line_is_one_line_with_the_error_as_reason() {
     assert!(line.ends_with(" status=502") && line.len() < 256);
 }
 
+/// A put whose marker sync failed writes nothing. The next put syncs the marker again before
+/// its Trustee write, so a stop of the VM cannot leave the value without its marker.
+#[tokio::test]
+async fn a_put_after_a_failed_sync_syncs_the_marker_first() {
+    let h = harness().await;
+    assert_eq!(h.put(TEST_OWNER, "first").await, 204);
+    h.shared.0.lock().unwrap().calls.clear();
+    let secrets = h.index.join(TEST_OWNER).join("secret");
+    h.app.index.fail_syncs(&secrets, 1);
+    assert_eq!(h.put(TEST_OWNER, "x").await, 500);
+    assert!(h.calls().is_empty(), "a put wrote after a failed sync");
+    assert!(secrets.join("x").is_file());
+    let before = h.app.index.syncs();
+    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
+    assert!(
+        h.app.index.syncs() > before,
+        "the put wrote with no sync of its marker"
+    );
+    assert_eq!(h.stored().len(), 2);
+    h.check_calls();
+}
+
 #[test]
 fn seen_names_are_never_missed() {
     let mut seen = Seen::new();

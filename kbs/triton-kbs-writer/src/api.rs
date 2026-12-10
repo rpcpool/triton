@@ -532,11 +532,10 @@ async fn list(
 }
 
 /// The index part of a put: the owner limit, then the marker. False at the limit.
+/// A name that is there already is marked again, so its marker is on the disk before the write.
 fn mark_within_limit(index: &Index, resource: &Resource) -> std::io::Result<bool> {
-    if index.contains(resource)? {
-        return Ok(true);
-    }
-    if index.list(&resource.owner)?.len() >= MAX_RESOURCES_PER_OWNER {
+    let new = !index.contains(resource)?;
+    if new && index.list(&resource.owner)?.len() >= MAX_RESOURCES_PER_OWNER {
         return Ok(false);
     }
     index.mark(resource).map(|_| true)

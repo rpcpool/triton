@@ -7,22 +7,42 @@
 //! harmless: the name is listed, its value reads as missing, and a delete removes it.
 //! [`crate::api::reconcile`] sets both sides equal when the writer starts. Its first success
 //! leaves the file `.complete`: from then on the index covers the store.
+//!
+//! A failed sync closes the index: every call fails until a sync of the whole file system
+//! succeeds. A later sync of one directory does not prove that the failed change is on disk.
 
 use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, mkdirat, openat, unlinkat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, mkdirat, openat, syncfs, unlinkat,
+};
 use rustix::io::Errno;
 
-use crate::api::{Name, Resource, TYPES, tag_ok};
+use crate::api::{Name, Resource, TYPES, Writes, tag_ok};
 use crate::ticket::owner_ok;
 
 pub struct Index {
     root: OwnedFd,
-    /// Held by each change, so no change removes a directory that another one fills.
-    changes: Mutex<()>,
+    /// One owner's change holds that owner's lock, so no change removes a directory that
+    /// another one fills. The owners share the locks by hash, as [`Writes`] does.
+    changes: [Mutex<()>; Writes::LOCKS],
+    /// Set by a failed sync. See the module header.
+    closed: AtomicBool,
+    #[cfg(test)]
+    test: TestHooks,
+}
+
+/// Counts the syncs. Fails the next `faults` syncs of the directory `target` (device and
+/// inode), and every sync of the whole file system while faults remain.
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    syncs: std::sync::atomic::AtomicU64,
+    faults: Mutex<(u32, Option<(u64, u64)>)>,
 }
 
 /// The file in the index directory that says the index covers the store. No owner has this name.
@@ -45,15 +65,16 @@ fn subdir(parent: &impl AsFd, name: &str) -> io::Result<Option<OwnedFd>> {
     }
 }
 
-/// Opens the directory `name` in `parent` and makes it first when it is missing. A new
-/// directory is on the disk before this returns.
-fn subdir_or_new(parent: &impl AsFd, name: &str) -> io::Result<OwnedFd> {
+/// Opens the directory `name` in `parent` and makes it first when it is missing. The directory
+/// is on the disk before this returns, also when an earlier call made it.
+fn subdir_or_new(index: &Index, parent: &impl AsFd, name: &str) -> io::Result<OwnedFd> {
     match mkdirat(parent, name, Mode::RWXU) {
-        Ok(()) => fsync(parent)?,
-        Err(Errno::EXIST) => {}
+        Ok(()) | Err(Errno::EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(openat(parent, name, dir_flags(), Mode::empty())?)
+    let dir = openat(parent, name, dir_flags(), Mode::empty())?;
+    index.sync(parent)?;
+    Ok(dir)
 }
 
 /// The names in `dir` that pass `keep` and are of type `kind`.
@@ -82,10 +103,10 @@ fn entries(dir: &impl AsFd, kind: FileType, keep: fn(&str) -> bool) -> io::Resul
 }
 
 /// Removes the empty directory `name` from `parent`. A directory with entries stays.
-fn prune(parent: &impl AsFd, name: &str) -> io::Result<bool> {
+fn prune(index: &Index, parent: &impl AsFd, name: &str) -> io::Result<bool> {
     match unlinkat(parent, name, AtFlags::REMOVEDIR) {
         Ok(()) => {
-            fsync(parent)?;
+            index.sync(parent)?;
             Ok(true)
         }
         Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOENT) => Ok(false),
@@ -101,13 +122,87 @@ impl Index {
         }
         Ok(Self {
             root,
-            changes: Mutex::new(()),
+            changes: std::array::from_fn(|_| Mutex::new(())),
+            closed: AtomicBool::new(false),
+            #[cfg(test)]
+            test: TestHooks::default(),
         })
     }
 
     /// Opens the index directory at `path`.
     pub fn open(path: &std::path::Path) -> io::Result<Self> {
         Self::new(rustix::fs::open(path, dir_flags(), Mode::empty())?)
+    }
+
+    /// Counts one sync for the tests, and fails it when they ask. `dir` is `None` for a sync
+    /// of the whole file system.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn test_sync(&self, dir: Option<std::os::fd::BorrowedFd<'_>>) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.test
+                .syncs
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut faults = self.test.faults.lock().unwrap();
+            let (left, target) = *faults;
+            let hit = match (dir, target) {
+                (None, _) => true,
+                (Some(dir), Some((dev, ino))) => {
+                    let stat = fstat(dir)?;
+                    (stat.st_dev as u64, stat.st_ino as u64) == (dev, ino)
+                }
+                (Some(_), None) => false,
+            };
+            if hit && left > 0 {
+                faults.0 = left - 1;
+                return Err(Errno::IO.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Syncs one directory. A failure closes the index.
+    fn sync(&self, dir: &impl AsFd) -> io::Result<()> {
+        let synced = self
+            .test_sync(Some(dir.as_fd()))
+            .and_then(|()| Ok(fsync(dir)?));
+        if synced.is_err() {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        synced
+    }
+
+    /// Fails while the index is closed. A closed index first tries a sync of the whole file
+    /// system, and opens again when it succeeds.
+    fn usable(&self) -> io::Result<()> {
+        if !self.closed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.test_sync(None)
+            .and_then(|()| Ok(syncfs(&self.root)?))?;
+        self.closed.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The lock of `owner`'s changes.
+    pub(crate) fn lock_owner(&self, owner: &str) -> MutexGuard<'_, ()> {
+        self.changes[Writes::lock_of(owner)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn syncs(&self) -> u64 {
+        self.test.syncs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Fails the next `n` syncs of the directory at `target` with `EIO`, and the syncs of the
+    /// whole file system meanwhile.
+    #[cfg(test)]
+    pub(crate) fn fail_syncs(&self, target: &std::path::Path, n: u32) {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(target).unwrap();
+        *self.test.faults.lock().unwrap() = (n, Some((meta.dev(), meta.ino())));
     }
 
     /// The index directory, for the Landlock rule of the writer.
@@ -123,6 +218,7 @@ impl Index {
 
     /// The names of `owner`, sorted.
     pub fn list(&self, owner: &str) -> io::Result<Vec<Name>> {
+        self.usable()?;
         if !owner_ok(owner) {
             return Err(invalid("not an owner"));
         }
@@ -148,6 +244,7 @@ impl Index {
     /// True when `resource` has a marker.
     pub fn contains(&self, resource: &Resource) -> io::Result<bool> {
         Self::checked(resource)?;
+        self.usable()?;
         let Some(owner) = subdir(&self.root, &resource.owner)? else {
             return Ok(false);
         };
@@ -161,24 +258,26 @@ impl Index {
         }
     }
 
-    /// Makes the marker of `resource`. The marker is on the disk before this returns. True
-    /// when the marker is new.
+    /// Makes the marker of `resource`. The marker and its directories are on the disk before
+    /// this returns, also when the marker was there already. True when the marker is new.
     pub fn mark(&self, resource: &Resource) -> io::Result<bool> {
         Self::checked(resource)?;
-        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
-        let owner = subdir_or_new(&self.root, &resource.owner)?;
-        let kind = subdir_or_new(&owner, &resource.kind)?;
+        let _changes = self.lock_owner(&resource.owner);
+        self.usable()?;
+        let owner = subdir_or_new(self, &self.root, &resource.owner)?;
+        let kind = subdir_or_new(self, &owner, &resource.kind)?;
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         match openat(&kind, &*resource.tag, flags, Mode::RUSR | Mode::WUSR) {
             Ok(_) => {
-                fsync(&kind)?;
+                self.sync(&kind)?;
                 Ok(true)
             }
             // A link or a directory in the place of the marker is no marker.
             Err(Errno::EXIST) => {
                 let stat = rustix::fs::statat(&kind, &*resource.tag, AtFlags::SYMLINK_NOFOLLOW)?;
                 if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+                    self.sync(&kind)?;
                     Ok(false)
                 } else {
                     Err(invalid("the marker is no regular file"))
@@ -192,7 +291,8 @@ impl Index {
     /// there was a marker.
     pub fn unmark(&self, resource: &Resource) -> io::Result<bool> {
         Self::checked(resource)?;
-        let _changes = self.changes.lock().unwrap_or_else(|e| e.into_inner());
+        let _changes = self.lock_owner(&resource.owner);
+        self.usable()?;
         let Some(owner) = subdir(&self.root, &resource.owner)? else {
             return Ok(false);
         };
@@ -201,20 +301,21 @@ impl Index {
         };
         let removed = match unlinkat(&kind, &*resource.tag, AtFlags::empty()) {
             Ok(()) => {
-                fsync(&kind)?;
+                self.sync(&kind)?;
                 true
             }
             Err(Errno::NOENT) => false,
             Err(e) => return Err(e.into()),
         };
-        if prune(&owner, &resource.kind)? {
-            prune(&self.root, &resource.owner)?;
+        if prune(self, &owner, &resource.kind)? {
+            prune(self, &self.root, &resource.owner)?;
         }
         Ok(removed)
     }
 
     /// True once [`Index::set_complete`] ran on this directory, in this run or an earlier one.
     pub fn complete(&self) -> io::Result<bool> {
+        self.usable()?;
         match rustix::fs::statat(&self.root, COMPLETE, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile),
             Err(Errno::NOENT) => Ok(false),
@@ -224,9 +325,10 @@ impl Index {
 
     /// Records that the index holds a marker for every stored resource.
     pub fn set_complete(&self) -> io::Result<()> {
+        self.usable()?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         openat(&self.root, COMPLETE, flags, Mode::RUSR | Mode::WUSR)?;
-        Ok(fsync(&self.root)?)
+        self.sync(&self.root)
     }
 
     /// Calls `each` with the names of one owner after another. It reads the index directory as
@@ -235,6 +337,7 @@ impl Index {
         &self,
         mut each: impl FnMut(&str, Vec<Name>) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.usable()?;
         for entry in Dir::read_from(&self.root)? {
             let entry = entry?;
             let Ok(owner) = entry.file_name().to_str() else {

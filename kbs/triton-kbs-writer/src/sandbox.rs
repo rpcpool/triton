@@ -35,6 +35,7 @@ pub fn calls() -> Vec<Call> {
             libc::SYS_unlinkat,
             libc::SYS_getdents64,
             libc::SYS_fsync,
+            libc::SYS_syncfs,
             libc::SYS_fstat,
             libc::SYS_newfstatat,
             libc::SYS_statx,
