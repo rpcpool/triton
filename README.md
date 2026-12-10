@@ -21,6 +21,11 @@ nix build .#kbs-image
 
 The user guide is at [docs.triton.one/triton-machines](https://docs.triton.one/triton-machines). It covers the CLI, how to verify the KBS and its releases, and the current limitations.
 
-## Security and license
+## Security
 
-[SECURITY.md](SECURITY.md) describes how to report a vulnerability. The code is MIT licensed; see [LICENSE](LICENSE).
+[SECURITY.md](SECURITY.md) describes how to report a vulnerability.
+
+## License
+
+- `kbs/`: AGPL-3.0-only, see [kbs/LICENSE](kbs/LICENSE). The Trustee patches in `kbs/trustee/` are Apache-2.0.
+- Everything else, including the `triton` CLI and the crates it links: MIT, see [LICENSE-MIT](LICENSE-MIT).

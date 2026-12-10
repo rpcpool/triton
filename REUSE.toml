@@ -1,0 +1,13 @@
+version = 1
+
+[[annotations]]
+path = "kbs/**"
+SPDX-FileCopyrightText = "2026 Triton One"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+# Patches to Apache-2.0 Trustee stay Apache-2.0 so that they can go upstream.
+[[annotations]]
+path = "kbs/trustee/*.patch"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Triton One"
+SPDX-License-Identifier = "Apache-2.0"

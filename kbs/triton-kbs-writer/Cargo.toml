@@ -2,7 +2,7 @@
 name = "triton-kbs-writer"
 description = "Stores customer resources in the Triton confidential KBS through Trustee's loopback admin API, authorised by scheduler tickets"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 publish = false
 version = "0.1.0"
 
