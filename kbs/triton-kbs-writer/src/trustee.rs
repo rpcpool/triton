@@ -95,7 +95,7 @@ impl Trustee {
 
     /// Sends one admin request. With `names` the answer goes through the filter to the channel;
     /// without, it is at most `MAX_REPLY` bytes and dropped. The time limit bounds the whole
-    /// call, or with `names` each wait for Trustee, so a slow reader does not fail the list.
+    /// call, or with `names` each wait for Trustee, so a slow index does not fail the list.
     async fn call(
         &self,
         method: Method,
@@ -165,9 +165,9 @@ impl Trustee {
                 if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
                     filter.feed(data)?;
                 }
+                // The index takes the names at its own pace. Only the waits for Trustee have a limit.
                 for name in filter.take() {
-                    let taken = self.step(names.send(name)).await?;
-                    taken.map_err(|_| StoreError::Stopped)?;
+                    names.send(name).await.map_err(|_| StoreError::Stopped)?;
                 }
             }
             Ok(())

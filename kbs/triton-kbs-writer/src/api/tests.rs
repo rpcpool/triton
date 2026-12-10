@@ -1004,6 +1004,19 @@ async fn a_rebuild_slower_than_the_trustee_limit_completes() {
     assert_eq!(h.markers().len(), 60);
 }
 
+/// A full queue waits for the index as long as it needs: the Trustee time limit bounds the
+/// waits for Trustee alone.
+#[tokio::test]
+async fn a_slow_index_does_not_fail_the_list() {
+    let limit = std::time::Duration::from_millis(100);
+    let h = harness_with(index_dir(), big_store(12), limit).await;
+    h.shared.0.lock().unwrap().list_pieces = Some(256);
+    // Each new marker takes three syncs, longer than the limit.
+    h.app.index.slow_syncs(std::time::Duration::from_millis(50));
+    let done = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+    assert_eq!((done.stored, done.added), (12, 12));
+}
+
 /// The index work of a rebuild runs off the request threads: a timer on the same runtime fires
 /// on time while the rebuild runs.
 #[tokio::test]

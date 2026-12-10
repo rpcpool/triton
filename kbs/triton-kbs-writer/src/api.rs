@@ -251,7 +251,8 @@ pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Displa
 }
 
 /// The stored names that wait for the reconcile worker. It bounds the memory of a long list.
-const NAME_QUEUE: usize = 256;
+/// The tests use a short queue, so the reader waits for the worker.
+const NAME_QUEUE: usize = if cfg!(test) { 4 } else { 256 };
 
 /// The stored names that one reconcile saw, as a Bloom filter of a fixed 1 MiB. It never
 /// misses a name that it saw. It can take an unseen name for a seen one, and then a marker
