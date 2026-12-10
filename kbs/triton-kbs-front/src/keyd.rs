@@ -88,7 +88,7 @@ impl Client {
         Ok(response)
     }
 
-    /// Asks for the leaf of `public_key`, an uncompressed SEC1 P-256 point. One per channel.
+    /// Asks for the leaf of `public_key`, an uncompressed SEC1 P-384 point. One per channel.
     pub fn issue_leaf(&self, public_key: &[u8; PUBLIC_KEY_LEN]) -> Result<Leaf> {
         let request = Request::IssueLeaf {
             public_key: *public_key,

@@ -40,6 +40,9 @@ jobs:
       - name: Check licences
         run: scripts/check-licenses.sh
 
+      - name: Check that the KBS code links and names no P-256 and no ES256
+        run: kbs/check-no-p256.sh
+
       - name: Run clippy
         run: cargo clippy --locked --workspace --exclude triton-shreds --exclude triton-shreds-common --exclude triton-shreds-ebpf --all-targets -- -D warnings
 
