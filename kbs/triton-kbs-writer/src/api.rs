@@ -130,9 +130,9 @@ impl App {
 /// The write locks: a fixed set of locks that the owners share by hash, so the set never grows.
 /// Two owners with the same lock wait for each other, which costs time and nothing else.
 pub struct Writes {
-    owners: [tokio::sync::Mutex<()>; Writes::LOCKS],
+    owners: [Arc<tokio::sync::Mutex<()>>; Writes::LOCKS],
     /// Every put and delete shares it. [`reconcile`] holds it alone.
-    all: tokio::sync::RwLock<()>,
+    all: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl Default for Writes {
@@ -156,9 +156,10 @@ impl Writes {
     }
 
     /// The lock of one owner's puts and deletes.
-    pub async fn owner(&self, owner: &str) -> OwnerWrites<'_> {
-        let all = self.all.read().await;
-        OwnerWrites(self.owners[Self::lock_of(owner)].lock().await, all)
+    pub async fn owner(&self, owner: &str) -> OwnerWrites {
+        let all = self.all.clone().read_owned().await;
+        let owner = self.owners[Self::lock_of(owner)].clone();
+        OwnerWrites(owner.lock_owned().await, all)
     }
 
     /// The lock that shuts out every put and delete.
@@ -168,9 +169,9 @@ impl Writes {
 }
 
 /// One owner's write lock, held until it drops.
-pub struct OwnerWrites<'a>(
-    #[allow(dead_code)] tokio::sync::MutexGuard<'a, ()>,
-    #[allow(dead_code)] tokio::sync::RwLockReadGuard<'a, ()>,
+pub struct OwnerWrites(
+    #[allow(dead_code)] tokio::sync::OwnedMutexGuard<()>,
+    #[allow(dead_code)] tokio::sync::OwnedRwLockReadGuard<()>,
 );
 
 /// What [`reconcile`] changed.
@@ -256,9 +257,11 @@ const NAME_QUEUE: usize = if cfg!(test) { 4 } else { 256 };
 
 /// The stored names that one reconcile saw, as a Bloom filter of a fixed 1 MiB. It never
 /// misses a name that it saw. It can take an unseen name for a seen one, and then a marker
-/// without a resource stays, which is harmless.
+/// without a resource stays and counts toward its owner's limit. A delete by the owner removes
+/// it. Each filter hashes with new random keys, so the next reconcile removes it too.
 struct Seen {
     bits: Vec<u64>,
+    keys: std::collections::hash_map::RandomState,
 }
 
 impl Seen {
@@ -267,29 +270,26 @@ impl Seen {
     fn new() -> Self {
         Self {
             bits: vec![0; (Self::BITS / 64) as usize],
+            keys: Default::default(),
         }
     }
 
     /// The four bit positions of `name`.
-    fn places(name: &str) -> [u64; 4] {
-        use std::hash::{Hash as _, Hasher as _};
-        let hash = |salt: u8| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (salt, name).hash(&mut hasher);
-            hasher.finish()
-        };
+    fn places(&self, name: &str) -> [u64; 4] {
+        use std::hash::BuildHasher as _;
+        let hash = |salt: u8| self.keys.hash_one((salt, name));
         let (a, b) = (hash(0), hash(1) | 1);
         [0, 1, 2, 3].map(|i| a.wrapping_add(b.wrapping_mul(i)) % Self::BITS)
     }
 
     fn add(&mut self, name: &str) {
-        for place in Self::places(name) {
+        for place in self.places(name) {
             self.bits[(place / 64) as usize] |= 1 << (place % 64);
         }
     }
 
     fn has(&self, name: &str) -> bool {
-        Self::places(name)
+        self.places(name)
             .iter()
             .all(|place| self.bits[(place / 64) as usize] & (1 << (place % 64)) != 0)
     }
@@ -595,8 +595,8 @@ async fn store(
     if !app.ready.load(Ordering::Acquire) {
         return not_ready("put", &owner, Some(&resource), &ticket.jti);
     }
+    let writes = app.writes.owner(&owner).await;
     to_the_end(async move {
-        let _writes = app.writes.owner(&owner).await;
         // Read after the wait for the lock, so the admin token of this put is fresh.
         let now = (app.clock)();
         // The marker first. If the write below fails or the VM stops, the marker stays and the
@@ -613,7 +613,7 @@ async fn store(
             },
             Err(e) => index_failed(e),
         };
-        drop(_writes);
+        drop(writes);
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
         let jti = &ticket.jti;
         audit("put", &owner, Some(&resource), size, jti, error, status);
@@ -640,8 +640,8 @@ async fn remove(
     if !app.ready.load(Ordering::Acquire) {
         return not_ready("delete", &owner, Some(&resource), &ticket.jti);
     }
+    let writes = app.writes.owner(&owner).await;
     to_the_end(async move {
-        let _writes = app.writes.owner(&owner).await;
         let now = (app.clock)();
         let marked = resource.clone();
         let (status, error): (_, Option<Failure>) =
@@ -661,7 +661,7 @@ async fn remove(
                 },
                 Err(e) => index_failed(e),
             };
-        drop(_writes);
+        drop(writes);
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
         let jti = &ticket.jti;
         audit("delete", &owner, Some(&resource), 0, jti, error, status);
@@ -670,8 +670,8 @@ async fn remove(
     .await
 }
 
-/// Runs a put or delete in its own task, so it ends even when its client goes away. Its owner
-/// lock then stays held from the Trustee call to the end of the index change.
+/// Runs the locked part of a put or delete in its own task, so it ends even when its client
+/// goes away. The caller takes the owner lock first, so each lock has one such task at most.
 async fn to_the_end(change: impl Future<Output = Response> + Send + 'static) -> Response {
     let rid = REQUEST_ID
         .try_with(Clone::clone)

@@ -1121,3 +1121,34 @@ async fn a_dropped_delete_keeps_the_owner_lock_until_it_ends() {
     assert!(h.markers().is_empty());
     assert!(h.stored().is_empty());
 }
+
+/// A put whose client goes away while it waits for the owner lock ends there: it holds no
+/// memory and writes nothing later.
+#[tokio::test]
+async fn a_put_dropped_while_it_waits_never_runs() {
+    let h = harness().await;
+    let held = h.app.writes.owner(TEST_OWNER).await;
+    let (addr, auth, p) = (
+        h.writer,
+        bearer(TEST_OWNER),
+        path(TEST_OWNER, "secret", "x"),
+    );
+    let client = tokio::spawn(async move { call(addr, "PUT", &p, Some(&auth), b"v").await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    client.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(h.calls().is_empty(), "a dropped put ran after its wait");
+    assert!(h.markers().is_empty());
+}
+
+#[test]
+fn each_reconcile_hashes_the_names_anew() {
+    let name = format!("{TEST_OWNER}/secret/a");
+    let places: std::collections::BTreeSet<_> = (0..4).map(|_| Seen::new().places(&name)).collect();
+    assert!(
+        places.len() > 1,
+        "every filter puts a name in the same places"
+    );
+}
