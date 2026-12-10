@@ -9,7 +9,7 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 
 ## Build
 
-`rust-toolchain.toml` pins the toolchain, and rustup installs it on the first build.
+`rust-toolchain.toml` pins the toolchain, and rustup installs it on the first build. `nix develop` provides the pinned `bpf-linker` that the optional `shreds` feature needs.
 
 ```bash
 cargo install --locked --path crates/triton

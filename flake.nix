@@ -109,6 +109,22 @@
       serverNames = "kbs.ontriton.io";
 
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
+
+      # The static bpf-linker release that aya-build needs for the optional `shreds` feature.
+      # Keep the version and the sha256 in sync with .github/workflows/test.yml.
+      bpfLinker =
+        pkgs.runCommand "bpf-linker-0.11.1"
+          {
+            src = pkgs.fetchurl {
+              url = "https://github.com/aya-rs/bpf-linker/releases/download/v0.11.1/bpf-linker-x86_64-unknown-linux-musl.tar.zst";
+              sha256 = "e058a6aecc9e65fa4c977b298a8e4b738424d7629769fd352eed409fb57e16e8";
+            };
+            nativeBuildInputs = [ pkgs.zstd ];
+          }
+          ''
+            tar --zstd -xf $src
+            install -Dm555 "$(find . -name bpf-linker -type f | head -1)" $out/bin/bpf-linker
+          '';
       target = "x86_64-unknown-linux-musl";
 
       vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
@@ -259,6 +275,7 @@
         packages = [
           toolchain
           pkgs.goreleaser
+          bpfLinker
         ];
         hardeningDisable = [ "all" ];
         CARGO_BUILD_TARGET = target;

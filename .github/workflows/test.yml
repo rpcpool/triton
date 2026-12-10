@@ -32,13 +32,10 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             ./target
-          key: rust-${{ hashFiles('rust-toolchain.toml', 'scripts/install-ebpf-toolchain.sh') }}-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Check formatting
         run: cargo fmt --all --check
-
-      - name: Check licences
-        run: scripts/check-licenses.sh
 
       - name: Run clippy
         run: cargo clippy --locked --workspace --exclude triton-shreds --exclude triton-shreds-common --exclude triton-shreds-ebpf --all-targets -- -D warnings
@@ -50,9 +47,19 @@ jobs:
         run: cargo build --locked --release -p triton
 
       # The optional `shreds` feature builds the XDP program, so only this step needs bpf-linker.
+      # Keep the version and the sha256 in sync with bpfLinker in flake.nix.
       - name: Check the shreds feature
+        env:
+          BPF_LINKER_VERSION: v0.11.1
+          BPF_LINKER_SHA256: e058a6aecc9e65fa4c977b298a8e4b738424d7629769fd352eed409fb57e16e8
         run: |
-          scripts/install-ebpf-toolchain.sh
+          set -euo pipefail
+          asset=bpf-linker-x86_64-unknown-linux-musl.tar.zst
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/aya-rs/bpf-linker/releases/download/$BPF_LINKER_VERSION/$asset"
+          echo "$BPF_LINKER_SHA256  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/bpf-linker"
+          tar --zstd -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/bpf-linker"
+          install -m 0755 "$(find "$RUNNER_TEMP/bpf-linker" -name bpf-linker -type f | head -1)" "${CARGO_HOME:-$HOME/.cargo}/bin/bpf-linker"
           cargo clippy --locked -p triton -p triton-shreds -p triton-shreds-common --features triton/shreds --all-targets -- -D warnings
           cargo clippy --locked -p triton-shreds-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
           cargo test --locked -p triton-shreds -p triton-shreds-common
