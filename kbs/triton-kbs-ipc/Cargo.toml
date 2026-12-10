@@ -2,7 +2,7 @@
 name = "triton-kbs-ipc"
 description = "The typed messages between triton-kbs-keyd and triton-kbs-front, and their strict codec"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 publish = false
 version = "0.1.0"
 

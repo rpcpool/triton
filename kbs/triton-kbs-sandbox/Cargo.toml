@@ -2,7 +2,7 @@
 name = "triton-kbs-sandbox"
 description = "Landlock rule sets and seccomp filters for the processes of the Triton confidential KBS VM"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 publish = false
 version = "0.1.0"
 

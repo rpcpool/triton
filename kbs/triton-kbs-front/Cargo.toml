@@ -2,7 +2,7 @@
 name = "triton-kbs-front"
 description = "The public TLS server of the Triton confidential KBS VM: it serves the evidence and genesis documents and proxies to Trustee and the writer, and holds no key but its own TLS leaf key"
 edition = "2024"
-license = "MIT"
+license = "AGPL-3.0-only"
 publish = false
 version = "0.1.0"
 
