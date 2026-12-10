@@ -1,4 +1,4 @@
-//! Checks a Trustee attestation token: an ES256 EAR JWT that the KBS signs after a guest attests.
+//! Checks a Trustee attestation token: an ES384 EAR JWT that the KBS signs after a guest attests.
 //! The `ear` crate checks the signature and the EAR schema; the checks below run on top of it.
 //! The claim names follow the Trustee v0.22.0 SNP verifier, as the Trustee attestation policy reads them.
 
@@ -9,8 +9,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ear::{Ear, TrustTier};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use p256::ecdsa::VerifyingKey;
-use p256::pkcs8::DecodePublicKey as _;
+use p384::ecdsa::VerifyingKey;
+use p384::pkcs8::DecodePublicKey as _;
 use serde::Serialize;
 use serde_json::Value;
 use triton_attest::Tcb;
@@ -62,7 +62,7 @@ pub fn parse_min_tcb(s: &str) -> Result<Tcb, String> {
 pub struct BrokerKeys(Vec<(Option<String>, VerifyingKey)>);
 
 impl BrokerKeys {
-    /// Reads PEM certificates or public keys, a JWKS, or a single JWK. Only P-256 keys count.
+    /// Reads PEM certificates or public keys, a JWKS, or a single JWK. Only P-384 keys count.
     pub fn parse(raw: &[u8]) -> anyhow::Result<Self> {
         let text = std::str::from_utf8(raw).context("the broker key is not text")?;
         let keys = if text.trim_start().starts_with('{') {
@@ -71,15 +71,15 @@ impl BrokerKeys {
             pem_keys(text)?
         };
         if keys.is_empty() {
-            bail!("the broker key has no P-256 public key");
+            bail!("the broker key has no P-384 public key");
         }
         Ok(Self(keys))
     }
 
-    /// Verifies an ES256 JWS with the keys that match `kid` and parses its claims as an EAR.
+    /// Verifies an ES384 JWS with the keys that match `kid` and parses its claims as an EAR.
     /// Freshness is checked by [`verify`] against the caller's clock, not here.
     fn verify_ear(&self, kid: Option<&str>, jwt: &str) -> Option<Ear> {
-        let mut validation = Validation::new(Algorithm::ES256);
+        let mut validation = Validation::new(Algorithm::ES384);
         validation.validate_exp = false;
         validation.required_spec_claims.clear();
         self.0
@@ -87,7 +87,7 @@ impl BrokerKeys {
             .filter(|(k, _)| kid.is_none() || k.is_none() || k.as_deref() == kid)
             .find_map(|(_, key)| {
                 let point = key.to_sec1_point(false);
-                let (x, y) = point.as_bytes().get(1..)?.split_at(32);
+                let (x, y) = point.as_bytes().get(1..)?.split_at(48);
                 let key = DecodingKey::from_ec_components(
                     &URL_SAFE_NO_PAD.encode(x),
                     &URL_SAFE_NO_PAD.encode(y),
@@ -148,7 +148,7 @@ fn jwks(text: &str) -> anyhow::Result<Vec<(Option<String>, VerifyingKey)>> {
     };
     let mut out = Vec::new();
     for k in list {
-        if k["kty"] != "EC" || k["crv"] != "P-256" {
+        if k["kty"] != "EC" || k["crv"] != "P-384" {
             continue;
         }
         let coord = |n: &str| -> anyhow::Result<Vec<u8>> {
@@ -156,8 +156,8 @@ fn jwks(text: &str) -> anyhow::Result<Vec<(Option<String>, VerifyingKey)>> {
             let b = URL_SAFE_NO_PAD
                 .decode(s)
                 .with_context(|| format!("JWK {n}"))?;
-            if b.len() != 32 {
-                bail!("JWK {n} is not 32 bytes");
+            if b.len() != 48 {
+                bail!("JWK {n} is not 48 bytes");
             }
             Ok(b)
         };
@@ -165,7 +165,7 @@ fn jwks(text: &str) -> anyhow::Result<Vec<(Option<String>, VerifyingKey)>> {
         sec1.extend(coord("x")?);
         sec1.extend(coord("y")?);
         let key = VerifyingKey::from_sec1_bytes(&sec1)
-            .map_err(|_| anyhow!("JWK is not a P-256 point"))?;
+            .map_err(|_| anyhow!("JWK is not a P-384 point"))?;
         out.push((k["kid"].as_str().map(str::to_owned), key));
     }
     Ok(out)
@@ -264,17 +264,17 @@ pub fn verify(
 
     let alg = header["alg"].as_str().unwrap_or_default();
     let ear = match alg {
-        "ES256" => keys.verify_ear(header["kid"].as_str(), jwt.trim()),
+        "ES384" => keys.verify_ear(header["kid"].as_str(), jwt.trim()),
         _ => None,
     };
     let sig_ok = ear.is_some();
     checks.push(check(
         "signature",
         sig_ok,
-        if alg == "ES256" {
-            "ES256 with the given broker key".into()
+        if alg == "ES384" {
+            "ES384 with the given broker key".into()
         } else {
-            format!("alg {alg:?}, want ES256")
+            format!("alg {alg:?}, want ES384")
         },
     ));
 
@@ -423,9 +423,9 @@ pub fn verify(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use p256::ecdsa::signature::Signer as _;
-    use p256::ecdsa::{Signature, SigningKey};
-    use p256::pkcs8::{EncodePublicKey as _, LineEnding};
+    use p384::ecdsa::signature::Signer as _;
+    use p384::ecdsa::{Signature, SigningKey};
+    use p384::pkcs8::{EncodePublicKey as _, LineEnding};
     use serde_json::json;
 
     pub const ID: &str = "0123456789abcdef";
@@ -434,7 +434,7 @@ pub(crate) mod tests {
     const CHIP: &str = "51970870bf55c8a30000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 
     pub fn signing_key(b: u8) -> SigningKey {
-        SigningKey::from_slice(&[b; 32]).unwrap()
+        SigningKey::from_slice(&[b; 48]).unwrap()
     }
 
     pub fn public_pem(k: &SigningKey) -> String {
@@ -480,7 +480,7 @@ pub(crate) mod tests {
     pub fn token(claims: &Value) -> String {
         sign(
             &signing_key(7),
-            &json!({"alg": "ES256", "typ": "JWT"}),
+            &json!({"alg": "ES384", "typ": "JWT"}),
             claims,
         )
     }
@@ -647,18 +647,57 @@ pub(crate) mod tests {
     fn jwks_matches_by_kid() {
         let k = signing_key(7);
         let point = k.verifying_key().to_sec1_point(false);
-        let (x, y) = point.as_bytes()[1..].split_at(32);
+        let (x, y) = point.as_bytes()[1..].split_at(48);
         let b = |s: &[u8]| URL_SAFE_NO_PAD.encode(s);
         let jwk =
-            |kid: &str| json!({"kty": "EC", "crv": "P-256", "kid": kid, "x": b(x), "y": b(y)});
+            |kid: &str| json!({"kty": "EC", "crv": "P-384", "kid": kid, "x": b(x), "y": b(y)});
         let set = json!({"keys": [{"kty": "RSA", "n": "x", "e": "AQAB"}, jwk("a")]});
         let keys = BrokerKeys::parse(set.to_string().as_bytes()).unwrap();
-        let header = |kid: &str| json!({"alg": "ES256", "kid": kid});
+        let header = |kid: &str| json!({"alg": "ES384", "kid": kid});
         assert!(failed(&sign(&k, &header("a"), &claims()), &keys, &expect()).is_empty());
         let f = failed(&sign(&k, &header("b"), &claims()), &keys, &expect());
         assert!(f.contains(&"signature"));
         assert!(BrokerKeys::parse(jwk("a").to_string().as_bytes()).is_ok());
         assert!(BrokerKeys::parse(br#"{"keys": []}"#).is_err());
+    }
+
+    /// An ES256 token and a P-256 key are refused, each alone and together.
+    #[test]
+    fn es256_tokens_and_p256_keys_are_refused() {
+        use p256::pkcs8::EncodePublicKey as _;
+        let k = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+        let mint = |alg: &str| {
+            let enc = |v: &Value| URL_SAFE_NO_PAD.encode(serde_json::to_vec(v).unwrap());
+            let header = json!({"alg": alg, "typ": "JWT"});
+            let input = format!("{}.{}", enc(&header), enc(&claims()));
+            let sig: p256::ecdsa::Signature = k.sign(input.as_bytes());
+            format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+        };
+        for alg in ["ES256", "ES384"] {
+            let f = failed(&mint(alg), &keys(), &expect());
+            assert!(f.contains(&"signature"), "{alg}: {f:?}");
+        }
+        // The broker's own key under an ES256 header.
+        let header = json!({"alg": "ES256", "typ": "JWT"});
+        let f = failed(
+            &sign(&signing_key(7), &header, &claims()),
+            &keys(),
+            &expect(),
+        );
+        assert!(f.contains(&"signature"), "{f:?}");
+        // A P-256 key is no broker key, as PEM or as a JWK under either curve name.
+        let pem = k.verifying_key().to_public_key_pem(LineEnding::LF).unwrap();
+        assert!(BrokerKeys::parse(pem.as_bytes()).is_err());
+        let point = k.verifying_key().to_sec1_point(false);
+        let (x, y) = point.as_bytes()[1..].split_at(32);
+        let b = |s: &[u8]| URL_SAFE_NO_PAD.encode(s);
+        for crv in ["P-256", "P-384"] {
+            let jwk = json!({"kty": "EC", "crv": crv, "x": b(x), "y": b(y)});
+            assert!(
+                BrokerKeys::parse(jwk.to_string().as_bytes()).is_err(),
+                "{crv}"
+            );
+        }
     }
 
     #[test]

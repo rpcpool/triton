@@ -13,7 +13,10 @@
       inherit (pkgs) lib;
 
       # Keep in sync with the members in kbs/workspace.toml.
-      members = [ ./crates/triton-attest ];
+      members = [
+        ./crates/triton-attest
+        ./crates/triton-release
+      ];
 
       filtered = lib.fileset.toSource {
         root = ./.;
@@ -61,7 +64,7 @@
         buildInputs = lib.filter (p: (p.pname or "") != "libarchive") old.buildInputs;
       });
 
-      # Vanilla Trustee v0.23.0. The initrd holds its `kbs` and `grpc-as` binaries.
+      # Trustee v0.23.0 with one source patch. The initrd holds its `kbs` and `grpc-as` binaries.
       trustee = import ./kbs/trustee { inherit pkgs; };
 
       # Kata Containers reference parts for the SNP hardware check. The release never uses them.
@@ -80,6 +83,8 @@
         testWriter = "${kbs-test}/bin/triton-kbs-writer";
         # The front has no test build: the test initrd boots the released bytes.
         front = "${kbs}/bin/triton-kbs-front";
+        # The release verifier is one binary for every initrd too.
+        relverify = "${kbs-relverify}/bin/triton-kbs-relverify";
         dmsetup = "${dmsetup}/libexec/dmsetup";
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
@@ -125,7 +130,9 @@
             tar --zstd -xf $src
             install -Dm555 "$(find . -name bpf-linker -type f | head -1)" $out/bin/bpf-linker
           '';
-      target = "x86_64-unknown-linux-musl";
+      musl = "x86_64-unknown-linux-musl";
+      # The Sigstore crates compile hosted C code, which the freestanding musl build cannot link.
+      noSigstore = "--exclude triton-kbs-relverify --exclude triton-release";
 
       vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
 
@@ -137,9 +144,11 @@
           pname,
           features ? [ ],
           test ? false,
-          packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check",
+          packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check ${noSigstore}",
           only ? null,
           noRefs ? false,
+          # The Rust target. The gnu target links glibc statically, for a crate with hosted C code.
+          target ? musl,
         }:
         pkgs.stdenv.mkDerivation (
         lib.optionalAttrs noRefs { allowedReferences = [ ]; }
@@ -176,6 +185,9 @@
           EOF
           export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo${
             lib.optionalString noRefs " --remap-path-prefix=${vendor}=/cargo/vendor"
+          }${
+            # Only the target link sees the static libc. Build scripts link the shared one.
+            lib.optionalString (target != musl) " -C target-feature=+crt-static -L native=${pkgs.glibc.static}/lib"
           }"
           runHook postConfigure
         '';
@@ -207,7 +219,21 @@
       kbs-tests = mkKbs {
         pname = "triton-kbs-tests";
         test = true;
-        packages = "--workspace";
+        packages = "--workspace ${noSigstore}";
+      };
+      # The release verifier: a static glibc binary, the one crate of the image with Sigstore.
+      kbs-relverify = mkKbs {
+        pname = "triton-kbs-relverify";
+        packages = "-p triton-kbs-relverify";
+        only = "triton-kbs-relverify";
+        target = "x86_64-unknown-linux-gnu";
+      };
+      # Its tests and those of the Sigstore check, with the same static link.
+      kbs-relverify-tests = mkKbs {
+        pname = "triton-kbs-relverify-tests";
+        test = true;
+        packages = "-p triton-kbs-relverify -p triton-release";
+        target = "x86_64-unknown-linux-gnu";
       };
       # The INSECURE test init for the boot smoke only. It is never released or measured.
       kbs-test = mkKbs {
@@ -243,7 +269,7 @@
     in
     {
       packages.${system} = {
-        inherit kbs kbs-tests;
+        inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
         kbs-src = src;
         kbs-tini = tini;
         kbs-image = image.image;
@@ -278,11 +304,11 @@
           bpfLinker
         ];
         hardeningDisable = [ "all" ];
-        CARGO_BUILD_TARGET = target;
+        CARGO_BUILD_TARGET = musl;
         SOURCE_DATE_EPOCH = "1";
       };
       checks.${system} = {
-        inherit kbs kbs-tests;
+        inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
         kbs-image = image.image;
       };
     };

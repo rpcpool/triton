@@ -207,9 +207,30 @@ impl Service {
     /// rules and then executes. A linked service gets a new channel, served from its start to
     /// its exit.
     pub fn start(&self) -> std::io::Result<tokio::process::Child> {
+        self.start_command(self.command())
+    }
+
+    /// [`Service::start`] with `socket` as the last argument. The child alone keeps it open.
+    pub fn start_with(
+        &self,
+        socket: std::os::fd::BorrowedFd<'_>,
+    ) -> std::io::Result<tokio::process::Child> {
         use std::os::fd::AsRawFd as _;
 
+        let fd = socket.as_raw_fd();
         let mut command = self.command();
+        command.arg(fd.to_string());
+        // SAFETY: the closure makes one fcntl call and allocates nothing.
+        unsafe { command.pre_exec(move || crate::front::inherit(fd)) };
+        self.start_command(command)
+    }
+
+    fn start_command(
+        &self,
+        mut command: tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        use std::os::fd::AsRawFd as _;
+
         if let Some(rules) = &self.rules {
             // Built at each start, so the rules name the files as they are now.
             let fence = rules.build().map_err(std::io::Error::other)?;
@@ -245,11 +266,22 @@ fn open_dir(path: &std::path::Path) -> std::io::Result<std::os::fd::OwnedFd> {
 }
 
 /// The build-time services with their identities. See [`parse_commands`] for the format.
+/// The release verifier is no service: the key holder starts it for one question.
 pub fn services(spec: Option<&str>) -> Result<Vec<Service>> {
-    parse_commands(spec)?
+    let services: Vec<Service> = parse_commands(spec)?
         .into_iter()
         .map(Service::new)
-        .collect()
+        .collect::<Result<_>>()?;
+    if services
+        .iter()
+        .any(|s| s.path() == confine::RELVERIFY_BINARY)
+    {
+        return Err(Error::Config(format!(
+            "{} is not a supervised service",
+            confine::RELVERIFY_BINARY
+        )));
+    }
+    Ok(services)
 }
 
 /// Runs `service` until the policy gives up, then returns the reason. Its output goes to the

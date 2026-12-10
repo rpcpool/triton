@@ -1,6 +1,10 @@
 # The golden ticket is signed by a fixed, public test key that only test builds trust.
+# The P-256 token is signed by a fixed, public test key that no build trusts.
 [extend]
 useDefault = true
 
 [allowlist]
-paths = ['kbs/triton-kbs-writer/tests/data/golden-ticket\.txt']
+paths = [
+    'kbs/triton-kbs-writer/tests/data/golden-ticket\.txt',
+    'kbs/triton-kbs-keyd/src/test_boot/p256-token\.jwt',
+]

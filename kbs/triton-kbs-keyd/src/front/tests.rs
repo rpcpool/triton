@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use p256::elliptic_curve::sec1::ToSec1Point as _;
-use p256::pkcs8::EncodePublicKey as _;
+use p384::elliptic_curve::sec1::ToSec1Point as _;
+use p384::pkcs8::EncodePublicKey as _;
 use sha2::{Digest as _, Sha256};
 use triton_attest::testing::{self, ReportFields};
 use triton_attest::{Allowlist, Expectations, Revocations, verify_evidence, verify_leaf};
@@ -41,7 +41,7 @@ fn context() -> Arc<Context> {
     )
 }
 
-fn sec1(key: &p256::SecretKey) -> [u8; PUBLIC_KEY_LEN] {
+fn sec1(key: &p384::SecretKey) -> [u8; PUBLIC_KEY_LEN] {
     key.public_key()
         .to_sec1_point(false)
         .as_bytes()
@@ -58,7 +58,7 @@ fn ask(session: &mut Session, request: &Request, now: Instant) -> Response {
     response
 }
 
-fn issue(session: &mut Session, key: &p256::SecretKey) -> Response {
+fn issue(session: &mut Session, key: &p384::SecretKey) -> Response {
     let request = Request::IssueLeaf {
         public_key: sec1(key),
     };
@@ -207,11 +207,30 @@ fn a_channel_gets_one_leaf_and_evidence_only_for_it() {
 fn only_a_point_on_the_curve_gets_a_leaf() {
     let good = sec1(&random_key().unwrap());
     let mut off_curve = good;
-    off_curve[64] ^= 1;
+    off_curve[PUBLIC_KEY_LEN - 1] ^= 1;
     let mut compressed = good;
     compressed[0] = 2;
     let mut identity = [0u8; PUBLIC_KEY_LEN];
-    for public_key in [off_curve, compressed, identity, [0xff; PUBLIC_KEY_LEN]] {
+    // A P-256 point is no P-384 point, with any padding.
+    let p256 = {
+        use p256::elliptic_curve::sec1::ToSec1Point as _;
+        let key = p256::SecretKey::from_slice(&[7; 32]).unwrap().public_key();
+        key.to_sec1_point(false).as_bytes().to_vec()
+    };
+    let mut p256_front = [0u8; PUBLIC_KEY_LEN];
+    p256_front[..65].copy_from_slice(&p256);
+    let mut p256_coordinates = [0u8; PUBLIC_KEY_LEN];
+    p256_coordinates[0] = 4;
+    p256_coordinates[17..49].copy_from_slice(&p256[1..33]);
+    p256_coordinates[65..].copy_from_slice(&p256[33..]);
+    for public_key in [
+        off_curve,
+        compressed,
+        identity,
+        [0xff; PUBLIC_KEY_LEN],
+        p256_front,
+        p256_coordinates,
+    ] {
         let mut session = Session::new(context());
         let request = Request::IssueLeaf { public_key };
         assert_eq!(
@@ -251,20 +270,30 @@ fn the_documents_are_the_stored_genesis_record() {
 }
 
 #[test]
-fn reserved_kinds_are_refused_and_other_frames_close_the_channel() {
+fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_channel() {
     let mut session = Session::new(context());
-    for reserved in [kind::HANDOFF_NONCE, kind::GRANT] {
-        for body in [0usize, 32, 4096] {
-            let mut frame = vec![VERSION, reserved, 7, 0, 0, 0];
-            frame.resize(6 + body, 0x41);
-            let step = session.handle(&frame, Instant::now());
-            assert_eq!(step.close, None);
-            assert_eq!(
-                Response::decode(&step.answer).unwrap(),
-                (7, Response::Refused(Refusal::Unsupported))
-            );
-        }
+    let grant = Request::Grant(Box::new(triton_kbs_ipc::Grant {
+        offer: vec![0x41; 32],
+        report: vec![0; triton_kbs_ipc::MAX_REPORT],
+        vcek: vec![0x30; 16],
+        ..Default::default()
+    }));
+    for request in [Request::HandoffNonce, grant] {
+        assert_eq!(
+            ask(&mut session, &request, Instant::now()),
+            Response::Refused(Refusal::Unsupported)
+        );
     }
+    // A handoff frame outside its format closes the channel like any other.
+    for body in [1usize, 32, 4096] {
+        let mut frame = vec![VERSION, kind::HANDOFF_NONCE, 7, 0, 0, 0];
+        frame.resize(6 + body, 0x41);
+        let step = Session::new(context()).handle(&frame, Instant::now());
+        assert_eq!(step.close, Some(DecodeError::Trailing));
+    }
+    let step = Session::new(context())
+        .handle(&[VERSION, kind::GRANT, 7, 0, 0, 0, 1, 2, 3], Instant::now());
+    assert!(step.close.is_some());
     let evidence = Request::Evidence { nonce: [0; 32] }.encode(3);
     let mut long = evidence.clone();
     long.push(0);
@@ -406,7 +435,7 @@ fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
         (1, Response::Documents { .. })
     ));
     assert_eq!(
-        call(&[VERSION, kind::GRANT, 2, 0, 0, 0, 1, 2, 3]),
+        call(&Request::HandoffNonce.encode(2)),
         (2, Response::Refused(Refusal::Unsupported))
     );
     assert_eq!(

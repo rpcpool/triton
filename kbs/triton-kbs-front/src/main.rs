@@ -51,6 +51,24 @@ mod linux {
         unsafe { libc::_exit(1) }
     }
 
+    /// The leaf names the grant count before the grant. The key holder starts a new front.
+    fn after_grant() {
+        eprintln!("triton-kbs-front: a handoff grant ends this leaf");
+        // SAFETY: _exit takes a status and does not return.
+        unsafe { libc::_exit(0) }
+    }
+
+    /// The leaf names a grant count that a grant has passed. An answer in flight leaves first.
+    fn spent() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::thread::spawn(|| {
+                std::thread::sleep(triton_kbs_front::handoff::AFTER_GRANT);
+                after_grant();
+            });
+        });
+    }
+
     pub fn run() -> Result<std::convert::Infallible> {
         let mut args = std::env::args().skip(1);
         let channel = take(args.next(), libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
@@ -69,12 +87,12 @@ mod linux {
         // This is the one thread so far, and each later thread inherits the rules.
         sandbox::fence().map_err(Error::Sandbox)?;
 
-        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?);
+        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?.on_spent(spent));
         let upstreams = proxy::Upstreams {
             trustee: config::TRUSTEE,
             writer: config::WRITER,
         };
-        let front = triton_kbs_front::prepare(keyd, upstreams)?;
+        let front = triton_kbs_front::prepare(keyd, upstreams, after_grant)?;
         let listener = std::net::TcpListener::from(listener);
         let io = |e| Error::Io("listener".into(), e);
         listener.set_nonblocking(true).map_err(io)?;

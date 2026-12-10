@@ -2,7 +2,7 @@
 //! and carry the epoch, so a TMK and epoch always give the same CA, token, registry and storage keys.
 
 use hkdf::Hkdf;
-use p256::SecretKey;
+use p384::SecretKey;
 #[cfg(not(target_os = "linux"))]
 use rand_core::{OsRng, RngCore as _};
 use sha2::Sha256;
@@ -68,11 +68,11 @@ pub fn disk_key(tmk: &[u8; 32]) -> Zeroizing<[u8; DISK_KEY_LEN]> {
 
 /// The long-lived keys derived from TMK.
 pub struct DerivedKeys {
-    /// The KBS CA key (P-256). Guests pin its certificate.
+    /// The KBS CA key (P-384). Guests pin its certificate.
     pub ca: SecretKey,
-    /// The attestation-token signing key (P-256).
+    /// The attestation-token signing key (ES384).
     pub token: SecretKey,
-    /// The registry pull-token key (ES256, `kid` `triton-kbs-e<epoch>`).
+    /// The registry pull-token key (ES384, `kid` `triton-kbs-e<epoch>`).
     pub registry: SecretKey,
     /// The storage MAC and index key.
     pub storage: Zeroizing<[u8; 32]>,
@@ -87,9 +87,9 @@ impl DerivedKeys {
         hk.expand(format!("store e{epoch}").as_bytes(), storage.as_mut())
             .expect("32 bytes is a valid HKDF length");
         Self {
-            ca: p256_key(&hk, &format!("ca e{epoch}")),
-            token: p256_key(&hk, &format!("token e{epoch}")),
-            registry: p256_key(&hk, &format!("reg e{epoch}")),
+            ca: p384_key(&hk, &label("ca", epoch)),
+            token: p384_key(&hk, &label("token", epoch)),
+            registry: p384_key(&hk, &label("reg", epoch)),
             storage,
             epoch,
         }
@@ -101,14 +101,20 @@ impl DerivedKeys {
     }
 }
 
-/// A P-256 key from HKDF output, by rejection sampling: retry with a counter until the
-/// 32 bytes are a valid nonzero scalar below the group order.
-fn p256_key(hk: &Hkdf<Sha256>, label: &str) -> SecretKey {
+/// The HKDF label of the P-384 key `name` at `epoch`. It names the curve, so it shares no
+/// HKDF output with a label for another curve.
+fn label(name: &str, epoch: u32) -> String {
+    format!("{name} p384 e{epoch}")
+}
+
+/// A P-384 key from HKDF output, by rejection sampling: retry with a counter until the
+/// 48 bytes are a valid nonzero scalar below the group order.
+fn p384_key(hk: &Hkdf<Sha256>, label: &str) -> SecretKey {
     for counter in 0u32.. {
-        let mut bytes = Zeroizing::new([0u8; 32]);
+        let mut bytes = Zeroizing::new([0u8; 48]);
         let info = [label.as_bytes(), b"/", &counter.to_be_bytes()].concat();
         hk.expand(&info, bytes.as_mut())
-            .expect("32 bytes is a valid HKDF length");
+            .expect("48 bytes is a valid HKDF length");
         if let Ok(key) = SecretKey::from_slice(bytes.as_ref()) {
             return key;
         }
@@ -139,6 +145,35 @@ mod tests {
         let other = DerivedKeys::derive(&[8u8; 32], 0);
         assert_ne!(a.ca.to_bytes(), other.ca.to_bytes());
         assert_eq!(a.registry_kid(), "triton-kbs-e0");
+    }
+
+    /// HKDF-Expand output for a shorter length is a prefix of the output for a longer one, so
+    /// a P-384 key under a label without the curve would start with the 32 bytes that the
+    /// same label gives a 256-bit curve.
+    #[test]
+    fn the_p384_labels_share_no_output_with_labels_without_the_curve() {
+        let tmk = [7u8; 32];
+        let hk = Hkdf::<Sha256>::new(Some(SALT), &tmk);
+        for epoch in [0, 1] {
+            let keys = DerivedKeys::derive(&tmk, epoch);
+            for (name, key) in [
+                ("ca", &keys.ca),
+                ("token", &keys.token),
+                ("reg", &keys.registry),
+            ] {
+                let bare = format!("{name} e{epoch}");
+                assert_eq!(label(name, epoch), format!("{name} p384 e{epoch}"));
+                assert_ne!(label(name, epoch), bare);
+                let mut short = [0u8; 32];
+                hk.expand(&[bare.as_bytes(), b"/", &[0; 4]].concat(), &mut short)
+                    .unwrap();
+                let scalar = key.to_bytes();
+                assert_ne!(scalar[..32], short, "{name}");
+                assert_ne!(scalar, p384_key(&hk, &bare).to_bytes(), "{name}");
+                // The bare label would give that prefix.
+                assert_eq!(p384_key(&hk, &bare).to_bytes()[..32], short, "{name}");
+            }
+        }
     }
 
     #[test]
@@ -185,20 +220,20 @@ mod tests {
         assert_eq!(genesis_id(&tmk), "b5cb669e45025362c3c5c5c65813e726");
         assert_eq!(
             spki_b64(&keys.ca).unwrap(),
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYjq-RGKjXeG-W-gwAHikm12vAeEyVzV4f8bIZZxyZfQo2yUfKkbfNtAIjHEcnqYGfNlaReOQNtgftJ7-b-8pcQ"
+            "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEO_CzupIEUlq7KYooSI4ZP0AyDwuMYNV4yZePRvt33dTm4VmAKQLCI3v6Ddlu3aeU8wYsCz-DKMjRJpgSLcZ8vGQNETyXPSdcBKi1WO0RIaL2sAnMg5p8Nui8lH49SZkO"
         );
         assert_eq!(
             spki_b64(&keys.token).unwrap(),
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEngijS5QjinWyL5sKXm6FW4xqFmQhUqbcJ0zK05kAYYDIqayItxIIb-1QuPpBjWINs5dKTmOtYNhhBi_lxW8fwA"
+            "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE2MOKwa9d47yTjJYJhrZhUC-Ly504c1Os3GijNdvoNYxt7sfbiB3xZJI1_JhS-xBMGgmCwEEdhj3eqWj5FXEQDaDkijj1P1UVxRJtL2wVhsoU3LZH3Cnll9T2fS8G3kjU"
         );
         assert_eq!(
             spki_b64(&keys.registry).unwrap(),
-            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEL_qcq7UXP2Z7YhsvCqYslcaLgGoagL3coNqt0BEZGmCo6fW9mA9zrbxDyeybsfoxji6OrJzNSRCwCvwpPaFOrQ"
+            "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEsevmneyiOFWVFlsBryVVYeta3uP7pLly-hoOr2Wl5MVwz_mZSQLgF8o0a-4QQuaLxqfkgEzlkNbsV3vGW1dpkUUbi5zWAp_qMxZRCxvLxeHv0_ftlrFQtxu_ApbZUqQF"
         );
         let cert = ca_certificate(&keys).unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(&cert)),
-            "5c7f991794254c888a1f6b0e46808bab7e49aeeac8bf989c15e8c4f0a1b08ab6"
+            "80e081f0e8db51f3f696f0763c5b95760978d08a17180d4b4aa900cd7f9c0916"
         );
         // The genesis doc publishes the same three keys.
         let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test").unwrap();

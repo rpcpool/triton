@@ -1,11 +1,13 @@
 //! The messages between `triton-kbs-keyd` (the key holder) and `triton-kbs-front` (the public
 //! TLS server), over one `SOCK_SEQPACKET` socket pair. One frame is one packet. The decoder
 //! accepts exactly the frames below and nothing else. This crate has no dependencies.
+//! [`relverify`] holds the one exchange with the release verifier, in the same frame format.
 //!
 //! Frame: `version u8 | kind u8 | id u32 LE | body`. A byte string in a body is `len u32 LE`
 //! and then `len` bytes, with a fixed bound per field. The answer carries the request's `id`.
 
 mod channel;
+pub mod relverify;
 
 pub use channel::Channel;
 
@@ -16,8 +18,8 @@ pub const MAX_FRAME: usize = 64 * 1024;
 /// The frame head: version, kind and id.
 pub const HEAD_LEN: usize = 6;
 
-/// An uncompressed SEC1 P-256 point: `0x04 | X | Y`.
-pub const PUBLIC_KEY_LEN: usize = 65;
+/// An uncompressed SEC1 P-384 point: `0x04 | X | Y`.
+pub const PUBLIC_KEY_LEN: usize = 97;
 pub const NONCE_LEN: usize = 32;
 
 /// Bounds on the byte strings in the answers.
@@ -27,6 +29,33 @@ pub const MAX_BINDING: usize = 4 * 1024;
 pub const MAX_REPORT: usize = 4 * 1024;
 pub const MAX_VCEK_PEM: usize = 8 * 1024;
 pub const MAX_GENESIS: usize = 16 * 1024;
+
+/// Bounds on the byte strings of a grant request and its answer.
+pub const MAX_OFFER: usize = 1024;
+pub const MAX_VCEK_DER: usize = 4 * 1024;
+pub const MAX_ENTRY: usize = 16 * 1024;
+pub const MAX_APPROVAL: usize = 96;
+pub const MAX_SUMS: usize = relverify::MAX_SUMS;
+pub const MAX_BUNDLE: usize = relverify::MAX_BUNDLE;
+pub const MAX_MEASUREMENTS: usize = 4 * 1024;
+pub const MAX_RECORD: usize = 4 * 1024;
+pub const MAX_SEALED: usize = 1024;
+
+const _: () = assert!(
+    HEAD_LEN
+        + 8 * 4
+        + MAX_OFFER
+        + MAX_REPORT
+        + MAX_VCEK_DER
+        + MAX_ENTRY
+        + MAX_APPROVAL
+        + MAX_SUMS
+        + MAX_BUNDLE
+        + MAX_MEASUREMENTS
+        <= MAX_FRAME
+);
+const _: () =
+    assert!(HEAD_LEN + 16 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED <= MAX_FRAME);
 
 // The largest answer of each kind fits one frame.
 const _: () = assert!(HEAD_LEN + 12 + MAX_LEAF + MAX_CA + MAX_BINDING <= MAX_FRAME);
@@ -38,14 +67,14 @@ pub mod kind {
     pub const ISSUE_LEAF: u8 = 0x01;
     pub const EVIDENCE: u8 = 0x02;
     pub const DOCUMENTS: u8 = 0x03;
-    /// Reserved for the handoff sender. The decoder names it and refuses it.
     pub const HANDOFF_NONCE: u8 = 0x04;
-    /// Reserved for the handoff sender. The decoder names it and refuses it.
     pub const GRANT: u8 = 0x05;
 
     pub const LEAF: u8 = 0x81;
     pub const EVIDENCE_REPLY: u8 = 0x82;
     pub const DOCUMENTS_REPLY: u8 = 0x83;
+    pub const HANDOFF_NONCE_REPLY: u8 = 0x84;
+    pub const GRANT_REPLY: u8 = 0x85;
     pub const REFUSED: u8 = 0xff;
 }
 
@@ -60,14 +89,14 @@ pub enum DecodeError {
     Version(u8),
     /// A kind that this version does not define.
     UnknownKind(u8),
-    /// A kind that is reserved and not served yet.
-    Reserved(u8),
     /// A byte string longer than its bound.
     FieldTooLong,
     /// Bytes after the last field.
     Trailing,
     /// A refusal code that this version does not define.
     UnknownRefusal(u8),
+    /// A field whose value its kind does not allow.
+    BadField,
 }
 
 impl std::fmt::Display for DecodeError {
@@ -77,10 +106,10 @@ impl std::fmt::Display for DecodeError {
             Self::Oversized => write!(f, "frame over {MAX_FRAME} bytes"),
             Self::Version(v) => write!(f, "version {v}"),
             Self::UnknownKind(k) => write!(f, "unknown kind {k:#04x}"),
-            Self::Reserved(k) => write!(f, "reserved kind {k:#04x}"),
             Self::FieldTooLong => write!(f, "field over its bound"),
             Self::Trailing => write!(f, "trailing bytes"),
             Self::UnknownRefusal(c) => write!(f, "unknown refusal {c}"),
+            Self::BadField => write!(f, "field value out of range"),
         }
     }
 }
@@ -96,6 +125,56 @@ pub enum Request {
     Evidence { nonce: [u8; NONCE_LEN] },
     /// The static documents: the genesis record.
     Documents,
+    /// A new single-use nonce for a handoff offer.
+    HandoffNonce,
+    /// A receiver's offer and evidence, and for an upgrade the successor entry with its proofs.
+    Grant(Box<Grant>),
+}
+
+/// A handoff request as the driver posts it. The key holder checks every field. The five
+/// upgrade fields are all empty for a handoff to the sender's own build.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grant {
+    /// The receiver's canonical offer doc.
+    pub offer: Vec<u8>,
+    /// The receiver's raw report over the offer, and the DER VCEK that signs it.
+    pub report: Vec<u8>,
+    pub vcek: Vec<u8>,
+    /// The canonical successor entry.
+    pub entry: Vec<u8>,
+    /// The approval signature over the entry: raw `R || S`.
+    pub approval: Vec<u8>,
+    /// The release's `SHA256SUMS`, its Sigstore bundle and its `measurements.json`.
+    pub sums: Vec<u8>,
+    pub bundle: Vec<u8>,
+    pub measurements: Vec<u8>,
+}
+
+impl Grant {
+    fn fields(&self) -> [(&Vec<u8>, usize); 8] {
+        [
+            (&self.offer, MAX_OFFER),
+            (&self.report, MAX_REPORT),
+            (&self.vcek, MAX_VCEK_DER),
+            (&self.entry, MAX_ENTRY),
+            (&self.approval, MAX_APPROVAL),
+            (&self.sums, MAX_SUMS),
+            (&self.bundle, MAX_BUNDLE),
+            (&self.measurements, MAX_MEASUREMENTS),
+        ]
+    }
+
+    /// Whether every field is within its bound. The decoder refuses a frame with one that is not.
+    pub fn fits(&self) -> bool {
+        self.fields().iter().all(|(field, max)| field.len() <= *max)
+    }
+
+    /// Whether the request carries an upgrade field.
+    pub fn is_upgrade(&self) -> bool {
+        self.fields()[3..]
+            .iter()
+            .any(|(field, _)| !field.is_empty())
+    }
 }
 
 /// Why the key holder refuses a request that decoded.
@@ -103,7 +182,7 @@ pub enum Request {
 pub enum Refusal {
     /// The frame did not decode. The key holder closes the channel after this answer.
     Malformed = 1,
-    /// A reserved kind.
+    /// A request that this key holder does not serve.
     Unsupported = 2,
     /// Over the rate limit. Ask again later.
     Busy = 3,
@@ -113,8 +192,12 @@ pub enum Refusal {
     AlreadyIssued = 5,
     /// Evidence needs an issued leaf.
     NoLeaf = 6,
-    /// The public key is not a P-256 point.
+    /// The public key is not a P-384 point.
     BadKey = 7,
+    /// The handoff checks refuse the receiver, the entry or a signature.
+    Denied = 8,
+    /// This channel granted a handoff. Its leaf is spent, and a new front gets the next one.
+    Spent = 9,
 }
 
 impl Refusal {
@@ -127,6 +210,8 @@ impl Refusal {
             5 => Self::AlreadyIssued,
             6 => Self::NoLeaf,
             7 => Self::BadKey,
+            8 => Self::Denied,
+            9 => Self::Spent,
             other => return Err(DecodeError::UnknownRefusal(other)),
         })
     }
@@ -149,6 +234,17 @@ pub enum Response {
     /// The genesis record as stored.
     Documents {
         genesis: Vec<u8>,
+    },
+    HandoffNonce {
+        nonce: [u8; NONCE_LEN],
+    },
+    /// The canonical record doc, the sender's report over it with the DER VCEK, and the HPKE
+    /// encapsulated key followed by the ciphertext.
+    Grant {
+        record: Vec<u8>,
+        report: Vec<u8>,
+        vcek: Vec<u8>,
+        sealed: Vec<u8>,
     },
     Refused(Refusal),
 }
@@ -244,6 +340,14 @@ impl Request {
                 out
             }
             Self::Documents => head(kind::DOCUMENTS, id, 0),
+            Self::HandoffNonce => head(kind::HANDOFF_NONCE, id, 0),
+            Self::Grant(grant) => {
+                let mut out = head(kind::GRANT, id, 0);
+                for (field, _) in grant.fields() {
+                    put(&mut out, field);
+                }
+                out
+            }
         }
     }
 
@@ -261,7 +365,25 @@ impl Request {
                 exact::<0>(body)?;
                 Self::Documents
             }
-            kind::HANDOFF_NONCE | kind::GRANT => return Err(DecodeError::Reserved(kind)),
+            kind::HANDOFF_NONCE => {
+                exact::<0>(body)?;
+                Self::HandoffNonce
+            }
+            kind::GRANT => {
+                let mut fields = Fields(body);
+                let grant = Grant {
+                    offer: fields.bytes(MAX_OFFER)?,
+                    report: fields.bytes(MAX_REPORT)?,
+                    vcek: fields.bytes(MAX_VCEK_DER)?,
+                    entry: fields.bytes(MAX_ENTRY)?,
+                    approval: fields.bytes(MAX_APPROVAL)?,
+                    sums: fields.bytes(MAX_SUMS)?,
+                    bundle: fields.bytes(MAX_BUNDLE)?,
+                    measurements: fields.bytes(MAX_MEASUREMENTS)?,
+                };
+                fields.end()?;
+                Self::Grant(Box::new(grant))
+            }
             other => return Err(DecodeError::UnknownKind(other)),
         };
         Ok((id, request))
@@ -297,6 +419,27 @@ impl Response {
                 put(&mut out, genesis);
                 out
             }
+            Self::HandoffNonce { nonce } => {
+                let mut out = head(kind::HANDOFF_NONCE_REPLY, id, NONCE_LEN);
+                out.extend_from_slice(nonce);
+                out
+            }
+            Self::Grant {
+                record,
+                report,
+                vcek,
+                sealed,
+            } => {
+                fits(record, MAX_RECORD)?;
+                fits(report, MAX_REPORT)?;
+                fits(vcek, MAX_VCEK_DER)?;
+                fits(sealed, MAX_SEALED)?;
+                let mut out = head(kind::GRANT_REPLY, id, 16);
+                for field in [record, report, vcek, sealed] {
+                    put(&mut out, field);
+                }
+                out
+            }
             Self::Refused(why) => {
                 let mut out = head(kind::REFUSED, id, 1);
                 out.push(*why as u8);
@@ -327,6 +470,22 @@ impl Response {
                 let genesis = fields.bytes(MAX_GENESIS)?;
                 fields.end()?;
                 Self::Documents { genesis }
+            }
+            kind::HANDOFF_NONCE_REPLY => Self::HandoffNonce {
+                nonce: exact(body)?,
+            },
+            kind::GRANT_REPLY => {
+                let record = fields.bytes(MAX_RECORD)?;
+                let report = fields.bytes(MAX_REPORT)?;
+                let vcek = fields.bytes(MAX_VCEK_DER)?;
+                let sealed = fields.bytes(MAX_SEALED)?;
+                fields.end()?;
+                Self::Grant {
+                    record,
+                    report,
+                    vcek,
+                    sealed,
+                }
             }
             kind::REFUSED => Self::Refused(Refusal::from_code(exact::<1>(body)?[0])?),
             other => return Err(DecodeError::UnknownKind(other)),

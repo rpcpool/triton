@@ -1,4 +1,4 @@
-//! The attestation-token signer. Trustee's AS signs EAR tokens with `token e<epoch>` and the KBS
+//! The attestation-token signer. Trustee's AS signs EAR tokens with `token p384 e<epoch>` and the KBS
 //! trusts only its self-signed certificate. Both files live on tmpfs and are rewritten each boot.
 
 use std::fs;
@@ -7,9 +7,9 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
-use p256::SecretKey;
-use p256::ecdsa::{DerSignature, SigningKey};
-use p256::pkcs8::{EncodePrivateKey as _, LineEnding};
+use p384::SecretKey;
+use p384::ecdsa::{DerSignature, SigningKey};
+use p384::pkcs8::{EncodePrivateKey as _, LineEnding};
 use x509_cert::builder::profile::BuilderProfile;
 use x509_cert::builder::{self, Builder as _, CertificateBuilder};
 use x509_cert::certificate::TbsCertificate;
@@ -35,7 +35,7 @@ fn cert_err(e: impl std::fmt::Display) -> Error {
 }
 
 /// A self-signed certificate with no extensions, so it can sign nothing but itself.
-struct SelfSigned(Name);
+pub(crate) struct SelfSigned(pub(crate) Name);
 
 impl BuilderProfile for SelfSigned {
     fn get_issuer(&self, subject: &Name) -> Name {
@@ -61,17 +61,24 @@ pub fn certificate(keys: &DerivedKeys) -> Result<Vec<u8>> {
     self_signed(&keys.token, keys.epoch)
 }
 
-/// A token certificate for any key and epoch, DER.
-pub fn self_signed(key: &SecretKey, epoch: u32) -> Result<Vec<u8>> {
+pub(crate) fn subject(epoch: u32) -> Result<SelfSigned> {
     let name = Name::from_str(&format!("CN=triton-kbs token e{epoch}")).map_err(cert_err)?;
+    Ok(SelfSigned(name))
+}
+
+pub(crate) fn validity() -> Result<Validity> {
     let start = DateTime::new(1970, 1, 1, 0, 0, 0).map_err(cert_err)?;
     let end = DateTime::new(9999, 12, 31, 23, 59, 59).map_err(cert_err)?;
-    let validity = Validity::new(
+    Ok(Validity::new(
         Time::UtcTime(UtcTime::from_date_time(start).map_err(cert_err)?),
         Time::GeneralTime(GeneralizedTime::from_date_time(end)),
-    );
+    ))
+}
+
+/// A token certificate for any P-384 key and epoch, DER.
+pub fn self_signed(key: &SecretKey, epoch: u32) -> Result<Vec<u8>> {
     let spki = SubjectPublicKeyInfoOwned::from_key(&key.public_key()).map_err(cert_err)?;
-    CertificateBuilder::new(SelfSigned(name), SerialNumber::from(1u64), validity, spki)
+    CertificateBuilder::new(subject(epoch)?, SerialNumber::from(1u64), validity()?, spki)
         .map_err(cert_err)?
         .build::<_, DerSignature>(&SigningKey::from(key))
         .map_err(cert_err)?
@@ -121,7 +128,7 @@ pub fn write(dir: &Path, keys: &DerivedKeys, gid: u32) -> Result<[PathBuf; 2]> {
 
 #[cfg(test)]
 mod tests {
-    use p256::pkcs8::DecodePrivateKey as _;
+    use p384::pkcs8::DecodePrivateKey as _;
     use sha2::{Digest as _, Sha256};
     use x509_cert::Certificate;
     use x509_cert::der::{Decode as _, DecodePem as _};
@@ -142,7 +149,7 @@ mod tests {
             certificate(&DerivedKeys::derive(&[7u8; 32], 1)).unwrap()
         );
         // A known answer, so a changed name, serial or validity cannot slip through.
-        assert_eq!(hex::encode(&Sha256::digest(&der)[..8]), "acf43cba30fdd2f7");
+        assert_eq!(hex::encode(&Sha256::digest(&der)[..8]), "0f9a0e3a81ea825b");
         let cert = Certificate::from_der(&der).unwrap();
         let tbs = cert.tbs_certificate();
         assert_eq!(tbs.subject().to_string(), "CN=triton-kbs token e0");
@@ -160,7 +167,7 @@ mod tests {
         let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test").unwrap();
         let pem = key_pem(&keys).unwrap();
         assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
-        let key = p256::SecretKey::from_pkcs8_pem(&pem).unwrap();
+        let key = p384::SecretKey::from_pkcs8_pem(&pem).unwrap();
         assert_eq!(spki_b64(&key).unwrap(), doc.token_pub);
         let cert = Certificate::from_der(&certificate(&keys).unwrap()).unwrap();
         let spki = cert

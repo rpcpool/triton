@@ -8,10 +8,10 @@ use std::str::FromStr as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use p256::ecdsa::{DerSignature, SigningKey};
-use p256::elliptic_curve::Generate as _;
-use p256::pkcs8::EncodePublicKey as _;
-use p256::{PublicKey, SecretKey};
+use p384::ecdsa::{DerSignature, SigningKey};
+use p384::elliptic_curve::Generate as _;
+use p384::pkcs8::EncodePublicKey as _;
+use p384::{PublicKey, SecretKey};
 use rand_core::{OsRng, RngCore as _};
 use sha2::{Digest as _, Sha256};
 use triton_attest::ratls::OID_CMW;
@@ -61,7 +61,7 @@ fn spki(key: &SecretKey) -> Result<SubjectPublicKeyInfoOwned> {
     SubjectPublicKeyInfoOwned::from_key(&key.public_key()).map_err(cert_err)
 }
 
-/// A fresh random P-256 key from the system RNG.
+/// A fresh random P-384 key from the system RNG.
 pub fn random_key() -> Result<SecretKey> {
     SecretKey::try_generate().map_err(|e| Error::Certificate(format!("random key: {e}")))
 }
@@ -227,12 +227,12 @@ impl ServerNames {
 }
 
 /// The key holder's leaf issuer for one boot: the CA key, the per-boot HPKE key and every
-/// binding doc field except the leaf key. It reports generation 0 with no grants, where the
-/// chain head is the hash of the genesis doc.
+/// binding doc field except the leaf key. Its chain position is generation 0 with no grants
+/// and the genesis hash as the chain head, unless [`Issuer::with_chain`] sets another.
 pub struct Issuer {
     ca: SecretKey,
     epoch: u32,
-    /// The HPKE key (DHKEM(P-256)) a handoff peer seals TMK to. It stays in the key holder.
+    /// The HPKE key (DHKEM(P-384, HKDF-SHA384), RFC 9180) a handoff peer seals TMK to. It stays in the key holder.
     pub hpke_key: SecretKey,
     hpke_pub: String,
     token_pub: String,
@@ -241,7 +241,7 @@ pub struct Issuer {
     ca_der: Vec<u8>,
     release: String,
     state_version: u64,
-    chain_head: String,
+    chain: std::sync::Arc<crate::handoff::Chain>,
     names: ServerNames,
 }
 
@@ -279,14 +279,30 @@ impl Issuer {
             ca_der: ca_certificate(keys)?,
             release: release.to_owned(),
             state_version,
-            chain_head: hex::encode(genesis_hash),
+            chain: std::sync::Arc::new(crate::handoff::Chain {
+                generation: 0,
+                grants: 0.into(),
+                head: *genesis_hash,
+            }),
             names: names.clone(),
         })
+    }
+
+    /// The same issuer at the chain position `chain`. The sender raises its grant count, and
+    /// each leaf carries the count at its issue.
+    pub fn with_chain(mut self, chain: std::sync::Arc<crate::handoff::Chain>) -> Self {
+        self.chain = chain;
+        self
     }
 
     /// The self-signed KBS CA certificate, DER.
     pub fn ca_der(&self) -> &[u8] {
         &self.ca_der
+    }
+
+    /// The grant count that a leaf issued now names.
+    pub fn grants(&self) -> u64 {
+        self.chain.grants.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Builds the binding doc for `leaf`, gets a report that binds it, and signs the RA-TLS leaf.
@@ -299,6 +315,16 @@ impl Issuer {
         roots: &Roots,
     ) -> Result<Issued> {
         let leaf_spki = SubjectPublicKeyInfoOwned::from_key(leaf).map_err(cert_err)?;
+        self.issue_for(leaf_spki, reports, roots)
+    }
+
+    /// [`Issuer::issue`] for an encoded key. Only [`Issuer::issue`] and tests call it.
+    pub(crate) fn issue_for(
+        &self,
+        leaf_spki: SubjectPublicKeyInfoOwned,
+        reports: &dyn ReportSource,
+        roots: &Roots,
+    ) -> Result<Issued> {
         let spki_der = leaf_spki.to_der().map_err(cert_err)?;
         let binding = BindingDoc {
             v: 1,
@@ -311,9 +337,9 @@ impl Issuer {
             host_data: 0,
             state_version: self.state_version,
             ca_epoch: self.epoch,
-            generation: 0,
-            chain_head: self.chain_head.clone(),
-            grants: 0,
+            generation: self.chain.generation,
+            chain_head: hex::encode(self.chain.head),
+            grants: self.chain.grants.load(std::sync::atomic::Ordering::SeqCst),
             handoff_authority: hex::encode(triton_attest::authority::descriptor().hash()?),
         };
         let binding_json = binding.canonical_json()?;

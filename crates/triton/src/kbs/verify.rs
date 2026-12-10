@@ -688,13 +688,11 @@ async fn fetch_kds_vcek(report: &[u8]) -> anyhow::Result<Vec<u8>> {
 async fn fetch(url: &str) -> anyhow::Result<Session> {
     let url = check_url(url)?;
     let capture = Arc::new(CaptureLeaves::new());
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .dangerous()
-    .with_custom_certificate_verifier(capture.clone())
-    .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(capture.clone())
+        .with_no_client_auth();
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
@@ -720,12 +718,30 @@ async fn fetch(url: &str) -> anyhow::Result<Session> {
     })
 }
 
+/// The only handshake signature the KBS makes: ECDSA P-384 with SHA-384.
+static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[webpki::ring::ECDSA_P384_SHA384],
+    mapping: &[(
+        SignatureScheme::ECDSA_NISTP384_SHA384,
+        &[webpki::ring::ECDSA_P384_SHA384],
+    )],
+};
+
+/// The rustls provider for the KBS connection. It agrees keys on secp384r1 only.
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::CryptoProvider {
+        signature_verification_algorithms: SIGNATURES,
+        kx_groups: vec![rustls::crypto::ring::kx_group::SECP384R1],
+        ..rustls::crypto::ring::default_provider()
+    })
+}
+
 /// The leaves and the other certificates of every handshake.
 type Seen = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
 /// Accepts any server certificate for the handshake and records it. The caller then verifies
 /// each recorded leaf against the attested genesis identity before it trusts the answer.
-/// Handshake signatures are still checked against the presented key.
+/// Handshake signatures are still checked against the presented key, which must be P-384.
 #[derive(Debug)]
 struct CaptureLeaves {
     seen: Mutex<Seen>,
@@ -736,7 +752,7 @@ impl CaptureLeaves {
     fn new() -> Self {
         Self {
             seen: Mutex::new((Vec::new(), Vec::new())),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            algorithms: SIGNATURES,
         }
     }
 
@@ -1326,6 +1342,20 @@ pub(crate) mod tests {
         for (pin, ok) in pins.iter().zip(results) {
             assert_eq!(ok, *pin == saved, "{pin}");
         }
+    }
+
+    #[test]
+    fn the_handshake_accepts_only_ecdsa_p384_sha384() {
+        assert_eq!(
+            CaptureLeaves::new().supported_verify_schemes(),
+            [SignatureScheme::ECDSA_NISTP384_SHA384]
+        );
+    }
+
+    #[test]
+    fn the_handshake_offers_secp384r1_only() {
+        let groups: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [rustls::NamedGroup::secp384r1]);
     }
 
     #[tokio::test]

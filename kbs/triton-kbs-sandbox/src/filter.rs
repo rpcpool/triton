@@ -340,5 +340,45 @@ pub fn runtime() -> Vec<Call> {
     calls
 }
 
+/// The calls of the one-run release verifier after its start: packets on the socket `channel`
+/// that it was given, memory without execute permission, time, random bytes, and the exit.
+/// It opens no file, makes no socket and starts no thread.
+pub fn verifier(channel: u32) -> Vec<Call> {
+    let mut calls: Vec<Call> = [
+        libc::SYS_close,
+        libc::SYS_futex,
+        libc::SYS_clock_gettime,
+        libc::SYS_gettimeofday,
+        libc::SYS_getrandom,
+        libc::SYS_munmap,
+        libc::SYS_mremap,
+        libc::SYS_madvise,
+        libc::SYS_brk,
+        libc::SYS_rt_sigaction,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_sigaltstack,
+        libc::SYS_restart_syscall,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+    ]
+    .into_iter()
+    .map(call)
+    .collect();
+    #[cfg(target_arch = "x86_64")]
+    calls.push(call(libc::SYS_time));
+    let exec = libc::PROT_EXEC as u64;
+    calls.push(call(libc::SYS_mmap).masked(2, exec, 0));
+    calls.push(call(libc::SYS_mprotect).masked(2, exec, 0));
+    // The question and the answer on the channel; the refusal reason on the standard error.
+    let channel = u64::from(channel);
+    for nr in [libc::SYS_recvfrom, libc::SYS_sendto, libc::SYS_write] {
+        calls.push(call(nr).arg(0, channel));
+    }
+    calls.push(call(libc::SYS_write).arg(0, 2));
+    calls.push(call(libc::SYS_writev).arg(0, 2));
+    calls
+}
+
 #[cfg(test)]
 mod tests;
