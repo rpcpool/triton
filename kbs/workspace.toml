@@ -4,11 +4,13 @@
 resolver = "3"
 members = [
     "crates/triton-attest",
+    "crates/triton-release",
     "kbs/triton-kbs-check",
     "kbs/triton-kbs-front",
     "kbs/triton-kbs-ipc",
     "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
+    "kbs/triton-kbs-relverify",
     "kbs/triton-kbs-sandbox",
     "kbs/triton-kbs-writer",
 ]

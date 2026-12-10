@@ -11,6 +11,7 @@ on:
       - .github/workflows/kbs.yml
       - Cargo.lock
       - crates/triton-attest/**
+      - crates/triton-release/**
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -21,6 +22,7 @@ on:
       - .github/workflows/kbs.yml
       - Cargo.lock
       - crates/triton-attest/**
+      - crates/triton-release/**
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -51,13 +53,13 @@ jobs:
         run: kbs/sync-lock.sh --check
 
       - name: Check formatting
-        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --check
+        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox -p triton-kbs-relverify -p triton-release --check
 
       - name: Run clippy
-        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
+        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox -p triton-kbs-relverify -p triton-release --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox
+        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox -p triton-kbs-relverify -p triton-release
 
       - name: Lint and test the insecure test boot build
         # The boot smoke test image enables this feature. The release image never does.
@@ -82,6 +84,21 @@ jobs:
         run: |
           cargo clippy --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
+
+      - name: Build and test the release verifier as a static binary
+        # The image ships this one binary linked statically against glibc: its Sigstore crates compile hosted C code.
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --target x86_64-unknown-linux-gnu -p triton-kbs-relverify -p triton-release
+          cargo build --locked --release --target x86_64-unknown-linux-gnu -p triton-kbs-relverify
+          if readelf -lW target/x86_64-unknown-linux-gnu/release/triton-kbs-relverify | grep -q 'Requesting program interpreter'; then
+            echo "the release verifier is dynamic"; exit 1
+          fi
+          # The key holder starts that binary through its spawn thread, as a grant does.
+          TRITON_KBS_RELVERIFY_BIN="$PWD/target/x86_64-unknown-linux-gnu/release/triton-kbs-relverify" \
+            cargo test --locked --release --target x86_64-unknown-linux-gnu -p triton-kbs-keyd the_spawned_verifier
 
       - name: Build for musl
         # The image ships the musl build, so a musl-only compile error fails here before the Nix legs.
@@ -108,6 +125,15 @@ jobs:
           grep -qx triton-kbs-ipc keyd-crates.txt
           if grep -xE 'rustls.*|tokio-rustls|ring|aws-lc.*|hyper.*|axum.*|http|http-body.*|httparse|h2|tower.*|webpki.*|triton-kbs-front|triton-kbs-writer' keyd-crates.txt; then
             echo "the key holder links a TLS, HTTP or C crypto crate"; exit 1
+          fi
+          # Sigstore and its C crypto live in the one-run verifier alone.
+          cargo tree --locked -e normal --target x86_64-unknown-linux-gnu -p triton-kbs-relverify --prefix none | sed 's/ .*//' | sort -u > relverify-crates.txt
+          grep -qx sigstore-verify relverify-crates.txt
+          if grep -xE 'sigstore.*|triton-release|triton-kbs-relverify' keyd-crates.txt; then
+            echo "the key holder links the Sigstore check"; exit 1
+          fi
+          if grep -xE 'triton-attest|triton-kbs-keyd|p384|hyper.*|axum.*|tokio.*|reqwest' relverify-crates.txt; then
+            echo "the release verifier links a key, a network or an HTTP crate"; exit 1
           fi
           # The channel codec has no dependency at all.
           test "$(cargo tree --locked -e normal -p triton-kbs-ipc --prefix none | wc -l)" -eq 1
@@ -466,7 +492,7 @@ jobs:
             printf '%s  %s\n' "$in_initrd" "sbin/$tool" >> tools.sha256
           done
           trustee=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-trustee)
-          for f in sbin/triton-kbs-writer:target/kbs/bin/triton-kbs-writer sbin/triton-kbs-front:target/kbs/bin/triton-kbs-front sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
+          for f in sbin/triton-kbs-writer:target/kbs/bin/triton-kbs-writer sbin/triton-kbs-front:target/kbs/bin/triton-kbs-front sbin/triton-kbs-relverify:target/kbs/bin/triton-kbs-relverify sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
             in_initrd=$(cpio -i --quiet --to-stdout "${f%%:*}" < result/initrd.cpio | sha256sum | cut -d' ' -f1)
             built=$(sha256sum < "${f#*:}" | cut -d' ' -f1)
             measured=$(jq -r ".initrd_files[\"/${f%%:*}\"]" result/measurements.json)
@@ -490,13 +516,19 @@ jobs:
           if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' front.bin; then echo "the release front holds a test or diagnostic marker"; exit 1; fi
           grep -aqF 'triton-kbs-front: serving with a new leaf' front.bin
           cpio -i --quiet --to-stdout sbin/triton-kbs-front < "$test_initrd/initrd.cpio" | cmp - front.bin
+          # The release verifier has no test build either, and it is static.
+          cpio -i --quiet --to-stdout sbin/triton-kbs-relverify < result/initrd.cpio > relverify.bin
+          test -s relverify.bin
+          grep -aqF 'usage: triton-kbs-relverify <socket fd>' relverify.bin
+          if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD|/lib64/ld-linux' relverify.bin; then echo "the release verifier holds a test marker or a loader path"; exit 1; fi
+          cpio -i --quiet --to-stdout sbin/triton-kbs-relverify < "$test_initrd/initrd.cpio" | cmp - relverify.bin
           # The services have no read bit, and the key holder is the only init.
-          for svc in triton-kbs-front triton-kbs-writer kbs grpc-as; do
+          for svc in triton-kbs-front triton-kbs-relverify triton-kbs-writer kbs grpc-as; do
             cpio -itv < result/initrd.cpio | grep -E "^---x--x--x +[0-9]+ +(0|root) +(0|root) .* sbin/$svc\$"
           done
           # The release key holder holds no TLS stack: its only peer is the front's channel.
           if grep -aqE 'rustls|hyper|axum' init.bin; then echo "the release key holder names a TLS or HTTP crate"; exit 1; fi
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-writer"
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-relverify /sbin/triton-kbs-writer"
           printf '%s  %s\n' "$init_initrd" sbin/triton-kbs-keyd "$tini_initrd" sbin/tini > init.sha256
           cat tools.sha256 >> init.sha256
 
@@ -825,16 +857,19 @@ jobs:
             # The front owns no file. It holds its channel and the listener and nothing else, it cannot
             # bind a port itself, and the key holder answers it only the typed requests.
             grep -xE 'triton-kbs-keyd: test: confined front: uid 604 alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, 0 of its own paths open, the memory of [0-9]+ processes denied' console.log
-            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listener, no bind; no evidence before a leaf, reserved and unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
+            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listener, no bind; no evidence before a leaf, no handoff without a sender, unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
             grep -Fx 'triton-kbs-keyd: front: unknown kind 0x7f; channel closed' console.log
             # The front serves with a leaf that the key holder issued, and a killed front comes back
             # with a new leaf from the same CA. The VM stays up.
             grep -Fx 'triton-kbs-front: serving with a new leaf' console.log
             grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-front exited with signal: 9 \(SIGKILL\); restart in 1s' console.log
             grep -Fx 'triton-kbs-keyd: test: the front restarted with a new leaf from the same CA; genesis and evidence verified' console.log
-            test "$(grep -cFx 'triton-kbs-front: serving with a new leaf' console.log)" -eq 2
-            # One binding doc per leaf: the first front, the probe child and the restarted front.
-            test "$(grep -cE '^triton-kbs-keyd: binding \{' console.log)" -eq 3
+            # A grant ends the leaf that served it: the front stops, and the next one names the new count.
+            grep -Fx 'triton-kbs-front: a handoff grant ends this leaf' console.log
+            grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-front exited with exit status: 0; restart in [0-9]+s' console.log
+            test "$(grep -cFx 'triton-kbs-front: serving with a new leaf' console.log)" -eq 3
+            # One binding doc per leaf: the first front, the probe child, the restarted front and the front after the grant.
+            test "$(grep -cE '^triton-kbs-keyd: binding \{' console.log)" -eq 4
             if grep -E '^triton-kbs-front: stopped' console.log; then exit 1; fi
             if grep -F 'FAILED' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-keyd: test: confined probes passed' console.log
@@ -851,9 +886,27 @@ jobs:
             # The front and the writer then enter their own layer, and a call outside its list kills each.
             grep -Fx "triton-kbs-keyd: test: sandboxed front: own layer: binds [] and connects to [8080, 8081] $ports; any call outside its list kills it" console.log
             grep -Fx "triton-kbs-keyd: test: sandboxed writer: own layer: the admin key is closed, the index is open; binds [] and connects to [8080] $ports; any call outside its list kills it" console.log
-            for svc in front writer; do
+            for svc in front writer relverify; do
               grep -Fx "triton-kbs-keyd: test: sandboxed $svc: killed by SIGSYS at a call outside its list" console.log
             done
+            # The release verifier's identity owns no file and reaches no port. Its own layer closes every
+            # file and port, keeps its one socket, and a new socket kills it.
+            grep -xE 'triton-kbs-keyd: test: confined relverify: uid 605 alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, 0 of its own paths open, the memory of [0-9]+ processes denied' console.log
+            grep -xE 'triton-kbs-keyd: test: sandboxed relverify: Landlock ABI [0-9]+; [0-9]+ opens and writes outside its rules denied, 0 of its own paths open; 22 system calls refused' console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed relverify: binds [] and connects to [] $ports" console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed relverify: own layer: 5 opens denied; binds [] and connects to [] $ports; its socket still sends; any call outside its list kills it" console.log
+            # The image's verifier runs once per question under that sandbox: it accepts a signed file and refuses the rest.
+            grep -Fx 'triton-kbs-keyd: test: /sbin/triton-kbs-relverify runs as relverify (uid 605) under 4 seccomp filters with one socket and cannot be dumped' console.log
+            grep -xE 'triton-kbs-keyd: test: the release verifier accepted a signed file, signed at [0-9]+, and exited' console.log
+            grep -Fx 'triton-kbs-keyd: test: the release verifier refused a changed file and a malformed question' console.log
+            test "$(grep -c '^triton-kbs-relverify: refused: ' console.log)" -eq 2
+            # A handoff through the public listener: no upgrade without signatures, the identity moves to the same build, no replay.
+            grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without signatures refused 403' console.log
+            grep -xE 'triton-kbs-keyd: handoff: no grant: .*no approval key.*' console.log
+            grep -xE 'triton-kbs-keyd: test: handoff: a receiver of the same build got the identity: generation 1 after 0, the record and the sender.s report verified' console.log
+            grep -xE 'triton-kbs-keyd: handoff: granted \{"ca_epoch":0,.*' console.log
+            grep -Fx 'triton-kbs-keyd: test: handoff: a replayed request refused 403' console.log
+            grep -Fx 'triton-kbs-keyd: test: handoff: the new leaf names one more grant at the same generation' console.log
             grep -Fx 'triton-kbs-keyd: test: sandboxed probes passed' console.log
             grep -Fx 'triton-kbs-keyd: test: stored resource policy matches the image' console.log
             grep -Fx 'triton-kbs-keyd: test: tampered with the stored resource policy' console.log
@@ -943,7 +996,8 @@ jobs:
           if grep -F 'survived the restart' console.log; then exit 1; fi
           fatal 'shutdown requested by the test boot'
           test "$(head -c 8 data.img)" = TKBSDISK
-          cmp <(tail -c +4097 data.img | head -c 512) <(head -c 512 /dev/zero)
+          # The grant of the handoff probe sealed its count into slot B.
+          test "$(tail -c +4097 data.img | head -c 8)" = TKBSDISK
           first=$(uuid)
           test -n "$first"
           echo '::endgroup::'
@@ -952,9 +1006,9 @@ jobs:
           # shellcheck disable=SC2046
           boot $test $(disk data.img)
           grep -xE 'triton-kbs-keyd: test: VCEK from the host certificate table: Milan chip [0-9a-f]{128} tcb .*' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot A generation 1' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot B generation 2' console.log
           grep -Fx 'triton-kbs-keyd: test: unsealed TMK and opened the data disk (Unsealed { resealed: false })' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 2' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 2' console.log
           grep -Fx 'triton-kbs-keyd: test: staged 0 guest VCEKs for Trustee' console.log
           # A sealed disk keeps its genesis record and hash.
@@ -992,8 +1046,8 @@ jobs:
           # shellcheck disable=SC2046
           boot $test $(disk fallback.img)
           grep -Fx 'triton-kbs-keyd: data disk slot B ignored: the seal does not open on this chip and firmware' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot A generation 1' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 2' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot A generation 3' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 4' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 3' console.log
           grep -Fx 'triton-kbs-keyd: test: kbs probes passed' console.log
           test "$(uuid)" = "$first"
@@ -1003,8 +1057,8 @@ jobs:
           echo '::group::Test initrd, reopen from slot B'
           # shellcheck disable=SC2046
           boot $test $(disk data.img)
-          grep -Fx 'triton-kbs-keyd: data disk slot B generation 2' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot B generation 4' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 5' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 3' console.log
           if grep -E 'ignored|unusable' console.log; then exit 1; fi
           echo '::endgroup::'

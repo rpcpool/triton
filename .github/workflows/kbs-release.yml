@@ -132,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           nix build -L --no-update-lock-file .#kbs-image .#kbs
-          nix build -L --no-update-lock-file --no-link .#kbs-tests
+          nix build -L --no-update-lock-file --no-link .#kbs-tests .#kbs-relverify-tests
           (cd result && sha256sum -c SHA256SUMS)
 
       - name: Build and check the VM image
@@ -183,7 +183,7 @@ jobs:
           test "$init_built" = "$init_initrd"
           test "$init_measured" = "$init_initrd"
           test "$released" = "$init_initrd"
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-writer"
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-relverify /sbin/triton-kbs-writer"
           # The measured writer is the built writer.
           cpio -i --quiet --to-stdout sbin/triton-kbs-writer < result/initrd.cpio > "$RUNNER_TEMP/writer.bin"
           test -s "$RUNNER_TEMP/writer.bin"
@@ -196,9 +196,15 @@ jobs:
           front_initrd=$(sha256sum < "$RUNNER_TEMP/front.bin" | cut -d' ' -f1)
           test "$(sha256sum < target/kbs/bin/triton-kbs-front | cut -d' ' -f1)" = "$front_initrd"
           test "$(jq -r '.initrd_files["/sbin/triton-kbs-front"]' result/measurements.json)" = "$front_initrd"
+          # The measured release verifier is the built one.
+          cpio -i --quiet --to-stdout sbin/triton-kbs-relverify < result/initrd.cpio > "$RUNNER_TEMP/relverify.bin"
+          test -s "$RUNNER_TEMP/relverify.bin"
+          relverify_initrd=$(sha256sum < "$RUNNER_TEMP/relverify.bin" | cut -d' ' -f1)
+          test "$(sha256sum < target/kbs/bin/triton-kbs-relverify | cut -d' ' -f1)" = "$relverify_initrd"
+          test "$(jq -r '.initrd_files["/sbin/triton-kbs-relverify"]' result/measurements.json)" = "$relverify_initrd"
           # The key holder holds no TLS stack.
           if grep -aqE 'rustls|hyper|axum' "$RUNNER_TEMP/init.bin"; then echo "the release key holder names a TLS or HTTP crate"; exit 1; fi
-          for f in target/kbs/bin/triton-kbs-keyd target/kbs/bin/triton-kbs-writer target/kbs/bin/triton-kbs-front target/kbs/image/*; do
+          for f in target/kbs/bin/triton-kbs-keyd target/kbs/bin/triton-kbs-writer target/kbs/bin/triton-kbs-front target/kbs/bin/triton-kbs-relverify target/kbs/image/*; do
             if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' "$f"; then echo "$f holds a test or diagnostic build"; exit 1; fi
           done
           if grep -E 'earlycon|earlyprintk|ignore_loglevel|triton.diag' result/cmdline; then echo "the command line has a diagnostic option"; exit 1; fi
