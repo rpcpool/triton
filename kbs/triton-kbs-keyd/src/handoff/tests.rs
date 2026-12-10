@@ -1420,3 +1420,64 @@ fn a_header_replayed_under_a_running_sender_gets_no_grant() {
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
     assert_eq!(*f.disk.inner.lock().unwrap().0.slots.borrow(), before);
 }
+
+#[test]
+fn a_grant_that_fails_after_the_count_spends_the_leaf() {
+    use crate::front::{Context, Limits, Session};
+    use triton_kbs_ipc::{Refusal, Request, Response};
+
+    // The sender's grant report fails after the sealed count rose.
+    let failing = Arc::new(Failing {
+        inner: FakeReports::new(ReportFields::default()),
+        left: AtomicUsize::new(0),
+    });
+    let f = fixture(Setup {
+        reports: Some(failing),
+        ..Setup::default()
+    });
+    let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
+    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
+        .unwrap()
+        .with_chain(f.chain.clone());
+    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
+    let context = Context::new(
+        issuer,
+        reports,
+        testing::roots(),
+        b"{}".to_vec(),
+        Limits::default(),
+    );
+    let mut session = Session::new(Arc::new(context.with_handoff(f.sender.clone())));
+    let now = Instant::now();
+    let mut ask = |request: &Request| {
+        let step = session.handle(&request.encode(5), now);
+        assert_eq!(step.close, None);
+        Response::decode(&step.answer).unwrap().1
+    };
+    let leaf = crate::ratls::random_key().unwrap().public_key();
+    let public_key = p384::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&leaf, false)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    assert!(matches!(
+        ask(&Request::IssueLeaf { public_key }),
+        Response::Leaf { .. }
+    ));
+    let Response::HandoffNonce { nonce } = ask(&Request::HandoffNonce) else {
+        panic!("no nonce");
+    };
+    let authority = f.authority();
+    let receiver = Receiver::new(&f.genesis.doc.genesis_id, &nonce, RELEASE, &authority).unwrap();
+    let request = offer_request(receiver.offer(), &ReportFields::default());
+    // The front learns that the leaf is spent, and the leaf gets no more evidence.
+    assert_eq!(
+        ask(&Request::Grant(Box::new(request))),
+        Response::Refused(Refusal::Spent)
+    );
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ask(&Request::Evidence { nonce: [3; 32] }),
+        Response::Refused(Refusal::Spent)
+    );
+}

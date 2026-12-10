@@ -245,7 +245,15 @@ impl Session {
                 let Some(sender) = &context.handoff else {
                     return Response::Refused(Refusal::Unsupported);
                 };
-                match sender.grant(&request, now) {
+                let before = sender.grants();
+                let answer = sender.grant(&request, now);
+                // The leaf names the count before this request. Once the count moves, the
+                // leaf is spent, also when the grant then fails.
+                let moved = sender.grants() != before;
+                if moved {
+                    self.spent = true;
+                }
+                match answer {
                     Ok(granted) => {
                         self.spent = true;
                         eprintln!(
@@ -261,6 +269,9 @@ impl Session {
                     }
                     Err(why) => {
                         eprintln!("triton-kbs-keyd: handoff: no grant: {why}");
+                        if moved {
+                            return Response::Refused(Refusal::Spent);
+                        }
                         Response::Refused(refusal(&why))
                     }
                 }

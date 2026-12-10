@@ -52,6 +52,8 @@ pub enum NoGrant {
     Unsupported,
     /// The firmware, the disk or the release verifier failed.
     Failed,
+    /// The grant failed after the count rose. The leaf is spent, and the front must stop.
+    Spent,
 }
 
 /// The key holder as the endpoints see it: the channel in production, a fake in tests.
@@ -164,6 +166,7 @@ fn no_grant(why: Refusal) -> Option<NoGrant> {
         Refusal::Busy => Some(NoGrant::Busy),
         Refusal::Unsupported => Some(NoGrant::Unsupported),
         Refusal::Failed => Some(NoGrant::Failed),
+        Refusal::Spent => Some(NoGrant::Spent),
         _ => None,
     }
 }
