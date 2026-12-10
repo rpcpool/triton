@@ -996,7 +996,8 @@ jobs:
           if grep -F 'survived the restart' console.log; then exit 1; fi
           fatal 'shutdown requested by the test boot'
           test "$(head -c 8 data.img)" = TKBSDISK
-          cmp <(tail -c +4097 data.img | head -c 512) <(head -c 512 /dev/zero)
+          # The grant of the handoff probe sealed its count into slot B.
+          test "$(tail -c +4097 data.img | head -c 8)" = TKBSDISK
           first=$(uuid)
           test -n "$first"
           echo '::endgroup::'
@@ -1005,9 +1006,9 @@ jobs:
           # shellcheck disable=SC2046
           boot $test $(disk data.img)
           grep -xE 'triton-kbs-keyd: test: VCEK from the host certificate table: Milan chip [0-9a-f]{128} tcb .*' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot A generation 1' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot B generation 2' console.log
           grep -Fx 'triton-kbs-keyd: test: unsealed TMK and opened the data disk (Unsealed { resealed: false })' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 2' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 2' console.log
           grep -Fx 'triton-kbs-keyd: test: staged 0 guest VCEKs for Trustee' console.log
           # A sealed disk keeps its genesis record and hash.
@@ -1045,8 +1046,8 @@ jobs:
           # shellcheck disable=SC2046
           boot $test $(disk fallback.img)
           grep -Fx 'triton-kbs-keyd: data disk slot B ignored: the seal does not open on this chip and firmware' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot A generation 1' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 2' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot A generation 3' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 4' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 3' console.log
           grep -Fx 'triton-kbs-keyd: test: kbs probes passed' console.log
           test "$(uuid)" = "$first"
@@ -1056,8 +1057,8 @@ jobs:
           echo '::group::Test initrd, reopen from slot B'
           # shellcheck disable=SC2046
           boot $test $(disk data.img)
-          grep -Fx 'triton-kbs-keyd: data disk slot B generation 2' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot B generation 4' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 5' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 3' console.log
           if grep -E 'ignored|unusable' console.log; then exit 1; fi
           echo '::endgroup::'
