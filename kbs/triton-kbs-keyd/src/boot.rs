@@ -166,6 +166,8 @@ pub enum Origin {
     Unsealed { resealed: bool },
     /// A TMK from genesis whose record is not written yet: this boot's or an interrupted one's.
     Genesis,
+    /// The state of a transfer seal, committed to a header slot by this boot.
+    Adopted,
 }
 
 /// Reads this VM's identity from a fresh report.
@@ -389,6 +391,94 @@ fn boot_checked(
         slot,
         generation,
         ignored,
+    })
+}
+
+/// Boots a disk with the transfer seal `adopt` of a receiver. The seal wins when it opens
+/// and holds a later generation than every slot that opens: this boot then checks the chain,
+/// stores it and commits the state to a header slot. Any other seal is ignored with a line.
+#[allow(clippy::too_many_arguments)]
+pub fn start_adopting(
+    disk: &dyn Storage,
+    header: &Header,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    release: &str,
+    min_tcb: &Tcb,
+    adopt: &crate::handoff::adopt::Adopt,
+    roots: &Roots,
+) -> Result<Booted> {
+    use crate::handoff::receive::TRANSFER_GENERATION;
+    let Header::Sealed(slots) = header else {
+        return Err(Error::Handoff(
+            "a transfer seal needs the data disk of the identity, and the header is blank".into(),
+        ));
+    };
+    let transfer = match seal::unseal(psp, me, min_tcb, &adopt.seal) {
+        Ok(unsealed) if unsealed.generation == TRANSFER_GENERATION => Ok(unsealed.state),
+        Ok(_) => Err("it is no transfer seal".to_owned()),
+        Err(e @ Error::Firmware(_)) => return Err(e),
+        Err(e) => Err(e.to_string()),
+    };
+    let opened = match newest(slots, psp, me, min_tcb) {
+        Ok((slot, unsealed, _)) => Some((slot, unsealed.state)),
+        Err(e @ Error::Firmware(_)) => return Err(e),
+        Err(_) => None,
+    };
+    let state = match (transfer, &opened) {
+        (Err(why), _) => {
+            eprintln!("triton-kbs-keyd: transfer seal ignored: {why}");
+            return boot_checked(disk, slots, psp, me, min_tcb, Some(release));
+        }
+        (Ok(state), Some((_, held))) if state.generation <= held.generation => {
+            eprintln!(
+                "triton-kbs-keyd: transfer seal ignored: generation {} is in the header",
+                held.generation
+            );
+            return boot_checked(disk, slots, psp, me, min_tcb, Some(release));
+        }
+        (Ok(state), Some((_, held))) if genesis_id(&state.tmk) != genesis_id(&held.tmk) => {
+            return Err(Error::Handoff(
+                "the transfer seal holds another identity than the header".into(),
+            ));
+        }
+        (Ok(state), _) => state,
+    };
+    disk.open(&disk_key(&state.tmk), false)?;
+    let dir = disk.state_dir();
+    check_format(dir, release)?;
+    let record = load_genesis_record(dir, &state.tmk)?;
+    let chain = crate::handoff::adopt::check_chain(&adopt.chain, &record.hash()?, &state, roots)?;
+    crate::handoff::adopt::store_chain(dir, &chain)?;
+    // The slot that opens stays. Otherwise the slot with the older generation goes.
+    let generations: Vec<(Slot, u64)> = slots
+        .0
+        .iter()
+        .map(|s| match &s.parsed {
+            Ok(Some((generation, _))) => (s.slot, *generation),
+            _ => (s.slot, 0),
+        })
+        .collect();
+    let target = match &opened {
+        Some((slot, _)) => slot.other(),
+        None => generations
+            .iter()
+            .min_by_key(|(_, generation)| *generation)
+            .map_or(Slot::A, |(slot, _)| *slot),
+    };
+    let top = generations.iter().map(|(_, g)| *g).max().unwrap_or(0);
+    let (slot, generation) = commit(disk, psp, me, &state, target.other(), top)?;
+    hold_floor(dir, me, &state)?;
+    eprintln!(
+        "triton-kbs-keyd: adopted generation {} into data disk slot {slot} generation {generation}",
+        state.generation
+    );
+    Ok(Booted {
+        state,
+        origin: Origin::Adopted,
+        slot,
+        generation,
+        ignored: Vec::new(),
     })
 }
 

@@ -123,14 +123,18 @@ fn ca_name(epoch: u32) -> Result<Name> {
 
 /// The self-signed KBS CA certificate, DER. Deterministic for a CA key and epoch.
 pub fn ca_certificate(keys: &DerivedKeys) -> Result<Vec<u8>> {
-    let signer = SigningKey::from(&keys.ca);
+    root_certificate(&keys.ca, keys.epoch)
+}
+
+fn root_certificate(ca: &SecretKey, epoch: u32) -> Result<Vec<u8>> {
+    let signer = SigningKey::from(ca);
     let builder = CertificateBuilder::new(
         Profile::Root {
-            subject: ca_name(keys.epoch)?,
+            subject: ca_name(epoch)?,
         },
-        SerialNumber::from(u64::from(keys.epoch) + 1),
+        SerialNumber::from(u64::from(epoch) + 1),
         validity()?,
-        spki(&keys.ca)?,
+        spki(ca)?,
     )
     .map_err(cert_err)?;
     builder
@@ -353,47 +357,7 @@ impl Issuer {
         }
         .to_cmw_json();
 
-        let mut serial = [0u8; 16];
-        OsRng.fill_bytes(&mut serial);
-        serial[0] &= 0x7f;
-        serial[0] |= 0x01;
-        let signer = SigningKey::from(&self.ca);
-        let mut builder = CertificateBuilder::new(
-            Profile::Leaf {
-                issuer: ca_name(self.epoch)?,
-                subject: Name::from_str("CN=Triton KBS,O=Triton").map_err(cert_err)?,
-            },
-            SerialNumber::new(&serial).map_err(cert_err)?,
-            validity()?,
-            leaf_spki,
-        )
-        .map_err(cert_err)?;
-        let mut san = Vec::new();
-        for dns in &self.names.dns {
-            san.push(GeneralName::DnsName(
-                Ia5String::new(dns.as_str()).map_err(cert_err)?,
-            ));
-        }
-        for ip in &self.names.ips {
-            let octets = match ip {
-                IpAddr::V4(v4) => v4.octets().to_vec(),
-                IpAddr::V6(v6) => v6.octets().to_vec(),
-            };
-            san.push(GeneralName::IpAddress(
-                OctetString::new(octets).map_err(cert_err)?,
-            ));
-        }
-        builder
-            .add_extension(&SubjectAltName(san))
-            .map_err(cert_err)?;
-        builder
-            .add_extension(&CmwExtension(cmw))
-            .map_err(cert_err)?;
-        let leaf_der = builder
-            .build::<_, DerSignature>(&signer)
-            .map_err(cert_err)?
-            .to_der()
-            .map_err(cert_err)?;
+        let leaf_der = sign_leaf(&self.ca, self.epoch, &self.names, leaf_spki, Some(cmw))?;
 
         Ok(Issued {
             binding,
@@ -404,5 +368,84 @@ impl Issuer {
             report: evidence.report,
             vcek: evidence.vcek,
         })
+    }
+}
+
+/// Signs a leaf for `leaf_spki` and `names` with `ca`. `cmw` is the RA-TLS evidence, if any.
+fn sign_leaf(
+    ca: &SecretKey,
+    epoch: u32,
+    names: &ServerNames,
+    leaf_spki: SubjectPublicKeyInfoOwned,
+    cmw: Option<String>,
+) -> Result<Vec<u8>> {
+    let mut serial = [0u8; 16];
+    OsRng.fill_bytes(&mut serial);
+    serial[0] &= 0x7f;
+    serial[0] |= 0x01;
+    let signer = SigningKey::from(ca);
+    let mut builder = CertificateBuilder::new(
+        Profile::Leaf {
+            issuer: ca_name(epoch)?,
+            subject: Name::from_str("CN=Triton KBS,O=Triton").map_err(cert_err)?,
+        },
+        SerialNumber::new(&serial).map_err(cert_err)?,
+        validity()?,
+        leaf_spki,
+    )
+    .map_err(cert_err)?;
+    let mut san = Vec::new();
+    for dns in &names.dns {
+        san.push(GeneralName::DnsName(
+            Ia5String::new(dns.as_str()).map_err(cert_err)?,
+        ));
+    }
+    for ip in &names.ips {
+        let octets = match ip {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        san.push(GeneralName::IpAddress(
+            OctetString::new(octets).map_err(cert_err)?,
+        ));
+    }
+    builder
+        .add_extension(&SubjectAltName(san))
+        .map_err(cert_err)?;
+    if let Some(cmw) = cmw {
+        builder
+            .add_extension(&CmwExtension(cmw))
+            .map_err(cert_err)?;
+    }
+    builder
+        .build::<_, DerSignature>(&signer)
+        .map_err(cert_err)?
+        .to_der()
+        .map_err(cert_err)
+}
+
+/// The leaf signer of a VM in receive mode. Its CA key is random and lives for one boot. The
+/// leaf carries no evidence: every handoff message is attested or sealed on its own.
+pub struct Unattested {
+    ca: SecretKey,
+    ca_der: Vec<u8>,
+    names: ServerNames,
+}
+
+impl Unattested {
+    pub fn new(names: &ServerNames) -> Result<Self> {
+        let ca = random_key()?;
+        Ok(Self {
+            ca_der: root_certificate(&ca, 0)?,
+            ca,
+            names: names.clone(),
+        })
+    }
+
+    /// The leaf and the CA certificate for `leaf`, DER.
+    pub fn issue(&self, leaf: &PublicKey) -> Result<(Vec<u8>, Vec<u8>)> {
+        let spki = SubjectPublicKeyInfoOwned::from_key(leaf).map_err(cert_err)?;
+        let leaf_der = sign_leaf(&self.ca, 0, &self.names, spki, None)?;
+        Ok((leaf_der, self.ca_der.clone()))
     }
 }

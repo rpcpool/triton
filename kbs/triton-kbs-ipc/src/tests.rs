@@ -20,6 +20,28 @@ fn requests() -> Vec<Request> {
             ..Grant::default()
         })),
         Request::Grant(Box::new(full_grant())),
+        Request::Offer {
+            genesis_id: [0x1d; GENESIS_ID_LEN],
+            nonce: [0x4e; NONCE_LEN],
+        },
+        Request::Accept(Box::new(Accept {
+            record: b"{}".to_vec(),
+            report: vec![3; 1184],
+            vcek: vec![4; 1400],
+            sealed: vec![5; 297],
+            genesis: b"{}".to_vec(),
+            entry: Vec::new(),
+        })),
+        Request::Accept(Box::new(Accept {
+            record: vec![1; MAX_RECORD],
+            report: vec![2; MAX_REPORT],
+            vcek: vec![3; MAX_VCEK_DER],
+            sealed: vec![4; MAX_SEALED],
+            genesis: vec![5; MAX_GENESIS],
+            entry: vec![6; MAX_ENTRY],
+        })),
+        Request::ChainLink { index: 0 },
+        Request::ChainLink { index: u32::MAX },
     ]
 }
 
@@ -88,6 +110,24 @@ fn responses() -> Vec<Response> {
             report: vec![2; MAX_REPORT],
             vcek: vec![3; MAX_VCEK_DER],
             sealed: vec![4; MAX_SEALED],
+        },
+        Response::Offer {
+            offer: vec![1; MAX_OFFER],
+            report: vec![2; MAX_REPORT],
+            vcek: vec![3; MAX_VCEK_DER],
+        },
+        Response::Accepted {
+            seal: vec![1; MAX_TRANSFER_SEAL],
+            report: vec![2; MAX_REPORT],
+            vcek: vec![3; MAX_VCEK_DER],
+        },
+        Response::ChainLink {
+            count: 0,
+            link: Vec::new(),
+        },
+        Response::ChainLink {
+            count: 3,
+            link: vec![9; MAX_LINK],
         },
     ]
 }
@@ -269,7 +309,7 @@ fn only_the_defined_kinds_and_version_decode() {
     for k in 0..=u8::MAX {
         // Each body length that some kind accepts, so only the kind decides.
         // 65 bytes is a P-256 point, which no kind accepts.
-        for body in [0, 1, NONCE_LEN, 65, PUBLIC_KEY_LEN] {
+        for body in [0, 1, 4, 24, NONCE_LEN, 48, 65, PUBLIC_KEY_LEN] {
             let mut frame = vec![VERSION, k, 0, 0, 0, 0];
             frame.resize(HEAD_LEN + body, 0);
             let request = Request::decode(&frame);
@@ -279,6 +319,9 @@ fn only_the_defined_kinds_and_version_decode() {
                 kind::DOCUMENTS => assert_eq!(request.is_ok(), body == 0),
                 kind::HANDOFF_NONCE => assert_eq!(request.is_ok(), body == 0),
                 kind::GRANT => assert_eq!(request.is_ok(), body == NONCE_LEN),
+                kind::OFFER => assert_eq!(request.is_ok(), body == GENESIS_ID_LEN + NONCE_LEN),
+                kind::ACCEPT => assert_eq!(request.is_ok(), body == 24),
+                kind::CHAIN_LINK => assert_eq!(request.is_ok(), body == 4),
                 _ => assert_eq!(request, Err(DecodeError::UnknownKind(k))),
             }
             let known = [
@@ -287,6 +330,9 @@ fn only_the_defined_kinds_and_version_decode() {
                 kind::DOCUMENTS_REPLY,
                 kind::HANDOFF_NONCE_REPLY,
                 kind::GRANT_REPLY,
+                kind::OFFER_REPLY,
+                kind::ACCEPT_REPLY,
+                kind::CHAIN_LINK_REPLY,
                 kind::REFUSED,
             ];
             if !known.contains(&k) {
