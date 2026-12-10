@@ -122,10 +122,12 @@ fn responses() -> Vec<Response> {
             vcek: vec![3; MAX_VCEK_DER],
         },
         Response::ChainLink {
+            genesis: [0; GENESIS_HASH_LEN],
             count: 0,
             link: Vec::new(),
         },
         Response::ChainLink {
+            genesis: [0x6e; GENESIS_HASH_LEN],
             count: 3,
             link: vec![9; MAX_LINK],
         },

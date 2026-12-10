@@ -165,11 +165,19 @@ async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
         "/.well-known/triton-kbs/handoff/grant",
         "/.well-known/triton-kbs/handoff/nonce",
         "/.well-known/triton-kbs/handoff/offer",
-        "/.well-known/triton-kbs/chain",
+        "/.well-known/triton-kbs/handoff/accept",
         "/kbs/v0/resource-policy",
     ] {
         assert_eq!(get(port, ca, path).await.unwrap().1, 404, "{path}");
     }
+    // Generation 0 serves the chain with no record.
+    let (_, status, chain) = get(port, ca, "/.well-known/triton-kbs/chain")
+        .await
+        .unwrap();
+    let chain: serde_json::Value = serde_json::from_str(&chain).unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(chain["records"], serde_json::json!([]));
+    assert_eq!(chain["genesis"].as_str().unwrap().len(), 128);
     leaf
 }
 
