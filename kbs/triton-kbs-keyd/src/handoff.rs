@@ -153,8 +153,9 @@ impl Me {
 /// The sealed state of this instance on its data disk.
 pub trait Sealed: Send + Sync {
     /// Unseals the state, adds one grant, seals the result and waits until it is durable.
-    /// Returns the state with the new count.
-    fn count_grant(&self) -> Result<State>;
+    /// Returns the state with the new count. `held` is the generation and the grant count of
+    /// the running instance, and a disk that holds another position is refused.
+    fn count_grant(&self, held: (u64, u64)) -> Result<State>;
 }
 
 /// The sealed state in the header slots of `disk`, under the keys of `psp`.
@@ -170,8 +171,8 @@ where
     D: crate::disk::Storage + Send + Sync,
     P: crate::snp::DerivedKeySource + Send + Sync,
 {
-    fn count_grant(&self) -> Result<State> {
-        crate::boot::count_grant(&*self.disk, &*self.psp, &self.me, &self.min_tcb)
+    fn count_grant(&self, held: (u64, u64)) -> Result<State> {
+        crate::boot::count_grant(&*self.disk, &*self.psp, &self.me, &self.min_tcb, held)
     }
 }
 
@@ -409,10 +410,19 @@ impl Sender {
             live.last_grant = Some(now);
         }
         // Counter first: the sealed count rises before any ciphertext exists.
-        let state = self.sealed.count_grant().map_err(failed)?;
+        let held = (
+            self.chain.generation,
+            self.chain.grants.load(Ordering::SeqCst),
+        );
+        let state = self.sealed.count_grant(held).map_err(failed)?;
         self.chain.grants.store(state.grants, Ordering::SeqCst);
         self.seal_grant(state, to, &accept, &receiver_key)
             .map_err(failed)
+    }
+
+    /// The grant count that the binding doc of a new leaf names.
+    pub fn grants(&self) -> u64 {
+        self.chain.grants.load(Ordering::SeqCst)
     }
 
     /// The entry form, the approval signature, the release files and the order rule.

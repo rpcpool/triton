@@ -39,10 +39,10 @@ struct Disk {
 }
 
 impl Sealed for Disk {
-    fn count_grant(&self) -> Result<State> {
+    fn count_grant(&self, held: (u64, u64)) -> Result<State> {
         let inner = self.inner.lock().unwrap();
         inner.0.torn.set(self.torn.swap(false, Ordering::SeqCst));
-        boot::count_grant(&inner.0, &inner.1, &self.me, &ZERO_TCB)
+        boot::count_grant(&inner.0, &inner.1, &self.me, &ZERO_TCB, held)
     }
 }
 
@@ -1393,4 +1393,30 @@ async fn the_front_routes_carry_a_handoff() {
     let (status, body) = call("POST", GRANT_PATH, json).await;
     assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));
     assert_eq!(f.disk.state().grants, 1);
+}
+
+#[test]
+fn a_header_replayed_under_a_running_sender_gets_no_grant() {
+    let f = fixture(Setup::default());
+    let before = *f.disk.inner.lock().unwrap().0.slots.borrow();
+    f.grant(&f.same_build().request).unwrap();
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    // The host writes the authentic header from before the grant back under the instance.
+    *f.disk.inner.lock().unwrap().0.slots.borrow_mut() = before;
+    let writes = f.disk.writes();
+    let peer = f.same_build();
+    match f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 2) {
+        Err(Refused::Failed(why)) => {
+            assert!(why.contains("holds generation 0 with 0 grants"), "{why}");
+            assert!(
+                why.contains("this instance holds generation 0 with 1 grants"),
+                "{why}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // No slot write, no reused count and no ciphertext.
+    assert_eq!(f.disk.writes(), writes);
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    assert_eq!(*f.disk.inner.lock().unwrap().0.slots.borrow(), before);
 }
