@@ -31,6 +31,6 @@ libc = "0.2"
 triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
 
 [dev-dependencies]
-# p256-ok: only the tests that an ES256 ticket and a P-256 key are refused.
+# Only the tests that an ES256 ticket and a P-256 key are refused.
 p256 = { version = "0.14", features = ["ecdsa"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

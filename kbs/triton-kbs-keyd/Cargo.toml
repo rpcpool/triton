@@ -53,7 +53,7 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "mount", "process", "rand", "system"] }
 
 [dev-dependencies]
-# p256-ok: only the tests that a P-256 key, certificate or token is refused.
+# Only the tests that a P-256 key, certificate or token is refused.
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

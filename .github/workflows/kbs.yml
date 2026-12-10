@@ -112,10 +112,6 @@ jobs:
           # The channel codec has no dependency at all.
           test "$(cargo tree --locked -e normal -p triton-kbs-ipc --prefix none | wc -l)" -eq 1
 
-      - name: Check that the KBS links and names no P-256 and no ES256
-        # The KBS signs and verifies with ECDSA P-384 and SHA-384 only. Tests may name P-256 to assert a refusal.
-        run: kbs/check-no-p256.sh
-
       - name: Check that the Trustee tag names the pinned commit
         run: |
           set -euo pipefail

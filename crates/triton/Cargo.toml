@@ -58,7 +58,7 @@ tracing-journald = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 
 [dev-dependencies]
-# p256-ok: only the test that an ES256 token and a P-256 key are refused.
+# Only the test that an ES256 token and a P-256 key are refused.
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 axum = "0.8"
 futures-util = "0.3"
