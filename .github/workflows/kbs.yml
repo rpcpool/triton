@@ -719,8 +719,8 @@ jobs:
         run: |
           set -eEuo pipefail
           # A failed command names its line. A failed check names itself with `bad`.
-          trap 'echo "::error::boot smoke: line $LINENO failed: $BASH_COMMAND"' ERR
-          bad() { echo "::error::boot smoke: $*"; exit 1; }
+          trap 'echo "::error::boot smoke: line $LINENO failed: $BASH_COMMAND" >&2' ERR
+          bad() { echo "::error::boot smoke: $*" >&2; exit 1; }
           forbidden='Kernel panic|Attempted to kill init|panicked at|triton-kbs-keyd: fatal: panic at'
           # The launcher's user-mode network: outbound blocked, the guest listener forwarded to a local port.
           fwd=18443
@@ -1001,7 +1001,7 @@ jobs:
           fatal 'shutdown requested by the test boot'
           test "$(head -c 8 data.img)" = TKBSDISK
           # The grant of the handoff probe sealed its count into slot B.
-          test "$(tail -c +4097 data.img | head -c 8)" = TKBSDISK
+          test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
           first=$(uuid)
           test -n "$first"
           echo '::endgroup::'
@@ -1022,7 +1022,7 @@ jobs:
           # The resource that the genesis boot wrote is still on the encrypted disk.
           grep -Fx 'triton-kbs-keyd: test: writer resource from an earlier boot survived the restart' console.log
           if grep -E 'genesis formatted|header is blank|wrote the genesis record|ignored|unusable' console.log; then exit 1; fi
-          test "$(tail -c +4097 data.img | head -c 8)" = TKBSDISK
+          test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
           test "$(uuid)" = "$first"
           echo '::endgroup::'
 
