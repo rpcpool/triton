@@ -2164,3 +2164,129 @@ fn the_leaf_names_every_configured_server_name_and_nothing_else() {
         );
     }
 }
+
+/// A disk after genesis with one counted grant: slot A at generation 1 with no grant, slot B
+/// at generation 2 with one.
+fn granted_once() -> (FakeDisk, Identity, FakePsp) {
+    let disk = disk();
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    let header = boot::read_header(&disk).unwrap();
+    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    finish_genesis(&disk.dir, &first.state);
+    let state = boot::count_grant(&disk, &psp, &me, &ZERO_TCB).unwrap();
+    assert_eq!(state.grants, 1);
+    (disk, me, psp)
+}
+
+fn boot_again(disk: &FakeDisk, psp: &FakePsp, me: &Identity) -> crate::Result<boot::Booted> {
+    boot::read_header(disk).and_then(|h| boot::start(disk, &h, psp, me, RELEASE, &ZERO_TCB))
+}
+
+#[test]
+fn a_counted_grant_raises_the_floor_and_boots_again() {
+    let (disk, me, psp) = granted_once();
+    let floor = boot::read_floor(&disk.dir, &me).unwrap().unwrap();
+    assert_eq!((floor.generation, floor.grants), (0, 1));
+    let booted = boot_again(&disk, &psp, &me).unwrap();
+    assert_eq!((booted.slot, booted.state.grants), (Slot::B, 1));
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_crash_between_the_slot_and_the_floor_boots_with_the_new_count() {
+    let (disk, me, psp) = granted_once();
+    // The second grant reaches its slot, and the crash comes before the floor write.
+    let before = std::fs::read(disk.dir.join(floor_name(&me))).unwrap();
+    assert_eq!(
+        boot::count_grant(&disk, &psp, &me, &ZERO_TCB)
+            .unwrap()
+            .grants,
+        2
+    );
+    std::fs::write(disk.dir.join(floor_name(&me)), before).unwrap();
+    let booted = boot_again(&disk, &psp, &me).unwrap();
+    assert_eq!(booted.state.grants, 2);
+    let floor = boot::read_floor(&disk.dir, &me).unwrap().unwrap();
+    assert_eq!(floor.grants, 2);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_torn_grant_write_boots_from_the_old_slot_with_the_old_count() {
+    let (disk, me, psp) = granted_once();
+    disk.torn.set(true);
+    // The write of the second count stops inside the blob. No count rose and no grant left.
+    assert!(boot::count_grant(&disk, &psp, &me, &ZERO_TCB).is_err());
+    let floor = boot::read_floor(&disk.dir, &me).unwrap().unwrap();
+    assert_eq!(floor.grants, 1);
+    let booted = boot_again(&disk, &psp, &me).unwrap();
+    assert_eq!((booted.slot, booted.state.grants), (Slot::B, 1));
+    assert_eq!(booted.ignored.len(), 1);
+    // The next grant counts from the slot that survived.
+    assert_eq!(
+        boot::count_grant(&disk, &psp, &me, &ZERO_TCB)
+            .unwrap()
+            .grants,
+        2
+    );
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_lost_newest_slot_after_a_counted_grant_stops_the_boot() {
+    let (disk, me, psp) = granted_once();
+    let writes = disk.writes.borrow().len();
+    // Slot B held the count. Without it, slot A opens with no grant: below the floor.
+    for lost in [broken(slot(&disk, Slot::B)), [0xff; header::SECTOR]] {
+        set_slot(&disk, Slot::B, lost);
+        let err = boot_again(&disk, &psp, &me).unwrap_err();
+        assert!(matches!(err, Error::Rollback(_)), "{err}");
+        assert!(err.to_string().contains("generation 0 with 0 grants"));
+        // A refused grant writes no slot either.
+        let err = boot::count_grant(&disk, &psp, &me, &ZERO_TCB).unwrap_err();
+        assert!(matches!(err, Error::Rollback(_)), "{err}");
+    }
+    disk.unreadable.set(Some(Slot::B));
+    assert!(matches!(
+        boot_again(&disk, &psp, &me).unwrap_err(),
+        Error::Rollback(_)
+    ));
+    assert_eq!(disk.writes.borrow().len(), writes);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_floor_that_does_not_parse_stops_the_boot() {
+    let (disk, me, psp) = granted_once();
+    std::fs::write(disk.dir.join(floor_name(&me)), b"{}").unwrap();
+    assert!(matches!(
+        boot_again(&disk, &psp, &me).unwrap_err(),
+        Error::Rollback(_)
+    ));
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn another_build_keeps_its_own_floor() {
+    let (disk, me, _) = granted_once();
+    let other = Identity {
+        measurement: [9; 48],
+        ..me.clone()
+    };
+    assert_eq!(boot::read_floor(&disk.dir, &other).unwrap(), None);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn genesis_under_a_pre_release_needs_the_named_boot_mode() {
+    boot::check_genesis_tag("kbs-v1.2.3", false).unwrap();
+    boot::check_genesis_tag("kbs-v1.2.3-rc.1", true).unwrap();
+    let err = boot::check_genesis_tag("kbs-v1.2.3-rc.1", false).unwrap_err();
+    assert!(matches!(err, Error::Genesis(_)), "{err}");
+    assert!(boot::check_genesis_tag("v1.2.3", true).is_err());
+}
+
+fn floor_name(me: &Identity) -> String {
+    format!("seal-floor-{}.json", hex::encode(&me.measurement[..16]))
+}
