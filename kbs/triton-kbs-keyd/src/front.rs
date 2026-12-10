@@ -86,7 +86,8 @@ pub struct Context {
     evidence: Mutex<Bucket>,
     /// The handoff sender. Without one, the key holder refuses both handoff requests.
     pub handoff: Option<Arc<crate::handoff::Sender>>,
-    /// The handoff chain of this instance: one JSON record per generation.
+    /// The handoff chain of this instance: the genesis hash and one JSON record per generation.
+    pub chain_genesis: [u8; 64],
     pub chain: Vec<Vec<u8>>,
     /// Test boots only: called with each evidence nonce.
     #[cfg(feature = "insecure-test-boot")]
@@ -101,6 +102,10 @@ impl Context {
         genesis_json: Vec<u8>,
         limits: Limits,
     ) -> Self {
+        // Generation 0 has the empty chain from this genesis.
+        let chain_genesis = triton_attest::GenesisRecord::from_json(&genesis_json)
+            .and_then(|record| record.hash())
+            .unwrap_or([0; 64]);
         Self {
             issuer,
             reports,
@@ -112,6 +117,7 @@ impl Context {
                 Instant::now(),
             )),
             handoff: None,
+            chain_genesis,
             chain: Vec::new(),
             #[cfg(feature = "insecure-test-boot")]
             on_evidence: None,
@@ -129,6 +135,7 @@ impl Context {
         mut self,
         chain: &triton_attest::handoff::chain::Chain,
     ) -> crate::Result<Self> {
+        self.chain_genesis = chain.genesis;
         self.chain = chain
             .records
             .iter()
@@ -378,6 +385,7 @@ impl Session {
                 }
             }
             Request::ChainLink { index } => Response::ChainLink {
+                genesis: context.chain_genesis,
                 count: u32::try_from(context.chain.len()).unwrap_or(u32::MAX),
                 link: context
                     .chain

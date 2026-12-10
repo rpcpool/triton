@@ -4,7 +4,9 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use triton_kbs_ipc::{Channel, Grant, NONCE_LEN, PUBLIC_KEY_LEN, Refusal, Request, Response};
+use triton_kbs_ipc::{
+    Accept, Channel, GENESIS_ID_LEN, Grant, NONCE_LEN, PUBLIC_KEY_LEN, Refusal, Request, Response,
+};
 
 use crate::{Error, Result};
 
@@ -41,6 +43,29 @@ pub struct Granted {
     pub sealed: Vec<u8>,
 }
 
+/// A receiver's offer with the report that binds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offered {
+    pub offer: Vec<u8>,
+    pub report: Vec<u8>,
+    pub vcek: Vec<u8>,
+}
+
+/// A receiver's acceptance: the transfer seal and the acceptance report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Accepted {
+    pub seal: Vec<u8>,
+    pub report: Vec<u8>,
+    pub vcek: Vec<u8>,
+}
+
+/// The handoff chain of an instance: the genesis hash and each record as JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainParts {
+    pub genesis: [u8; 64],
+    pub links: Vec<Vec<u8>>,
+}
+
 /// Why the key holder gave no nonce or no grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoGrant {
@@ -65,6 +90,20 @@ pub trait Keyd: Send + Sync + 'static {
 
     /// One handoff request. The key holder checks it and decides.
     fn grant(&self, _request: Grant) -> std::result::Result<Granted, NoGrant> {
+        Err(NoGrant::Unsupported)
+    }
+
+    /// A receiver's offer for an identity and a sender's nonce.
+    fn offer(
+        &self,
+        _genesis_id: &[u8; GENESIS_ID_LEN],
+        _nonce: &[u8; NONCE_LEN],
+    ) -> std::result::Result<Offered, NoGrant> {
+        Err(NoGrant::Unsupported)
+    }
+
+    /// One grant for the receiver to check and open.
+    fn accept(&self, _request: Accept) -> std::result::Result<Accepted, NoGrant> {
         Err(NoGrant::Unsupported)
     }
 }
@@ -204,6 +243,79 @@ impl Client {
         }
     }
 
+    /// Asks a receiver for an offer. The inner error is the key holder's refusal.
+    pub fn ask_offer(
+        &self,
+        genesis_id: &[u8; GENESIS_ID_LEN],
+        nonce: &[u8; NONCE_LEN],
+    ) -> Result<std::result::Result<Offered, NoGrant>> {
+        let request = Request::Offer {
+            genesis_id: *genesis_id,
+            nonce: *nonce,
+        };
+        match self.call(&request)? {
+            Response::Offer {
+                offer,
+                report,
+                vcek,
+            } => Ok(Ok(Offered {
+                offer,
+                report,
+                vcek,
+            })),
+            Response::Refused(why) => no_grant(why)
+                .map(Err)
+                .ok_or_else(|| Error::Keyd(format!("offer refused: {why:?}"))),
+            _ => Err(Error::Keyd("offer: another answer".into())),
+        }
+    }
+
+    /// Passes one grant to a receiver. The inner error is the key holder's refusal.
+    pub fn ask_accept(&self, request: Accept) -> Result<std::result::Result<Accepted, NoGrant>> {
+        if !request.fits() {
+            return Ok(Err(NoGrant::Denied));
+        }
+        match self.call(&Request::Accept(Box::new(request)))? {
+            Response::Accepted { seal, report, vcek } => Ok(Ok(Accepted { seal, report, vcek })),
+            Response::Refused(why) => no_grant(why)
+                .map(Err)
+                .ok_or_else(|| Error::Keyd(format!("accept refused: {why:?}"))),
+            _ => Err(Error::Keyd("accept: another answer".into())),
+        }
+    }
+
+    /// Reads the handoff chain of this instance, one record per call.
+    pub fn chain(&self) -> Result<ChainParts> {
+        let mut parts = ChainParts {
+            genesis: [0; 64],
+            links: Vec::new(),
+        };
+        loop {
+            let index = u32::try_from(parts.links.len())
+                .map_err(|_| Error::Keyd("chain: too many records".into()))?;
+            match self.call(&Request::ChainLink { index })? {
+                Response::ChainLink {
+                    genesis,
+                    count,
+                    link,
+                } => {
+                    parts.genesis = genesis;
+                    if index >= count {
+                        return Ok(parts);
+                    }
+                    if link.is_empty() || count as usize > crate::chain::MAX_RECORDS {
+                        return Err(Error::Keyd("chain: a record is missing".into()));
+                    }
+                    parts.links.push(link);
+                }
+                Response::Refused(why) => {
+                    return Err(Error::Keyd(format!("chain refused: {why:?}")));
+                }
+                _ => return Err(Error::Keyd("chain: another answer".into())),
+            }
+        }
+    }
+
     /// A broken channel may be out of step. A new process gets a new channel.
     fn or_broken<T>(
         &self,
@@ -223,6 +335,18 @@ impl Keyd for Client {
 
     fn grant(&self, request: Grant) -> std::result::Result<Granted, NoGrant> {
         self.or_broken(self.ask_grant(request))
+    }
+
+    fn offer(
+        &self,
+        genesis_id: &[u8; GENESIS_ID_LEN],
+        nonce: &[u8; NONCE_LEN],
+    ) -> std::result::Result<Offered, NoGrant> {
+        self.or_broken(self.ask_offer(genesis_id, nonce))
+    }
+
+    fn accept(&self, request: Accept) -> std::result::Result<Accepted, NoGrant> {
+        self.or_broken(self.ask_accept(request))
     }
 
     fn evidence(&self, nonce: &[u8; NONCE_LEN]) -> std::result::Result<Evidence, Unavailable> {

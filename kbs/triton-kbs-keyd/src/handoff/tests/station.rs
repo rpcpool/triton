@@ -510,3 +510,147 @@ fn the_predecessor_list_is_parsed_strictly() {
             .is_empty()
     );
 }
+
+/// The routes of a front over a real channel to `served`.
+fn routes(served: crate::front::Served, receive: bool) -> axum::Router {
+    let (ours, theirs) = crate::front::pair().unwrap();
+    std::thread::spawn(move || crate::front::serve(&triton_kbs_ipc::Channel::new(ours), served));
+    let broken: fn(&triton_kbs_front::Error) = |e| panic!("the channel broke: {e}");
+    let client = triton_kbs_front::keyd::Client::new(triton_kbs_ipc::Channel::new(theirs), broken);
+    let client = Arc::new(client.unwrap());
+    if receive {
+        triton_kbs_front::receive::router(client, || {})
+    } else {
+        let chain = client.chain().unwrap();
+        triton_kbs_front::handoff::router(client, || {})
+            .merge(triton_kbs_front::chain::router(&chain))
+    }
+}
+
+async fn call(routes: &axum::Router, method: &str, uri: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let response = routes.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 22).await;
+    (status, body.unwrap().to_vec())
+}
+
+fn sender_context(f: &Fixture, chain: Option<&Records>) -> crate::front::Served {
+    let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
+    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names).unwrap();
+    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
+    let mut context = crate::front::Context::new(
+        issuer,
+        reports,
+        testing::roots(),
+        f.genesis.to_json().unwrap(),
+        crate::front::Limits::default(),
+    )
+    .with_handoff(f.sender.clone());
+    if let Some(chain) = chain {
+        context = context.with_chain(chain).unwrap();
+    }
+    crate::front::Served::Identity(Arc::new(context))
+}
+
+/// The driver's four messages through the routes of both fronts, then the adoption and the
+/// chain route of the receiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_relays_a_handoff_between_two_fronts() {
+    use triton_kbs_front::handoff::{GRANT_PATH, GrantRequest, GrantResponse, NONCE_PATH};
+    use triton_kbs_front::receive::{
+        ACCEPT_PATH, AcceptRequest, AcceptResponse, OFFER_PATH, OfferResponse,
+    };
+    let b64 = |text: &str| URL_SAFE_NO_PAD.decode(text).unwrap();
+
+    let f = fixture(Setup::default());
+    let old = routes(sender_context(&f, None), false);
+    let station = Arc::new(station(&f));
+    let reception = crate::front::Reception {
+        station: station.clone(),
+        tls: crate::ratls::Unattested::new(&ServerNames::parse("kbs.ontriton.io").unwrap())
+            .unwrap(),
+    };
+    let new = routes(crate::front::Served::Receive(Arc::new(reception)), true);
+
+    // The old instance serves the empty chain, and a receiver has no sender routes.
+    let (status, body) = call(&old, "GET", triton_kbs_front::chain::PATH, vec![]).await;
+    assert_eq!(status, 200);
+    assert!(Records::from_json(&body).unwrap().records.is_empty());
+    assert_eq!(call(&old, "GET", OFFER_PATH, vec![]).await.0, 404);
+    assert_eq!(call(&new, "GET", NONCE_PATH, vec![]).await.0, 404);
+
+    let (_, body) = call(&old, "GET", NONCE_PATH, vec![]).await;
+    let nonce: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let uri = format!(
+        "{OFFER_PATH}?genesis_id={}&nonce={}",
+        f.genesis.doc.genesis_id,
+        nonce["nonce"].as_str().unwrap()
+    );
+    let (status, body) = call(&new, "GET", &uri, vec![]).await;
+    assert_eq!(status, 200);
+    let offer: OfferResponse = serde_json::from_slice(&body).unwrap();
+    let request = Grant {
+        offer: b64(&offer.offer),
+        report: b64(&offer.report),
+        vcek: b64(&offer.vcek),
+        ..Grant::default()
+    };
+    let json = serde_json::to_vec(&GrantRequest::encode(&request)).unwrap();
+    let (status, body) = call(&old, "POST", GRANT_PATH, json).await;
+    assert_eq!(status, 200);
+    let grant: GrantResponse = serde_json::from_slice(&body).unwrap();
+    let granted = Granted {
+        record: b64(&grant.record),
+        report: b64(&grant.report),
+        vcek: b64(&grant.vcek),
+        sealed: b64(&grant.sealed),
+    };
+    let accept = accept_of(&f, &granted);
+    // A changed record gets 403 and leaves the receiver open for the true grant.
+    let mut changed = accept.clone();
+    changed.record[10] ^= 1;
+    let json = serde_json::to_vec(&AcceptRequest::encode(&changed)).unwrap();
+    assert_eq!(call(&new, "POST", ACCEPT_PATH, json).await.0, 403);
+    assert!(!station.accepted());
+    let json = serde_json::to_vec(&AcceptRequest::encode(&accept)).unwrap();
+    let (status, body) = call(&new, "POST", ACCEPT_PATH, json.clone()).await;
+    assert_eq!(status, 200);
+    assert!(station.accepted());
+    let answer: AcceptResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(call(&new, "POST", ACCEPT_PATH, json).await.0, 403);
+    assert_eq!(call(&new, "GET", &uri, vec![]).await.0, 403);
+
+    let accepted = Accepted {
+        seal: b64(&answer.seal),
+        report: b64(&answer.report),
+        vcek: b64(&answer.vcek),
+    };
+    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
+    let me = f.disk.me.clone();
+    let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
+    assert_eq!(booted.state.generation, 1);
+
+    // The receiver's own front serves the chain with the one record, as the driver built it.
+    let chain = adopt::load_chain(
+        &f.dir,
+        &f.genesis.hash().unwrap(),
+        &booted.state,
+        None,
+        &testing::roots(),
+    )
+    .unwrap();
+    let serving = routes(sender_context(&f, Some(&chain)), false);
+    let (status, body) = call(&serving, "GET", triton_kbs_front::chain::PATH, vec![]).await;
+    assert_eq!(status, 200);
+    let served = Records::from_json(&body).unwrap();
+    assert_eq!(served, adopt.chain);
+    assert_eq!(served.head().unwrap(), booted.state.chain_head);
+    served.records[0].verify_reports(&testing::roots()).unwrap();
+}

@@ -3,12 +3,14 @@
 //! protocol to Trustee and the writer API to `triton-kbs-writer` on loopback. It holds its own
 //! TLS leaf key and nothing else: the key holder signs the leaf and makes every report.
 
+pub mod chain;
 pub mod config;
 pub mod evidence;
 pub mod genesis;
 pub mod handoff;
 pub mod keyd;
 pub mod proxy;
+pub mod receive;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
 pub mod tls;
@@ -56,14 +58,29 @@ pub fn prepare(
     let key = tls::LeafKey::generate()?;
     let leaf = keyd.issue_leaf(&key.public_sec1()?)?;
     let genesis = keyd.documents()?;
+    let chain = keyd.chain()?;
     let config = tls::server_config(&key, &leaf.leaf, &leaf.ca)?;
     let router = evidence::router(keyd.clone(), &leaf.binding, config::MAX_REPORT_JOBS)?
         .merge(handoff::router(keyd, after_grant))
         .merge(genesis::router(genesis))
+        .merge(chain::router(&chain))
         .merge(proxy::router(upstreams, proxy::Limits::default()));
     Ok(Front {
         config,
         router,
+        leaf_der: leaf.leaf,
+    })
+}
+
+/// [`prepare`] for a VM in receive mode: a leaf without evidence, and the offer and accept
+/// routes alone. `after_accept` runs after an acceptance: the binary stops the process there.
+pub fn prepare_receive(keyd: Arc<keyd::Client>, after_accept: fn()) -> Result<Front> {
+    let key = tls::LeafKey::generate()?;
+    let leaf = keyd.issue_leaf(&key.public_sec1()?)?;
+    let config = tls::server_config(&key, &leaf.leaf, &leaf.ca)?;
+    Ok(Front {
+        config,
+        router: receive::router(keyd, after_accept),
         leaf_der: leaf.leaf,
     })
 }

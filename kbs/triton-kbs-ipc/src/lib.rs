@@ -43,6 +43,8 @@ pub const MAX_SEALED: usize = 1024;
 
 /// The third argument of a front in receive mode, after its two descriptors.
 pub const RECEIVE_ARG: &str = "receive";
+/// A genesis hash: SHA-512.
+pub const GENESIS_HASH_LEN: usize = 64;
 /// A genesis ID: 16 bytes, 32 hex characters in the docs.
 pub const GENESIS_ID_LEN: usize = 16;
 /// Bounds on the byte strings of the receiver's answers and of one chain record.
@@ -71,7 +73,7 @@ const _: () = assert!(
 );
 const _: () = assert!(HEAD_LEN + 12 + MAX_OFFER + MAX_REPORT + MAX_VCEK_DER <= MAX_FRAME);
 const _: () = assert!(HEAD_LEN + 12 + MAX_TRANSFER_SEAL + MAX_REPORT + MAX_VCEK_DER <= MAX_FRAME);
-const _: () = assert!(HEAD_LEN + 8 + MAX_LINK <= MAX_FRAME);
+const _: () = assert!(HEAD_LEN + GENESIS_HASH_LEN + 8 + MAX_LINK <= MAX_FRAME);
 
 // The largest answer of each kind fits one frame.
 const _: () = assert!(HEAD_LEN + 12 + MAX_LEAF + MAX_CA + MAX_BINDING <= MAX_FRAME);
@@ -322,8 +324,10 @@ pub enum Response {
         report: Vec<u8>,
         vcek: Vec<u8>,
     },
-    /// The number of records in the chain, and record `index` as JSON, or empty past the end.
+    /// The genesis hash, the number of records in the chain, and record `index` as JSON, or
+    /// empty past the end.
     ChainLink {
+        genesis: [u8; GENESIS_HASH_LEN],
         count: u32,
         link: Vec<u8>,
     },
@@ -587,9 +591,14 @@ impl Response {
                 }
                 out
             }
-            Self::ChainLink { count, link } => {
+            Self::ChainLink {
+                genesis,
+                count,
+                link,
+            } => {
                 fits(link, MAX_LINK)?;
-                let mut out = head(kind::CHAIN_LINK_REPLY, id, 8 + link.len());
+                let mut out = head(kind::CHAIN_LINK_REPLY, id, 72 + link.len());
+                out.extend_from_slice(genesis);
                 out.extend_from_slice(&count.to_le_bytes());
                 put(&mut out, link);
                 out
@@ -660,13 +669,17 @@ impl Response {
                 Self::Accepted { seal, report, vcek }
             }
             kind::CHAIN_LINK_REPLY => {
-                let Some((count, rest)) = body.split_first_chunk::<4>() else {
+                let Some((genesis, rest)) = body.split_first_chunk::<GENESIS_HASH_LEN>() else {
+                    return Err(DecodeError::Truncated);
+                };
+                let Some((count, rest)) = rest.split_first_chunk::<4>() else {
                     return Err(DecodeError::Truncated);
                 };
                 let mut fields = Fields(rest);
                 let link = fields.bytes(MAX_LINK)?;
                 fields.end()?;
                 Self::ChainLink {
+                    genesis: *genesis,
                     count: u32::from_le_bytes(*count),
                     link,
                 }
