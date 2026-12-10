@@ -6,7 +6,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
 use super::{Record, SuccessorEntry, VERSION, bad};
-use crate::{Error, Report, Result, Roots, Vcek};
+use crate::authority::Descriptor;
+use crate::release::Measurements;
+use crate::{Error, GenesisDoc, Product, Report, Result, Roots, Vcek};
 
 /// The most records in one chain.
 pub const MAX_RECORDS: usize = 256;
@@ -92,27 +94,35 @@ impl Link {
     /// Checks both reports: each chains to `roots`, is signed by its VCEK, binds this record
     /// and comes from the VM that the record names. Returns the record.
     pub fn verify_reports(&self, roots: &Roots) -> Result<Record> {
+        Ok(self.verify_reports_with_products(roots)?.0)
+    }
+
+    /// [`Link::verify_reports`], with the products of the sender and the receiver.
+    pub fn verify_reports_with_products(
+        &self,
+        roots: &Roots,
+    ) -> Result<(Record, Product, Product)> {
         let record = self.record()?;
-        let from = attested(&self.report, &self.vcek, roots)?;
+        let (from, from_product) = attested(&self.report, &self.vcek, roots)?;
         if from.report_data() != &record.grant_report_data()?
             || record.from.measurement != hex::encode(from.measurement())
             || record.from.chip_id != hex::encode(from.chip_id())
         {
             return bad("the sender's report does not bind the record");
         }
-        let to = attested(&self.accept_report, &self.accept_vcek, roots)?;
+        let (to, to_product) = attested(&self.accept_report, &self.accept_vcek, roots)?;
         if to.report_data() != &record.accept_report_data()?
             || record.to.measurement != hex::encode(to.measurement())
             || record.to.chip_id != hex::encode(to.chip_id())
         {
             return bad("the receiver's report does not bind the record");
         }
-        Ok(record)
+        Ok((record, from_product, to_product))
     }
 }
 
 /// A report whose VCEK chains to `roots` and signs it, from a confidential VMPL 0 guest.
-fn attested(report: &[u8], vcek: &[u8], roots: &Roots) -> Result<Report> {
+fn attested(report: &[u8], vcek: &[u8], roots: &Roots) -> Result<(Report, Product)> {
     let report = Report::from_bytes(report)?;
     let vcek = Vcek::from_der(vcek)?;
     let product = vcek.chain_to(roots)?;
@@ -122,7 +132,172 @@ fn attested(report: &[u8], vcek: &[u8], roots: &Roots) -> Result<Report> {
     if report.vmpl() != 0 || report.host_data() != &[0; 32] {
         return bad("the report is not a VMPL 0 report with zero HOST_DATA");
     }
-    Ok(report)
+    Ok((report, product))
+}
+
+/// A release whose signed files the verifier checked: the SHA-256 of its `SHA256SUMS`, which
+/// the release workflow signed, and its `measurements.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRelease {
+    pub sums_sha256: [u8; 32],
+    pub measurements: Measurements,
+}
+
+/// What a client knows when it walks a chain.
+pub struct Walk<'a> {
+    /// The verified genesis doc, and the MEASUREMENT and chip of the genesis report.
+    pub genesis: &'a GenesisDoc,
+    pub genesis_measurement: [u8; 48],
+    pub genesis_chip: [u8; 64],
+    pub roots: &'a Roots,
+    /// The authority descriptors that the client knows. An upgrade under another one fails.
+    pub authorities: &'a [Descriptor],
+    /// The signed release files of a tag, if the client has them.
+    pub release: &'a dyn Fn(&str) -> Option<SignedRelease>,
+}
+
+/// One verified step of a chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub record: Record,
+    /// Whether the step moved the identity to another build under a successor entry.
+    pub upgrade: bool,
+}
+
+/// Where a verified chain leaves the identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct End {
+    pub generation: u64,
+    /// The chain head: the hash of the last record, or the genesis hash.
+    pub head: [u8; 64],
+    pub release: String,
+    pub measurement: String,
+    pub chip_id: String,
+    /// The handoff authority of the build that holds the identity at the end.
+    pub handoff_authority: String,
+    pub steps: Vec<Step>,
+}
+
+impl Walk<'_> {
+    /// Verifies every record from genesis: the links, both reports, the sender of each step,
+    /// and the authority rule. A step to the sender's build needs no entry. Any other step
+    /// needs an entry that the sender's authority approved for a release that its pipeline signed.
+    pub fn verify(&self, chain: &Chain) -> Result<End> {
+        let genesis_hash = self.genesis.hash()?;
+        if chain.genesis != genesis_hash {
+            return bad("the chain starts at another genesis");
+        }
+        chain.linked()?;
+        let mut end = End {
+            generation: 0,
+            head: genesis_hash,
+            release: self.genesis.release.clone(),
+            measurement: hex::encode(self.genesis_measurement),
+            chip_id: hex::encode(self.genesis_chip),
+            handoff_authority: self.genesis.handoff_authority.clone(),
+            steps: Vec::new(),
+        };
+        for (i, link) in chain.records.iter().enumerate() {
+            let (record, from_product, to_product) = link
+                .verify_reports_with_products(self.roots)
+                .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
+            if record.from.release != end.release
+                || record.from.measurement != end.measurement
+                || record.from.chip_id != end.chip_id
+            {
+                return bad(format!(
+                    "record {i}: the sender is not the instance of the record before it"
+                ));
+            }
+            let upgrade = !record.entry.is_empty();
+            if upgrade {
+                self.check_upgrade(
+                    i,
+                    link,
+                    &record,
+                    &end.handoff_authority,
+                    from_product,
+                    to_product,
+                )?;
+            } else if record.to.release != record.from.release
+                || record.to.measurement != record.from.measurement
+                || record.to.handoff_authority != end.handoff_authority
+            {
+                return bad(format!(
+                    "record {i}: a step without an entry goes to another build"
+                ));
+            }
+            end = End {
+                generation: record.generation,
+                head: record.hash()?,
+                release: record.to.release.clone(),
+                measurement: record.to.measurement.clone(),
+                chip_id: record.to.chip_id.clone(),
+                handoff_authority: record.to.handoff_authority.clone(),
+                steps: end.steps,
+            };
+            end.steps.push(Step { record, upgrade });
+        }
+        Ok(end)
+    }
+
+    fn check_upgrade(
+        &self,
+        i: usize,
+        link: &Link,
+        record: &Record,
+        authority: &str,
+        from_product: Product,
+        to_product: Product,
+    ) -> Result<()> {
+        let fail = |m: &str| bad(format!("record {i}: {m}"));
+        let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
+        if entry.genesis_id != self.genesis.genesis_id {
+            return fail("the entry names another identity");
+        }
+        let mut known = None;
+        for d in self.authorities {
+            if hex::encode(d.hash()?) == authority {
+                known = Some(d);
+            }
+        }
+        let Some(descriptor) = known else {
+            return fail("the sender's handoff authority is unknown to this verifier");
+        };
+        let Some(key) = descriptor.approval_key()? else {
+            return fail("the sender's handoff authority has no approval key");
+        };
+        entry.verify_approval(&key.key()?, &link.approval)?;
+        if entry.release.as_str() != record.to.release {
+            return fail("the entry names another release than the receiver");
+        }
+        let to = entry.product(to_product).ok_or_else(|| {
+            Error::Handoff(format!("record {i}: the entry has no receiver product"))
+        })?;
+        if hex::encode(to.measurement) != record.to.measurement
+            || !to.chips.iter().any(|c| hex::encode(c) == record.to.chip_id)
+        {
+            return fail("the entry does not name the receiver's build and chip");
+        }
+        let from_named = entry.product(from_product).is_some_and(|p| {
+            p.chips
+                .iter()
+                .any(|c| hex::encode(c) == record.from.chip_id)
+        });
+        if !from_named {
+            return fail("the entry does not name the sender's chip");
+        }
+        let Some(signed) = (self.release)(entry.release.as_str()) else {
+            return fail(&format!(
+                "the signed files of {} are missing; fetch that release",
+                entry.release
+            ));
+        };
+        if signed.sums_sha256 != entry.sums_sha256 {
+            return fail("the entry names another SHA256SUMS than the signed release");
+        }
+        entry.check_measurements(&signed.measurements)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
