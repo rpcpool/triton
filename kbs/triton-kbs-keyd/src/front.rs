@@ -226,7 +226,13 @@ impl Session {
                 let pem = |vcek: &[u8]| {
                     x509_cert::Certificate::from_der(vcek).and_then(|c| c.to_pem(LineEnding::LF))
                 };
-                match context.reports.report(&report_data) {
+                let report = context.reports.report(&report_data);
+                // A grant may finish while the report is made. The count only rises.
+                if self.leaf_grants != Some(context.issuer.grants()) {
+                    self.spent = true;
+                    return Response::Refused(Refusal::Spent);
+                }
+                match report {
                     Ok(evidence) => match pem(&evidence.vcek) {
                         Ok(vcek_pem) => Response::Evidence {
                             report: evidence.report,

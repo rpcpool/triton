@@ -1493,6 +1493,52 @@ fn a_torn_count_is_not_adopted() {
 
 /// A front session on the sender of `f`, with its own leaf.
 fn session_with_leaf(f: &Fixture) -> crate::front::Session {
+    session_on(f, Arc::new(FakeReports::new(ReportFields::default())))
+}
+
+/// Reports that raise the grant count while armed, as a grant on another channel would.
+struct Racing {
+    inner: FakeReports,
+    chain: Arc<Chain>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl ReportSource for Racing {
+    fn report(&self, report_data: &[u8; 64]) -> Result<crate::snp::Evidence> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.chain.grants.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.report(report_data)
+    }
+}
+
+#[test]
+fn a_grant_during_the_evidence_report_spends_the_leaf() {
+    use triton_kbs_ipc::{Refusal, Request, Response};
+
+    let f = fixture(Setup::default());
+    let racing = Arc::new(Racing {
+        inner: FakeReports::new(ReportFields::default()),
+        chain: f.chain.clone(),
+        armed: false.into(),
+    });
+    let mut session = session_on(&f, racing.clone());
+    let mut evidence = || {
+        let step = session.handle(
+            &Request::Evidence { nonce: [3; 32] }.encode(2),
+            Instant::now(),
+        );
+        Response::decode(&step.answer).unwrap().1
+    };
+    assert!(matches!(evidence(), Response::Evidence { .. }));
+    // The count rises after the check and before the report returns. The report is dropped.
+    racing.armed.store(true, Ordering::SeqCst);
+    assert_eq!(evidence(), Response::Refused(Refusal::Spent));
+    assert_eq!(evidence(), Response::Refused(Refusal::Spent));
+}
+
+/// A front session on the sender of `f` that reads `reports`, with its own leaf.
+fn session_on(f: &Fixture, reports: Arc<dyn ReportSource>) -> crate::front::Session {
     use crate::front::{Context, Limits, Session};
     use triton_kbs_ipc::{Request, Response};
 
@@ -1501,7 +1547,6 @@ fn session_with_leaf(f: &Fixture) -> crate::front::Session {
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
         .unwrap()
         .with_chain(f.chain.clone());
-    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
     let context = Context::new(
         issuer,
         reports,
