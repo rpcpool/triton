@@ -255,6 +255,8 @@ pub struct Session {
     binding_hash: Option<[u8; 64]>,
     /// Set by a grant: the leaf names the grant count before it, so it gets no more evidence.
     spent: bool,
+    /// The grant count that the leaf of this channel names.
+    leaf_grants: Option<u64>,
 }
 
 impl Session {
@@ -263,6 +265,7 @@ impl Session {
             context,
             binding_hash: None,
             spent: false,
+            leaf_grants: None,
         }
     }
 
@@ -302,6 +305,7 @@ impl Session {
                 {
                     Ok(issued) => {
                         self.binding_hash = Some(issued.binding_hash);
+                        self.leaf_grants = Some(issued.binding.grants);
                         eprintln!(
                             "triton-kbs-keyd: binding {}",
                             String::from_utf8_lossy(&issued.binding_json)
@@ -322,6 +326,10 @@ impl Session {
                 let Some(binding_hash) = &self.binding_hash else {
                     return Response::Refused(Refusal::NoLeaf);
                 };
+                // A grant on any channel spends this leaf: it names the count before the grant.
+                if self.leaf_grants != Some(context.issuer.grants()) {
+                    self.spent = true;
+                }
                 if self.spent {
                     return Response::Refused(Refusal::Spent);
                 }
@@ -337,7 +345,13 @@ impl Session {
                 let pem = |vcek: &[u8]| {
                     x509_cert::Certificate::from_der(vcek).and_then(|c| c.to_pem(LineEnding::LF))
                 };
-                match context.reports.report(&report_data) {
+                let report = context.reports.report(&report_data);
+                // A grant may finish while the report is made. The count only rises.
+                if self.leaf_grants != Some(context.issuer.grants()) {
+                    self.spent = true;
+                    return Response::Refused(Refusal::Spent);
+                }
+                match report {
                     Ok(evidence) => match pem(&evidence.vcek) {
                         Ok(vcek_pem) => Response::Evidence {
                             report: evidence.report,
@@ -364,7 +378,15 @@ impl Session {
                 let Some(sender) = &context.handoff else {
                     return Response::Refused(Refusal::Unsupported);
                 };
-                match sender.grant(&request, now) {
+                let before = sender.grants();
+                let answer = sender.grant(&request, now);
+                // The leaf names the count before this request. Once the count moves, the
+                // leaf is spent, also when the grant then fails.
+                let moved = sender.grants() != before;
+                if moved {
+                    self.spent = true;
+                }
+                match answer {
                     Ok(granted) => {
                         self.spent = true;
                         eprintln!(
@@ -380,6 +402,9 @@ impl Session {
                     }
                     Err(why) => {
                         eprintln!("triton-kbs-keyd: handoff: no grant: {why}");
+                        if moved {
+                            return Response::Refused(Refusal::Spent);
+                        }
                         Response::Refused(refusal(&why))
                     }
                 }

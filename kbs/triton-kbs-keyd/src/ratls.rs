@@ -304,6 +304,11 @@ impl Issuer {
         &self.ca_der
     }
 
+    /// The grant count that a leaf issued now names.
+    pub fn grants(&self) -> u64 {
+        self.chain.grants.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Builds the binding doc for `leaf`, gets a report that binds it, and signs the RA-TLS leaf.
     /// The caller supplies only the public key; every certificate and binding field comes from
     /// this issuer. `roots` must accept this chip's VCEK; production passes [`Roots::pinned`].

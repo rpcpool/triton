@@ -352,17 +352,21 @@ fn newest(
 
 /// Raises the grant counter of a running instance: unseals the newest slot that opens, adds
 /// one grant and seals the result into the other slot. Returns the state with the new count.
+/// `held` is the identity and the chain position that the instance holds in memory.
 pub fn count_grant(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
     me: &Identity,
     min_tcb: &Tcb,
+    held: &crate::handoff::Held,
 ) -> Result<State> {
     let Header::Sealed(slots) = read_header(disk)? else {
         return Err(Error::NoUsableSlot);
     };
     let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb)?;
     let mut state = unsealed.state;
+    // A header that moved under a running instance gets no new count and no ciphertext.
+    held.check(&state)?;
     // A slot below the floor is a fallback from a lost newer slot. It gets no new count.
     hold_floor(disk.state_dir(), me, &state)?;
     state.grants = state
@@ -373,6 +377,19 @@ pub fn count_grant(
     // The floor follows the durable slot, and the caller makes the ciphertext after both.
     hold_floor(disk.state_dir(), me, &state)?;
     Ok(state)
+}
+
+/// The state in the newest header slot that opens, as a running instance reads it back.
+pub fn sealed_state(
+    disk: &dyn Storage,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+) -> Result<State> {
+    let Header::Sealed(slots) = read_header(disk)? else {
+        return Err(Error::NoUsableSlot);
+    };
+    Ok(newest(&slots, psp, me, min_tcb)?.1.state)
 }
 
 /// Unseals the newest slot that opens and meets `min_tcb`, opens the data area, and reseals into

@@ -77,6 +77,8 @@ pub enum NoGrant {
     Unsupported,
     /// The firmware, the disk or the release verifier failed.
     Failed,
+    /// The grant failed after the count rose. The leaf is spent, and the front must stop.
+    Spent,
 }
 
 /// The key holder as the endpoints see it: the channel in production, a fake in tests.
@@ -119,6 +121,8 @@ pub struct Client {
     link: Mutex<Link>,
     /// Called when the channel breaks during an evidence call. The binary stops the process.
     on_broken: fn(&Error),
+    /// Called when the key holder says that the leaf is spent. The binary retires the process.
+    on_spent: fn(),
 }
 
 impl Client {
@@ -133,7 +137,14 @@ impl Client {
                 next_id: 1,
             }),
             on_broken,
+            on_spent: || {},
         })
+    }
+
+    /// Sets what runs when an evidence answer says that the leaf of this channel is spent.
+    pub fn on_spent(mut self, on_spent: fn()) -> Self {
+        self.on_spent = on_spent;
+        self
     }
 
     /// Sends one request and returns the answer that carries its id.
@@ -188,8 +199,12 @@ impl Client {
                     .map_err(|_| Error::Keyd("evidence: the VCEK is not PEM text".into()))?;
                 Ok(Some(Evidence { report, vcek_pem }))
             }
-            // After a grant the leaf of this channel gets no more evidence: the front stops soon.
-            Response::Refused(Refusal::Busy | Refusal::Failed | Refusal::Spent) => Ok(None),
+            // The leaf names a grant count that a grant has passed: this front must retire.
+            Response::Refused(Refusal::Spent) => {
+                (self.on_spent)();
+                Ok(None)
+            }
+            Response::Refused(Refusal::Busy | Refusal::Failed) => Ok(None),
             Response::Refused(why) => Err(Error::Keyd(format!("evidence refused: {why:?}"))),
             _ => Err(Error::Keyd("evidence: another answer".into())),
         }
@@ -203,6 +218,7 @@ fn no_grant(why: Refusal) -> Option<NoGrant> {
         Refusal::Busy => Some(NoGrant::Busy),
         Refusal::Unsupported => Some(NoGrant::Unsupported),
         Refusal::Failed => Some(NoGrant::Failed),
+        Refusal::Spent => Some(NoGrant::Spent),
         _ => None,
     }
 }
@@ -408,6 +424,23 @@ mod tests {
 
     fn reply(response: Response) -> Box<dyn Fn(u32) -> Vec<u8> + Send> {
         Box::new(move |id| response.encode(id).unwrap())
+    }
+
+    static SPENT: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn a_spent_leaf_on_an_evidence_call_retires_the_front() {
+        let client = scripted(vec![
+            reply(Response::Refused(Refusal::Busy)),
+            reply(Response::Refused(Refusal::Spent)),
+        ])
+        .on_spent(|| {
+            SPENT.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(client.fresh_evidence(&[1; NONCE_LEN]).unwrap().is_none());
+        assert_eq!(SPENT.load(Ordering::SeqCst), 0);
+        assert!(client.fresh_evidence(&[1; NONCE_LEN]).unwrap().is_none());
+        assert_eq!(SPENT.load(Ordering::SeqCst), 1);
     }
 
     #[test]

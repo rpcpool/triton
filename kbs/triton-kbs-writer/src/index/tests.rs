@@ -258,3 +258,47 @@ fn a_slow_change_for_one_owner_does_not_hold_up_another() {
     drop(held);
     assert!(same.recv_timeout(wait).unwrap().is_ok());
 }
+
+/// A sync that fails while another call recovers stays counted: the index is still closed
+/// after that recovery, and opens with the next sync of the whole file system.
+#[test]
+fn a_recovery_does_not_clear_a_later_failed_sync() {
+    let (dir, index) = Temp::new("recovery-race");
+    let r = resource(OWNER, "secret", "a");
+    index.mark(&resource(OWNER, "secret", "other")).unwrap();
+    index.fail_syncs(&dir.0.join(OWNER).join("secret"), 1);
+    assert!(index.mark(&r).is_err());
+    // Another call's sync fails after this recovery's sync of the file system.
+    index.test.fail_after_recovery.store(true, Ordering::SeqCst);
+    let _ = index.contains(&r);
+    let before = index.syncs();
+    assert!(index.contains(&r).unwrap());
+    assert!(
+        index.syncs() > before,
+        "the index opened with no sync after the later failure"
+    );
+    let before = index.syncs();
+    assert!(index.contains(&r).unwrap());
+    assert_eq!(index.syncs(), before);
+}
+
+/// A list that opened a directory which a delete then removed reads it as empty.
+#[test]
+fn a_directory_removed_under_a_list_is_empty() {
+    let (_dir, index) = Temp::new("removed-dir");
+    let r = resource(OWNER, "secret", "a");
+    index.mark(&r).unwrap();
+    let owner = subdir(&index.root, OWNER).unwrap().unwrap();
+    let kind = subdir(&owner, "secret").unwrap().unwrap();
+    assert!(index.unmark(&r).unwrap());
+    assert!(
+        entries(&kind, FileType::RegularFile, tag_ok)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        entries(&owner, FileType::Directory, |_| true)
+            .unwrap()
+            .is_empty()
+    );
+}

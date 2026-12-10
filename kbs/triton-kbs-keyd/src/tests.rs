@@ -2174,9 +2174,22 @@ fn granted_once() -> (FakeDisk, Identity, FakePsp) {
     let header = boot::read_header(&disk).unwrap();
     let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
     finish_genesis(&disk.dir, &first.state);
-    let state = boot::count_grant(&disk, &psp, &me, &ZERO_TCB).unwrap();
+    let state = count(&disk, &psp, &me, 0).unwrap();
     assert_eq!(state.grants, 1);
     (disk, me, psp)
+}
+
+/// Counts one grant as a running instance of the sealed identity that holds `grants`.
+fn count(disk: &FakeDisk, psp: &FakePsp, me: &Identity, grants: u64) -> crate::Result<State> {
+    let sealed = boot::sealed_state(disk, psp, me, &ZERO_TCB)?;
+    let held = crate::handoff::Held {
+        genesis_id: crate::keys::genesis_id(&sealed.tmk),
+        genesis_hash: [0; 64],
+        generation: 0,
+        grants,
+        head: [0; 64],
+    };
+    boot::count_grant(disk, psp, me, &ZERO_TCB, &held)
 }
 
 fn boot_again(disk: &FakeDisk, psp: &FakePsp, me: &Identity) -> crate::Result<boot::Booted> {
@@ -2198,12 +2211,7 @@ fn a_crash_between_the_slot_and_the_floor_boots_with_the_new_count() {
     let (disk, me, psp) = granted_once();
     // The second grant reaches its slot, and the crash comes before the floor write.
     let before = std::fs::read(disk.dir.join(floor_name(&me))).unwrap();
-    assert_eq!(
-        boot::count_grant(&disk, &psp, &me, &ZERO_TCB)
-            .unwrap()
-            .grants,
-        2
-    );
+    assert_eq!(count(&disk, &psp, &me, 1).unwrap().grants, 2);
     std::fs::write(disk.dir.join(floor_name(&me)), before).unwrap();
     let booted = boot_again(&disk, &psp, &me).unwrap();
     assert_eq!(booted.state.grants, 2);
@@ -2217,19 +2225,14 @@ fn a_torn_grant_write_boots_from_the_old_slot_with_the_old_count() {
     let (disk, me, psp) = granted_once();
     disk.torn.set(true);
     // The write of the second count stops inside the blob. No count rose and no grant left.
-    assert!(boot::count_grant(&disk, &psp, &me, &ZERO_TCB).is_err());
+    assert!(count(&disk, &psp, &me, 1).is_err());
     let floor = boot::read_floor(&disk.dir, &me).unwrap().unwrap();
     assert_eq!(floor.grants, 1);
     let booted = boot_again(&disk, &psp, &me).unwrap();
     assert_eq!((booted.slot, booted.state.grants), (Slot::B, 1));
     assert_eq!(booted.ignored.len(), 1);
     // The next grant counts from the slot that survived.
-    assert_eq!(
-        boot::count_grant(&disk, &psp, &me, &ZERO_TCB)
-            .unwrap()
-            .grants,
-        2
-    );
+    assert_eq!(count(&disk, &psp, &me, 1).unwrap().grants, 2);
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
@@ -2243,8 +2246,8 @@ fn a_lost_newest_slot_after_a_counted_grant_stops_the_boot() {
         let err = boot_again(&disk, &psp, &me).unwrap_err();
         assert!(matches!(err, Error::Rollback(_)), "{err}");
         assert!(err.to_string().contains("generation 0 with 0 grants"));
-        // A refused grant writes no slot either.
-        let err = boot::count_grant(&disk, &psp, &me, &ZERO_TCB).unwrap_err();
+        // The floor refuses the count by itself, for an instance that holds the old slot.
+        let err = count(&disk, &psp, &me, 0).unwrap_err();
         assert!(matches!(err, Error::Rollback(_)), "{err}");
     }
     disk.unreadable.set(Some(Slot::B));

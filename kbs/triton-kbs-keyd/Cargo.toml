@@ -53,10 +53,10 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs", "mount", "process", "rand", "system"] }
 
 [dev-dependencies]
-# p256-ok: only the tests that a P-256 key, certificate or token is refused.
+# Only the tests that a P-256 key, certificate or token is refused.
 p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
-# p256-ok: only the cross-check of the key holder's HPKE P-384 suite; its `nistp` feature builds every NIST curve.
+# Only the cross-check of the key holder's HPKE P-384 suite; its `nistp` feature builds every NIST curve.
 hpke = { version = "=0.15.1", default-features = false, features = ["aes", "alloc", "getrandom", "nistp"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

@@ -118,7 +118,7 @@ fn status(why: NoGrant) -> StatusCode {
         NoGrant::Denied => StatusCode::FORBIDDEN,
         NoGrant::Busy => StatusCode::TOO_MANY_REQUESTS,
         NoGrant::Unsupported => StatusCode::NOT_FOUND,
-        NoGrant::Failed => StatusCode::INTERNAL_SERVER_ERROR,
+        NoGrant::Failed | NoGrant::Spent => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

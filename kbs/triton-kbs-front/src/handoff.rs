@@ -148,7 +148,7 @@ fn status(why: NoGrant) -> StatusCode {
         NoGrant::Denied => StatusCode::FORBIDDEN,
         NoGrant::Busy => StatusCode::TOO_MANY_REQUESTS,
         NoGrant::Unsupported => StatusCode::NOT_FOUND,
-        NoGrant::Failed => StatusCode::INTERNAL_SERVER_ERROR,
+        NoGrant::Failed | NoGrant::Spent => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 
@@ -187,21 +187,23 @@ async fn grant(State(state): State<Arc<HandoffState>>, body: Bytes) -> Response 
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
     let keyd = state.keyd.clone();
-    // The permit lives until the key holder answers, even if the client goes away.
+    let after_grant = state.after_grant;
+    let runtime = tokio::runtime::Handle::current();
+    // The job runs to its end even if the client goes away: it holds the permit until the key
+    // holder answers, and it retires the front whenever the leaf is spent.
     let job = move || {
         let granted = keyd.grant(request);
         drop(permit);
-        granted
-    };
-    match tokio::task::spawn_blocking(job).await {
-        Ok(Ok(granted)) => {
-            let after_grant = state.after_grant;
-            tokio::spawn(async move {
+        if matches!(granted, Ok(_) | Err(NoGrant::Spent)) {
+            runtime.spawn(async move {
                 tokio::time::sleep(AFTER_GRANT).await;
                 after_grant();
             });
-            Json(GrantResponse::encode(&granted)).into_response()
         }
+        granted
+    };
+    match tokio::task::spawn_blocking(job).await {
+        Ok(Ok(granted)) => Json(GrantResponse::encode(&granted)).into_response(),
         Ok(Err(why)) => status(why).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -300,6 +302,75 @@ mod tests {
             .await
             .unwrap();
         (status, body.to_vec())
+    }
+
+    /// A key holder that answers a grant only when the test lets it.
+    struct Slow {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Keyd for Slow {
+        fn evidence(&self, _: &[u8; NONCE_LEN]) -> Result<Evidence, Unavailable> {
+            Err(Unavailable)
+        }
+
+        fn grant(&self, _: Grant) -> Result<Granted, NoGrant> {
+            self.entered
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+            Ok(granted())
+        }
+    }
+
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+    static SPENT: AtomicUsize = AtomicUsize::new(0);
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_grant_retires_the_front_when_the_client_goes_away() {
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let keyd = Arc::new(Slow {
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(released),
+        });
+        let json = serde_json::to_vec(&GrantRequest::encode(&request())).unwrap();
+        let http = Request::builder()
+            .method("POST")
+            .uri(GRANT_PATH)
+            .body(Body::from(json))
+            .unwrap();
+        let routes = router(keyd, || {
+            DROPPED.fetch_add(1, Ordering::SeqCst);
+        });
+        let call = tokio::spawn(routes.oneshot(http));
+        tokio::task::spawn_blocking(move || has_entered.recv().unwrap())
+            .await
+            .unwrap();
+        // The connection ends while the key holder still works on the grant.
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        tokio::time::sleep(AFTER_GRANT * 3).await;
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_spent_leaf_without_a_grant_retires_the_front() {
+        let json = serde_json::to_vec(&GrantRequest::encode(&request())).unwrap();
+        let after: fn() = || {
+            SPENT.fetch_add(1, Ordering::SeqCst);
+        };
+        let keyd = fake(Err(NoGrant::Spent));
+        let (status, body) = call_with(keyd, after, "POST", GRANT_PATH, json).await;
+        assert_eq!((status.as_u16(), body.len()), (500, 0));
+        tokio::time::sleep(AFTER_GRANT * 3).await;
+        assert_eq!(SPENT.load(Ordering::SeqCst), 1);
     }
 
     fn request() -> Grant {

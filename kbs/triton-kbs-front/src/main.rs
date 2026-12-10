@@ -65,6 +65,17 @@ mod linux {
         unsafe { libc::_exit(0) }
     }
 
+    /// The leaf names a grant count that a grant has passed. An answer in flight leaves first.
+    fn spent() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            std::thread::spawn(|| {
+                std::thread::sleep(triton_kbs_front::handoff::AFTER_GRANT);
+                after_grant();
+            });
+        });
+    }
+
     pub fn run() -> Result<std::convert::Infallible> {
         let mut args = std::env::args().skip(1);
         let channel = take(args.next(), libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
@@ -88,7 +99,7 @@ mod linux {
         // This is the one thread so far, and each later thread inherits the rules.
         sandbox::fence().map_err(Error::Sandbox)?;
 
-        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?);
+        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?.on_spent(spent));
         let upstreams = proxy::Upstreams {
             trustee: config::TRUSTEE,
             writer: config::WRITER,
