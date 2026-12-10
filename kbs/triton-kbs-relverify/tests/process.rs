@@ -149,8 +149,9 @@ fn it_answers_once_and_exits() {
     drop(theirs);
     let channel = Channel::new(ours);
     channel.send(&frame).unwrap();
-    let _ = channel.send(&frame);
     assert!(channel.recv().unwrap().is_some());
+    // A second question finds the process gone or going: it gets no answer.
+    let _ = channel.send(&frame);
     assert!(child.wait().unwrap().success());
     assert_eq!(channel.recv().ok().flatten(), None);
 }

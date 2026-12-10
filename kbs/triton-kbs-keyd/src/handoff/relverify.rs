@@ -143,8 +143,8 @@ mod tests {
         // Two questions to one process: it answers the first and is gone.
         let running = spawned.start().unwrap();
         running.channel.send(&frame).unwrap();
-        running.channel.send(&frame).unwrap();
         assert!(running.channel.recv().unwrap().is_some());
+        let _ = running.channel.send(&frame);
         assert!(!matches!(running.channel.recv(), Ok(Some(_))));
     }
 }
