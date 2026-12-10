@@ -252,7 +252,7 @@ async fn unsigned_upgrade(client: &Client, record: &GenesisRecord) -> Result<Gra
             product: Product::Milan,
             measurement: NEXT_MEASUREMENT,
             chips: vec![testing::chip_id()],
-            min_tcb: None,
+            min_tcb: Some(ZERO_TCB),
         }],
         policy: GuestPolicy(0x30000),
         sums_sha256: Sha256::digest(&sums).into(),
