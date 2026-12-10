@@ -136,6 +136,8 @@ pub struct Session {
     binding_hash: Option<[u8; 64]>,
     /// Set by a grant: the leaf names the grant count before it, so it gets no more evidence.
     spent: bool,
+    /// The grant count that the leaf of this channel names.
+    leaf_grants: Option<u64>,
 }
 
 impl Session {
@@ -144,6 +146,7 @@ impl Session {
             context,
             binding_hash: None,
             spent: false,
+            leaf_grants: None,
         }
     }
 
@@ -183,6 +186,7 @@ impl Session {
                 {
                     Ok(issued) => {
                         self.binding_hash = Some(issued.binding_hash);
+                        self.leaf_grants = Some(issued.binding.grants);
                         eprintln!(
                             "triton-kbs-keyd: binding {}",
                             String::from_utf8_lossy(&issued.binding_json)
@@ -203,6 +207,10 @@ impl Session {
                 let Some(binding_hash) = &self.binding_hash else {
                     return Response::Refused(Refusal::NoLeaf);
                 };
+                // A grant on any channel spends this leaf: it names the count before the grant.
+                if self.leaf_grants != Some(context.issuer.grants()) {
+                    self.spent = true;
+                }
                 if self.spent {
                     return Response::Refused(Refusal::Spent);
                 }

@@ -1491,6 +1491,61 @@ fn a_torn_count_is_not_adopted() {
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
 }
 
+/// A front session on the sender of `f`, with its own leaf.
+fn session_with_leaf(f: &Fixture) -> crate::front::Session {
+    use crate::front::{Context, Limits, Session};
+    use triton_kbs_ipc::{Request, Response};
+
+    let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
+    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
+        .unwrap()
+        .with_chain(f.chain.clone());
+    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
+    let context = Context::new(
+        issuer,
+        reports,
+        testing::roots(),
+        b"{}".to_vec(),
+        Limits::default(),
+    );
+    let mut session = Session::new(Arc::new(context.with_handoff(f.sender.clone())));
+    let leaf = crate::ratls::random_key().unwrap().public_key();
+    let public_key = p384::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&leaf, false)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    let step = session.handle(&Request::IssueLeaf { public_key }.encode(1), Instant::now());
+    assert!(matches!(
+        Response::decode(&step.answer).unwrap().1,
+        Response::Leaf { .. }
+    ));
+    session
+}
+
+#[test]
+fn a_grant_on_one_channel_spends_the_leaf_of_another() {
+    use triton_kbs_ipc::{Refusal, Request, Response};
+
+    let f = fixture(Setup::default());
+    let evidence = |session: &mut crate::front::Session| {
+        let step = session.handle(
+            &Request::Evidence { nonce: [3; 32] }.encode(2),
+            Instant::now(),
+        );
+        Response::decode(&step.answer).unwrap().1
+    };
+    // A new front gets its leaf while the grant of the front before it still runs.
+    let mut stale = session_with_leaf(&f);
+    assert!(matches!(evidence(&mut stale), Response::Evidence { .. }));
+    f.grant(&f.same_build().request).unwrap();
+    // Its leaf names the count before the grant, so it gets no more evidence.
+    assert_eq!(evidence(&mut stale), Response::Refused(Refusal::Spent));
+    // A leaf issued after the grant names the new count.
+    let mut fresh = session_with_leaf(&f);
+    assert!(matches!(evidence(&mut fresh), Response::Evidence { .. }));
+}
+
 #[test]
 fn a_grant_that_fails_after_the_count_spends_the_leaf() {
     use crate::front::{Context, Limits, Session};
