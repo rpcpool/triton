@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use sha2::Digest as _;
 use triton_attest::allowlist::check_release_tag;
 use triton_attest::release::{Measurements, listed_measurements};
 use triton_attest::{Allowlist, AllowlistEntry, GuestPolicy, Product};
@@ -222,6 +223,22 @@ fn open_lock(path: &Path) -> anyhow::Result<File> {
 }
 
 /// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.
+/// Reads and verifies the assets of `tag` from `dir/<tag>/`, for the check of a successor
+/// entry: the hash of the signed `SHA256SUMS` and the `measurements.json` that it lists.
+pub fn signed(
+    dir: &Path,
+    tag: &str,
+    root: &TrustedRoot,
+) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
+    check_release_tag(tag)?;
+    let [sums, bundle, json] = read_assets(dir, tag)?;
+    verify_assets(tag, &sums, &bundle, &json, root)?;
+    Ok(triton_attest::handoff::chain::SignedRelease {
+        sums_sha256: sha2::Sha256::digest(&sums).into(),
+        measurements: listed_measurements(&sums, &json)?,
+    })
+}
+
 fn read_assets(dir: &Path, tag: &str) -> anyhow::Result<[Vec<u8>; 3]> {
     let path = lock_path(dir, tag);
     // A cache this user cannot write is read unlocked. A mixed read then fails verification.
@@ -260,7 +277,7 @@ fn verifies(folder: &Path, tag: &str, root: &TrustedRoot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest as _, Sha256};
+    use sha2::Sha256;
     use triton_attest::testing;
 
     pub(crate) const TAG: &str = "kbs-v0.1.0";
