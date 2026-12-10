@@ -1209,6 +1209,7 @@ jobs:
           cp sender.img receiver.img
           # shellcheck disable=SC2046
           boot $test $(disk receiver.img) $(adopt adopt.bin) $(testmode)
+          grep -xE 'triton-kbs-keyd: adopted generation 1 into data disk slot [AB] generation [0-9]+' console.log
           grep -xE 'triton-kbs-keyd: generation 1 with [0-9]+ grants' console.log
           test "$(genesis)" = "$first_genesis"
           test "$(binding generation)" = 1

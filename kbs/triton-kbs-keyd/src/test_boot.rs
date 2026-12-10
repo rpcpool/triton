@@ -113,7 +113,9 @@ pub fn run(
         )?;
         let guests = trustee::guest_vceks(raw.as_deref(), &testing::roots())?;
         let adopt = crate::handoff::adopt::read()?;
-        let (state, record) = boot_once(disk.as_ref(), adopt.as_ref())?;
+        // As in the release boot, the seal identity is the build that the reports name.
+        let me = boot::identity(reports.as_ref())?;
+        let (state, record) = boot_once(disk.as_ref(), &me, adopt.as_ref())?;
         let chain_doc = crate::handoff::adopt::load_chain(
             disk.state_dir(),
             &record.hash()?,
@@ -142,7 +144,7 @@ pub fn run(
         let sealed = Arc::new(crate::handoff::OnDisk {
             disk: disk.clone(),
             psp: Arc::new(FixedPsp),
-            me: IDENTITY,
+            me: me.clone(),
             min_tcb: handoff::ZERO_TCB,
         });
         let (sender, chain) = crate::handoff::Sender::start(
@@ -179,14 +181,6 @@ pub fn run(
     }
 }
 
-/// The identity that every test boot seals to.
-const IDENTITY: Identity = Identity {
-    policy: 0x30000,
-    measurement: [0; 48],
-    committed_tcb: [0; 8],
-    turin: false,
-};
-
 /// The test file that keeps an instance serving: `serve`.
 const FW_CFG_TEST_MODE: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/test-mode/raw";
 
@@ -219,20 +213,20 @@ fn receive(runtime: &tokio::runtime::Runtime, services: Vec<crate::supervise::Se
 
 fn boot_once(
     disk: &dyn Storage,
+    me: &Identity,
     adopt: Option<&crate::handoff::adopt::Adopt>,
 ) -> Result<(State, GenesisRecord)> {
     eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
-    let me = IDENTITY;
     let min = handoff::ZERO_TCB;
     // The same header rules as the release boot: only a blank header runs genesis.
     let header = boot::read_header(disk)?;
     let booted = match adopt {
-        None => boot::start(disk, &header, &FixedPsp, &me, RELEASE, &min)?,
+        None => boot::start(disk, &header, &FixedPsp, me, RELEASE, &min)?,
         Some(adopt) => boot::start_adopting(
             disk,
             &header,
             &FixedPsp,
-            &me,
+            me,
             RELEASE,
             &min,
             adopt,
@@ -254,7 +248,7 @@ fn boot_once(
             let (slot, generation) = boot::commit(
                 disk,
                 &FixedPsp,
-                &me,
+                me,
                 &booted.state,
                 booted.slot,
                 booted.generation,
