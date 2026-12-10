@@ -196,8 +196,8 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
     };
     expect("a key off the curve", &bad.encode(5), Refusal::BadKey)?;
 
-    use p256::elliptic_curve::sec1::ToSec1Point as _;
-    use p256::pkcs8::EncodePublicKey as _;
+    use p384::elliptic_curve::sec1::ToSec1Point as _;
+    use p384::pkcs8::EncodePublicKey as _;
     let key = crate::ratls::random_key().map_err(|e| e.to_string())?;
     let point = key.public_key().to_sec1_point(false);
     let public_key: [u8; triton_kbs_ipc::PUBLIC_KEY_LEN] = point

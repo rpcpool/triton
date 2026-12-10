@@ -1,5 +1,6 @@
-# Vanilla Trustee v0.23.0 as static musl binaries: `kbs` without a built-in AS, and `grpc-as`
-# with the SNP verifier only. Cargo features select both; there are no source patches.
+# Trustee v0.23.0 as static musl binaries: `kbs` without a built-in AS, and `grpc-as` with the
+# SNP verifier only. Cargo features select both. One source patch lets the AS sign tokens with
+# a P-384 key (ES384) and lets the KBS verify them.
 { pkgs }:
 let
   static = pkgs.pkgsStatic;
@@ -12,6 +13,9 @@ let
     inherit rev;
     hash = "sha256-MK2VEMSlJdKvGjrIWUsDf9cLXowbP7gZ22/aEFAi4sA=";
   };
+  # The only source patch. The KBS workflow checks this hash and applies the patch to `rev`.
+  patch = ./es384-token-signer.patch;
+  patchSha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3";
 
   build =
     {
@@ -20,8 +24,10 @@ let
       bin,
       features,
     }:
+    assert builtins.hashFile "sha256" patch == patchSha256;
     static.rustPlatform.buildRustPackage {
       inherit pname version src;
+      patches = [ patch ];
       # Trustee's own Cargo.lock, git dependencies included.
       cargoHash = "sha256-b74PbQnkWiCfpErSFpNruVN12dpbS5dNHWMrqgQ5hWA=";
       buildNoDefaultFeatures = true;
@@ -77,5 +83,13 @@ pkgs.symlinkJoin {
     kbs
     as
   ];
-  passthru = { inherit version rev kbs as; };
+  passthru = {
+    inherit
+      version
+      rev
+      patchSha256
+      kbs
+      as
+      ;
+  };
 }

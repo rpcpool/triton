@@ -12,6 +12,8 @@ pub const OWNER_KEY: &str = "triton.owner";
 pub const MACHINE_KEY: &str = "triton.machine";
 /// The in-cluster registry. CDH pulls from it over plain HTTP.
 const CLUSTER_REGISTRY: &str = "10.43.0.50:5000";
+/// The guest TEE key type in `aa.toml`. The KBS encrypts each released value to this key.
+const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct KbsArgs {
@@ -93,6 +95,7 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
         let mut token = table([("url", k.url.clone().into())]);
         let mut kbc = table([("name", "cc_kbc".into()), ("url", k.url.clone().into())]);
         token.insert("cert".into(), k.cert.clone().into());
+        token.insert("tee_key_algorithm".into(), TEE_KEY_ALGORITHM.into());
         kbc.insert("kbs_cert".into(), k.cert.clone().into());
         let aa = table([(
             "token_configs",
@@ -160,6 +163,10 @@ mod tests {
         let token = &aa["token_configs"]["kbs"];
         assert_eq!(token["url"].as_str(), Some(verify::DEFAULT_URL));
         assert_eq!(token["cert"].as_str(), Some(format!("{CERT}\n").as_str()));
+        assert_eq!(
+            token["tee_key_algorithm"].as_str(),
+            Some("ECDH-ES+A256KW-P521")
+        );
         let cdh = sub(&d, "cdh.toml");
         assert_eq!(cdh["kbc"]["name"].as_str(), Some("cc_kbc"));
         assert_eq!(cdh["kbc"]["url"].as_str(), Some(verify::DEFAULT_URL));

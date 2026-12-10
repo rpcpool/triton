@@ -28,9 +28,11 @@ getrandom = "0.3"
 hex = "0.4"
 humantime = "2"
 jsonwebtoken = { version = "10", default-features = false }
-p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+p384 = { version = "0.14", features = ["ecdsa", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# The same crate that rustls links, named here for its ECDSA P-384 verifier.
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Offline cosign bundle checks against an embedded trusted root; no TUF or HTTP client.
@@ -56,6 +58,8 @@ tracing-journald = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 
 [dev-dependencies]
+# Only the test that an ES256 token and a P-256 key are refused.
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 axum = "0.8"
 futures-util = "0.3"
 cmw = "0.1.2"

@@ -16,8 +16,8 @@ pub const MAX_FRAME: usize = 64 * 1024;
 /// The frame head: version, kind and id.
 pub const HEAD_LEN: usize = 6;
 
-/// An uncompressed SEC1 P-256 point: `0x04 | X | Y`.
-pub const PUBLIC_KEY_LEN: usize = 65;
+/// An uncompressed SEC1 P-384 point: `0x04 | X | Y`.
+pub const PUBLIC_KEY_LEN: usize = 97;
 pub const NONCE_LEN: usize = 32;
 
 /// Bounds on the byte strings in the answers.
@@ -113,7 +113,7 @@ pub enum Refusal {
     AlreadyIssued = 5,
     /// Evidence needs an issued leaf.
     NoLeaf = 6,
-    /// The public key is not a P-256 point.
+    /// The public key is not a P-384 point.
     BadKey = 7,
 }
 

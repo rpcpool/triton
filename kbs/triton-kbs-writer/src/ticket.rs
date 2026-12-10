@@ -1,6 +1,6 @@
 //! Scheduler write tickets: compact ES384 JWS tokens in the scheduler's JWT format. The
 //! header is `{"alg":"ES384","kid":"machine-scheduler-kbs-v<N>","typ":"JWT"}` and the signature
-//! is the raw 96-byte R || S. ES256 tickets and P-256 keys are refused.
+//! is the raw 96-byte R || S. Every other algorithm and curve is refused.
 
 use std::collections::BTreeMap;
 
