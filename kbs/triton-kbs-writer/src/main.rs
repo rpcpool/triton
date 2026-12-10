@@ -1,9 +1,11 @@
-//! `triton-kbs-writer`: the init starts it after Trustee and restarts it when it exits.
+//! `triton-kbs-writer`: the key holder starts it after Trustee and restarts it when it exits.
+//! Its one argument is the open descriptor of its index directory on the data disk.
 
 use std::sync::Arc;
 
 use triton_kbs_writer::admin::AdminKey;
 use triton_kbs_writer::api::{self, App};
+use triton_kbs_writer::index::Index;
 use triton_kbs_writer::ticket::Keys;
 use triton_kbs_writer::trustee::Trustee;
 
@@ -12,34 +14,78 @@ fn fail(what: &str, e: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
+/// Takes the index directory from the argument. Nothing else may follow it.
+#[cfg(target_os = "linux")]
+fn index() -> Index {
+    use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
+    let usage = "usage: triton-kbs-writer <index directory fd>";
+    let mut args = std::env::args().skip(1);
+    let fd: RawFd = match (args.next().and_then(|a| a.parse().ok()), args.next()) {
+        (Some(fd), None) if fd >= 3 => fd,
+        _ => fail("arguments", usage),
+    };
+    // SAFETY: the key holder passed this open descriptor to this process alone.
+    let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    let cloexec = rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::CLOEXEC);
+    cloexec.unwrap_or_else(|e| fail("index directory", e));
+    Index::new(dir).unwrap_or_else(|e| fail("index directory", e))
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
     #[cfg(feature = "insecure-test-keys")]
     eprintln!(
         "triton-kbs-writer: {}: trusts the test ticket key",
         triton_kbs_writer::MARKER
     );
+    // The admin key stays out of core dumps and out of reach of any other process.
+    {
+        use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+        set_dumpable_behavior(DumpableBehavior::NotDumpable)
+            .unwrap_or_else(|e| fail("PR_SET_DUMPABLE", e));
+    }
+    let index = index();
     let keys = Keys::compiled().unwrap_or_else(|e| fail("ticket keys", e));
     let pem = std::fs::read_to_string(triton_kbs_writer::ADMIN_KEY)
         .unwrap_or_else(|e| fail(triton_kbs_writer::ADMIN_KEY, e));
     let admin = AdminKey::from_pem(&pem).unwrap_or_else(|e| fail("admin key", e));
     drop(pem);
-    let app = Arc::new(App {
-        keys,
-        trustee: Trustee::new(triton_kbs_writer::TRUSTEE, admin),
-        clock: api::system_clock,
-        puts: Default::default(),
-    });
-    let listener = tokio::net::TcpListener::bind(triton_kbs_writer::LISTEN)
-        .await
+    let listener = std::net::TcpListener::bind(triton_kbs_writer::LISTEN)
         .unwrap_or_else(|e| fail("listen", e));
-    eprintln!(
-        "triton-kbs-writer: listening on {} with {} ticket keys [{}]",
-        triton_kbs_writer::LISTEN,
-        app.keys.len(),
-        app.keys.kids().collect::<Vec<_>>().join(" ")
-    );
-    if let Err(e) = axum::serve(listener, api::router(app)).await {
-        fail("serve", e);
-    }
+    listener
+        .set_nonblocking(true)
+        .unwrap_or_else(|e| fail("listen", e));
+    // The key is read and the port is bound. From here the writer reaches its index and
+    // Trustee's port only. This is the one thread so far, and each later thread inherits it.
+    triton_kbs_writer::sandbox::fence(index.root()).unwrap_or_else(|e| fail("Landlock", e));
+    let trustee = Trustee::new(triton_kbs_writer::TRUSTEE, admin);
+    let app = App::new(keys, trustee, api::system_clock, index)
+        .unwrap_or_else(|e| fail("index directory", e));
+    let app = Arc::new(app);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| fail("runtime", e));
+    runtime.block_on(async {
+        let listener =
+            tokio::net::TcpListener::from_std(listener).unwrap_or_else(|e| fail("listen", e));
+        triton_kbs_writer::sandbox::seal().unwrap_or_else(|e| fail("seccomp", e));
+        eprintln!(
+            "triton-kbs-writer: listening on {} with {} ticket keys [{}]",
+            triton_kbs_writer::LISTEN,
+            app.keys.len(),
+            app.keys.kids().collect::<Vec<_>>().join(" ")
+        );
+        tokio::spawn(api::reconcile_until_done(app.clone()));
+        if let Err(e) = axum::serve(listener, api::router(app)).await {
+            fail("serve", e);
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("triton-kbs-writer: the KBS VM runs Linux only");
+    std::process::exit(1);
 }

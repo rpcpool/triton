@@ -1,9 +1,12 @@
 //! `triton-kbs-writer`: stores customer resources in Trustee through its loopback admin API.
 //! A scheduler ticket authorises each write for one owner. The writer never holds TMK and has
-//! no call that reads a resource value.
+//! no call that reads a resource value. It keeps the stored names in its own index.
 
 pub mod admin;
 pub mod api;
+pub mod index;
+#[cfg(target_os = "linux")]
+pub mod sandbox;
 #[cfg(any(test, feature = "insecure-test-keys"))]
 pub mod testing;
 pub mod ticket;
@@ -21,7 +24,7 @@ const _: () = assert!(
 #[cfg(feature = "insecure-test-keys")]
 pub const MARKER: &str = "INSECURE TEST BUILD";
 
-/// The writer's plain HTTP listener on loopback. Only the init's TLS proxy reaches it.
+/// The writer's plain HTTP listener on loopback. Only the front's TLS proxy reaches it.
 pub const LISTEN: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8081));
 /// Trustee's plain HTTP listener on loopback.
 pub const TRUSTEE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8080));

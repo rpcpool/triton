@@ -73,8 +73,9 @@ if "$launcher/bin/triton-kbs-launch" run --help | grep -E -- '--certs|tcg'; then
   echo "the release launcher has a test option"
   exit 1
 fi
-# The initrd holds the release writer, which trusts no test ticket key.
+# The initrd holds the release writer, which trusts no test ticket key, and the front.
 grep -qaF 'triton-kbs-writer: listening' "$work/vm/root$image/initrd.cpio"
+grep -qaF 'triton-kbs-front: serving with a new leaf' "$work/vm/root$image/initrd.cpio"
 echo "VM image: static release launcher, no test or diagnostic marker, no shell or interpreter"
 
 if [ -n "$test_vm" ]; then

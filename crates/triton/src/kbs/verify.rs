@@ -789,7 +789,7 @@ pub(crate) mod tests {
     use triton_attest::{AllowlistEntry, RaTlsEvidence, evidence_report_data, testing};
 
     /// A record, a leaf and the CA from one TMK, and a leaf from another TMK, from the test AMD
-    /// chain. `write_cli_fixtures` in triton-kbs-init writes them.
+    /// chain. `write_cli_fixtures` in triton-kbs-keyd writes them.
     pub(crate) const GENESIS: &[u8] = include_bytes!("testdata/genesis.json");
     pub(crate) const LEAF: &[u8] = include_bytes!("testdata/leaf.der");
     pub(crate) const CA: &[u8] = include_bytes!("testdata/ca.der");

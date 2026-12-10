@@ -1,0 +1,65 @@
+[package]
+name = "triton-kbs-keyd"
+description = "The key holder of the Triton confidential KBS VM, run by tini: sealing, genesis, the KBS CA, evidence and supervision"
+edition = "2024"
+license = "LicenseRef-Triton-KBS-Verify-1.0"
+publish = false
+version = "0.1.0"
+
+[features]
+# Test images only: a fake PSP, test-signed reports and genesis at boot. The release image never enables it.
+insecure-test-boot = [
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "dep:triton-kbs-front",
+    "dep:triton-kbs-writer",
+    "tokio/io-util",
+    "tokio/net",
+    "triton-attest/testing",
+    "triton-kbs-writer/insecure-test-keys",
+]
+# Diagnostic images only: prints public report fields and derived-key fingerprints, then powers off.
+snp-diag = []
+
+[[bin]]
+name = "triton-kbs-keyd"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+hex = "0.4"
+hkdf = "0.13"
+p256 = { version = "0.14", features = ["ecdsa", "getrandom", "pem", "pkcs8"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "pkcs8"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+# Only the test boot has a TLS client. The release key holder links no TLS and no HTTP crate.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = { version = "0.11", features = ["oid"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
+triton-attest = { path = "../../crates/triton-attest" }
+triton-kbs-front = { path = "../triton-kbs-front", optional = true }
+triton-kbs-ipc = { path = "../triton-kbs-ipc" }
+triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
+triton-kbs-writer = { path = "../triton-kbs-writer", optional = true }
+x509-cert = { version = "0.3", features = ["builder", "pem"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["fs", "mount", "process", "rand", "system"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# The tests serve the key holder's leaf and evidence through the real front.
+triton-kbs-front = { path = "../triton-kbs-front" }
+# Trustee v0.23.0's policy engine, to test the resource policy as Trustee evaluates it.
+regorus = { version = "0.13", default-features = false, features = ["regex", "std"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+triton-attest = { path = "../../crates/triton-attest", features = ["testing"] }

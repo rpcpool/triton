@@ -1,3 +1,5 @@
+# The services have no read bit. The kernel marks a process that executes a file it cannot read
+# as not dumpable, so no other process reads its memory.
 dir /dev 0755 0 0
 nod /dev/console 0600 0 0 c 5 1
 nod /dev/null 0666 0 0 c 1 3
@@ -11,9 +13,10 @@ file /etc/trustee/as.json @asconfig@ 0444 0 0
 file /etc/trustee/kbs.toml @kbsconfig@ 0444 0 0
 dir /sbin 0755 0 0
 file /sbin/tini @tini@ 0555 0 0
-file /sbin/triton-kbs-init @init@ 0555 0 0
-file /sbin/triton-kbs-writer @writer@ 0555 0 0
+file /sbin/triton-kbs-keyd @init@ 0555 0 0
+file /sbin/triton-kbs-writer @writer@ 0111 0 0
+file /sbin/triton-kbs-front @front@ 0111 0 0
 file /sbin/dmsetup @dmsetup@ 0555 0 0
 file /sbin/mke2fs @mke2fs@ 0555 0 0
-file /sbin/kbs @kbs@ 0555 0 0
-file /sbin/grpc-as @grpcas@ 0555 0 0
+file /sbin/kbs @kbs@ 0111 0 0
+file /sbin/grpc-as @grpcas@ 0111 0 0

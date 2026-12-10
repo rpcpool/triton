@@ -1,0 +1,257 @@
+//! The front's side of the channel to the key holder: three typed calls, one at a time. Any
+//! answer that is not the typed answer to the call breaks the channel, and the front stops.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use triton_kbs_ipc::{Channel, NONCE_LEN, PUBLIC_KEY_LEN, Refusal, Request, Response};
+
+use crate::{Error, Result};
+
+/// How long the front waits for one answer. A report takes milliseconds.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The leaf that the key holder issued for this front's key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leaf {
+    pub leaf: Vec<u8>,
+    pub ca: Vec<u8>,
+    /// The canonical binding doc that the report in the leaf binds.
+    pub binding: Vec<u8>,
+}
+
+/// A fresh report and the PEM VCEK that signs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    pub report: Vec<u8>,
+    pub vcek_pem: String,
+}
+
+/// The key holder gave no evidence: it is over its rate limit or the firmware failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unavailable;
+
+/// The evidence source of the endpoint: the key holder in production, a fake in tests.
+pub trait Keyd: Send + Sync + 'static {
+    fn evidence(&self, nonce: &[u8; NONCE_LEN]) -> std::result::Result<Evidence, Unavailable>;
+}
+
+/// The channel and the id of the next request.
+struct Link {
+    channel: Channel,
+    next_id: u32,
+}
+
+/// The client of the key holder. Calls are serial: one request, then its answer.
+pub struct Client {
+    link: Mutex<Link>,
+    /// Called when the channel breaks during an evidence call. The binary stops the process.
+    on_broken: fn(&Error),
+}
+
+impl Client {
+    /// Wraps the channel that the key holder passed in.
+    pub fn new(channel: Channel, on_broken: fn(&Error)) -> Result<Self> {
+        channel
+            .set_timeouts(Some(ANSWER_TIMEOUT), Some(SEND_TIMEOUT))
+            .map_err(|e| Error::Io("channel timeouts".into(), e))?;
+        Ok(Self {
+            link: Mutex::new(Link {
+                channel,
+                next_id: 1,
+            }),
+            on_broken,
+        })
+    }
+
+    /// Sends one request and returns the answer that carries its id.
+    fn call(&self, request: &Request) -> Result<Response> {
+        let mut link = self
+            .link
+            .lock()
+            .map_err(|_| Error::Keyd("the channel lock is poisoned".into()))?;
+        let id = link.next_id;
+        link.next_id = link.next_id.wrapping_add(1);
+        let io = |e| Error::Io("channel".into(), e);
+        link.channel.send(&request.encode(id)).map_err(io)?;
+        let frame = link
+            .channel
+            .recv()
+            .map_err(io)?
+            .ok_or_else(|| Error::Keyd("the key holder closed the channel".into()))?;
+        let (got, response) =
+            Response::decode(&frame).map_err(|e| Error::Keyd(format!("answer: {e}")))?;
+        if got != id {
+            return Err(Error::Keyd(format!("answer to request {got}, want {id}")));
+        }
+        Ok(response)
+    }
+
+    /// Asks for the leaf of `public_key`, an uncompressed SEC1 P-256 point. One per channel.
+    pub fn issue_leaf(&self, public_key: &[u8; PUBLIC_KEY_LEN]) -> Result<Leaf> {
+        let request = Request::IssueLeaf {
+            public_key: *public_key,
+        };
+        match self.call(&request)? {
+            Response::Leaf { leaf, ca, binding } => Ok(Leaf { leaf, ca, binding }),
+            Response::Refused(why) => Err(Error::Keyd(format!("leaf refused: {why:?}"))),
+            _ => Err(Error::Keyd("leaf: another answer".into())),
+        }
+    }
+
+    /// Asks for the genesis record.
+    pub fn documents(&self) -> Result<Vec<u8>> {
+        match self.call(&Request::Documents)? {
+            Response::Documents { genesis } => Ok(genesis),
+            Response::Refused(why) => Err(Error::Keyd(format!("documents refused: {why:?}"))),
+            _ => Err(Error::Keyd("documents: another answer".into())),
+        }
+    }
+
+    /// Asks for a report over `nonce`. `Ok(None)` when the key holder refuses for now.
+    pub fn fresh_evidence(&self, nonce: &[u8; NONCE_LEN]) -> Result<Option<Evidence>> {
+        match self.call(&Request::Evidence { nonce: *nonce })? {
+            Response::Evidence { report, vcek_pem } => {
+                let vcek_pem = String::from_utf8(vcek_pem)
+                    .map_err(|_| Error::Keyd("evidence: the VCEK is not PEM text".into()))?;
+                Ok(Some(Evidence { report, vcek_pem }))
+            }
+            Response::Refused(Refusal::Busy | Refusal::Failed) => Ok(None),
+            Response::Refused(why) => Err(Error::Keyd(format!("evidence refused: {why:?}"))),
+            _ => Err(Error::Keyd("evidence: another answer".into())),
+        }
+    }
+}
+
+impl Keyd for Client {
+    fn evidence(&self, nonce: &[u8; NONCE_LEN]) -> std::result::Result<Evidence, Unavailable> {
+        match self.fresh_evidence(nonce) {
+            Ok(Some(evidence)) => Ok(evidence),
+            Ok(None) => Err(Unavailable),
+            Err(e) => {
+                // Request and answer may be out of step. A new process gets a new channel.
+                (self.on_broken)(&e);
+                Err(Unavailable)
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn pair() -> (Channel, Channel) {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        let mut fds = [0; 2];
+        let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+        // SAFETY: socketpair writes two descriptors into the live array.
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: both descriptors are new and owned here.
+        let [a, b] = fds.map(|fd| Channel::new(unsafe { OwnedFd::from_raw_fd(fd) }));
+        (a, b)
+    }
+
+    static BROKEN: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_broken(_: &Error) {
+        BROKEN.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A key holder that answers each request with the next scripted frame, made from the
+    /// request's id.
+    fn scripted(answers: Vec<Box<dyn Fn(u32) -> Vec<u8> + Send>>) -> Client {
+        let (ours, theirs) = pair();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let Ok(Some(frame)) = theirs.recv() else {
+                    return;
+                };
+                let id = triton_kbs_ipc::frame_id(&frame);
+                if theirs.send(&answer(id)).is_err() {
+                    return;
+                }
+            }
+        });
+        Client::new(ours, count_broken).unwrap()
+    }
+
+    fn reply(response: Response) -> Box<dyn Fn(u32) -> Vec<u8> + Send> {
+        Box::new(move |id| response.encode(id).unwrap())
+    }
+
+    #[test]
+    fn the_typed_answers_are_accepted() {
+        let evidence = Response::Evidence {
+            report: vec![7; 1184],
+            vcek_pem: b"pem".to_vec(),
+        };
+        let leaf = Response::Leaf {
+            leaf: vec![1],
+            ca: vec![2],
+            binding: vec![3],
+        };
+        let client = scripted(vec![
+            reply(leaf),
+            reply(Response::Documents {
+                genesis: b"{}".to_vec(),
+            }),
+            reply(evidence),
+            reply(Response::Refused(Refusal::Busy)),
+            reply(Response::Refused(Refusal::Failed)),
+        ]);
+        let issued = client.issue_leaf(&[4; PUBLIC_KEY_LEN]).unwrap();
+        assert_eq!(
+            (issued.leaf, issued.ca, issued.binding),
+            (vec![1], vec![2], vec![3])
+        );
+        assert_eq!(client.documents().unwrap(), b"{}");
+        let got = client.fresh_evidence(&[0; 32]).unwrap().unwrap();
+        assert_eq!((got.report.len(), got.vcek_pem.as_str()), (1184, "pem"));
+        // Busy and a firmware failure leave the channel in step.
+        assert_eq!(client.fresh_evidence(&[0; 32]).unwrap(), None);
+        assert_eq!(client.evidence(&[0; 32]), Err(Unavailable));
+    }
+
+    #[test]
+    fn any_other_answer_breaks_the_channel() {
+        let documents = || Response::Documents { genesis: vec![] };
+        let cases: Vec<Box<dyn Fn(u32) -> Vec<u8> + Send>> = vec![
+            // Another request's id.
+            Box::new(move |id| documents().encode(id.wrapping_add(1)).unwrap()),
+            // Another message kind.
+            reply(documents()),
+            // A refusal that evidence never gets.
+            reply(Response::Refused(Refusal::NoLeaf)),
+            // Bytes outside the protocol.
+            Box::new(|_| vec![triton_kbs_ipc::VERSION, 0x7f, 0, 0, 0, 0]),
+            Box::new(|id| {
+                let mut frame = Response::Refused(Refusal::Busy).encode(id).unwrap();
+                frame.push(0);
+                frame
+            }),
+            // A VCEK that is not text.
+            reply(Response::Evidence {
+                report: vec![],
+                vcek_pem: vec![0xff, 0xfe],
+            }),
+        ];
+        let before = BROKEN.load(Ordering::SeqCst);
+        let count = cases.len();
+        let client = scripted(cases);
+        for _ in 0..count {
+            assert_eq!(client.evidence(&[0; 32]), Err(Unavailable));
+        }
+        // The key holder is gone after its script: a closed channel breaks too.
+        assert!(client.fresh_evidence(&[0; 32]).is_err());
+        assert!(client.issue_leaf(&[4; PUBLIC_KEY_LEN]).is_err());
+        assert!(client.documents().is_err());
+        assert_eq!(BROKEN.load(Ordering::SeqCst), before + count);
+    }
+}
