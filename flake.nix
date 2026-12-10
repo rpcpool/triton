@@ -141,7 +141,6 @@
         version = "0.0.0";
         inherit src;
         nativeBuildInputs = [ toolchain ];
-        buildInputs = lib.optional (target != musl) pkgs.glibc.static;
         hardeningDisable = [ "all" ];
         dontFixup = true;
         env = {
@@ -170,7 +169,10 @@
           EOF
           export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo${
             lib.optionalString noRefs " --remap-path-prefix=${vendor}=/cargo/vendor"
-          }${lib.optionalString (target != musl) " -C target-feature=+crt-static"}"
+          }${
+            # Only the target link sees the static libc. Build scripts link the shared one.
+            lib.optionalString (target != musl) " -C target-feature=+crt-static -L native=${pkgs.glibc.static}/lib"
+          }"
           runHook postConfigure
         '';
         buildPhase = ''
