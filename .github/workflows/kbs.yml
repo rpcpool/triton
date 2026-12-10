@@ -717,7 +717,10 @@ jobs:
 
       - name: Boot the release and test initrds
         run: |
-          set -euo pipefail
+          set -eEuo pipefail
+          # A failed command names its line. A failed check names itself with `bad`.
+          trap 'echo "::error::boot smoke: line $LINENO failed: $BASH_COMMAND"' ERR
+          bad() { echo "::error::boot smoke: $*"; exit 1; }
           forbidden='Kernel panic|Attempted to kill init|panicked at|triton-kbs-keyd: fatal: panic at'
           # The launcher's user-mode network: outbound blocked, the guest listener forwarded to a local port.
           fwd=18443
@@ -1051,7 +1054,7 @@ jobs:
           grep -Fx 'triton-kbs-keyd: data disk slot B ignored: the seal does not open on this chip and firmware' console.log
           grep -Fx 'triton-kbs-keyd: data disk slot A generation 3' console.log
           fatal 'rollback refused: the header slot holds generation 0 with 1 grants, and this build sealed generation 0 with 2 grants on this disk before; the newest header slot is lost, and the identity returns to this disk by handoff from an instance that holds it'
-          if grep -E 'test: (resealed|boot count)' console.log; then exit 1; fi
+          if grep -E 'test: (resealed|boot count)' console.log; then bad "a slot below the floor booted"; fi
           no_trustee
           cmp fallback.header <(head -c 8192 fallback.img)
           echo '::endgroup::'
@@ -1078,7 +1081,7 @@ jobs:
           grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 7' console.log
           grep -Fx 'triton-kbs-keyd: generation 0 with 3 grants' console.log
           grep -Fx 'triton-kbs-keyd: test: the runner stopped this boot' console.log
-          if grep -F 'kbs probes passed' console.log; then exit 1; fi
+          if grep -F 'kbs probes passed' console.log; then bad "a serve-only boot ran the probes"; fi
           # Slot A is newer and holds the same count, so the boot falls back to slot B.
           corrupt same.img 0
           # shellcheck disable=SC2046
@@ -1124,7 +1127,7 @@ jobs:
           at 18445 genesis -o sender-genesis.json
           at 18445 chain -o sender-chain.json
           before=$(evidence 18445 "$(printf 'e1%.0s' $(seq 32))" before.json)
-          test "$before" = '0 3'
+          test "$before" = '0 3' || bad "the sender names generation and grants $before, not 0 3"
           at 18445 handoff/nonce -o nonce.json
           genesis_id=$(jq -r '.doc | fromjson | .genesis_id' sender-genesis.json)
           at 18446 "handoff/offer?genesis_id=$genesis_id&nonce=$(jq -r .nonce nonce.json)" -o offer.json
@@ -1143,7 +1146,7 @@ jobs:
           PY
           # A changed record gets 403, and the receiver stays open for the true grant.
           code=$(at 18446 handoff/accept -H 'content-type: application/json' --data-binary @accept-bad.json -o /dev/null -w '%{http_code}' || true)
-          test "$code" = 403
+          test "$code" = 403 || bad "a changed record got $code, not 403"
           at 18446 handoff/accept -H 'content-type: application/json' --data-binary @accept.json -o accepted.json
           wait "$receiver_pid"
           tr -d '\r' < receiver.raw | sed 's/^\[[^]]*\] //' > receiver.log
@@ -1152,19 +1155,20 @@ jobs:
           grep -Fx 'triton-kbs-keyd: receive mode: no identity and no data disk; waiting for a grant' receiver.log
           grep -Fx 'triton-kbs-keyd: fatal: shutdown requested by the accepted handoff; powering off' receiver.log
           grep -F 'reboot: Power down' receiver.log
-          if grep -E "$forbidden|EXT4-fs|device-mapper" receiver.log; then exit 1; fi
+          # The kernel's own device-mapper init line is fine. A receiver opens no dm target.
+          if grep -E "$forbidden|EXT4-fs|device-mapper: (integrity|crypt)" receiver.log; then bad "the receiver opened a disk or failed"; fi
           # The sender keeps the identity at generation 0 with one more grant, on a new leaf.
           for _ in $(seq 120); do
             if after=$(evidence 18445 "$(printf 'e2%.0s' $(seq 32))" after.json) && test "$after" = '0 4'; then break; fi
             sleep 1
           done
-          test "$after" = '0 4'
+          test "$after" = '0 4' || bad "after the grant the sender names $after, not 0 4"
           at 18445 "evidence?nonce=$forwarded_nonce" -o /dev/null
           wait "$sender_pid"
           tr -d '\r' < sender.raw | sed 's/^\[[^]]*\] //' > sender.log
           cat sender.log
           grep -Fx 'triton-kbs-keyd: test: the runner stopped this boot' sender.log
-          if grep -E "$forbidden" sender.log; then exit 1; fi
+          if grep -E "$forbidden" sender.log; then bad "the sender failed"; fi
           # The driver adds the link to the sender's chain and passes it with the seal.
           python3 - <<'PY'
           import base64, hashlib, json, struct
@@ -1197,7 +1201,7 @@ jobs:
           # shellcheck disable=SC2046
           boot $test $(disk changed.img) $(adopt adopt-bad.bin) $(testmode)
           grep -E 'triton-kbs-keyd: fatal: .*(handoff|chain|record)' console.log
-          if grep -E 'generation 1 with|test: (resealed|boot count)' console.log; then exit 1; fi
+          if grep -E 'generation 1 with|test: (resealed|boot count)' console.log; then bad "a changed record in the chain was adopted"; fi
           cmp changed.header <(head -c 8192 changed.img)
           echo '::endgroup::'
 
