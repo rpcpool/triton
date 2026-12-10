@@ -86,6 +86,8 @@ pub struct Context {
     evidence: Mutex<Bucket>,
     /// The handoff sender. Without one, the key holder refuses both handoff requests.
     pub handoff: Option<Arc<crate::handoff::Sender>>,
+    /// The handoff chain of this instance: one JSON record per generation.
+    pub chain: Vec<Vec<u8>>,
     /// Test boots only: called with each evidence nonce.
     #[cfg(feature = "insecure-test-boot")]
     pub on_evidence: Option<NonceHook>,
@@ -110,6 +112,7 @@ impl Context {
                 Instant::now(),
             )),
             handoff: None,
+            chain: Vec::new(),
             #[cfg(feature = "insecure-test-boot")]
             on_evidence: None,
         }
@@ -119,6 +122,115 @@ impl Context {
     pub fn with_handoff(mut self, sender: Arc<crate::handoff::Sender>) -> Self {
         self.handoff = Some(sender);
         self
+    }
+
+    /// The same context with the handoff chain of this instance.
+    pub fn with_chain(
+        mut self,
+        chain: &triton_attest::handoff::chain::Chain,
+    ) -> crate::Result<Self> {
+        self.chain = chain
+            .records
+            .iter()
+            .map(|link| link.to_json())
+            .collect::<triton_attest::Result<_>>()?;
+        Ok(self)
+    }
+}
+
+/// What a VM in receive mode shares with each channel: the receiver and the leaf signer.
+pub struct Reception {
+    pub station: Arc<crate::handoff::receive::Station>,
+    pub tls: crate::ratls::Unattested,
+}
+
+/// What the key holder serves on its channels: an identity, or the receiver of one.
+#[derive(Clone)]
+pub enum Served {
+    Identity(Arc<Context>),
+    Receive(Arc<Reception>),
+}
+
+impl From<Arc<Context>> for Served {
+    fn from(context: Arc<Context>) -> Self {
+        Self::Identity(context)
+    }
+}
+
+impl Reception {
+    /// Answers one frame of a front in receive mode: one leaf, offers and one accept.
+    fn handle(&self, frame: &[u8], issued: &mut bool, now: Instant) -> Step {
+        let (id, response, close) = match Request::decode(frame) {
+            Ok((id, request)) => (id, self.answer(request, issued, now), None),
+            Err(e) => (
+                frame_id(frame),
+                Response::Refused(Refusal::Malformed),
+                Some(e),
+            ),
+        };
+        let answer = response
+            .encode(id)
+            .or_else(|| Response::Refused(Refusal::Failed).encode(id))
+            .unwrap_or_default();
+        Step { answer, close }
+    }
+
+    fn answer(&self, request: Request, issued: &mut bool, now: Instant) -> Response {
+        match request {
+            Request::IssueLeaf { public_key } => {
+                if *issued {
+                    return Response::Refused(Refusal::AlreadyIssued);
+                }
+                let Ok(leaf) = p384::PublicKey::from_sec1_bytes(&public_key) else {
+                    return Response::Refused(Refusal::BadKey);
+                };
+                match self.tls.issue(&leaf) {
+                    Ok((leaf, ca)) => {
+                        *issued = true;
+                        Response::Leaf {
+                            leaf,
+                            ca,
+                            binding: Vec::new(),
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("triton-kbs-keyd: front: no leaf: {e}");
+                        Response::Refused(Refusal::Failed)
+                    }
+                }
+            }
+            Request::Offer { genesis_id, nonce } => {
+                match self.station.offer(&genesis_id, &nonce, now) {
+                    Ok(offered) => Response::Offer {
+                        offer: offered.offer,
+                        report: offered.report,
+                        vcek: offered.vcek,
+                    },
+                    Err(why) => {
+                        eprintln!("triton-kbs-keyd: handoff: no offer: {why}");
+                        Response::Refused(refusal(&why))
+                    }
+                }
+            }
+            Request::Accept(request) => match self.station.accept(&request) {
+                Ok(accepted) => {
+                    eprintln!(
+                        "triton-kbs-keyd: handoff: accepted {}",
+                        String::from_utf8_lossy(&request.record)
+                    );
+                    Response::Accepted {
+                        seal: accepted.seal,
+                        report: accepted.report,
+                        vcek: accepted.vcek,
+                    }
+                }
+                Err(why) => {
+                    eprintln!("triton-kbs-keyd: handoff: not accepted: {why}");
+                    Response::Refused(refusal(&why))
+                }
+            },
+            _ => Response::Refused(Refusal::Unsupported),
+        }
     }
 }
 
@@ -265,6 +377,16 @@ impl Session {
                     }
                 }
             }
+            Request::ChainLink { index } => Response::ChainLink {
+                count: u32::try_from(context.chain.len()).unwrap_or(u32::MAX),
+                link: context
+                    .chain
+                    .get(index as usize)
+                    .cloned()
+                    .unwrap_or_default(),
+            },
+            // Only a VM in receive mode makes an offer or accepts a grant.
+            Request::Offer { .. } | Request::Accept(_) => Response::Refused(Refusal::Unsupported),
         }
     }
 }
@@ -282,13 +404,23 @@ fn refusal(why: &crate::handoff::Refused) -> Refusal {
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serves one channel until the front closes it or sends a frame that does not decode.
-pub fn serve(channel: &Channel, context: Arc<Context>) {
+pub fn serve(channel: &Channel, served: impl Into<Served>) {
+    let served = served.into();
     if channel.set_timeouts(None, Some(SEND_TIMEOUT)).is_err() {
         return;
     }
-    let mut session = Session::new(context);
+    let mut session = match &served {
+        Served::Identity(context) => Some(Session::new(context.clone())),
+        Served::Receive(_) => None,
+    };
+    let mut issued = false;
     while let Ok(Some(frame)) = channel.recv() {
-        let step = session.handle(&frame, Instant::now());
+        let now = Instant::now();
+        let step = match (&served, &mut session) {
+            (Served::Receive(reception), _) => reception.handle(&frame, &mut issued, now),
+            (Served::Identity(_), Some(session)) => session.handle(&frame, now),
+            (Served::Identity(_), None) => return,
+        };
         let sent = channel.send(&step.answer);
         if let Some(why) = step.close {
             eprintln!("triton-kbs-keyd: front: {why}; channel closed");
@@ -314,21 +446,21 @@ mod link {
 
     use triton_kbs_ipc::Channel;
 
-    use super::Context;
+    use super::{Context, Served};
     use crate::{Error, Result};
 
     /// What the key holder gives each front process: the bound listener, which it never accepts
     /// on itself, and a new channel.
     pub struct Link {
         listener: OwnedFd,
-        context: Arc<Context>,
+        served: Served,
     }
 
     /// The front's end of a new channel until the front has started, and the key holder's end.
     pub struct Attached {
         theirs: OwnedFd,
         ours: Channel,
-        context: Arc<Context>,
+        served: Served,
     }
 
     /// A new `SOCK_SEQPACKET` pair. Both ends close on exec until [`inherit`] clears one.
@@ -355,12 +487,22 @@ mod link {
     impl Link {
         /// Binds the public listener. Only root binds port 443, so no service can take the port.
         pub fn bind(address: &str, context: Arc<Context>) -> Result<Self> {
+            Self::bind_for(address, Served::Identity(context))
+        }
+
+        /// [`Link::bind`] for an identity or for a receiver.
+        pub fn bind_for(address: &str, served: Served) -> Result<Self> {
             let listener = std::net::TcpListener::bind(address)
                 .map_err(|e| Error::Io(address.to_owned(), e))?;
             Ok(Self {
                 listener: listener.into(),
-                context,
+                served,
             })
+        }
+
+        /// Whether the fronts of this link start in receive mode.
+        pub fn receives(&self) -> bool {
+            matches!(self.served, Served::Receive(_))
         }
 
         /// The same listener with another context, for the test boot's probe child.
@@ -370,7 +512,10 @@ mod link {
                 .listener
                 .try_clone()
                 .map_err(|e| Error::Io("listener".into(), e))?;
-            Ok(Self { listener, context })
+            Ok(Self {
+                listener,
+                served: Served::Identity(context),
+            })
         }
 
         /// The address that the listener is bound to.
@@ -388,6 +533,9 @@ mod link {
             let (ours, theirs) = pair()?;
             let (channel, listener) = (theirs.as_raw_fd(), self.listener.as_raw_fd());
             command.arg(channel.to_string()).arg(listener.to_string());
+            if self.receives() {
+                command.arg(triton_kbs_ipc::RECEIVE_ARG);
+            }
             // SAFETY: the closure makes two fcntl calls and allocates nothing.
             unsafe {
                 command.pre_exec(move || {
@@ -398,7 +546,7 @@ mod link {
             Ok(Attached {
                 theirs,
                 ours: Channel::new(ours),
-                context: self.context.clone(),
+                served: self.served.clone(),
             })
         }
     }
@@ -410,12 +558,12 @@ mod link {
             let Attached {
                 theirs,
                 ours,
-                context,
+                served,
             } = self;
             drop(theirs);
             std::thread::Builder::new()
                 .name("front-channel".into())
-                .spawn(move || super::serve(&ours, context))
+                .spawn(move || super::serve(&ours, served))
                 .map(drop)
         }
     }

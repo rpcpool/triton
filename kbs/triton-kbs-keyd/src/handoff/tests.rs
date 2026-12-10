@@ -13,6 +13,10 @@ use triton_attest::testing::{self, ReportFields};
 use triton_attest::{BindingDoc, GenesisRecord};
 
 use super::receive::{Expect, Receiver};
+use crate::header::Slot;
+use crate::seal;
+
+mod station;
 use super::*;
 use crate::boot;
 use crate::doubles::{FakeDisk, FakePsp, FakeReports};
@@ -221,6 +225,7 @@ fn fixture(setup: Setup) -> Fixture {
         descriptor,
         chips: setup.chips,
         floors: vec![(Product::Milan, setup.floor.unwrap_or(ZERO_TCB))],
+        predecessors: Vec::new(),
     };
     let chain = Arc::new(Chain::of(&booted.state, &genesis_hash));
     let tmk = *booted.state.tmk;
@@ -379,6 +384,14 @@ impl Fixture {
         assert_eq!(self.disk.writes(), writes);
         assert_eq!(self.chain.grants.load(Ordering::SeqCst), 0);
         assert_eq!(self.disk.state().grants, 0);
+    }
+
+    /// The request is denied with `why`, whatever was granted before.
+    fn denied_after(&self, request: &Grant, why: &str) {
+        match self.grant(request) {
+            Err(Refused::Denied(got)) => assert!(got.contains(why), "{got:?} lacks {why:?}"),
+            other => panic!("{other:?}, want a denial with {why:?}"),
+        }
     }
 
     fn asked(&self) -> usize {
