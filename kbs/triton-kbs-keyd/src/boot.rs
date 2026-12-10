@@ -80,6 +80,85 @@ pub fn check_format(dir: &Path, release: &str) -> Result<u32> {
     Ok(format.v)
 }
 
+/// The highest chain position that this build sealed into a header slot of this disk. It
+/// lives on the data area and is written after the slot is durable. See `kbs/README.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Floor {
+    pub generation: u64,
+    pub grants: u64,
+    v: u32,
+}
+
+/// The largest floor file a boot reads.
+const MAX_FLOOR_LEN: u64 = 256;
+
+fn floor_path(dir: &Path, me: &Identity) -> PathBuf {
+    dir.join(format!(
+        "seal-floor-{}.json",
+        hex::encode(&me.measurement[..16])
+    ))
+}
+
+/// Reads the floor of this build. A data area without one has none.
+pub fn read_floor(dir: &Path, me: &Identity) -> Result<Option<Floor>> {
+    let path = floor_path(dir, me);
+    if !exists(&path)? {
+        return Ok(None);
+    }
+    let mut raw = Vec::new();
+    fs::File::open(&path)
+        .and_then(|f| f.take(MAX_FLOOR_LEN + 1).read_to_end(&mut raw))
+        .map_err(|e| Error::Io(path.display().to_string(), e))?;
+    let floor: Floor = serde_json::from_slice(&raw)
+        .map_err(|e| Error::Rollback(format!("the seal floor does not parse: {e}")))?;
+    if floor.v != 1 {
+        return Err(Error::Rollback(
+            "the seal floor has an unknown version".into(),
+        ));
+    }
+    Ok(Some(floor))
+}
+
+/// Refuses `state` when it is below the floor, and raises the floor to `state` when it is
+/// above. A header slot that fell back to an older count or generation stops here.
+pub fn hold_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
+    let at = (state.generation, state.grants);
+    let floor = read_floor(dir, me)?;
+    if let Some(floor) = floor {
+        let held = (floor.generation, floor.grants);
+        if at < held {
+            return Err(Error::Rollback(format!(
+                "the header slot holds generation {} with {} grants, and this build sealed \
+                 generation {} with {} grants on this disk before",
+                at.0, at.1, held.0, held.1
+            )));
+        }
+        if at == held {
+            return Ok(());
+        }
+    }
+    let floor = Floor {
+        generation: at.0,
+        grants: at.1,
+        v: 1,
+    };
+    let json = serde_json::to_vec(&floor).map_err(|e| Error::Disk(e.to_string()))?;
+    write_atomic(&floor_path(dir, me), &json, true)
+}
+
+/// Refuses genesis under a pre-release tag unless the host asked for it by name.
+pub fn check_genesis_tag(release: &str, prerelease_ok: bool) -> Result<()> {
+    let tag = triton_attest::handoff::ReleaseTag::parse(release)?;
+    if !tag.is_stable() && !prerelease_ok {
+        return Err(Error::Genesis(format!(
+            "{release} is a pre-release; a new identity under it needs boot mode \
+             genesis-prerelease"
+        )));
+    }
+    Ok(())
+}
+
 /// How this boot obtained TMK.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -248,11 +327,15 @@ pub fn count_grant(
     };
     let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb)?;
     let mut state = unsealed.state;
+    // A slot below the floor is a fallback from a lost newer slot. It gets no new count.
+    hold_floor(disk.state_dir(), me, &state)?;
     state.grants = state
         .grants
         .checked_add(1)
         .ok_or_else(|| Error::Handoff("grant counter overflow".into()))?;
     commit(disk, psp, me, &state, slot, unsealed.generation)?;
+    // The floor follows the durable slot, and the caller makes the ciphertext after both.
+    hold_floor(disk.state_dir(), me, &state)?;
     Ok(state)
 }
 
@@ -290,6 +373,7 @@ fn boot_checked(
     if let Some(release) = release {
         check_format(disk.state_dir(), release)?;
     }
+    hold_floor(disk.state_dir(), me, &state)?;
     if resealed {
         (slot, generation) = commit(disk, psp, me, &state, slot, generation)?;
         eprintln!("triton-kbs-keyd: resealed into data disk slot {slot} generation {generation}");
@@ -351,13 +435,14 @@ pub fn genesis(
     let sector = header::encode(1, &seal::seal(psp, me, &state, 1)?)?;
     disk.open(&disk_key(&state.tmk), true)?;
     write_format(disk.state_dir(), release)?;
+    hold_floor(disk.state_dir(), me, &state)?;
     write_atomic(&disk.state_dir().join(GENESIS_PENDING_FILE), b"", false)?;
     disk.write_slot(Slot::B, &[0; header::SECTOR])?;
     disk.write_slot(Slot::A, &sector)?;
     Ok(state)
 }
 
-fn exists(path: &Path) -> Result<bool> {
+pub(crate) fn exists(path: &Path) -> Result<bool> {
     path.try_exists()
         .map_err(|e| Error::Io(path.display().to_string(), e))
 }
@@ -466,7 +551,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Writes through a synced temporary file and a rename. Without `replace`, an existing file
 /// is an error.
-fn write_atomic(path: &Path, data: &[u8], replace: bool) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8], replace: bool) -> Result<()> {
     let io = |e| Error::Io(path.display().to_string(), e);
     if !replace && path.exists() {
         return Err(io(std::io::ErrorKind::AlreadyExists.into()));

@@ -25,6 +25,8 @@ pub const OFFER_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-offer";
 pub const GRANT_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-grant";
 /// Domain separator hashed before the canonical record: the record hash.
 pub const RECORD_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-record";
+/// Domain separator hashed before the record hash: the REPORT_DATA of the acceptance report.
+pub const ACCEPT_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-accept";
 /// Prefix of the HPKE `info`: this, then the record hash.
 pub const SEAL_INFO: &[u8] = b"triton-kbs/v1 handoff";
 
@@ -713,7 +715,15 @@ impl Record {
     pub fn grant_report_data(&self) -> Result<[u8; 64]> {
         Ok(sha512(GRANT_DOMAIN, &self.canonical_json()?))
     }
+
+    /// `SHA-512("triton-kbs/v1 handoff-accept" || record hash)`: the REPORT_DATA of the
+    /// receiver's acceptance report.
+    pub fn accept_report_data(&self) -> Result<[u8; 64]> {
+        Ok(sha512(ACCEPT_DOMAIN, &self.hash()?))
+    }
 }
+
+pub mod chain;
 
 #[cfg(test)]
 mod tests;
