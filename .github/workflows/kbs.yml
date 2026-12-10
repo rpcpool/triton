@@ -153,6 +153,45 @@ jobs:
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
           fi
 
+  trustee-patch:
+    name: Patched Trustee token signer tests
+    # The Nix build of Trustee runs no tests. This job runs the broker tests of the patched source,
+    # so a real ES384 token from a P-384 signer is issued and verified.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libssl-dev pkg-config
+
+      - name: Fetch the pinned Trustee commit and apply the pinned patch
+        run: |
+          set -euo pipefail
+          rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
+          pinned=$(sed -n 's/^ *patchSha256 = "\([0-9a-f]\{64\}\)";$/\1/p' kbs/trustee/default.nix)
+          test -n "$rev" && test -n "$pinned"
+          echo "$pinned  kbs/trustee/es384-token-signer.patch" | sha256sum -c -
+          git init -q trustee
+          for attempt in 1 2 3; do
+            git -C trustee fetch -q --depth 1 https://github.com/confidential-containers/trustee "$rev" && break
+            test "$attempt" -lt 3 && sleep $((attempt * 10))
+          done
+          git -C trustee checkout -q FETCH_HEAD
+          git -C trustee apply ../kbs/trustee/es384-token-signer.patch
+
+      - name: Run the broker tests
+        # The feature set is the one the image builds the AS with, less the gRPC binary.
+        working-directory: trustee
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          cargo test --locked -p attestation-service --no-default-features --features snp-verifier --lib ear_token::broker 2>&1 | tee broker-tests.log
+          grep -Fx 'test ear_token::broker::tests::test_issue_ear_with_p384_signer ... ok' broker-tests.log
+          grep -Fx 'test ear_token::broker::tests::test_issue_and_validate_ear ... ok' broker-tests.log
+
   plan:
     name: Plan parts
     # Keys each part by its derivation, so a cached part matches its exact build inputs.
