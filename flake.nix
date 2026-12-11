@@ -183,9 +183,8 @@
           [source.vendored-sources]
           directory = "${vendor}"
           EOF
-          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo${
-            lib.optionalString noRefs " --remap-path-prefix=${vendor}=/cargo/vendor"
-          }${
+          # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.
+          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor${
             # Only the target link sees the static libc. Build scripts link the shared one.
             lib.optionalString (target != musl) " -C target-feature=+crt-static -L native=${pkgs.glibc.static}/lib"
           }"
