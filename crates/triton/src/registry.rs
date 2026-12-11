@@ -35,7 +35,7 @@ Examples:
   # Print a pull token for CI
   triton registry token --scope pull --ttl 7d
 
-  # Show stored size and this month's traffic
+  # Show stored size and this month's activity
   triton registry usage";
 
 #[derive(clap::Args)]
@@ -55,7 +55,7 @@ pub enum Command {
     Login(LoginArgs),
     /// Remove the registry credentials and helper from the Docker config.
     Logout,
-    /// Show the account's stored size and month-to-date traffic. --json prints the registry's answer.
+    /// Show the account's stored size and month-to-date activity. --json prints the registry's answer.
     Usage,
 }
 
@@ -98,9 +98,9 @@ struct Storage {
 struct MonthToDate {
     from: Option<String>,
     to: Option<String>,
-    bytes_in: u64,
-    bytes_out: u64,
     requests: u64,
+    class_a_ops: u64,
+    class_b_ops: u64,
     manifest_pushes: u64,
     manifest_pulls: u64,
 }
@@ -165,12 +165,8 @@ fn render_usage(u: &Usage) -> String {
         out += &format!(" ({from} to {to})");
     }
     out += &format!(
-        ":\n  Pushed:    {}\n  Pulled:    {}\n  Requests:  {}\n  Manifest pushes: {}\n  Manifest pulls:  {}",
-        format_bytes(m.bytes_in),
-        format_bytes(m.bytes_out),
-        m.requests,
-        m.manifest_pushes,
-        m.manifest_pulls
+        ":\n  Requests:  {}\n  Class A operations (storage writes and lists): {}\n  Class B operations (storage reads): {}\n  Manifest pushes: {}\n  Manifest pulls:  {}",
+        m.requests, m.class_a_ops, m.class_b_ops, m.manifest_pushes, m.manifest_pulls
     );
     out
 }
@@ -685,7 +681,7 @@ mod tests {
             "storage": {"bytes": 3 * 1024 * 1024 * 1024u64, "objects": 42, "updated_at": "2026-12-01T10:00:00.000Z"},
             "month_to_date": {
                 "from": "2026-12-01T00:00:00.000Z", "to": "2026-12-09T12:00:00.000Z",
-                "bytes_in": 1536, "bytes_out": 5 * 1024 * 1024, "requests": 900,
+                "requests": 900, "class_a_ops": 120, "class_b_ops": 450,
                 "manifest_pushes": 7, "manifest_pulls": 31, "future_field": 1
             },
             "extra": true
@@ -707,9 +703,9 @@ mod tests {
         let text = render_usage(&u);
         assert!(text.contains(&format!("Account {OWNER}")), "{text}");
         assert!(text.contains("3.0 GiB in 42 objects"), "{text}");
-        assert!(text.contains("Pushed:    1.5 KiB"), "{text}");
-        assert!(text.contains("Pulled:    5.0 MiB"), "{text}");
         assert!(text.contains("Requests:  900"), "{text}");
+        assert!(text.contains("(storage writes and lists): 120"), "{text}");
+        assert!(text.contains("(storage reads): 450"), "{text}");
         assert!(text.contains("Manifest pushes: 7"), "{text}");
         assert!(text.contains("Manifest pulls:  31"), "{text}");
         assert!(!text.contains("jwt-1"));
@@ -721,6 +717,7 @@ mod tests {
         let text = render_usage(&u);
         assert!(text.contains("0 B in 0 objects"), "{text}");
         assert!(text.contains("Requests:  0"), "{text}");
+        assert!(text.contains("(storage reads): 0"), "{text}");
         let u: Usage = serde_json::from_value(json!({"storage": {"bytes": 5}})).unwrap();
         assert_eq!(u.storage.bytes, 5);
         assert_eq!(format_bytes(1023), "1023 B");

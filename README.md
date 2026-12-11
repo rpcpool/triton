@@ -28,7 +28,7 @@ docker push registry.ontriton.io/<account>/app:v1
 - `login` first checks that the API issues a token and that `docker-credential-triton` is on `PATH`. If the helper is missing, it prints the `ln -s` command and leaves the Docker config as it is.
 - `login --static` stores a 12-hour push token in `auths` instead, and prints the expiry to stderr.
 - `logout` removes the registry's `credHelpers` and `auths` entries.
-- `triton registry usage` prints the stored size, object count and month-to-date traffic of your account. `--json` prints the registry's answer.
+- `triton registry usage` prints the stored size, object count and month-to-date activity of your account: requests, storage operations (Class A for writes and lists, Class B for reads), and manifest pushes and pulls. `--json` prints the registry's answer.
 - `triton registry token` prints one token on stdout, for CI. The user name is your account ID. `--scope pull` mints a pull token. `--ttl` sets the lifetime, such as `30m`, `12h` or `7d`: at most 12 hours for push and 30 days for pull. `--json` prints the whole answer, with `username`, `expires_at` and `repository_prefix`.
 
 ```bash
