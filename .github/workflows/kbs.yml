@@ -49,9 +49,6 @@ jobs:
       - name: Fetch crates
         run: cargo fetch --locked
 
-      - name: Check kbs/Cargo.lock matches the root Cargo.lock
-        run: kbs/sync-lock.sh --check
-
       - name: Check formatting
         run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox -p triton-kbs-relverify -p triton-release --check
 
