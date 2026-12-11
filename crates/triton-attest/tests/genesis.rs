@@ -8,9 +8,10 @@ const MEASUREMENT: [u8; 48] = [0x11; 48];
 
 fn doc() -> GenesisDoc {
     GenesisDoc {
-        v: 1,
+        v: 2,
         genesis_id: "ab".repeat(16),
         release: "kbs-v0.1.0".into(),
+        series: "a".into(),
         ca_epoch: 0,
         ca_pub: "Y2E".into(),
         token_pub: "dG9rZW4".into(),
@@ -109,6 +110,40 @@ fn a_changed_doc_no_longer_matches_report_data() {
     assert!(matches!(err, Error::ReportData), "{err}");
 }
 
+/// The report binds the series label: another label gives another hash, and the pin and the
+/// report both refuse it.
+#[test]
+fn the_genesis_hash_covers_the_series_label() {
+    let mut r = record();
+    let pinned = r.hash().unwrap();
+    r.doc.series = "b".into();
+    assert_ne!(r.hash().unwrap(), pinned);
+    let err = check(&r, &allowlist(MEASUREMENT, "0x30000")).unwrap_err();
+    assert!(matches!(err, Error::ReportData), "{err}");
+}
+
+/// A record of the format before the label, and a record whose doc has no label, do not parse.
+#[test]
+fn a_record_without_a_series_label_is_refused() {
+    let text = String::from_utf8(record().to_json().unwrap()).unwrap();
+    assert!(text.contains(r#"\"series\":\"a\","#), "{text}");
+    let unlabelled = text.replace(r#"\"series\":\"a\","#, "");
+    let err = GenesisRecord::from_json(unlabelled.as_bytes()).unwrap_err();
+    assert!(matches!(err, Error::Genesis(_)), "{err}");
+    let old = unlabelled
+        .replace(r#"\"v\":2"#, r#"\"v\":1"#)
+        .replace(r#""v":2"#, r#""v":1"#);
+    let err = GenesisRecord::from_json(old.as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("version 1"), "{err}");
+    for bad in ["", "A", "1a", "a-b", "a23456789"] {
+        let labelled = text.replace(r#"\"series\":\"a\""#, &format!(r#"\"series\":\"{bad}\""#));
+        assert!(
+            GenesisRecord::from_json(labelled.as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn a_debug_policy_or_low_tcb_fails() {
     let debug = record_with(ReportFields {
@@ -160,7 +195,10 @@ fn malformed_records_are_rejected() {
             m.insert("vcek".into(), serde_json::Value::Null);
         }),
         mutate(&|m| {
-            m.insert("v".into(), 2.into());
+            m.insert("v".into(), 1.into());
+        }),
+        mutate(&|m| {
+            m.insert("v".into(), 3.into());
         }),
         mutate(&|m| {
             m.insert("report".into(), "AQID".into());

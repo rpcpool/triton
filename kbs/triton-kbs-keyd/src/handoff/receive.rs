@@ -225,6 +225,8 @@ pub struct Station {
     offers: Mutex<Bucket>,
     accepting: Mutex<()>,
     accepted: AtomicBool,
+    /// The series label that the host passed, if any. See [`Station::for_series`].
+    series: Option<String>,
 }
 
 impl Station {
@@ -253,7 +255,15 @@ impl Station {
             offers: Mutex::new(Bucket::new(4, 1, Instant::now())),
             accepting: Mutex::new(()),
             accepted: AtomicBool::new(false),
+            series: None,
         })
+    }
+
+    /// Makes the host's label a guard: this station refuses the genesis record of another
+    /// series. Without a label it takes the series that the record names.
+    pub fn for_series(mut self, label: Option<String>) -> Self {
+        self.series = label;
+        self
     }
 
     /// Whether this boot accepted a grant. The VM then powers off.
@@ -340,6 +350,7 @@ impl Station {
         }
         self.check_own_tcb()?;
         let genesis = GenesisRecord::from_json(&request.genesis).map_err(deny)?;
+        crate::boot::check_series(&genesis.doc, self.series.as_deref()).map_err(deny)?;
         let receiver = self
             .receiver(&genesis.doc.genesis_id, &[0; 32])
             .map_err(failed)?;

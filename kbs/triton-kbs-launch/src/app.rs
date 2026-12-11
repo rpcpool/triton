@@ -148,6 +148,7 @@ async fn launch(run: Run) -> Result<u8> {
         bind: run.bind,
         qemu: run.qemu.clone(),
         guest_vceks,
+        series: run.series.clone(),
     };
     let argv = qemu::argv(&launch, &run.image, want.product, &certs, &disk, &opts)?;
     if run.dry_run {

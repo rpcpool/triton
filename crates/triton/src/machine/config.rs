@@ -1,4 +1,4 @@
-//! The API address, the token and the KBS genesis pin. The token comes from `TRITON_TOKEN` or
+//! The API address, the token, the KBS series and the KBS genesis pins. The token comes from `TRITON_TOKEN` or
 //! the config file.
 
 use std::fmt;
@@ -41,8 +41,10 @@ impl fmt::Debug for Token {
 pub struct File {
     pub api: Option<String>,
     pub token: Option<String>,
-    /// The pinned KBS genesis hash that `triton kbs verify` requires.
-    pub kbs_genesis: Option<String>,
+    /// The KBS series label that commands use without `--series`.
+    pub kbs_series: Option<String>,
+    /// The pinned KBS genesis hashes that `triton kbs verify` requires, by series label.
+    pub kbs_genesis: Option<crate::kbs::series::Pins>,
 }
 
 /// `$XDG_CONFIG_HOME/triton/config.toml`, or `~/.config/triton/config.toml`.
@@ -134,7 +136,7 @@ mod tests {
         let file = File {
             api: None,
             token: Some("from-file".into()),
-            kbs_genesis: None,
+            ..File::default()
         };
         let p = Path::new("/x");
         assert_eq!(
@@ -158,7 +160,7 @@ mod tests {
         let file = File {
             api: Some("https://file.example/".into()),
             token: None,
-            kbs_genesis: None,
+            ..File::default()
         };
         assert_eq!(api(Some("http://flag".into()), &file), "http://flag");
         assert_eq!(api(None, &file), "https://file.example");

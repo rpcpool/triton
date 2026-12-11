@@ -55,11 +55,12 @@ fn tempdir() -> std::path::PathBuf {
 fn key_holder() -> (Arc<Link>, GenesisRecord, Vec<u8>) {
     let dir = tempdir();
     let roots = testing::roots();
-    triton_kbs_keyd::boot::write_genesis_record(&dir, &TMK, RELEASE, &Reports, &roots).unwrap();
+    triton_kbs_keyd::boot::write_genesis_record(&dir, &TMK, RELEASE, "a", &Reports, &roots)
+        .unwrap();
     let record = triton_kbs_keyd::boot::load_genesis_record(&dir, &TMK).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     let keys = DerivedKeys::derive(&TMK, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &record.hash().unwrap(), RELEASE, &names).unwrap();
     let ca = issuer.ca_der().to_vec();
     let context = Context::new(
@@ -93,13 +94,13 @@ async fn get(port: u16, ca: &[u8], path: &str) -> std::io::Result<(Vec<u8>, u16,
         .with_root_certificates(roots)
         .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-    let name = ServerName::try_from("kbs.ontriton.io").unwrap();
+    let name = ServerName::try_from("kbs-a.ontriton.io").unwrap();
     let mut stream = TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await?;
     let leaf = stream.get_ref().1.peer_certificates().unwrap()[0].to_vec();
     let request =
-        format!("GET {path} HTTP/1.1\r\nHost: kbs.ontriton.io\r\nConnection: close\r\n\r\n");
+        format!("GET {path} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw).await;

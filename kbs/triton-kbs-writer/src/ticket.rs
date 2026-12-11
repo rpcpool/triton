@@ -13,8 +13,6 @@ use serde_json::Value;
 
 /// The ticket issuer, the scheduler's public API.
 pub const ISSUER: &str = "https://api.ontriton.io";
-/// The ticket audience, this KBS.
-pub const AUDIENCE: &str = "kbs.ontriton.io";
 /// The scope that allows writes.
 pub const WRITE_SCOPE: &str = "kbs:write";
 /// The longest ticket lifetime, `exp - iat`, in seconds.
@@ -97,10 +95,24 @@ struct Header {
     typ: Option<String>,
 }
 
-/// The trusted ticket keys by `kid`.
+/// The trusted ticket keys by `kid`, and the one audience that a ticket must name.
 #[derive(Debug, Clone, Default)]
 pub struct Keys {
     keys: BTreeMap<String, VerifyingKey>,
+    /// The host name of this KBS series. Without one, no ticket verifies.
+    audience: Option<String>,
+}
+
+/// A ticket audience: a lowercase DNS name of at most 253 bytes.
+fn audience_ok(name: &str) -> bool {
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    name.len() <= 253 && name.contains('.') && name.split('.').all(label_ok)
 }
 
 impl Keys {
@@ -123,7 +135,24 @@ impl Keys {
                 return Err(format!("duplicate kid {}", entry.kid));
             }
         }
-        Ok(Self { keys })
+        Ok(Self {
+            keys,
+            audience: None,
+        })
+    }
+
+    /// These keys for the series whose host name is `audience`. The key holder names it, and a
+    /// ticket for another series or for no series fails.
+    pub fn for_audience(mut self, audience: &str) -> Result<Self, String> {
+        if !audience_ok(audience) {
+            return Err(format!("bad ticket audience {audience:?}"));
+        }
+        self.audience = Some(audience.to_owned());
+        Ok(self)
+    }
+
+    pub fn audience(&self) -> Option<&str> {
+        self.audience.as_deref()
     }
 
     /// The keys compiled into this build. A test build also trusts the test key.
@@ -200,9 +229,9 @@ impl Keys {
         if text("iss")? != ISSUER {
             return Err(TicketError::Claim("iss"));
         }
-        let aud_ok = match claims.get("aud") {
-            Some(Value::String(a)) => a == AUDIENCE,
-            Some(Value::Array(a)) => a.iter().any(|v| v == AUDIENCE),
+        let aud_ok = match (&self.audience, claims.get("aud")) {
+            (Some(own), Some(Value::String(a))) => a == own,
+            (Some(own), Some(Value::Array(a))) => a.iter().any(|v| v == own.as_str()),
             _ => false,
         };
         if !aud_ok {

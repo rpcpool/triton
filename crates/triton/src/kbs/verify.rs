@@ -15,9 +15,7 @@ use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_t
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
-use triton_attest::genesis::{
-    MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls, parse_pin,
-};
+use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls};
 use triton_attest::handoff::SuccessorEntry;
 use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
 use triton_attest::{
@@ -29,12 +27,9 @@ use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, p
 
 use super::http;
 use super::release::{self, Releases};
+use super::series;
 use crate::machine::config;
 
-/// The public KBS endpoint.
-pub const DEFAULT_URL: &str = "https://kbs.ontriton.io";
-/// The genesis hash of the production KBS at [`DEFAULT_URL`]. Empty until production genesis runs.
-pub const DEFAULT_GENESIS: &str = "";
 /// The path where the KBS serves its genesis record.
 pub const GENESIS_PATH: &str = "/.well-known/triton-kbs/genesis";
 /// The path where the KBS answers a nonce with a fresh report.
@@ -47,9 +42,25 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// How to reach and trust the KBS. `triton kbs verify` and `triton machine` share these flags.
 #[derive(clap::Args, Debug, Clone)]
 pub struct TrustArgs {
-    /// KBS base URL. It must be https://.
-    #[arg(long = "kbs-url", visible_alias = "url", env = "TRITON_KBS_URL", default_value = DEFAULT_URL)]
-    pub url: String,
+    /// KBS series label, such as a. The KBS of a series is at https://kbs-<series>.ontriton.io.
+    /// Without it: `kbs_series` in the config file, then the label that https://kbs.ontriton.io
+    /// points to. The label only selects a host. The genesis pin decides the trust.
+    #[arg(
+        long = "kbs-series",
+        visible_alias = "series",
+        env = "TRITON_KBS_SERIES",
+        verbatim_doc_comment
+    )]
+    pub series: Option<String>,
+    /// KBS base URL instead of the URL of the series. It must be https://, and its host must
+    /// be the host of the series in the verified genesis record.
+    #[arg(
+        long = "kbs-url",
+        visible_alias = "url",
+        env = "TRITON_KBS_URL",
+        verbatim_doc_comment
+    )]
+    pub url: Option<String>,
     /// KBS release tags to accept, such as kbs-v0.1.0. Repeat it or separate tags with commas.
     #[arg(long = "release", env = "TRITON_KBS_RELEASES", value_delimiter = ',')]
     pub releases: Vec<String>,
@@ -78,10 +89,11 @@ pub struct TrustArgs {
     /// fmc. It never lowers a floor; `fmc` applies to products that report it (Turin).
     #[arg(long, value_parser = parse_tcb_raise, verbatim_doc_comment)]
     pub min_tcb: Option<TcbRaise>,
-    /// The pinned genesis hash, 128 hex characters. It overrides `kbs_genesis` in the config file.
+    /// The pinned genesis hash of the series, 128 hex characters. It overrides the pin of the
+    /// series under `[kbs_genesis]` in the config file.
     #[arg(long, env = "TRITON_KBS_GENESIS")]
     pub genesis: Option<String>,
-    /// DANGEROUS. With no pin, trust this KBS genesis on first use and save its hash with mode 0600
+    /// DANGEROUS. With no pin for the series, trust this KBS genesis on first use and save its hash with mode 0600
     /// to ~/.config/triton/config.toml. A network attacker can serve an honest public KBS image
     /// under a genesis it controls. Compare the hash with the published value instead.
     #[arg(long, verbatim_doc_comment)]
@@ -283,6 +295,9 @@ pub struct Live {
 #[derive(Debug, Serialize)]
 pub struct Checked {
     pub url: String,
+    /// The series label in the verified genesis record, and the generation of the live VM.
+    pub series: String,
+    pub generation: u64,
     /// The genesis hash: `triton-attest` hashes the doc with the genesis domain prefix.
     pub genesis: String,
     pub genesis_id: String,
@@ -310,10 +325,12 @@ pub struct Checked {
     pub pin: String,
 }
 
-/// Runs every check against the KBS at `args.url` and handles the pin. The result holds the
-/// genesis CA that `triton machine` hands to the guest.
+/// Resolves the series once, runs every check against its KBS and handles the pin of that
+/// series. The result holds the genesis CA that `triton machine` hands to the guest.
 pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
-    let url = check_url(&args.url)?;
+    if let Some(url) = &args.url {
+        check_url(url)?;
+    }
     let revocations = match (&args.revocations, args.no_revocations) {
         (Some(p), _) => {
             let raw = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
@@ -327,11 +344,10 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
     };
     let path = config::path()?;
     let file = config::load(&path)?;
-    let pin = resolve_pin(
-        args.genesis.as_deref(),
-        file.kbs_genesis.as_deref(),
-        &path,
-        &url,
+    let local = series::local(
+        args.series.as_deref(),
+        args.url.as_deref(),
+        file.kbs_series.as_deref(),
     )?;
     let dir = match &args.measurements {
         Some(d) => d.clone(),
@@ -352,6 +368,11 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
         raise: args.min_tcb.unwrap_or_default(),
     };
 
+    let target = match local {
+        Some(target) => target,
+        None => series::from_pointer().await?,
+    };
+    let url = target.url.clone();
     let mut session = fetch(&url).await?;
     check_host(&url, &session.leaves)?;
     // An upgrade in the chain counts only for a release whose workflow signed its files.
@@ -371,17 +392,30 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
     };
     let mut checked = check(&session, kds.as_deref(), &policy, &Roots::pinned()?)?;
     checked.url = url;
-    let action = check_pin(&checked.genesis, pin.as_ref(), args.tofu, &path)?;
+    series::check_target(&target, &checked.series)?;
+    let pin = series::resolve_pin(
+        args.genesis.as_deref(),
+        file.kbs_genesis.as_ref(),
+        &path,
+        &checked.series,
+    )?;
+    let action = check_pin(
+        &checked.series,
+        &checked.genesis,
+        pin.as_ref(),
+        args.tofu,
+        &path,
+    )?;
     checked.pin = match action {
         PinAction::Matched => "matched".into(),
         PinAction::Trust => {
             eprintln!(
-                "triton: WARNING: --tofu trusts KBS genesis {} on first use. A network attacker \
-                 can serve an honest public KBS image under a genesis it controls. Compare this \
-                 hash with the published value.",
-                checked.genesis
+                "triton: WARNING: --tofu trusts genesis {} of KBS series {} on first use. A \
+                 network attacker can serve an honest public KBS image under a genesis it \
+                 controls. Compare this hash with the published value.",
+                checked.genesis, checked.series
             );
-            save_pin(&path, &checked.genesis)?;
+            series::save_pin(&path, &checked.series, &checked.genesis)?;
             format!("trusted on first use and saved to {}", path.display())
         }
     };
@@ -400,28 +434,6 @@ pub fn check_url(url: &str) -> anyhow::Result<String> {
         "the KBS URL {url:?} has spaces or control characters"
     );
     Ok(url.to_owned())
-}
-
-/// The pin: the flag or `TRITON_KBS_GENESIS`, then the config file, then the compiled-in pin
-/// for the default URL.
-pub fn resolve_pin(
-    flag: Option<&str>,
-    file: Option<&str>,
-    path: &Path,
-    url: &str,
-) -> anyhow::Result<Option<[u8; 64]>> {
-    if let Some(p) = flag.filter(|g| !g.is_empty()) {
-        return Ok(Some(parse_pin(p).context("--genesis")?));
-    }
-    if let Some(p) = file {
-        return Ok(Some(
-            parse_pin(p).with_context(|| format!("kbs_genesis in {}", path.display()))?,
-        ));
-    }
-    if url == DEFAULT_URL && !DEFAULT_GENESIS.is_empty() {
-        return Ok(Some(parse_pin(DEFAULT_GENESIS)?));
-    }
-    Ok(None)
 }
 
 /// Verifies the genesis record, every leaf and the evidence answer against the genesis identity,
@@ -467,6 +479,8 @@ pub fn check(
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
         url: String::new(),
+        series: record.doc.series.clone(),
+        generation: end.generation,
         genesis: hex::encode(record.hash()?),
         genesis_id: record.doc.genesis_id.clone(),
         genesis_release: genesis.release,
@@ -687,8 +701,10 @@ pub enum PinAction {
     Trust,
 }
 
-/// Compares the verified genesis hash with the pin. With no pin it fails unless `tofu` is set.
+/// Compares the verified genesis hash with the pin of `series`. With no pin it fails unless
+/// `tofu` is set.
 pub fn check_pin(
+    series: &str,
     genesis: &str,
     pin: Option<&[u8; 64]>,
     tofu: bool,
@@ -697,48 +713,19 @@ pub fn check_pin(
     match pin {
         Some(p) if hex::encode(p) == genesis => Ok(PinAction::Matched),
         Some(p) => bail!(
-            "the KBS genesis {genesis} is not the pinned genesis {}: this KBS has another identity",
+            "the KBS genesis {genesis} is not the pinned genesis {} of series {series}: this KBS \
+             is another series",
             hex::encode(p)
         ),
         None if tofu => Ok(PinAction::Trust),
         None => bail!(
-            "no genesis pin. The verified KBS genesis is {genesis}. Compare it with the published \
-             value, then pass --genesis {genesis} or put kbs_genesis = \"{genesis}\" in {}. \
-             --tofu trusts it on first use, which a network attacker can exploit",
-            config.display()
+            "no genesis pin for KBS series {series}. The verified KBS genesis is {genesis}. \
+             Compare it with the published value, then pass --genesis {genesis} or put these \
+             lines in {}:\n{}\n--tofu trusts it on first use, which a network attacker can exploit",
+            config.display(),
+            series::pin_lines(series, genesis)
         ),
     }
-}
-
-/// Appends `kbs_genesis` to the config file and creates the file with mode 0600 if needed.
-/// It holds an exclusive lock and re-reads the pin first, so concurrent first runs never write
-/// two keys. Another pinned genesis is an error; the same one is left as it is.
-pub fn save_pin(path: &Path, genesis: &str) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    parse_pin(genesis)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.append(true).create(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock {}", path.display()))?;
-    match config::load(path)?.kbs_genesis {
-        Some(p) if p == genesis => return Ok(()),
-        Some(p) => bail!(
-            "{} already pins the KBS genesis {p}, not {genesis}: this KBS has another identity",
-            path.display()
-        ),
-        None => {}
-    }
-    writeln!(file, "\nkbs_genesis = \"{genesis}\"")
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("write {}", path.display()))
 }
 
 /// The display form of a leaf that `verify_leaf_for_genesis` accepted for `doc`.
@@ -771,8 +758,10 @@ fn authority_label(known: bool) -> &'static str {
 
 pub fn render(c: &Checked) -> String {
     let mut out = format!(
-        "url          {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nauthority    {} at genesis ({})\nchip         {} {}\nvcek         from the {}\n",
+        "url          {}\nseries       {}\ngeneration   {}\ngenesis      {}\ngenesis id   {}\nrelease      {} at genesis\nmeasurement  {}\ntcb          {}\nauthority    {} at genesis ({})\nchip         {} {}\nvcek         from the {}\n",
         c.url,
+        c.series,
+        c.generation,
         c.genesis,
         c.genesis_id,
         c.genesis_release,
@@ -974,6 +963,7 @@ impl ServerCertVerifier for CaptureLeaves {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use triton_attest::genesis::parse_pin;
     use triton_attest::{AllowlistEntry, RaTlsEvidence, evidence_report_data, testing};
 
     /// A record, a leaf and the CA from one TMK, and a leaf from another TMK, from the test AMD
@@ -1344,14 +1334,53 @@ pub(crate) mod tests {
         assert_eq!(cli.trust.min_tcb.unwrap().fmc, Some(2));
     }
 
+    /// The record of the fixtures names series a. Its KBS is trusted at the host of series a
+    /// alone, and only as series a.
+    #[test]
+    fn the_record_series_must_be_the_series_of_the_connected_host() {
+        use series::{Source, Target, check_target};
+        let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        assert_eq!((c.series.as_str(), c.generation), ("a", 0));
+        let text = render(&c);
+        assert!(
+            text.contains("\nseries       a\ngeneration   0\n"),
+            "{text}"
+        );
+        let at = |url: &str, series: Option<&str>| Target {
+            url: url.into(),
+            series: series.map(|s| (s.to_owned(), Source::Flag)),
+        };
+        check_target(&at("https://kbs-a.ontriton.io", Some("a")), &c.series).unwrap();
+        check_target(&at("https://KBS-A.ontriton.io:8443", None), &c.series).unwrap();
+        for url in [
+            "https://kbs-b.ontriton.io",
+            "https://kbs.ontriton.io",
+            "https://192.0.2.51:8443",
+            "https://kbs-a.ontriton.io.example.org",
+        ] {
+            let err = check_target(&at(url, None), &c.series).unwrap_err();
+            assert!(err.to_string().contains("holds series a"), "{url}: {err}");
+        }
+        // The user selected series b, and the KBS at the URL holds series a.
+        for url in ["https://kbs-a.ontriton.io", "https://kbs-b.ontriton.io"] {
+            let err = check_target(&at(url, Some("b")), &c.series).unwrap_err();
+            assert!(
+                err.to_string().contains("not the selected series b"),
+                "{err}"
+            );
+        }
+    }
+
     #[test]
     fn the_leaf_must_name_the_host_of_the_url() {
         let leaves = [LEAF.to_vec()];
-        check_host("https://kbs.ontriton.io", &leaves).unwrap();
-        check_host("https://KBS.ontriton.io:443/", &leaves).unwrap();
+        check_host("https://kbs-a.ontriton.io", &leaves).unwrap();
+        check_host("https://KBS-A.ontriton.io:443/", &leaves).unwrap();
         check_host("https://192.0.2.51:8443", &leaves).unwrap();
         for url in [
             "https://other.ontriton.io",
+            "https://kbs.ontriton.io",
+            "https://kbs-b.ontriton.io",
             "https://192.0.2.52",
             "https://[::1]",
         ] {
@@ -1363,7 +1392,8 @@ pub(crate) mod tests {
 
     #[test]
     fn only_https_urls_work() {
-        assert_eq!(check_url("https://kbs.ontriton.io/").unwrap(), DEFAULT_URL);
+        let url = check_url("https://kbs-a.ontriton.io/").unwrap();
+        assert_eq!(url, "https://kbs-a.ontriton.io");
         for bad in [
             "http://kbs.ontriton.io",
             "kbs.ontriton.io",
@@ -1473,62 +1503,23 @@ pub(crate) mod tests {
         let pin = parse_pin(&c.genesis).unwrap();
         let path = Path::new("/nonexistent/config.toml");
         assert_eq!(
-            check_pin(&c.genesis, Some(&pin), false, path).unwrap(),
+            check_pin("a", &c.genesis, Some(&pin), false, path).unwrap(),
             PinAction::Matched
         );
         assert_eq!(
-            check_pin(&c.genesis, Some(&pin), true, path).unwrap(),
+            check_pin("a", &c.genesis, Some(&pin), true, path).unwrap(),
             PinAction::Matched
         );
-        let err = check_pin(&c.genesis, Some(&[7; 64]), true, path).unwrap_err();
-        assert!(err.to_string().contains("another identity"), "{err}");
-        let err = check_pin(&c.genesis, None, false, path).unwrap_err();
-        assert!(err.to_string().contains(&c.genesis), "{err}");
+        let err = check_pin("a", &c.genesis, Some(&[7; 64]), true, path).unwrap_err();
+        assert!(err.to_string().contains("another series"), "{err}");
+        let err = check_pin("a", &c.genesis, None, false, path).unwrap_err();
+        let lines = format!("[kbs_genesis]\na = \"{}\"", c.genesis);
+        assert!(err.to_string().contains(&lines), "{err}");
+        assert!(err.to_string().contains("for KBS series a"), "{err}");
         assert_eq!(
-            check_pin(&c.genesis, None, true, path).unwrap(),
+            check_pin("a", &c.genesis, None, true, path).unwrap(),
             PinAction::Trust
         );
-    }
-
-    #[test]
-    fn the_pin_comes_from_the_flag_then_the_file() {
-        let p = Path::new("/x");
-        let (a, b) = (hex::encode([0xaa; 64]), hex::encode([0xbb; 64]));
-        let got = resolve_pin(Some(&a), Some(&b), p, DEFAULT_URL).unwrap();
-        assert_eq!(got, Some([0xaa; 64]));
-        let got = resolve_pin(Some(""), Some(&b), p, DEFAULT_URL).unwrap();
-        assert_eq!(got, Some([0xbb; 64]));
-        assert!(resolve_pin(Some("short"), None, p, DEFAULT_URL).is_err());
-        // The compiled-in pin is empty until production genesis exists.
-        assert_eq!(
-            resolve_pin(None, None, p, DEFAULT_URL).unwrap().is_some(),
-            !DEFAULT_GENESIS.is_empty()
-        );
-        let other = resolve_pin(None, None, p, "https://kbs.example.org").unwrap();
-        assert_eq!(other, None);
-    }
-
-    #[test]
-    fn a_saved_pin_loads_from_the_config_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("triton").join("config.toml");
-        let genesis = hex::encode([0xab; 64]);
-        save_pin(&path, &genesis).unwrap();
-        let file = config::load(&path).unwrap();
-        assert_eq!(file.kbs_genesis.as_deref(), Some(genesis.as_str()));
-        assert!(save_pin(&path, "short").is_err());
-        // The same pin again writes nothing; another pin fails and leaves the file alone.
-        let before = std::fs::read(&path).unwrap();
-        save_pin(&path, &genesis).unwrap();
-        let err = save_pin(&path, &hex::encode([0xcd; 64])).unwrap_err();
-        assert!(err.to_string().contains("another identity"), "{err}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0);
-        }
     }
 
     #[test]
@@ -1556,29 +1547,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn concurrent_first_runs_write_one_pin() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("triton").join("config.toml");
-        let pins: Vec<String> = (0..8u8)
-            .map(|i| hex::encode([if i % 2 == 0 { 0xab } else { 0xcd }; 64]))
-            .collect();
-        let results: Vec<bool> = std::thread::scope(|scope| {
-            let handles: Vec<_> = pins
-                .iter()
-                .map(|pin| scope.spawn(|| save_pin(&path, pin).is_ok()))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        let saved = config::load(&path).unwrap().kbs_genesis.unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches("kbs_genesis").count(), 1, "{text}");
-        // Only the runs with the saved pin succeed.
-        for (pin, ok) in pins.iter().zip(results) {
-            assert_eq!(ok, *pin == saved, "{pin}");
-        }
-    }
-
-    #[test]
     fn the_handshake_accepts_only_ecdsa_p384_sha384() {
         assert_eq!(
             CaptureLeaves::new().supported_verify_schemes(),
@@ -1595,7 +1563,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn revocations_are_required_or_waived_explicitly() {
         let args = TrustArgs {
-            url: DEFAULT_URL.into(),
+            series: None,
+            url: Some("https://kbs-a.ontriton.io".into()),
             releases: vec![RELEASE.into()],
             measurements: None,
             revocations: None,
@@ -1607,7 +1576,7 @@ pub(crate) mod tests {
         let err = establish(&args).await.unwrap_err();
         assert!(err.to_string().contains("--no-revocations"), "{err}");
         let http = TrustArgs {
-            url: "http://kbs.ontriton.io".into(),
+            url: Some("http://kbs-a.ontriton.io".into()),
             ..args
         };
         let err = establish(&http).await.unwrap_err();

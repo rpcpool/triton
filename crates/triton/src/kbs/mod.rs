@@ -3,6 +3,7 @@
 pub mod entry;
 mod http;
 pub mod release;
+pub mod series;
 pub mod verify;
 
 use std::path::PathBuf;
@@ -12,10 +13,12 @@ Examples:
   # Download kbs-v0.1.0 and check its signed measurements.json
   triton kbs fetch-release kbs-v0.1.0
 
-  # Verify the public KBS against that release and a pinned genesis hash
-  triton kbs verify --release kbs-v0.1.0 --revocations revocations.json --genesis <128 hex>
+  # Verify KBS series a against that release and a pinned genesis hash
+  triton kbs verify --series a --release kbs-v0.1.0 --revocations revocations.json --genesis <128 hex>
 
-  # The same, with the pin in ~/.config/triton/config.toml (kbs_genesis = \"...\")
+  # The same, with kbs_series = \"a\" and the pin in ~/.config/triton/config.toml:
+  #   [kbs_genesis]
+  #   a = \"<128 hex>\"
   TRITON_KBS_RELEASES=kbs-v0.1.0 triton kbs verify --no-revocations";
 
 #[derive(clap::Subcommand)]

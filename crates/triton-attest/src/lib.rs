@@ -15,6 +15,7 @@ pub mod ratls;
 pub mod release;
 pub mod report;
 pub mod roots;
+pub mod series;
 pub mod tcb;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -70,6 +71,8 @@ pub enum Error {
     Binding(String),
     #[error("genesis record: {0}")]
     Genesis(String),
+    #[error("series: {0}")]
+    Series(String),
     #[error("handoff authority: {0}")]
     Authority(String),
     #[error("handoff: {0}")]

@@ -1,5 +1,6 @@
 //! `triton-kbs-writer`: the key holder starts it after Trustee and restarts it when it exits.
-//! Its one argument is the open descriptor of its index directory on the data disk.
+//! Its arguments are the ticket audience of this KBS series and the open descriptor of its
+//! index directory on the data disk.
 
 use std::sync::Arc;
 
@@ -14,12 +15,14 @@ fn fail(what: &str, e: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-/// Takes the index directory from the argument. Nothing else may follow it.
+/// Takes the ticket audience and the index directory from the arguments. Nothing else may
+/// follow them.
 #[cfg(target_os = "linux")]
-fn index() -> Index {
+fn arguments() -> (String, Index) {
     use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
-    let usage = "usage: triton-kbs-writer <index directory fd>";
+    let usage = "usage: triton-kbs-writer <ticket audience> <index directory fd>";
     let mut args = std::env::args().skip(1);
+    let audience = args.next().unwrap_or_else(|| fail("arguments", usage));
     let fd: RawFd = match (args.next().and_then(|a| a.parse().ok()), args.next()) {
         (Some(fd), None) if fd >= 3 => fd,
         _ => fail("arguments", usage),
@@ -28,7 +31,8 @@ fn index() -> Index {
     let dir = unsafe { OwnedFd::from_raw_fd(fd) };
     let cloexec = rustix::io::fcntl_setfd(&dir, rustix::io::FdFlags::CLOEXEC);
     cloexec.unwrap_or_else(|e| fail("index directory", e));
-    Index::new(dir).unwrap_or_else(|e| fail("index directory", e))
+    let index = Index::new(dir).unwrap_or_else(|e| fail("index directory", e));
+    (audience, index)
 }
 
 #[cfg(target_os = "linux")]
@@ -44,8 +48,10 @@ fn main() {
         set_dumpable_behavior(DumpableBehavior::NotDumpable)
             .unwrap_or_else(|e| fail("PR_SET_DUMPABLE", e));
     }
-    let index = index();
-    let keys = Keys::compiled().unwrap_or_else(|e| fail("ticket keys", e));
+    let (audience, index) = arguments();
+    let keys = Keys::compiled()
+        .and_then(|keys| keys.for_audience(&audience))
+        .unwrap_or_else(|e| fail("ticket keys", e));
     let pem = std::fs::read_to_string(triton_kbs_writer::ADMIN_KEY)
         .unwrap_or_else(|e| fail(triton_kbs_writer::ADMIN_KEY, e));
     let admin = AdminKey::from_pem(&pem).unwrap_or_else(|e| fail("admin key", e));
@@ -77,6 +83,7 @@ fn main() {
             app.keys.len(),
             app.keys.kids().collect::<Vec<_>>().join(" ")
         );
+        eprintln!("triton-kbs-writer: accepts tickets for {audience} only");
         tokio::spawn(api::reconcile_until_done(app.clone()));
         if let Err(e) = axum::serve(listener, api::router(app)).await {
             fail("serve", e);

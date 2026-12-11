@@ -1,5 +1,5 @@
 # Body of kbs-snp-check (snp-check.nix sets $release, $diag, $matrix, $kata, $launcher, $verifier,
-# $kata_qemu_wrapper and $kbs_host). Boots SNP launches that each change one layer and prints every
+# $kata_qemu_wrapper, $kbs_host and $kbs_series). Boots SNP launches that each change one layer and prints every
 # console log. $verifier (triton-kbs-check) makes every pass/fail decision.
 work=${KBS_CHECK_WORK:-/work}
 run_timeout=${KBS_CHECK_RUN_TIMEOUT:-120}
@@ -210,7 +210,7 @@ launched() {
     truncate -s 1M "$disk"
   fi
   if [ "$qemu" = kata ]; then q=$kata_qemu_wrapper; fi
-  local args=(run --image "$dir" --disk "$disk" --cache "$cert_cache" --memory 2048 --host-port "$port" --bind 127.0.0.1 --qemu "$q")
+  local args=(run --image "$dir" --disk "$disk" --series "$kbs_series" --cache "$cert_cache" --memory 2048 --host-port "$port" --bind 127.0.0.1 --qemu "$q")
   say "run $name start launcher qemu=$qemu image=$image cpu=$cpu measurement-key=${mkey[$name]:-none}"
   say "run $name argv $(printf '%q ' "$launcher" "${args[@]}")"
   # Only the release run fetches these files; the verification after the later runs reads them.

@@ -236,7 +236,7 @@ mod tests {
             "80e081f0e8db51f3f696f0763c5b95760978d08a17180d4b4aa900cd7f9c0916"
         );
         // The genesis doc publishes the same three keys.
-        let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test").unwrap();
+        let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test", "a").unwrap();
         assert_eq!(doc.genesis_id, genesis_id(&tmk));
         assert_eq!(doc.ca_pub, spki_b64(&keys.ca).unwrap());
         assert_eq!(doc.token_pub, spki_b64(&keys.token).unwrap());

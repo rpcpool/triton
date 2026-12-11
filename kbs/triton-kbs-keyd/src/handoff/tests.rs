@@ -208,8 +208,18 @@ fn fixture(setup: Setup) -> Fixture {
     let disk = FakeDisk::new(dir.clone());
     let psp = FakePsp::new([0x5a; 32], &identity);
     let header = boot::read_header(&disk).unwrap();
-    let booted = boot::start(&disk, &header, &psp, &identity, release, &ZERO_TCB).unwrap();
-    boot::write_genesis_record(&dir, &booted.state.tmk, release, own.as_ref(), &roots).unwrap();
+    let booted = boot::start(
+        &disk,
+        &header,
+        &psp,
+        &identity,
+        release,
+        &ZERO_TCB,
+        Some("a"),
+    )
+    .unwrap();
+    boot::write_genesis_record(&dir, &booted.state.tmk, release, "a", own.as_ref(), &roots)
+        .unwrap();
     let approval = SigningKey::from_slice(&[0x17; 48]).unwrap();
     let descriptor = if setup.pipeline_only {
         authority::descriptor_with(None)
@@ -219,7 +229,7 @@ fn fixture(setup: Setup) -> Fixture {
     // The genesis doc names the authority of the build that ran genesis: this sender's.
     let doc = triton_attest::GenesisDoc {
         handoff_authority: hex::encode(descriptor.hash().unwrap()),
-        ..boot::genesis_doc(&booted.state.tmk, release).unwrap()
+        ..boot::genesis_doc(&booted.state.tmk, release, "a").unwrap()
     };
     let evidence = own.report(&doc.hash().unwrap()).unwrap();
     let record = GenesisRecord {
@@ -519,7 +529,7 @@ fn a_handoff_to_the_same_build_needs_no_signature() {
 fn a_new_leaf_shows_the_grant_count() {
     let f = fixture(Setup::default());
     let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
         .unwrap()
         .with_chain(f.chain.clone());
@@ -1278,7 +1288,7 @@ fn the_channel_serves_the_sender_and_a_grant_spends_the_leaf() {
 
     let f = fixture(Setup::default());
     let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
         .unwrap()
         .with_chain(f.chain.clone());
@@ -1373,7 +1383,7 @@ async fn the_front_routes_carry_a_handoff() {
 
     let f = fixture(Setup::default());
     let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names).unwrap();
     let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
     let context = crate::front::Context::new(
@@ -1472,7 +1482,16 @@ fn a_header_of_another_identity_under_a_running_sender_gets_no_grant() {
     let other = FakeDisk::new(dir);
     let psp = FakePsp::new([0x5a; 32], &f.disk.me);
     let header = boot::read_header(&other).unwrap();
-    let booted = boot::start(&other, &header, &psp, &f.disk.me, RELEASE, &ZERO_TCB).unwrap();
+    let booted = boot::start(
+        &other,
+        &header,
+        &psp,
+        &f.disk.me,
+        RELEASE,
+        &ZERO_TCB,
+        Some("a"),
+    )
+    .unwrap();
     assert_ne!(*booted.state.tmk, f.tmk);
     assert_eq!((booted.state.generation, booted.state.grants), (0, 0));
     // The host puts that authentic header under the running instance.
@@ -1573,7 +1592,7 @@ fn session_on(f: &Fixture, reports: Arc<dyn ReportSource>) -> crate::front::Sess
     use triton_kbs_ipc::{Request, Response};
 
     let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
         .unwrap()
         .with_chain(f.chain.clone());
@@ -1636,7 +1655,7 @@ fn a_grant_that_fails_after_the_count_spends_the_leaf() {
         ..Setup::default()
     });
     let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
         .unwrap()
         .with_chain(f.chain.clone());

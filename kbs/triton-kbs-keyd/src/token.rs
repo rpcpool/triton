@@ -164,7 +164,7 @@ mod tests {
     fn the_key_is_the_published_token_key() {
         let tmk = [7u8; 32];
         let keys = DerivedKeys::derive(&tmk, 0);
-        let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test").unwrap();
+        let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test", "a").unwrap();
         let pem = key_pem(&keys).unwrap();
         assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
         let key = p384::SecretKey::from_pkcs8_pem(&pem).unwrap();

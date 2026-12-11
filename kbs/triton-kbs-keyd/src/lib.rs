@@ -74,6 +74,8 @@ pub enum Error {
     Disk(String),
     #[error("genesis refused: {0}")]
     Genesis(String),
+    #[error("series: {0}")]
+    Series(String),
     #[error("genesis record: {0}")]
     Record(String),
     #[error("handoff: {0}")]

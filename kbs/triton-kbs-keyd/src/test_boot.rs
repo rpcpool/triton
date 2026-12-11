@@ -101,9 +101,10 @@ pub fn run(
     disk: Arc<crate::disk::Dm>,
     services: Vec<crate::supervise::Service>,
     mode: boot::BootMode,
+    series: Option<String>,
 ) -> Error {
     if mode == boot::BootMode::Receive {
-        return receive(runtime, services);
+        return receive(runtime, services, series);
     }
     // As in the release boot, the VCEK and guest list checks run before genesis touches the disk.
     let probed = endorsed().and_then(|reports| {
@@ -115,7 +116,7 @@ pub fn run(
         let adopt = crate::handoff::adopt::read()?;
         // As in the release boot, the seal identity is the build that the reports name.
         let me = boot::identity(reports.as_ref())?;
-        let (state, record) = boot_once(disk.as_ref(), &me, adopt.as_ref())?;
+        let (state, record) = boot_once(disk.as_ref(), &me, adopt.as_ref(), series.as_deref())?;
         let chain_doc = crate::handoff::adopt::load_chain(
             disk.state_dir(),
             &record.hash()?,
@@ -185,7 +186,11 @@ pub fn run(
 const FW_CFG_TEST_MODE: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/test-mode/raw";
 
 /// Receive mode with the test chain and the fake PSP: the release receiver and its routes.
-fn receive(runtime: &tokio::runtime::Runtime, services: Vec<crate::supervise::Service>) -> Error {
+fn receive(
+    runtime: &tokio::runtime::Runtime,
+    services: Vec<crate::supervise::Service>,
+    series: Option<String>,
+) -> Error {
     eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let station = endorsed().and_then(|reports| {
         let build = crate::handoff::Build {
@@ -197,13 +202,14 @@ fn receive(runtime: &tokio::runtime::Runtime, services: Vec<crate::supervise::Se
             Arc::new(FixedPsp),
             reports,
             testing::roots(),
-        )?;
+        )?
+        .for_series(series);
         let locked = crate::confine::lock_devices(std::path::Path::new("/dev"))?;
         eprintln!(
             "triton-kbs-keyd: locked {} device nodes for root alone",
             locked.len()
         );
-        Ok((station, crate::config::server_names()?))
+        Ok((station, crate::config::receive_names()?))
     });
     match station {
         Ok((station, names)) => crate::handoff::receive::serve(runtime, services, station, &names),
@@ -215,13 +221,14 @@ fn boot_once(
     disk: &dyn Storage,
     me: &Identity,
     adopt: Option<&crate::handoff::adopt::Adopt>,
+    series: Option<&str>,
 ) -> Result<(State, GenesisRecord)> {
     eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let min = handoff::ZERO_TCB;
     // The same header rules as the release boot: only a blank header runs genesis.
     let header = boot::read_header(disk)?;
     let booted = match adopt {
-        None => boot::start(disk, &header, &FixedPsp, me, RELEASE, &min)?,
+        None => boot::start(disk, &header, &FixedPsp, me, RELEASE, &min, series)?,
         Some(adopt) => boot::start_adopting(
             disk,
             &header,
@@ -231,6 +238,7 @@ fn boot_once(
             &min,
             adopt,
             &testing::roots(),
+            series,
         )?,
     };
     let state = match header {
@@ -259,12 +267,16 @@ fn boot_once(
     };
     let dir = disk.state_dir();
     if booted.origin == Origin::Genesis {
-        boot::write_genesis_record(dir, &state.tmk, RELEASE, &TestReports, &testing::roots())?;
+        let label = boot::pending_series(dir)?;
+        let roots = testing::roots();
+        boot::write_genesis_record(dir, &state.tmk, RELEASE, &label, &TestReports, &roots)?;
         eprintln!("triton-kbs-keyd: test: wrote the genesis record");
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
     boot::check_authority(&record.doc, state.generation)?;
+    boot::check_series(&record.doc, series)?;
     eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
+    eprintln!("triton-kbs-keyd: series {}", record.doc.series);
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
     let count: u32 = match fs::read_to_string(&path) {

@@ -27,18 +27,20 @@ pub struct KbsArgs {
     trust: TrustArgs,
 }
 
-/// A verified KBS endpoint for the guest.
+/// A verified KBS endpoint for the guest. `series` is the label in its genesis record: the
+/// series that holds the secrets of a machine made with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kbs {
     pub url: String,
+    pub series: String,
     /// The genesis CA certificate, PEM. The guest trusts the KBS through it alone.
     pub cert: String,
     pub registry_auth: bool,
 }
 
 impl KbsArgs {
-    /// Runs every `triton kbs verify` check and returns the KBS with its genesis CA.
-    /// None with `--no-kbs`.
+    /// Resolves the series once, runs every `triton kbs verify` check and returns the KBS with
+    /// its genesis CA. None with `--no-kbs`.
     pub async fn resolve(&self) -> anyhow::Result<Option<Kbs>> {
         if self.no_kbs {
             if self.kbs_registry_auth {
@@ -47,12 +49,14 @@ impl KbsArgs {
             return Ok(None);
         }
         let checked = verify::establish(&self.trust).await?;
-        Kbs::new(&checked.url, checked.ca_certificate, self.kbs_registry_auth).map(Some)
+        let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, self.kbs_registry_auth)?;
+        kbs.series = checked.series;
+        Ok(Some(kbs))
     }
 }
 
 impl Kbs {
-    /// `cert` must be the PEM CA from [`verify::establish`].
+    /// `cert` must be the PEM CA from [`verify::establish`]. The series label starts empty.
     pub fn new(url: &str, cert: String, registry_auth: bool) -> anyhow::Result<Self> {
         let url = verify::check_url(url)?;
         let cert = cert.trim().to_owned() + "\n";
@@ -61,6 +65,7 @@ impl Kbs {
         }
         Ok(Self {
             url,
+            series: String::new(),
             cert,
             registry_auth,
         })
@@ -142,6 +147,7 @@ mod tests {
 
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
     const ID: &str = "0123456789abcdef";
+    const URL: &str = "https://kbs-a.ontriton.io";
 
     fn data(toml: &str) -> Table {
         let doc: Table = toml.parse().unwrap();
@@ -156,12 +162,12 @@ mod tests {
 
     #[test]
     fn init_data_carries_owner_and_kbs() {
-        let kbs = Kbs::new("https://kbs.ontriton.io/", CERT.into(), false).unwrap();
+        let kbs = Kbs::new("https://kbs-a.ontriton.io/", CERT.into(), false).unwrap();
         let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
         assert_eq!(d[OWNER_KEY].as_str(), Some("acct-1"));
         let aa = sub(&d, "aa.toml");
         let token = &aa["token_configs"]["kbs"];
-        assert_eq!(token["url"].as_str(), Some(verify::DEFAULT_URL));
+        assert_eq!(token["url"].as_str(), Some(URL));
         assert_eq!(token["cert"].as_str(), Some(format!("{CERT}\n").as_str()));
         assert_eq!(
             token["tee_key_algorithm"].as_str(),
@@ -169,14 +175,14 @@ mod tests {
         );
         let cdh = sub(&d, "cdh.toml");
         assert_eq!(cdh["kbc"]["name"].as_str(), Some("cc_kbc"));
-        assert_eq!(cdh["kbc"]["url"].as_str(), Some(verify::DEFAULT_URL));
+        assert_eq!(cdh["kbc"]["url"].as_str(), Some(URL));
         assert_eq!(cdh["kbc"]["kbs_cert"].as_str(), token["cert"].as_str());
         assert!(cdh.get("image").is_none());
     }
 
     #[test]
     fn registry_auth_points_cdh_at_the_owner_resource() {
-        let kbs = Kbs::new(verify::DEFAULT_URL, CERT.into(), true).unwrap();
+        let kbs = Kbs::new(URL, CERT.into(), true).unwrap();
         let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
         let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
         assert_eq!(
@@ -209,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kbs_flags_default_to_the_verified_public_kbs() {
+    fn the_kbs_flags_name_no_series_and_no_url_by_default() {
         use clap::Parser as _;
         #[derive(clap::Parser)]
         struct Cli {
@@ -217,7 +223,14 @@ mod tests {
             kbs: KbsArgs,
         }
         let cli = Cli::try_parse_from(["t"]).unwrap();
-        assert_eq!(cli.kbs.trust.url, verify::DEFAULT_URL);
+        if std::env::var_os("TRITON_KBS_URL").is_none() {
+            assert_eq!(cli.kbs.trust.url, None);
+        }
+        if std::env::var_os("TRITON_KBS_SERIES").is_none() {
+            assert_eq!(cli.kbs.trust.series, None);
+        }
+        let cli = Cli::try_parse_from(["t", "--series", "b"]).unwrap();
+        assert_eq!(cli.kbs.trust.series.as_deref(), Some("b"));
         assert!(!cli.kbs.no_kbs);
         // A user certificate is no longer a way to trust a KBS.
         assert!(Cli::try_parse_from(["t", "--kbs-cert", "x.pem"]).is_err());

@@ -250,7 +250,7 @@ fn a_blank_disk_runs_genesis_once_then_unseals() {
     assert!(matches!(header, Header::Blank));
     assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
 
-    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
     assert_eq!(first.origin, Origin::Genesis);
     assert_eq!((first.slot, first.generation), (Slot::A, 1));
     assert_eq!(*disk.opens.borrow(), [true]);
@@ -260,7 +260,7 @@ fn a_blank_disk_runs_genesis_once_then_unseals() {
 
     let header = boot::read_header(&disk).unwrap();
     assert!(matches!(header, Header::Sealed(_)));
-    let again = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let again = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
     assert_eq!(again.origin, Origin::Unsealed { resealed: false });
     assert_eq!(*again.state.tmk, *first.state.tmk);
     assert_eq!(*disk.opens.borrow(), [true, false]);
@@ -274,7 +274,8 @@ fn genesis_writes_the_layout_marker_and_later_boots_check_it() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
     let start = |release: &str| {
-        boot::read_header(&disk).and_then(|h| boot::start(&disk, &h, &psp, &me, release, &ZERO_TCB))
+        boot::read_header(&disk)
+            .and_then(|h| boot::start(&disk, &h, &psp, &me, release, &ZERO_TCB, Some("a")))
     };
     let first = start(RELEASE).unwrap();
     finish_genesis(&disk.dir, &first.state);
@@ -329,13 +330,22 @@ fn a_data_area_without_a_layout_marker_is_layout_1() {
     let disk = disk();
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
     finish_genesis(&disk.dir, &first);
     // A disk from a build without the marker.
     let path = disk.dir.join(FORMAT_FILE);
     std::fs::remove_file(&path).unwrap();
     let header = boot::read_header(&disk).unwrap();
-    let booted = boot::start(&disk, &header, &psp, &me, "kbs-v9.9.9", &ZERO_TCB).unwrap();
+    let booted = boot::start(
+        &disk,
+        &header,
+        &psp,
+        &me,
+        "kbs-v9.9.9",
+        &ZERO_TCB,
+        Some("a"),
+    )
+    .unwrap();
     assert_eq!(*booted.state.tmk, *first.tmk);
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -371,7 +381,7 @@ fn a_header_that_is_not_blank_never_runs_genesis() {
         set_slot(&disk, Slot::B, b);
         disk.unreadable.set(unreadable);
         let err = boot::read_header(&disk)
-            .and_then(|h| boot::start(&disk, &h, &psp, &me, RELEASE, &ZERO_TCB))
+            .and_then(|h| boot::start(&disk, &h, &psp, &me, RELEASE, &ZERO_TCB, Some("a")))
             .unwrap_err();
         assert!(matches!(err, Error::NoUsableSlot), "case {i}: {err}");
         assert!(disk.opens.borrow().is_empty(), "case {i}");
@@ -394,7 +404,7 @@ fn a_valid_slot_unseals_without_genesis() {
     disk.open(&crate::keys::disk_key(&state().tmk), true)
         .unwrap();
     let header = boot::read_header(&disk).unwrap();
-    let booted = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let booted = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
     assert_eq!(booted.origin, Origin::Unsealed { resealed: false });
     assert_eq!(*booted.state.tmk, *state().tmk);
     assert_eq!(*disk.opens.borrow(), [true, false]);
@@ -409,7 +419,7 @@ fn genesis_once_then_unseal() {
     let psp = FakePsp::new(CHIP, &me);
     set_slot(&disk, Slot::B, [0; header::SECTOR]);
 
-    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
     assert_eq!(first.min_release, RELEASE);
     assert!(disk.dir.join(GENESIS_PENDING_FILE).exists());
     assert_eq!(*disk.writes.borrow(), [Slot::B, Slot::A]);
@@ -432,7 +442,7 @@ fn genesis_once_then_unseal() {
 
     // A second genesis and a seal that does not open both leave the disk alone.
     let before = *disk.slots.borrow();
-    let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap_err();
+    let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap_err();
     assert!(matches!(err, Error::Genesis(_)), "{err}");
     let other = FakePsp::new([0x01; 32], &me);
     assert!(matches!(
@@ -454,7 +464,7 @@ fn genesis_refuses_any_non_blank_slot() {
         let mut junk = [0u8; header::SECTOR];
         junk[7] = 1;
         set_slot(&disk, s, junk);
-        let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap_err();
+        let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap_err();
         assert!(matches!(err, Error::Genesis(_)), "{err}");
         assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
         std::fs::remove_dir_all(&disk.dir).unwrap();
@@ -540,7 +550,7 @@ fn an_unreadable_slot_is_skipped_but_blocks_genesis() {
     let disk = disk();
     disk.unreadable.set(Some(Slot::B));
     assert!(matches!(boot::read_header(&disk), Err(Error::NoUsableSlot)));
-    let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap_err();
+    let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap_err();
     assert!(matches!(err, Error::Genesis(_)), "{err}");
     assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
     std::fs::remove_dir_all(&disk.dir).unwrap();
@@ -614,7 +624,7 @@ fn reseals_alternate_slots_and_never_touch_the_active_one() {
     let disk = disk();
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
     finish_genesis(&disk.dir, &first);
     disk.writes.borrow_mut().clear();
     let mut active = (Slot::A, 1);
@@ -635,7 +645,15 @@ fn reseals_alternate_slots_and_never_touch_the_active_one() {
 fn a_newer_layout_stops_the_boot_before_a_reseal() {
     let disk = disk();
     let old = identity(&ReportFields::default());
-    let first = boot::genesis(&disk, &FakePsp::new(CHIP, &old), &old, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::genesis(
+        &disk,
+        &FakePsp::new(CHIP, &old),
+        &old,
+        RELEASE,
+        &ZERO_TCB,
+        "a",
+    )
+    .unwrap();
     finish_genesis(&disk.dir, &first);
     disk.writes.borrow_mut().clear();
     let slots = (slot(&disk, Slot::A), slot(&disk, Slot::B));
@@ -647,7 +665,7 @@ fn a_newer_layout_stops_the_boot_before_a_reseal() {
     let psp = FakePsp::new(CHIP, &new);
     let start = || {
         boot::read_header(&disk)
-            .and_then(|h| boot::start(&disk, &h, &psp, &new, RELEASE, &ZERO_TCB))
+            .and_then(|h| boot::start(&disk, &h, &psp, &new, RELEASE, &ZERO_TCB, Some("a")))
     };
     let path = disk.dir.join(FORMAT_FILE);
     let marker = std::fs::read(&path).unwrap();
@@ -669,7 +687,7 @@ fn a_torn_reseal_keeps_the_old_slot() {
     let disk = disk();
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
     finish_genesis(&disk.dir, &first);
     let booted = boot::commit(&disk, &psp, &me, &first, Slot::A, 1).unwrap();
     assert_eq!(booted, (Slot::B, 2));
@@ -688,7 +706,15 @@ fn a_torn_reseal_keeps_the_old_slot() {
 fn boot_reseals_into_the_other_slot_after_a_firmware_update() {
     let disk = disk();
     let old = identity(&ReportFields::default());
-    let first = boot::genesis(&disk, &FakePsp::new(CHIP, &old), &old, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::genesis(
+        &disk,
+        &FakePsp::new(CHIP, &old),
+        &old,
+        RELEASE,
+        &ZERO_TCB,
+        "a",
+    )
+    .unwrap();
     finish_genesis(&disk.dir, &first);
     let slot_a = slot(&disk, Slot::A);
     let new = identity(&ReportFields {
@@ -713,7 +739,7 @@ fn genesis_refuses_a_tcb_below_the_minimum() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
     let min = tcb_snp(testing::TCB.snp + 1);
-    let err = boot::genesis(&disk, &psp, &me, RELEASE, &min).unwrap_err();
+    let err = boot::genesis(&disk, &psp, &me, RELEASE, &min, "a").unwrap_err();
     assert!(matches!(err, Error::Seal(_)), "{err}");
     assert!(disk.writes.borrow().is_empty());
     assert!(disk.opens.borrow().is_empty());
@@ -729,7 +755,7 @@ fn interrupted_genesis_record_is_finished_on_reboot() {
     let reports = FakeReports::new(fields);
 
     // Genesis stops before the record; the next boot still reports genesis.
-    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
     let second = reboot(&disk, &psp, &me).unwrap();
     assert_eq!(second.origin, Origin::Genesis);
     assert_eq!(*second.state.tmk, *first.tmk);
@@ -738,6 +764,7 @@ fn interrupted_genesis_record_is_finished_on_reboot() {
         &disk.dir,
         &second.state.tmk,
         RELEASE,
+        "a",
         &reports,
         &testing::roots(),
     )
@@ -755,6 +782,7 @@ fn interrupted_genesis_record_is_finished_on_reboot() {
         &disk.dir,
         &third.state.tmk,
         "kbs-v0.2.0",
+        "a",
         &reports,
         &testing::roots(),
     )
@@ -766,7 +794,7 @@ fn interrupted_genesis_record_is_finished_on_reboot() {
 
 fn finish_genesis(dir: &std::path::Path, state: &State) {
     let reports = FakeReports::new(ReportFields::default());
-    boot::write_genesis_record(dir, &state.tmk, RELEASE, &reports, &testing::roots()).unwrap();
+    boot::write_genesis_record(dir, &state.tmk, RELEASE, "a", &reports, &testing::roots()).unwrap();
 }
 
 #[test]
@@ -775,7 +803,7 @@ fn the_genesis_record_verifies_and_names_the_tmk_keys() {
     let fields = ReportFields::default();
     let reports = FakeReports::new(fields.clone());
     let tmk = [9u8; 32];
-    boot::write_genesis_record(&dir, &tmk, RELEASE, &reports, &testing::roots()).unwrap();
+    boot::write_genesis_record(&dir, &tmk, RELEASE, "a", &reports, &testing::roots()).unwrap();
     let record = boot::load_genesis_record(&dir, &tmk).unwrap();
     let keys = DerivedKeys::derive(&tmk, 0);
     assert_eq!(record.doc.ca_pub, crate::ratls::spki_b64(&keys.ca).unwrap());
@@ -797,7 +825,10 @@ fn the_genesis_record_verifies_and_names_the_tmk_keys() {
     assert_eq!(verified.measurement, fields.measurement);
     // The doc is a function of TMK, so a rewrite gives the same hash.
     assert_eq!(
-        boot::genesis_doc(&tmk, RELEASE).unwrap().hash().unwrap(),
+        boot::genesis_doc(&tmk, RELEASE, "a")
+            .unwrap()
+            .hash()
+            .unwrap(),
         record.hash().unwrap()
     );
 
@@ -806,7 +837,7 @@ fn the_genesis_record_verifies_and_names_the_tmk_keys() {
     assert!(matches!(err, Error::Record(_)), "{err}");
     let path = dir.join(GENESIS_RECORD_FILE);
     let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replacen(",\"v\":1", ",\"v\":1,\"x\":1", 1)).unwrap();
+    std::fs::write(&path, text.replacen(",\"v\":2", ",\"v\":2,\"x\":1", 1)).unwrap();
     assert!(boot::load_genesis_record(&dir, &tmk).is_err());
     std::fs::write(
         &path,
@@ -825,7 +856,7 @@ fn a_stored_record_keeps_the_authority_of_the_build_that_ran_genesis() {
     // A record from a build with another authority descriptor, with a report that binds it.
     let doc = triton_attest::GenesisDoc {
         handoff_authority: "b8".repeat(64),
-        ..boot::genesis_doc(&tmk, RELEASE).unwrap()
+        ..boot::genesis_doc(&tmk, RELEASE, "a").unwrap()
     };
     let evidence = reports.report(&doc.hash().unwrap()).unwrap();
     let stored = triton_attest::GenesisRecord {
@@ -839,14 +870,17 @@ fn a_stored_record_keeps_the_authority_of_the_build_that_ran_genesis() {
     assert_eq!(record, stored);
     assert_ne!(
         record.hash().unwrap(),
-        boot::genesis_doc(&tmk, RELEASE).unwrap().hash().unwrap()
+        boot::genesis_doc(&tmk, RELEASE, "a")
+            .unwrap()
+            .hash()
+            .unwrap()
     );
     // Another TMK still fails, whatever the authority.
     assert!(boot::load_genesis_record(&dir, &[8u8; 32]).is_err());
     // At generation 0 the genesis doc names this build's authority, or the boot stops.
     let err = boot::check_authority(&record.doc, 0).unwrap_err();
     assert!(matches!(err, Error::Record(_)), "{err}");
-    boot::check_authority(&boot::genesis_doc(&tmk, RELEASE).unwrap(), 0).unwrap();
+    boot::check_authority(&boot::genesis_doc(&tmk, RELEASE, "a").unwrap(), 0).unwrap();
     // A later generation may run a build with another authority.
     boot::check_authority(&record.doc, 1).unwrap();
     // A verifier refuses a generation 0 leaf whose authority is not the genesis authority.
@@ -883,14 +917,14 @@ fn a_report_that_does_not_bind_the_doc_is_never_stored() {
     }
     let dir = tempdir();
     let reports = Unbound(FakeReports::new(ReportFields::default()));
-    let err = boot::write_genesis_record(&dir, &[9; 32], RELEASE, &reports, &testing::roots())
+    let err = boot::write_genesis_record(&dir, &[9; 32], RELEASE, "a", &reports, &testing::roots())
         .unwrap_err();
     assert!(matches!(err, Error::Record(_)), "{err}");
     assert!(!dir.join(GENESIS_RECORD_FILE).exists());
     // The pinned AMD roots reject the test chain.
     let reports = FakeReports::new(ReportFields::default());
     let pinned = triton_attest::Roots::pinned().unwrap();
-    assert!(boot::write_genesis_record(&dir, &[9; 32], RELEASE, &reports, &pinned).is_err());
+    assert!(boot::write_genesis_record(&dir, &[9; 32], RELEASE, "a", &reports, &pinned).is_err());
     assert!(!dir.join(GENESIS_RECORD_FILE).exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -902,7 +936,7 @@ fn the_live_leaf_must_come_from_the_genesis_ca() {
     let allow = allowlist(&fields);
     let none = Revocations::default();
     let tmk = [9u8; 32];
-    let doc = boot::genesis_doc(&tmk, RELEASE).unwrap();
+    let doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
     let same = instance(&reports, &tmk);
     let (verified, binding) = triton_attest::verify_leaf_for_genesis(
         &same.leaf_der,
@@ -950,7 +984,15 @@ async fn the_genesis_endpoint_serves_the_stored_record() {
     let fields = ReportFields::default();
     let reports = Arc::new(FakeReports::new(fields.clone()));
     let tmk = [4u8; 32];
-    boot::write_genesis_record(&dir, &tmk, RELEASE, reports.as_ref(), &testing::roots()).unwrap();
+    boot::write_genesis_record(
+        &dir,
+        &tmk,
+        RELEASE,
+        "a",
+        reports.as_ref(),
+        &testing::roots(),
+    )
+    .unwrap();
     let record = boot::load_genesis_record(&dir, &tmk).unwrap();
     let inst = instance(&reports, &tmk);
     let router = inst
@@ -998,7 +1040,15 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
     let fields = ReportFields::default();
     let reports = Arc::new(FakeReports::new(fields.clone()));
     let tmk = [4u8; 32];
-    boot::write_genesis_record(&dir, &tmk, RELEASE, reports.as_ref(), &testing::roots()).unwrap();
+    boot::write_genesis_record(
+        &dir,
+        &tmk,
+        RELEASE,
+        "a",
+        reports.as_ref(),
+        &testing::roots(),
+    )
+    .unwrap();
     let record = boot::load_genesis_record(&dir, &tmk).unwrap();
     let context = Arc::new(front::Context::new(
         issuer(&tmk, RELEASE),
@@ -1080,13 +1130,16 @@ fn tempdir() -> std::path::PathBuf {
 
 fn names() -> ServerNames {
     ServerNames {
-        dns: vec!["kbs.ontriton.io".into()],
+        dns: vec!["kbs-a.ontriton.io".into()],
         ips: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 51))],
     }
 }
 
 fn genesis_hash(tmk: &[u8; 32]) -> [u8; 64] {
-    boot::genesis_doc(tmk, RELEASE).unwrap().hash().unwrap()
+    boot::genesis_doc(tmk, RELEASE, "a")
+        .unwrap()
+        .hash()
+        .unwrap()
 }
 
 /// One front as the tests see it: its leaf key, the leaf that the key holder issued for it over
@@ -1319,7 +1372,7 @@ fn evidence_path() -> String {
 }
 
 fn kbs_name() -> ServerName<'static> {
-    ServerName::try_from("kbs.ontriton.io").unwrap()
+    ServerName::try_from("kbs-a.ontriton.io").unwrap()
 }
 
 /// Holds every report request until the gate opens.
@@ -1427,7 +1480,7 @@ async fn fetch(
         .unwrap();
     let leaf = stream.get_ref().1.peer_certificates().unwrap()[0].to_vec();
     let request =
-        format!("GET {path} HTTP/1.1\r\nHost: kbs.ontriton.io\r\nConnection: close\r\n\r\n");
+        format!("GET {path} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.unwrap();
@@ -1445,7 +1498,7 @@ async fn evidence_over_tls_round_trips() {
     let none = Revocations::default();
     let nonce = [0x6e; 32];
     for name in [
-        ServerName::try_from("kbs.ontriton.io").unwrap(),
+        ServerName::try_from("kbs-a.ontriton.io").unwrap(),
         ServerName::IpAddress(Ipv4Addr::new(192, 0, 2, 51).into()),
     ] {
         let path = format!("{}?nonce={}", evidence::PATH, hex::encode(nonce));
@@ -1487,7 +1540,7 @@ async fn evidence_over_tls_round_trips() {
         );
     }
 
-    let name = ServerName::try_from("kbs.ontriton.io").unwrap();
+    let name = ServerName::try_from("kbs-a.ontriton.io").unwrap();
     let (_, response) = fetch(
         port,
         &inst.ca_der,
@@ -1664,7 +1717,7 @@ async fn send_raw(port: u16, ca_der: &[u8], request: &str) -> String {
 
 fn post(path: &str, extra: &str, body: &str) -> String {
     format!(
-        "POST {path} HTTP/1.1\r\nHost: kbs.ontriton.io\r\nConnection: close\r\n{extra}\
+        "POST {path} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\nConnection: close\r\n{extra}\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     )
@@ -1792,7 +1845,7 @@ async fn slow_heads_and_idle_keep_alive_connections_time_out() {
     // A head that never ends.
     let mut partial = tls_connect(port, &inst.ca_der).await;
     partial
-        .write_all(b"GET / HTTP/1.1\r\nHost: kbs.ontriton.io\r\n")
+        .write_all(b"GET / HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\n")
         .await
         .unwrap();
     let answer = read_until_closed(&mut partial).await;
@@ -1801,7 +1854,7 @@ async fn slow_heads_and_idle_keep_alive_connections_time_out() {
     // A keep-alive client that goes quiet after one answer.
     let mut idle = tls_connect(port, &inst.ca_der).await;
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: kbs.ontriton.io\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\n\r\n",
         evidence_path()
     );
     idle.write_all(request.as_bytes()).await.unwrap();
@@ -1918,7 +1971,7 @@ fn a_p256_ca_and_its_signature_are_refused() {
     let reports = FakeReports::new(fields.clone());
     let tmk = [3; 32];
     let inst = instance(&reports, &tmk);
-    let mut doc = boot::genesis_doc(&tmk, RELEASE).unwrap();
+    let mut doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
     doc.ca_pub = p256_pub;
     let allow = allowlist(&fields);
     let none = Revocations::default();
@@ -1969,7 +2022,7 @@ async fn a_tls_client_refuses_a_p256_server() {
         .with_no_client_auth();
     let (near, far) = tokio::io::duplex(64 * 1024);
     let accept = tokio::spawn(tokio_rustls::TlsAcceptor::from(Arc::new(server)).accept(far));
-    let name = ServerName::try_from("kbs.ontriton.io").unwrap();
+    let name = ServerName::try_from("kbs-a.ontriton.io").unwrap();
     let connect = TlsConnector::from(Arc::new(client)).connect(name, near);
     assert!(connect.await.is_err());
     let err = accept.await.unwrap().unwrap_err().to_string();
@@ -2052,7 +2105,7 @@ fn a_p256_leaf_key_is_refused() {
     let reports = FakeReports::new(fields.clone());
     let tmk = [3; 32];
     let keys = DerivedKeys::derive(&tmk, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &genesis_hash(&tmk), RELEASE, &names).unwrap();
     let key = p256::SecretKey::from_slice(&[7; 32]).unwrap().public_key();
     let spki =
@@ -2065,7 +2118,7 @@ fn a_p256_leaf_key_is_refused() {
     let none = Revocations::default();
     // The evidence and the binding hold for this leaf. Only its key type is wrong.
     verify_leaf(&leaf, &expect(&allow, &none), &testing::roots()).unwrap();
-    let doc = boot::genesis_doc(&tmk, RELEASE).unwrap();
+    let doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
     let err = triton_attest::verify_leaf_for_genesis(
         &leaf,
         &doc,
@@ -2086,7 +2139,7 @@ fn write_cli_fixtures() {
     let state = tempdir();
     let reports = FakeReports::new(ReportFields::default());
     let tmk = [0x61; 32];
-    boot::write_genesis_record(&state, &tmk, RELEASE, &reports, &testing::roots()).unwrap();
+    boot::write_genesis_record(&state, &tmk, RELEASE, "a", &reports, &testing::roots()).unwrap();
     std::fs::copy(state.join(GENESIS_RECORD_FILE), dir.join("genesis.json")).unwrap();
     let own = instance(&reports, &tmk);
     std::fs::write(dir.join("leaf.der"), &own.leaf_der).unwrap();
@@ -2101,8 +2154,8 @@ fn write_cli_fixtures() {
 
 #[test]
 fn server_names_parse_strictly() {
-    let names = ServerNames::parse("kbs.ontriton.io, kbs.example.org\n192.0.2.52 ::1").unwrap();
-    assert_eq!(names.dns, ["kbs.ontriton.io", "kbs.example.org"]);
+    let names = ServerNames::parse("kbs-a.ontriton.io, kbs.example.org\n192.0.2.52 ::1").unwrap();
+    assert_eq!(names.dns, ["kbs-a.ontriton.io", "kbs.example.org"]);
     assert_eq!(
         names.ips,
         [
@@ -2116,10 +2169,10 @@ fn server_names_parse_strictly() {
         "*.ontriton.io",
         "KBS.ontriton.io",
         "kbs..ontriton.io",
-        "kbs.ontriton.io.",
-        "-kbs.ontriton.io",
+        "kbs-a.ontriton.io.",
+        "-kbs-a.ontriton.io",
         "kbs_1.ontriton.io",
-        "kbs.ontriton.io kbs.ontriton.io",
+        "kbs-a.ontriton.io kbs-a.ontriton.io",
         "10.0.0.1 10.0.0.1",
         "10.0.0.256",
         &format!("{}.io", "a".repeat(64)),
@@ -2131,7 +2184,7 @@ fn server_names_parse_strictly() {
 #[test]
 fn the_leaf_names_every_configured_server_name_and_nothing_else() {
     let reports = FakeReports::new(ReportFields::default());
-    let names = ServerNames::parse("kbs.ontriton.io kbs.example.org 192.0.2.52").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io kbs.example.org 192.0.2.52").unwrap();
     let keys = DerivedKeys::derive(&[3; 32], 0);
     let genesis = genesis_hash(&[3; 32]);
     let key = crate::ratls::random_key().unwrap().public_key();
@@ -2141,8 +2194,8 @@ fn the_leaf_names_every_configured_server_name_and_nothing_else() {
         .unwrap()
         .leaf_der;
     for host in [
-        "kbs.ontriton.io",
-        "KBS.ontriton.io.",
+        "kbs-a.ontriton.io",
+        "KBS-A.ontriton.io.",
         "kbs.example.org",
         "192.0.2.52",
     ] {
@@ -2150,7 +2203,7 @@ fn the_leaf_names_every_configured_server_name_and_nothing_else() {
     }
     for host in [
         "ontriton.io",
-        "x.kbs.ontriton.io",
+        "x.kbs-a.ontriton.io",
         "192.0.2.51",
         "[::1]",
         "",
@@ -2172,7 +2225,7 @@ fn granted_once() -> (FakeDisk, Identity, FakePsp) {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
     let header = boot::read_header(&disk).unwrap();
-    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB).unwrap();
+    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
     finish_genesis(&disk.dir, &first.state);
     let state = count(&disk, &psp, &me, 0).unwrap();
     assert_eq!(state.grants, 1);
@@ -2193,7 +2246,8 @@ fn count(disk: &FakeDisk, psp: &FakePsp, me: &Identity, grants: u64) -> crate::R
 }
 
 fn boot_again(disk: &FakeDisk, psp: &FakePsp, me: &Identity) -> crate::Result<boot::Booted> {
-    boot::read_header(disk).and_then(|h| boot::start(disk, &h, psp, me, RELEASE, &ZERO_TCB))
+    boot::read_header(disk)
+        .and_then(|h| boot::start(disk, &h, psp, me, RELEASE, &ZERO_TCB, Some("a")))
 }
 
 #[test]
@@ -2310,4 +2364,175 @@ fn the_boot_mode_is_one_known_word() {
     for bad in [&b"Receive"[..], b"receive\n\n", b"", b"receive serve"] {
         assert!(BootMode::parse(Some(bad)).is_err());
     }
+}
+
+#[test]
+fn the_series_label_from_the_host_is_one_strict_token() {
+    assert_eq!(boot::parse_series(None).unwrap(), None);
+    assert_eq!(
+        boot::parse_series(Some(b"a")).unwrap().as_deref(),
+        Some("a")
+    );
+    let line = boot::parse_series(Some(b"b2345678\n")).unwrap();
+    assert_eq!(line.as_deref(), Some("b2345678"));
+    for bad in [
+        &b""[..],
+        b"\n",
+        b"A",
+        b"1a",
+        b"a\n\n",
+        b"a b",
+        b"a-b",
+        b"a.b",
+        b"a23456789",
+        b"a\0",
+        b"\xff",
+        b"receive-mode",
+    ] {
+        let err = boot::parse_series(Some(bad)).unwrap_err();
+        assert!(matches!(err, Error::Series(_)), "{bad:?}: {err}");
+    }
+}
+
+/// A blank disk without a label, or with a malformed one, stays blank: no default series.
+#[test]
+fn genesis_without_a_series_label_is_refused() {
+    let disk = disk();
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    let header = boot::read_header(&disk).unwrap();
+    assert!(matches!(header, Header::Blank));
+    let err = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, None).unwrap_err();
+    assert!(matches!(err, Error::Genesis(_)), "{err}");
+    assert_eq!(
+        err.to_string(),
+        "genesis refused: a new series needs a label, and the host passed none in \
+         opt/one.triton/series"
+    );
+    for bad in ["", "A", "kbs-a", "a23456789"] {
+        let err = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some(bad));
+        assert!(matches!(err, Err(Error::Genesis(_))), "{bad}");
+    }
+    assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
+    assert!(matches!(boot::read_header(&disk).unwrap(), Header::Blank));
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+/// The label is in the genesis doc, so another label gives another genesis hash, and a
+/// stored record with a changed label no longer matches its report.
+#[test]
+fn the_genesis_hash_covers_the_series_label() {
+    let tmk = [9u8; 32];
+    let a = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
+    let b = boot::genesis_doc(&tmk, RELEASE, "b").unwrap();
+    assert_eq!((a.series.as_str(), b.series.as_str()), ("a", "b"));
+    assert_ne!(a.hash().unwrap(), b.hash().unwrap());
+    assert!(boot::genesis_doc(&tmk, RELEASE, "B").is_err());
+
+    let dir = tempdir();
+    let fields = ReportFields::default();
+    let reports = FakeReports::new(fields.clone());
+    boot::write_genesis_record(&dir, &tmk, RELEASE, "b", &reports, &testing::roots()).unwrap();
+    let record = boot::load_genesis_record(&dir, &tmk).unwrap();
+    assert_eq!(record.doc, b);
+    let allow = allowlist(&fields);
+    let none = Revocations::default();
+    record
+        .verify(&expect(&allow, &none), &testing::roots())
+        .unwrap();
+    let mut relabelled = record.clone();
+    relabelled.doc.series = "a".into();
+    let err = relabelled
+        .verify(&expect(&allow, &none), &testing::roots())
+        .unwrap_err();
+    assert!(matches!(err, triton_attest::Error::ReportData), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// After genesis the label comes from the record. A host label is compared and never taken.
+#[test]
+fn a_host_label_that_differs_from_the_record_stops_the_boot() {
+    let disk = disk();
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    let header = boot::read_header(&disk).unwrap();
+    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
+    let label = boot::pending_series(&disk.dir).unwrap();
+    assert_eq!(label, "a");
+    let reports = FakeReports::new(ReportFields::default());
+    let roots = testing::roots();
+    boot::write_genesis_record(
+        &disk.dir,
+        &first.state.tmk,
+        RELEASE,
+        &label,
+        &reports,
+        &roots,
+    )
+    .unwrap();
+
+    // The host passes another label on the next boot. The disk keeps series a.
+    let header = boot::read_header(&disk).unwrap();
+    let again = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("b")).unwrap();
+    let record = boot::load_genesis_record(&disk.dir, &again.state.tmk).unwrap();
+    assert_eq!(record.doc.series, "a");
+    boot::check_series(&record.doc, None).unwrap();
+    boot::check_series(&record.doc, Some("a")).unwrap();
+    let err = boot::check_series(&record.doc, Some("b")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "series: the host passed series b, and the genesis record of this disk names series a"
+    );
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+/// A genesis that stopped before its record keeps the label on the data area.
+#[test]
+fn an_interrupted_genesis_keeps_its_label() {
+    let disk = disk();
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "b2").unwrap();
+    assert_eq!(reboot(&disk, &psp, &me).unwrap().origin, Origin::Genesis);
+    assert_eq!(boot::pending_series(&disk.dir).unwrap(), "b2");
+    for bad in [&b""[..], b"B", b"b2\n", b"a23456789012345678"] {
+        std::fs::write(disk.dir.join(GENESIS_PENDING_FILE), bad).unwrap();
+        assert!(boot::pending_series(&disk.dir).is_err(), "{bad:?}");
+    }
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+/// The leaf of a series names the host of that series and nothing else.
+#[test]
+fn the_leaf_names_the_host_of_its_series_alone() {
+    use triton_attest::check_server_name;
+    use x509_cert::ext::pkix::SubjectAltName;
+
+    let reports = FakeReports::new(ReportFields::default());
+    let tmk = [3; 32];
+    let keys = DerivedKeys::derive(&tmk, 0);
+    let names = ServerNames::for_series(triton_attest::series::HOST_TEMPLATE, "a").unwrap();
+    let issuer = Issuer::new(&keys, 0, &genesis_hash(&tmk), RELEASE, &names).unwrap();
+    let key = crate::ratls::random_key().unwrap().public_key();
+    let leaf = issuer
+        .issue(&key, &reports, &testing::roots())
+        .unwrap()
+        .leaf_der;
+    check_server_name(&leaf, "kbs-a.ontriton.io").unwrap();
+    for other in [
+        "kbs.ontriton.io",
+        "kbs-b.ontriton.io",
+        "kbs-receive-mode.ontriton.io",
+        "a.kbs.ontriton.io",
+        "192.0.2.51",
+    ] {
+        assert!(check_server_name(&leaf, other).is_err(), "{other}");
+    }
+    let cert = x509_cert::Certificate::from_der(&leaf).unwrap();
+    let (_, san) = cert
+        .tbs_certificate()
+        .get_extension::<SubjectAltName>()
+        .unwrap()
+        .unwrap();
+    assert_eq!(san.0.len(), 1);
 }

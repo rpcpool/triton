@@ -73,16 +73,21 @@ pub fn lowest_seal_tcb() -> Tcb {
     }
 }
 
-/// The RA-TLS leaf names from `TRITON_KBS_SERVER_NAMES`: DNS names and IP addresses,
-/// separated by commas or whitespace. The default is the public host name only.
-pub const SERVER_NAMES: &str = match option_env!("TRITON_KBS_SERVER_NAMES") {
-    Some(names) => names,
-    None => "kbs.ontriton.io",
+/// The RA-TLS leaf name templates from `TRITON_KBS_SERVER_NAME_TEMPLATES`, separated by commas
+/// or whitespace. Each holds `{series}`. The default is the public host name of a series.
+pub const SERVER_NAME_TEMPLATES: &str = match option_env!("TRITON_KBS_SERVER_NAME_TEMPLATES") {
+    Some(templates) => templates,
+    None => triton_attest::series::HOST_TEMPLATE,
 };
 
-/// [`SERVER_NAMES`], parsed. A bad entry is a build configuration error.
-pub fn server_names() -> Result<ServerNames> {
-    ServerNames::parse(SERVER_NAMES)
+/// The leaf names of the series `label`. A bad template is a build configuration error.
+pub fn server_names(label: &str) -> Result<ServerNames> {
+    ServerNames::for_series(SERVER_NAME_TEMPLATES, label)
+}
+
+/// The leaf names of a VM in receive mode. They are the names of no series.
+pub fn receive_names() -> Result<ServerNames> {
+    ServerNames::for_receive(SERVER_NAME_TEMPLATES)
 }
 
 /// The guest network interface and its static IPv4 configuration.
@@ -167,14 +172,32 @@ mod tests {
     }
 
     #[test]
-    fn the_default_names_are_the_public_host_only() {
-        let names = ServerNames::parse("kbs.ontriton.io").unwrap();
-        assert_eq!(names.dns, ["kbs.ontriton.io"]);
-        assert!(names.ips.is_empty());
-        if option_env!("TRITON_KBS_SERVER_NAMES").is_none() {
-            let names = server_names().unwrap();
-            assert_eq!(names.dns, ["kbs.ontriton.io"]);
+    fn the_default_names_are_the_host_of_one_series_only() {
+        if option_env!("TRITON_KBS_SERVER_NAME_TEMPLATES").is_none() {
+            let names = server_names("a").unwrap();
+            assert_eq!(names.dns, ["kbs-a.ontriton.io"]);
             assert!(names.ips.is_empty());
+            assert_eq!(names.audience().unwrap(), "kbs-a.ontriton.io");
+            assert_eq!(
+                receive_names().unwrap().dns,
+                ["kbs-receive-mode.ontriton.io"]
+            );
+        }
+        assert!(server_names("A").is_err());
+        assert!(server_names("").is_err());
+    }
+
+    #[test]
+    fn every_template_names_the_series() {
+        let two = "kbs-{series}.ontriton.io, {series}.kbs.example.org";
+        let names = ServerNames::for_series(two, "b2").unwrap();
+        assert_eq!(names.dns, ["kbs-b2.ontriton.io", "b2.kbs.example.org"]);
+        let receive = ServerNames::for_receive(two).unwrap();
+        assert!(receive.dns.iter().all(|r| !names.dns.contains(r)));
+        // A fixed name or an address would be in the leaf of every series.
+        for shared in ["kbs.ontriton.io", "kbs-{series}.ontriton.io 192.0.2.52", ""] {
+            assert!(ServerNames::for_series(shared, "a").is_err(), "{shared}");
+            assert!(ServerNames::for_receive(shared).is_err(), "{shared}");
         }
     }
 
