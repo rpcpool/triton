@@ -118,6 +118,17 @@ fn moved(f: &Fixture) -> (Granted, Accepted, Adopt) {
 }
 
 fn adopt_on(f: &Fixture, me: &Identity, release: &str, adopt: &Adopt) -> Result<boot::Booted> {
+    adopt_as(f, me, release, adopt, None)
+}
+
+/// [`adopt_on`] with the series label that the host passes to the adopting boot.
+fn adopt_as(
+    f: &Fixture,
+    me: &Identity,
+    release: &str,
+    adopt: &Adopt,
+    series: Option<&str>,
+) -> Result<boot::Booted> {
     let inner = f.disk.inner.lock().unwrap();
     let psp = FakePsp::new(CHIP_SECRET, me);
     let header = boot::read_header(&inner.0)?;
@@ -130,7 +141,70 @@ fn adopt_on(f: &Fixture, me: &Identity, release: &str, adopt: &Adopt) -> Result<
         &ZERO_TCB,
         adopt,
         &testing::roots(),
+        series,
     )
+}
+
+/// A receiver holds no series until it adopts one, and then it presents the series of the
+/// adopted genesis record. No host label gives it the name of another series.
+#[test]
+fn a_receiver_presents_the_series_that_it_adopted_alone() {
+    use triton_attest::check_server_name;
+    use triton_attest::series::HOST_TEMPLATE;
+
+    let f = fixture(Setup::default());
+    assert_eq!(f.genesis.doc.series, "a");
+    let leaf_key = crate::ratls::random_key().unwrap().public_key();
+
+    // In receive mode the leaf names no series.
+    let waiting = ServerNames::for_receive(HOST_TEMPLATE).unwrap();
+    let tls = crate::ratls::Unattested::new(&waiting).unwrap();
+    let (leaf, _) = tls.issue(&leaf_key).unwrap();
+    check_server_name(&leaf, "kbs-receive-mode.ontriton.io").unwrap();
+    for series in ["kbs-a.ontriton.io", "kbs-b.ontriton.io", "kbs.ontriton.io"] {
+        assert!(check_server_name(&leaf, series).is_err(), "{series}");
+    }
+
+    // A station that the host started for series b refuses the key of series a.
+    let other = fixture(Setup::default());
+    let guarded = station(&other).for_series(Some("b".into()));
+    let granted = other.grant(&request(&other, &guarded)).unwrap();
+    not_accepted(
+        &guarded,
+        &accept_of(&other, &granted),
+        "the host passed series b",
+    );
+
+    // A host label for series b stops the adopting boot before it writes a slot or a chain.
+    let (_, _, adopt) = moved(&f);
+    let me = f.disk.me.clone();
+    let err = adopt_as(&f, &me, RELEASE, &adopt, Some("b")).unwrap_err();
+    assert!(matches!(err, Error::Series(_)), "{err}");
+    assert_eq!(f.disk.state().generation, 0);
+    assert!(!f.dir.join(adopt::STAGED_CHAIN_FILE).exists());
+
+    // The adopting boot names its leaf from the genesis record on the disk: series a.
+    let booted = adopt_as(&f, &me, RELEASE, &adopt, Some("a")).unwrap();
+    assert_eq!(booted.origin, boot::Origin::Adopted);
+    let record = boot::load_genesis_record(&f.dir, &booted.state.tmk).unwrap();
+    assert_eq!(record.hash().unwrap(), f.genesis.hash().unwrap());
+    boot::check_series(&record.doc, Some("b")).unwrap_err();
+    let names = ServerNames::for_series(HOST_TEMPLATE, &record.doc.series).unwrap();
+    let keys = crate::keys::DerivedKeys::derive(&booted.state.tmk, 0);
+    let issuer = Issuer::new(&keys, 0, &record.hash().unwrap(), RELEASE, &names).unwrap();
+    let reports = FakeReports::new(ReportFields::default());
+    let leaf = issuer
+        .issue(&leaf_key, &reports, &testing::roots())
+        .unwrap()
+        .leaf_der;
+    check_server_name(&leaf, "kbs-a.ontriton.io").unwrap();
+    for other in [
+        "kbs-b.ontriton.io",
+        "kbs.ontriton.io",
+        "kbs-receive-mode.ontriton.io",
+    ] {
+        assert!(check_server_name(&leaf, other).is_err(), "{other}");
+    }
 }
 
 #[test]
@@ -447,6 +521,7 @@ fn the_adopting_boot_checks_the_seal_and_the_chain() {
         &ZERO_TCB,
         &adopt,
         &testing::roots(),
+        None,
     )
     .unwrap_err();
     assert!(err.to_string().contains("blank"), "{err}");
@@ -762,7 +837,7 @@ async fn call(routes: &axum::Router, method: &str, uri: &str, body: Vec<u8>) -> 
 
 fn sender_context(f: &Fixture, chain: Option<&Records>) -> crate::front::Served {
     let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names).unwrap();
     let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
     let mut context = crate::front::Context::new(
@@ -794,8 +869,10 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
     let station = Arc::new(station(&f));
     let reception = crate::front::Reception {
         station: station.clone(),
-        tls: crate::ratls::Unattested::new(&ServerNames::parse("kbs.ontriton.io").unwrap())
-            .unwrap(),
+        tls: crate::ratls::Unattested::new(
+            &ServerNames::for_receive(triton_attest::series::HOST_TEMPLATE).unwrap(),
+        )
+        .unwrap(),
     };
     let new = routes(crate::front::Served::Receive(Arc::new(reception)), true);
 

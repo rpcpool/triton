@@ -35,6 +35,8 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     confine::apply_sysctls(std::path::Path::new(config::SYSCTL_DIR))?;
     console!("triton-kbs-keyd: ptrace scope 3, core dumps off");
     let mode = triton_kbs_keyd::boot::BootMode::read()?;
+    // Host input: a label for genesis, and a guard on every other boot.
+    let series = triton_kbs_keyd::boot::read_series()?;
     let receive = mode == triton_kbs_keyd::boot::BootMode::Receive;
     if receive {
         console!("triton-kbs-keyd: boot mode receive: the data disk stays closed");
@@ -53,12 +55,12 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     let services = supervise::services(config::CHILD_COMMAND)?;
 
     if cfg!(feature = "insecure-test-boot") {
-        return test_boot(runtime, disk, services, mode);
+        return test_boot(runtime, disk, services, mode, series);
     }
     if receive {
-        return receive_mode(runtime, services);
+        return receive_mode(runtime, services, series);
     }
-    serve(runtime, disk, services, mode)
+    serve(runtime, disk, services, mode, series)
 }
 
 #[cfg(all(target_os = "linux", feature = "insecure-test-boot"))]
@@ -67,9 +69,10 @@ fn test_boot(
     disk: std::sync::Arc<triton_kbs_keyd::disk::Dm>,
     services: Vec<triton_kbs_keyd::supervise::Service>,
     mode: triton_kbs_keyd::boot::BootMode,
+    series: Option<String>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     Err(triton_kbs_keyd::test_boot::run(
-        runtime, disk, services, mode,
+        runtime, disk, services, mode, series,
     ))
 }
 
@@ -79,6 +82,7 @@ fn test_boot(
     _: std::sync::Arc<triton_kbs_keyd::disk::Dm>,
     _: Vec<triton_kbs_keyd::supervise::Service>,
     _: triton_kbs_keyd::boot::BootMode,
+    _: Option<String>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     Err(triton_kbs_keyd::Error::Config("not a test build".into()))
 }
@@ -100,6 +104,7 @@ fn diag() -> triton_kbs_keyd::Result<std::convert::Infallible> {
 fn receive_mode(
     runtime: &tokio::runtime::Runtime,
     services: Vec<triton_kbs_keyd::supervise::Service>,
+    series: Option<String>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     use std::sync::Arc;
 
@@ -108,7 +113,7 @@ fn receive_mode(
     use triton_kbs_keyd::sev_guest::SevGuest;
     use triton_kbs_keyd::{config, confine};
 
-    let names = config::server_names()?;
+    let names = config::receive_names()?;
     let guest = Arc::new(SevGuest::open()?);
     let roots = triton_attest::Roots::pinned()?;
     let reports = Arc::new(Endorsed::new(guest.clone(), &roots, &|| {
@@ -126,7 +131,8 @@ fn receive_mode(
         guest,
         reports,
         roots,
-    )?;
+    )?
+    .for_series(series);
     let locked = confine::lock_devices(std::path::Path::new("/dev"))?;
     console!(
         "triton-kbs-keyd: locked {} device nodes for root alone",
@@ -141,6 +147,7 @@ fn serve(
     disk: std::sync::Arc<triton_kbs_keyd::disk::Dm>,
     services: Vec<triton_kbs_keyd::supervise::Service>,
     mode: triton_kbs_keyd::boot::BootMode,
+    series: Option<String>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     use std::sync::Arc;
 
@@ -156,7 +163,6 @@ fn serve(
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
     // before the firmware is touched.
     let header = boot::read_header(disk.as_ref())?;
-    let names = config::server_names()?;
     let guest = Arc::new(SevGuest::open()?);
     let roots = triton_attest::Roots::pinned()?;
     // No verified VCEK, no boot: genesis, the leaf and the evidence all carry it.
@@ -198,6 +204,7 @@ fn serve(
                 &me,
                 config::RELEASE,
                 &min_tcb,
+                series.as_deref(),
             )
         }
         (_, None) => boot::start(
@@ -207,6 +214,7 @@ fn serve(
             &me,
             config::RELEASE,
             &min_tcb,
+            series.as_deref(),
         ),
         (_, Some(adopt)) => boot::start_adopting(
             disk.as_ref(),
@@ -217,6 +225,7 @@ fn serve(
             &min_tcb,
             adopt,
             &roots,
+            series.as_deref(),
         ),
     };
     let boot::Booted { state, origin, .. } = booted?;
@@ -224,13 +233,25 @@ fn serve(
 
     let dir = disk.state_dir();
     if origin == Origin::Genesis {
-        let path =
-            boot::write_genesis_record(dir, &state.tmk, config::RELEASE, reports.as_ref(), &roots)?;
+        let label = boot::pending_series(dir)?;
+        let path = boot::write_genesis_record(
+            dir,
+            &state.tmk,
+            config::RELEASE,
+            &label,
+            reports.as_ref(),
+            &roots,
+        )?;
         console!("triton-kbs-keyd: wrote {}", path.display());
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
     boot::check_authority(&record.doc, state.generation)?;
+    boot::check_series(&record.doc, series.as_deref())?;
+    // The leaf names and the ticket audience come from the record, never from the host.
+    let names = config::server_names(&record.doc.series)?;
+    let services = supervise::name_audience(services, names.audience()?);
     console!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
+    console!("triton-kbs-keyd: series {}", record.doc.series);
     let chain_doc = handoff::adopt::load_chain(
         dir,
         &record.hash()?,

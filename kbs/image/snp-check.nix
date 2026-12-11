@@ -1,13 +1,15 @@
 # The SNP hardware check: an OCI image that boots the diagnostic and release images under SEV-SNP
 # through the launcher, runs the diagnostic matrix and prints a PASS or FAIL verdict. The KBS release
 # never includes it. `kata` holds the Kata 4.2.0 reference parts (kata.nix); `qemu` is the VM image's QEMU.
-# `launcher` is the release launcher; `check` holds triton-kbs-check; `kbsHost` is the leaf's DNS name.
+# `launcher` is the release launcher; `check` holds triton-kbs-check; `kbsHost` is the leaf's DNS name
+# for the series `kbsSeries` of the scratch genesis.
 {
   pkgs,
   qemu,
   launcher,
   check,
   kbsHost,
+  kbsSeries,
   image,
   diagImage,
   diagMatrix,
@@ -28,7 +30,7 @@ let
           --set SSL_CERT_FILE ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt \
           --add-flags "snp-check --release ${image} --diag ${diagImage} --matrix ${diagMatrix} --kata ${kata}" \
           --add-flags "--launcher ${launcher}/bin/triton-kbs-launch --qemu ${qemu}/bin/qemu-system-x86_64" \
-          --add-flags "--kata-qemu ${kataQemu} --host ${kbsHost}"
+          --add-flags "--kata-qemu ${kataQemu} --host ${kbsHost} --series ${kbsSeries}"
       '';
 
   oci = pkgs.dockerTools.buildLayeredImage {

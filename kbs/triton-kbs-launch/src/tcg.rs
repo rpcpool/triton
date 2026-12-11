@@ -21,7 +21,7 @@ pub const MARKER: &str = "INSECURE TEST LAUNCHER";
 pub const USAGE: &str = "\
 usage: triton-kbs-launch-test run --image DIR --certs FILE [--disk FILE] [--memory MIB]
                               [--host-port PORT] [--bind ADDR] [--qemu PATH]
-                              [--guest-vceks FILE]
+                              [--guest-vceks FILE] [--series LABEL]
 INSECURE TEST LAUNCHER: QEMU TCG with no SEV-SNP. Never for production.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +52,7 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
             ("bind", true),
             ("qemu", true),
             ("guest-vceks", true),
+            ("series", true),
         ],
     )?;
     Ok(TestRun {
@@ -64,6 +65,7 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
             bind: f.bind()?,
             qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
             guest_vceks: f.get("guest-vceks").map(PathBuf::from),
+            series: crate::args::series(&f)?,
         },
     })
 }

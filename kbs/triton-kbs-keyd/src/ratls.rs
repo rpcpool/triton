@@ -228,6 +228,37 @@ impl ServerNames {
         }
         Ok(names)
     }
+
+    /// The names of the series `label`: each template in `templates` with the label filled in.
+    /// Every template holds the placeholder, so a leaf names its own series only.
+    pub fn for_series(templates: &str, label: &str) -> Result<Self> {
+        Self::filled(templates, |t| triton_attest::series::host_name(t, label))
+    }
+
+    /// The names of a VM in receive mode, which holds no series. No label gives these names.
+    pub fn for_receive(templates: &str) -> Result<Self> {
+        Self::filled(templates, triton_attest::series::receive_name)
+    }
+
+    fn filled(
+        templates: &str,
+        fill: impl Fn(&str) -> triton_attest::Result<String>,
+    ) -> Result<Self> {
+        let names: Vec<String> = templates
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|t| !t.is_empty())
+            .map(|t| fill(t).map_err(|e| Error::Config(e.to_string())))
+            .collect::<Result<_>>()?;
+        Self::parse(&names.join(" "))
+    }
+
+    /// The first DNS name: the audience of a writer ticket for this series.
+    pub fn audience(&self) -> Result<&str> {
+        let first = self.dns.first();
+        first
+            .map(String::as_str)
+            .ok_or_else(|| Error::Config("the server names hold no DNS name".into()))
+    }
 }
 
 /// The key holder's leaf issuer for one boot: the CA key, the per-boot HPKE key and every

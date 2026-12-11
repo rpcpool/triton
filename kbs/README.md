@@ -1,6 +1,19 @@
 # KBS
 
-The KBS VM holds one identity: the TMK that genesis made, sealed to the chip and the build in two header slots of its data disk.
+The KBS VM holds one series: the TMK that genesis made, sealed to the chip and the build in two header slots of its data disk.
+
+## Series
+
+A series is one TMK and everything descended from it. It starts at a genesis record and stays separate from every other series. One release serves any number of series.
+
+- The host names the series once, at the genesis boot, with the fw_cfg item `opt/one.triton/series`. `triton-kbs-launch --series a` passes it.
+- The label is a lowercase letter, then at most seven lowercase letters or digits.
+- Genesis writes the label into the genesis record, so the genesis hash covers it. A blank disk with no label powers off.
+- On every later boot the label comes from the genesis record. A host label that differs powers the VM off.
+- The RA-TLS leaf names `kbs-<series>.ontriton.io` alone. The writer accepts a ticket whose `aud` is that name.
+- The label is a name only. Clients pin the genesis hash.
+
+A generation is one VM that holds the key of the series. Each handoff raises it by one.
 
 ## Seal floor
 
@@ -15,10 +28,10 @@ Each build keeps a floor file on the encrypted data area: `seal-floor-<measureme
 
 The host picks the boot mode with the fw_cfg file `opt/one.triton/boot-mode`.
 
-- `receive`: the VM opens no data disk. The front serves only the offer and accept routes. The key holder checks one grant, returns the transfer seal in the accept answer and powers off.
+- `receive`: the VM opens no data disk and holds no series. Its leaf carries no evidence and names `kbs-receive-mode.ontriton.io`. The front serves only the offer and accept routes. The key holder checks one grant, returns the transfer seal in the accept answer and powers off. With a series label from the host it refuses the genesis record of another series.
 - `genesis-prerelease`: genesis may run under a pre-release tag. Without it, genesis needs a stable tag.
 - No file: the VM serves the identity of its data disk.
 
-The driver relays four messages: the sender's nonce, the receiver's offer, the sender's grant and the receiver's acceptance. It then boots the receiver on a copy of the identity's data disk with `opt/one.triton/adopt-seal`: `TKBSADPT`, the seal length as u32 LE, the seal, and the chain JSON with the new record. The boot adopts the seal when it opens on this chip and build and holds a later generation than every slot. It checks the chain from genesis, stores it as `chain.json` and serves it at `/.well-known/triton-kbs/chain`.
+The driver relays four messages: the sender's nonce, the receiver's offer, the sender's grant and the receiver's acceptance. It then boots the receiver on a copy of the identity's data disk with `opt/one.triton/adopt-seal`: `TKBSADPT`, the seal length as u32 LE, the seal, and the chain JSON with the new record. The boot adopts the seal when it opens on this chip and build and holds a later generation than every slot. It checks the chain from genesis, stores it as `chain.json` and serves it at `/.well-known/triton-kbs/chain`. Its leaf names the series of the genesis record on that disk.
 
 The host supplies the sender address and the genesis id. The receiver trusts neither: it checks the sender's report, chip, TCB floor and build, and it checks that the received TMK derives the keys of the genesis record.

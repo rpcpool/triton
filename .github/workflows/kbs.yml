@@ -776,19 +776,23 @@ jobs:
           cp $d/test-guest-vceks.bin guests.bin
           head -c -1 guests.bin > guests-truncated.bin
           guests() { echo "-fw_cfg name=opt/one.triton/guest-vceks,file=$1"; }
+          # The series label of a genesis boot. A later boot takes the series from its genesis record.
+          series() { echo "-fw_cfg name=opt/one.triton/series,string=$1"; }
+          # The DNS names of a saved leaf must be the host name of series a and no other name.
+          names_series_a() { test "$(grep -oE 'DNS:[^, ]+' "$1")" = 'DNS:kbs-a.ontriton.io'; }
           # Polls the forwarded port while QEMU runs. When the guest answers, it saves the genesis
           # record and the leaf, then requests evidence for the nonce that ends the probe's wait.
           forwarded_nonce=f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0
           client() {
-            local url="https://kbs.ontriton.io:$fwd/.well-known/triton-kbs"
+            local url="https://kbs-a.ontriton.io:$fwd/.well-known/triton-kbs"
             for _ in $(seq 900); do
-              if curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-genesis.json "$url/genesis"; then
-                curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-chain.json "$url/chain" || true
-                openssl s_client -connect "127.0.0.1:$fwd" -servername kbs.ontriton.io < /dev/null 2> /dev/null |
+              if curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$fwd:127.0.0.1" -o fwd-genesis.json "$url/genesis"; then
+                curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$fwd:127.0.0.1" -o fwd-chain.json "$url/chain" || true
+                openssl s_client -connect "127.0.0.1:$fwd" -servername kbs-a.ontriton.io < /dev/null 2> /dev/null |
                   openssl x509 -noout -ext subjectAltName > fwd-san.txt
                 # The test key holder waits for this nonce. The front that serves it is the released one.
                 for _ in $(seq 30); do
-                  if curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-evidence.json "$url/evidence?nonce=$forwarded_nonce"; then break; fi
+                  if curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$fwd:127.0.0.1" -o fwd-evidence.json "$url/evidence?nonce=$forwarded_nonce"; then break; fi
                   sleep 1
                 done
                 return 0
@@ -830,7 +834,7 @@ jobs:
             grep -Fx 'triton-kbs-keyd: test: request over the forwarded port' console.log
             grep -Fx 'triton-kbs-keyd: test: outbound connection to the host blocked' console.log
             jq -e '(.report | length) > 1000 and (.vcek_pem | startswith("-----BEGIN CERTIFICATE-----")) and (.binding | fromjson | .v == 1) and (keys == ["binding", "report", "vcek_pem"])' fwd-evidence.json
-            grep -F 'DNS:kbs.ontriton.io' fwd-san.txt
+            names_series_a fwd-san.txt
             if grep -F 'IP Address' fwd-san.txt; then exit 1; fi
             hash=$(python3 -c 'import hashlib, json, sys; print(hashlib.sha512(b"triton-kbs/v1 genesis" + json.load(open(sys.argv[1]))["doc"].encode()).hexdigest())' fwd-genesis.json)
             grep -Fx "triton-kbs-keyd: genesis $hash" console.log
@@ -855,7 +859,8 @@ jobs:
             # The writer through the TLS proxy, and the admin ACL with the per-boot admin token.
             grep -F 'triton-kbs-writer: INSECURE TEST BUILD: trusts the test ticket key' console.log
             for line in 'put registry/auth 204' 'put secret/probe 204' 'put with another owner'"'"'s ticket 403' \
-              'put with a forged ticket 401' 'put with an expired ticket 401' 'put without a ticket 401' \
+              'put with a forged ticket 401' 'put with a ticket for no series 401' 'put with a ticket for another series 401' \
+              'put with an expired ticket 401' 'put without a ticket 401' \
               'put of 64 KiB + 1 413' 'put of an unknown type 404' 'delete registry/auth 204' 'delete of a missing resource 404'; do
               grep -Fx "triton-kbs-keyd: test: writer $line" console.log
             done
@@ -970,7 +975,7 @@ jobs:
           # powers off before genesis starts and the disk stays blank.
           truncate -s 128M blank.img
           # shellcheck disable=SC2046
-          boot $release $(disk blank.img)
+          boot $release $(disk blank.img) $(series a)
           network
           # The release kernel has Yama and Landlock, and the init forbids ptrace before any service starts.
           grep -F 'Yama: becoming mindful' console.log
@@ -984,7 +989,7 @@ jobs:
 
           echo '::group::Release initrd, no network device'
           # shellcheck disable=SC2046
-          NONIC=1 boot $release $(disk blank.img)
+          NONIC=1 boot $release $(disk blank.img) $(series a)
           fatal 'network: interface eth0 is missing'
           if grep -E 'INSECURE|EXT4-fs|genesis|TMK|/dev/sev-guest' console.log; then exit 1; fi
           no_trustee
@@ -1018,17 +1023,28 @@ jobs:
           # The VCEK check runs before genesis, so a bad table leaves the disk blank.
           truncate -s 128M badcerts.img
           # shellcheck disable=SC2046
-          boot $test $(disk badcerts.img) $(certs certs-truncated.bin)
+          boot $test $(disk badcerts.img) $(certs certs-truncated.bin) $(series a)
           fatal 'attestation: host certificate table: certificate past the end'
           if grep -E 'EXT4-fs|test: (genesis|boot count)|header is blank' console.log; then exit 1; fi
           no_trustee
           cmp badcerts.img <(head -c 128M /dev/zero)
           echo '::endgroup::'
 
+          echo '::group::Test initrd, a blank disk without a series label'
+          # Genesis takes no default series, so a blank disk without a label stays blank.
+          truncate -s 128M unlabelled.img
+          # shellcheck disable=SC2046
+          boot $test $(disk unlabelled.img) $(certs certs.bin)
+          fatal 'genesis refused: a new series needs a label, and the host passed none in opt/one.triton/series'
+          if grep -E 'EXT4-fs|test: (genesis|boot count)|header is blank' console.log; then exit 1; fi
+          no_trustee
+          cmp unlabelled.img <(head -c 128M /dev/zero)
+          echo '::endgroup::'
+
           echo '::group::Test initrd, genesis on a blank disk'
           truncate -s 128M data.img
           # shellcheck disable=SC2046
-          boot $test $(disk data.img) $(certs certs.bin) $(guests guests.bin)
+          boot $test $(disk data.img) $(certs certs.bin) $(guests guests.bin) $(series a)
           grep -F 'triton-kbs-keyd: INSECURE TEST BUILD' console.log
           grep -Fx 'triton-kbs-keyd: test: staged 1 guest VCEKs for Trustee' console.log
           grep -xE 'triton-kbs-keyd: test: VCEK from fw_cfg: Milan chip [0-9a-f]{128} tcb bl=3 tee=0 snp=8 ucode=115' console.log
@@ -1036,6 +1052,7 @@ jobs:
           grep -Fx 'triton-kbs-keyd: test: genesis formatted the data disk' console.log
           grep -Fx 'triton-kbs-keyd: test: wrote the genesis record' console.log
           first_genesis=$(genesis)
+          grep -Fx 'triton-kbs-keyd: series a' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 1' console.log
           probes
           if grep -F 'survived the restart' console.log; then exit 1; fi
@@ -1056,8 +1073,9 @@ jobs:
           grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 2' console.log
           grep -Fx 'triton-kbs-keyd: test: staged 0 guest VCEKs for Trustee' console.log
-          # A sealed disk keeps its genesis record and hash.
+          # A sealed disk keeps its genesis record and hash, and takes its series from the record.
           test "$(genesis)" = "$first_genesis"
+          grep -Fx 'triton-kbs-keyd: series a' console.log
           # The genesis boot tampered with the stored policy. The init restores it before Trustee starts.
           probes
           # The resource that the genesis boot wrote is still on the encrypted disk.
@@ -1065,6 +1083,16 @@ jobs:
           if grep -E 'genesis formatted|header is blank|wrote the genesis record|ignored|unusable' console.log; then exit 1; fi
           test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
           test "$(uuid)" = "$first"
+          echo '::endgroup::'
+
+          echo '::group::Test initrd, a host label for another series'
+          # The series of a sealed disk is in its genesis record. Another label from the host stops the boot.
+          cp data.img relabelled.img
+          # shellcheck disable=SC2046
+          boot $test $(disk relabelled.img) $(series b)
+          fatal 'series: the host passed series b, and the genesis record of this disk names series a'
+          if grep -E 'triton-kbs-keyd: series |test: boot count' console.log; then bad "a disk of series a booted as series b"; fi
+          no_trustee
           echo '::endgroup::'
 
           echo '::group::Release initrd, sealed disk'
@@ -1150,11 +1178,11 @@ jobs:
               -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile= \
               "$@" -serial "file:$name.raw"
           }
-          at() { local port=$1 path=$2; shift 2; curl -sfk --max-time 30 --resolve "kbs.ontriton.io:$port:127.0.0.1" "$@" "https://kbs.ontriton.io:$port/.well-known/triton-kbs/$path"; }
+          at() { local port=$1 path=$2; shift 2; curl -sfk --max-time 30 --resolve "kbs-a.ontriton.io:$port:127.0.0.1" "$@" "https://kbs-a.ontriton.io:$port/.well-known/triton-kbs/$path"; }
           # Waits until the VM behind the port answers HTTPS with any status.
           up() {
             for _ in $(seq 600); do
-              if [ "$(curl -sk --max-time 5 --resolve "kbs.ontriton.io:$1:127.0.0.1" -o /dev/null -w '%{http_code}' "https://kbs.ontriton.io:$1/" || true)" != 000 ]; then return 0; fi
+              if [ "$(curl -sk --max-time 5 --resolve "kbs-a.ontriton.io:$1:127.0.0.1" -o /dev/null -w '%{http_code}' "https://kbs-a.ontriton.io:$1/" || true)" != 000 ]; then return 0; fi
               sleep 1
             done
             return 1
@@ -1162,9 +1190,17 @@ jobs:
           evidence() { at "$1" "evidence?nonce=$2" -o "$3"; jq -r ".binding | fromjson | \"\\(.generation) \\(.grants)\"" "$3"; }
           # shellcheck disable=SC2046
           vm sender 18445 $(disk sender.img) $(testmode) & sender_pid=$!
-          vm receiver 18446 -fw_cfg name=opt/one.triton/boot-mode,file=boot-mode.txt & receiver_pid=$!
+          # The host starts the receiver for series a. The label is a guard: the receiver holds no series yet.
+          # shellcheck disable=SC2046
+          vm receiver 18446 -fw_cfg name=opt/one.triton/boot-mode,file=boot-mode.txt $(series a) & receiver_pid=$!
           up 18445
           up 18446
+          # The sender's leaf names series a. The leaf of a VM in receive mode names no series.
+          san() { openssl s_client -connect "127.0.0.1:$1" -servername kbs-a.ontriton.io < /dev/null 2> /dev/null | openssl x509 -noout -ext subjectAltName; }
+          san 18445 > sender-san.txt
+          names_series_a sender-san.txt
+          san 18446 > receive-mode-san.txt
+          test "$(grep -oE 'DNS:[^, ]+' receive-mode-san.txt)" = 'DNS:kbs-receive-mode.ontriton.io' || bad "a VM in receive mode names $(cat receive-mode-san.txt)"
           at 18445 genesis -o sender-genesis.json
           at 18445 chain -o sender-chain.json
           before=$(evidence 18445 "$(printf 'e1%.0s' $(seq 32))" before.json)
@@ -1253,6 +1289,9 @@ jobs:
           grep -xE 'triton-kbs-keyd: adopted generation 1 into data disk slot [AB] generation [0-9]+' console.log
           grep -xE 'triton-kbs-keyd: generation 1 with [0-9]+ grants' console.log
           test "$(genesis)" = "$first_genesis"
+          # The receiver got no label from the host. It presents the series of the genesis record that it adopted.
+          grep -Fx 'triton-kbs-keyd: series a' console.log
+          names_series_a fwd-san.txt
           test "$(binding generation)" = 1
           test "$(binding chain_head)" = "$(cat head.txt)"
           jq -e --slurpfile a adopt-chain.json '. == $a[0]' fwd-chain.json
@@ -1485,6 +1524,12 @@ jobs:
           cat help.log
           test "$status" -eq 2
           grep -xF 'triton-kbs-launch: unrecognized argument: --certs' help.log
+          # A malformed series label is a usage error before any launch step.
+          status=0
+          docker run --rm triton-kbs-vm:release --disk /x --series a,file=/x > series.log 2>&1 || status=$?
+          cat series.log
+          test "$status" -eq 2
+          grep -F 'triton-kbs-launch: --series: ' series.log
           if grep -F 'INSECURE TEST LAUNCHER' err.log help.log; then exit 1; fi
 
       - name: Boot the test entrypoint under TCG
@@ -1498,7 +1543,7 @@ jobs:
           truncate -s 128M data/tcg.img
           status=0
           timeout 600 docker run --rm -v "$PWD/data:/data" -v "$PWD/certs.bin:/certs.bin:ro" -v "$PWD/guests.bin:/guests.bin:ro" triton-kbs-vm-test:test \
-            --disk /data/tcg.img --certs /certs.bin --guest-vceks /guests.bin > raw.log 2> err.log || status=$?
+            --disk /data/tcg.img --certs /certs.bin --guest-vceks /guests.bin --series a > raw.log 2> err.log || status=$?
           cat err.log
           tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
           cat console.log
@@ -1508,6 +1553,7 @@ jobs:
           grep -E '^triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS [0-9a-f]{64}$' err.log
           grep -F 'name=opt/one.triton/snp-certs,file=/certs.bin' err.log
           grep -F 'name=opt/one.triton/guest-vceks,file=/guests.bin' err.log
+          grep -F 'name=opt/one.triton/series,string=a' err.log
           grep -Fx 'Run /sbin/tini as init process' console.log
           grep -Fx 'triton-kbs-keyd: network eth0 10.0.2.15/24 via 10.0.2.2' console.log
           grep -Fx 'triton-kbs-keyd: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off' console.log

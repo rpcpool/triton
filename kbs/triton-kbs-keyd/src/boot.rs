@@ -20,7 +20,7 @@ use crate::{Error, Result};
 
 /// The genesis record on the encrypted data area. The genesis endpoint serves it.
 pub const GENESIS_RECORD_FILE: &str = "genesis.json";
-/// Written before the genesis slot and removed once `genesis.json` is durable.
+/// Holds the series label. Written before the genesis slot and removed once `genesis.json` is durable.
 pub const GENESIS_PENDING_FILE: &str = "genesis-pending";
 /// The layout marker on the data area: `{"release":..,"v":..}`, written at genesis.
 pub const FORMAT_FILE: &str = "format.json";
@@ -168,6 +168,37 @@ pub fn check_genesis_tag(release: &str, prerelease_ok: bool) -> Result<()> {
     Ok(())
 }
 
+/// The fw_cfg file with the series label. Genesis needs it; a later boot only compares it.
+pub const FW_CFG_SERIES: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/series/raw";
+
+/// Parses the label file: one label, with or without a line end.
+pub fn parse_series(raw: Option<&[u8]>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let label = std::str::from_utf8(raw.strip_suffix(b"\n").unwrap_or(raw))
+        .map_err(|_| Error::Series("the host passed a label that is not UTF-8".into()))?;
+    triton_attest::series::check_label(label).map_err(|e| Error::Series(e.to_string()))?;
+    Ok(Some(label.to_owned()))
+}
+
+/// Reads the label that the host passed, if any. A malformed label stops the boot.
+pub fn read_series() -> Result<Option<String>> {
+    parse_series(crate::endorse::read_fw_cfg_bounded(FW_CFG_SERIES, 16)?.as_deref())
+}
+
+/// The series of this instance is the one in its genesis record. A host label is a guard
+/// only: one that differs from the record stops the boot.
+pub fn check_series(doc: &GenesisDoc, host: Option<&str>) -> Result<()> {
+    match host {
+        Some(label) if label != doc.series => Err(Error::Series(format!(
+            "the host passed series {label}, and the genesis record of this disk names series {}",
+            doc.series
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The fw_cfg file with the boot mode. The host picks the mode, and no mode gives it a key.
 pub const FW_CFG_BOOT_MODE: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/boot-mode/raw";
 
@@ -271,7 +302,8 @@ pub fn read_header(disk: &dyn Storage) -> Result<Header> {
     Ok(Header::Sealed(Slots(slots)))
 }
 
-/// Gets TMK from `header`: genesis on a blank header, otherwise [`boot`].
+/// Gets TMK from `header`: genesis on a blank header, otherwise [`boot`]. `series` is the
+/// label that the host passed. Genesis needs it and takes no default.
 pub fn start(
     disk: &dyn Storage,
     header: &Header,
@@ -279,11 +311,19 @@ pub fn start(
     me: &Identity,
     release: &str,
     min_tcb: &Tcb,
+    series: Option<&str>,
 ) -> Result<Booted> {
     match header {
         Header::Blank => {
+            let Some(series) = series else {
+                return Err(Error::Genesis(
+                    "a new series needs a label, and the host passed none in \
+                     opt/one.triton/series"
+                        .into(),
+                ));
+            };
             console!("triton-kbs-keyd: data disk header is blank: genesis");
-            let state = genesis(disk, psp, me, release, min_tcb)?;
+            let state = genesis(disk, psp, me, release, min_tcb, series)?;
             Ok(Booted {
                 state,
                 origin: Origin::Genesis,
@@ -467,6 +507,7 @@ pub fn start_adopting(
     min_tcb: &Tcb,
     adopt: &crate::handoff::adopt::Adopt,
     roots: &Roots,
+    series: Option<&str>,
 ) -> Result<Booted> {
     use crate::handoff::receive::TRANSFER_GENERATION;
     let Header::Sealed(slots) = header else {
@@ -519,6 +560,8 @@ pub fn start_adopting(
         )));
     }
     let record = load_genesis_record(dir, &state.tmk)?;
+    // The adopted series is the one in the record. A host label for another one writes nothing.
+    check_series(&record.doc, series)?;
     let chain = crate::handoff::adopt::check_chain(&adopt.chain, &record.hash()?, &state, roots)?;
     // The stored chain stays until the slot is durable.
     crate::handoff::adopt::stage_chain(dir, &chain)?;
@@ -584,16 +627,17 @@ pub fn commit(
     Ok((target, next))
 }
 
-/// Creates TMK on a disk whose slots are both blank: formats the data area, clears slot B and
-/// writes slot A at generation 1. The slot write comes last, so a failure before it leaves a
-/// blank header. It refuses a disk with any slot that is not blank.
+/// Creates TMK and stores the series label on a disk whose slots are both blank. The slot A
+/// write comes last, so a failure before it leaves a blank header.
 pub fn genesis(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
     me: &Identity,
     release: &str,
     min_tcb: &Tcb,
+    series: &str,
 ) -> Result<State> {
+    triton_attest::series::check_label(series).map_err(|e| Error::Genesis(e.to_string()))?;
     let slots = parse_slots(disk);
     if !slots.iter().all(|s| matches!(s.parsed, Ok(None))) {
         return Err(Error::Genesis("a header slot is not blank".into()));
@@ -609,7 +653,8 @@ pub fn genesis(
     disk.open(&disk_key(&state.tmk), true)?;
     write_format(disk.state_dir(), release)?;
     hold_floor(disk.state_dir(), me, &state)?;
-    write_atomic(&disk.state_dir().join(GENESIS_PENDING_FILE), b"", false)?;
+    let pending = disk.state_dir().join(GENESIS_PENDING_FILE);
+    write_atomic(&pending, series.as_bytes(), false)?;
     disk.write_slot(Slot::B, &[0; header::SECTOR])?;
     disk.write_slot(Slot::A, &sector)?;
     Ok(state)
@@ -620,14 +665,28 @@ pub(crate) fn exists(path: &Path) -> Result<bool> {
         .map_err(|e| Error::Io(path.display().to_string(), e))
 }
 
-/// The genesis doc for TMK: the genesis ID, the epoch 0 CA, token and registry keys, and the
-/// hash of this build's handoff authority descriptor.
-pub fn genesis_doc(tmk: &[u8; 32], release: &str) -> Result<GenesisDoc> {
+/// The series label that [`genesis`] stored for the record that is not written yet.
+pub fn pending_series(dir: &Path) -> Result<String> {
+    let path = dir.join(GENESIS_PENDING_FILE);
+    let mut raw = Vec::new();
+    fs::File::open(&path)
+        .and_then(|f| f.take(17).read_to_end(&mut raw))
+        .map_err(|e| Error::Io(path.display().to_string(), e))?;
+    let label = String::from_utf8(raw)
+        .map_err(|_| Error::Genesis("the stored series label is not UTF-8".into()))?;
+    triton_attest::series::check_label(&label).map_err(|e| Error::Genesis(e.to_string()))?;
+    Ok(label)
+}
+
+/// The genesis doc for TMK: the series label, the genesis ID, the epoch 0 CA, token and
+/// registry keys, and the hash of this build's handoff authority descriptor.
+pub fn genesis_doc(tmk: &[u8; 32], release: &str, series: &str) -> Result<GenesisDoc> {
     let keys = DerivedKeys::derive(tmk, 0);
     let doc = GenesisDoc {
         v: triton_attest::genesis::VERSION,
         genesis_id: genesis_id(tmk),
         release: release.to_owned(),
+        series: series.to_owned(),
         ca_epoch: 0,
         ca_pub: spki_b64(&keys.ca)?,
         token_pub: spki_b64(&keys.token)?,
@@ -638,18 +697,19 @@ pub fn genesis_doc(tmk: &[u8; 32], release: &str) -> Result<GenesisDoc> {
     Ok(doc)
 }
 
-/// Writes `genesis.json` for a boot whose origin is genesis, then clears the pending marker.
-/// The report binds the doc hash. It keeps a record that an interrupted boot already wrote.
+/// Writes `genesis.json` and clears the pending marker. The report binds the doc hash, which
+/// covers the series label. It keeps a record that an interrupted boot already wrote.
 pub fn write_genesis_record(
     dir: &Path,
     tmk: &[u8; 32],
     release: &str,
+    series: &str,
     reports: &dyn ReportSource,
     roots: &Roots,
 ) -> Result<PathBuf> {
     let path = dir.join(GENESIS_RECORD_FILE);
     if !exists(&path)? {
-        let doc = genesis_doc(tmk, release)?;
+        let doc = genesis_doc(tmk, release, series)?;
         let hash = doc.hash()?;
         let evidence = reports.report(&hash)?;
         // Check our own evidence before it is stored: VCEK chain, signature and REPORT_DATA.
@@ -680,7 +740,7 @@ pub fn write_genesis_record(
 }
 
 /// Reads `genesis.json` and checks that it names the keys of this TMK. The record keeps the
-/// handoff authority of the build that ran genesis, which may differ from this build's.
+/// series label and the handoff authority of genesis; the genesis hash covers both.
 pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> {
     let path = dir.join(GENESIS_RECORD_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
@@ -691,7 +751,7 @@ pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> 
     let record = GenesisRecord::from_json(&raw)?;
     let expected = GenesisDoc {
         handoff_authority: record.doc.handoff_authority.clone(),
-        ..genesis_doc(tmk, &record.doc.release)?
+        ..genesis_doc(tmk, &record.doc.release, &record.doc.series)?
     };
     if record.doc != expected {
         return Err(Error::Record("the stored record names other keys".into()));

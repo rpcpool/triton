@@ -19,7 +19,7 @@ const USAGE: &str = "usage: triton-kbs-check measure --launch FILE --ovmf FILE -
        triton-kbs-check launch-digest --launch FILE --vcpu-type TYPE --ovmf FILE --kernel FILE --initrd FILE --cmdline FILE
        triton-kbs-check vm-image --vm TARBALL --image DIR --launcher DIR [--test-vm TARBALL]
        triton-kbs-check snp-check --release DIR --diag DIR --matrix DIR --kata DIR --launcher FILE --qemu FILE
-           --kata-qemu FILE --host NAME
+           --kata-qemu FILE --host NAME --series LABEL
        triton-kbs-check classify --log FILE --dbg FILE --serial FILE
        triton-kbs-check verdict --input FILE
        triton-kbs-check verify --measurements FILE --genesis FILE --leaf FILE --evidence FILE --nonce HEX --host NAME";
@@ -162,6 +162,7 @@ fn main() -> ExitCode {
                 "qemu",
                 "kata-qemu",
                 "host",
+                "series",
             ],
         )
         .and_then(|f| {

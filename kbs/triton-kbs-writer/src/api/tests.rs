@@ -233,7 +233,9 @@ async fn harness_with(
         .with_state(shared.clone());
     tokio::spawn(async move { axum::serve(trustee, fake).await.unwrap() });
     let app = App::new(
-        Keys::from_json(testing::TEST_TICKET_KEYS).unwrap(),
+        Keys::from_json(testing::TEST_TICKET_KEYS)
+            .and_then(|keys| keys.for_audience(testing::TEST_AUDIENCE))
+            .unwrap(),
         Trustee::new(trustee_addr, AdminKey::from_signing_key(admin)).with_timeout(limit),
         clock,
         Index::open(&index).unwrap(),
@@ -607,7 +609,9 @@ async fn sizes_and_names_are_checked() {
 async fn trustee_down_is_502_for_writes_and_the_list_still_answers() {
     let index = index_dir();
     let app = App::new(
-        Keys::from_json(testing::TEST_TICKET_KEYS).unwrap(),
+        Keys::from_json(testing::TEST_TICKET_KEYS)
+            .and_then(|keys| keys.for_audience(testing::TEST_AUDIENCE))
+            .unwrap(),
         Trustee::new(
             "127.0.0.1:1".parse().unwrap(),
             AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 48]).unwrap()),

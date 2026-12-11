@@ -133,7 +133,8 @@ impl Fixture {
                 .map(|k| ((*k).to_owned(), dir.join(k).display().to_string()))
                 .collect();
         paths.insert("qemu".into(), dir.join("nix-qemu").display().to_string());
-        paths.insert("host".into(), "kbs.ontriton.io".into());
+        paths.insert("host".into(), "kbs-a.ontriton.io".into());
+        paths.insert("series".into(), "a".into());
         let work = dir.join("work").display().to_string();
         let cfg = Config::new(&paths, |name| match name {
             "KBS_CHECK_WORK" => Some(work.clone()),
@@ -239,11 +240,17 @@ fn a_base_run_that_reaches_the_report_boots_again_and_with_the_b_command_line() 
     assert_eq!(lines.last().unwrap(), "VERDICT FAIL");
     let work = f.cfg.work.display();
     let argv = format!(
-        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --cache {work}/kds-cache --memory 2048 --host-port 1 --bind 127.0.0.1 --qemu {} ",
+        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --series a --cache {work}/kds-cache --memory 2048 --host-port 1 --bind 127.0.0.1 --qemu {} ",
         f.cfg.launcher.display(),
         f.cfg.qemu.display()
     );
     has(&argv);
+    // The release run is the genesis run: its launcher gets the series label too.
+    let genesis_run = lines
+        .iter()
+        .find(|l| l.contains("run release-blank argv "))
+        .unwrap();
+    assert!(genesis_run.contains(" --series a "), "{genesis_run}");
 
     let runs = f.work("runs.jsonl");
     let first = format!(
@@ -494,13 +501,22 @@ fn settings_come_from_the_environment() {
     ]
     .iter()
     .map(|k| ((*k).to_owned(), format!("/{k}")))
+    .chain([("series".to_owned(), "b2".to_owned())])
     .collect();
     // A relative path counts from the folder that the check starts in.
     let here = std::env::current_dir().unwrap();
     let relative: BTreeMap<String, String> = paths
         .keys()
         .map(|k| (k.clone(), format!("in/{k}")))
+        .chain([("series".to_owned(), "b2".to_owned())])
         .collect();
+    // The label goes to the launcher as it is. A malformed one stops the check before any launch.
+    for bad in ["", "A", "in/series", "a,file=/x", "a23456789"] {
+        let mut named = paths.clone();
+        named.insert("series".into(), bad.into());
+        let err = Config::new(&named, |_| None).err().unwrap();
+        assert!(err.starts_with("--series: "), "{bad}: {err}");
+    }
     let cfg = Config::new(&relative, |n| {
         matches!(n, "KBS_CHECK_WORK" | "KBS_CHECK_CERT_CACHE").then(|| format!("in/{n}"))
     })
@@ -519,6 +535,7 @@ fn settings_come_from_the_environment() {
         assert_eq!(*got, here.join("in").join(name));
     }
     let cfg = Config::new(&paths, |_| None).unwrap();
+    assert_eq!(cfg.series, "b2");
     assert_eq!(cfg.work, Path::new("/work"));
     assert_eq!(cfg.cert_cache, Path::new("/work/kds-cache"));
     assert_eq!(

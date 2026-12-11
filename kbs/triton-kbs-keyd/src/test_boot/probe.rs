@@ -138,7 +138,10 @@ pub fn serve_and_probe(
     // TCG has no guest device. The stand-in starts open to all, and the lock must close it.
     super::confined::guest_device_stand_in()?;
     confine::lock_dev(crate::mounts::data_device(config::DATA_DEVICE)?)?;
-    let names = config::server_names()?;
+    // As in the release boot, the record names the series of the leaf and of the tickets.
+    let names = config::server_names(&record.doc.series)?;
+    let audience = names.audience()?.to_owned();
+    let services = supervise::name_audience(services, &audience);
     let issuer = |keys: &DerivedKeys| {
         Issuer::new(keys, state.state_version, &record.hash()?, RELEASE, &names)
     };
@@ -267,7 +270,10 @@ async fn probe(
     record: &GenesisRecord,
     verifier: Arc<crate::handoff::relverify::Spawned>,
 ) -> Result<()> {
-    let client = Client::new(port, ca)?;
+    // The client checks the leaf against the host name of the series in the record.
+    let host = config::server_names(&record.doc.series)?;
+    let host = host.audience()?;
+    let client = Client::new(port, ca, host)?;
     let started = Instant::now();
     let auth = loop {
         let response = client.tls("POST", "/kbs/v0/auth", &[], AUTH_BODY).await;
@@ -669,6 +675,14 @@ fn bearer(claims: &Claims) -> String {
     format!("Bearer {}", writer_testing::ticket(claims))
 }
 
+/// The claims of a test ticket for the series that `client` reaches.
+fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
+    Claims {
+        aud: client.host.clone(),
+        ..Claims::new(owner, iat)
+    }
+}
+
 const PROBE_VALUE: &str = "probe value";
 
 /// Checks the writer through the TLS proxy with test tickets, and Trustee's admin ACL with the
@@ -677,7 +691,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     let owner = writer_testing::TEST_OWNER;
     let list_path = format!("/triton/v1/resource/{owner}");
     let path = |kind: &str, tag: &str| format!("{list_path}/{kind}/{tag}");
-    let auth = || bearer(&Claims::new(owner, now()));
+    let auth = || bearer(&claims(client, owner, now()));
     let started = Instant::now();
     let listed = loop {
         match client
@@ -732,7 +746,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     }
     console!("triton-kbs-keyd: test: writer list after writes {}", r.body);
 
-    let other = bearer(&Claims::new(writer_testing::OTHER_OWNER, now()));
+    let other = bearer(&claims(client, writer_testing::OTHER_OWNER, now()));
     let r = client
         .tls(
             "PUT",
@@ -747,7 +761,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         writer_testing::sign(
             &writer_testing::forged_key(),
             &writer_testing::header(writer_testing::TEST_KID),
-            &Claims::new(owner, now()).to_value(),
+            &claims(client, owner, now()).to_value(),
         )
     );
     let r = client
@@ -759,7 +773,32 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         )
         .await?;
     expect("put with a forged ticket", &r, 401)?;
-    let expired = bearer(&Claims::new(owner, now() - 3600));
+    // A ticket for the name without a series, and one for a series that this VM is not.
+    let bare = "kbs.ontriton.io".to_owned();
+    let foreign = if client.host == writer_testing::TEST_AUDIENCE {
+        triton_attest::series::host_name(triton_attest::series::HOST_TEMPLATE, "zz")?
+    } else {
+        writer_testing::TEST_AUDIENCE.to_owned()
+    };
+    for (what, aud) in [
+        ("put with a ticket for no series", bare),
+        ("put with a ticket for another series", foreign),
+    ] {
+        let ticket = bearer(&Claims {
+            aud,
+            ..Claims::new(owner, now())
+        });
+        let r = client
+            .tls(
+                "PUT",
+                &path("secret", "probe"),
+                &[("authorization", &ticket)],
+                "x",
+            )
+            .await?;
+        expect(what, &r, 401)?;
+    }
+    let expired = bearer(&claims(client, owner, now() - 3600));
     let r = client
         .tls(
             "PUT",
@@ -858,7 +897,7 @@ async fn writer_index(client: &Client, state_dir: &Path) -> Result<()> {
     std::fs::write(secrets.join("orphan"), "").map_err(io)?;
     std::fs::remove_file(secrets.join("probe")).map_err(io)?;
     let list_path = format!("/triton/v1/resource/{owner}");
-    let auth = || bearer(&Claims::new(owner, now()));
+    let auth = || bearer(&claims(client, owner, now()));
     let r = client
         .tls("GET", &list_path, &[("authorization", &auth())], "")
         .await?;
@@ -1036,11 +1075,13 @@ impl Response {
 
 pub(super) struct Client {
     port: u16,
+    /// The name that the leaf must carry: the host of this series.
+    host: String,
     connector: TlsConnector,
 }
 
 impl Client {
-    fn new(port: u16, ca: &[u8]) -> Result<Self> {
+    fn new(port: u16, ca: &[u8], host: &str) -> Result<Self> {
         let mut roots = rustls::RootCertStore::empty();
         roots
             .add(CertificateDer::from(ca.to_vec()))
@@ -1052,6 +1093,7 @@ impl Client {
             .with_no_client_auth();
         Ok(Self {
             port,
+            host: host.to_owned(),
             connector: TlsConnector::from(Arc::new(config)),
         })
     }
@@ -1066,7 +1108,7 @@ impl Client {
     ) -> Result<Response> {
         let io = |e| Error::Io("test probe".into(), e);
         let name =
-            ServerName::try_from("kbs.ontriton.io").map_err(|e| Error::Tls(e.to_string()))?;
+            ServerName::try_from(self.host.clone()).map_err(|e| Error::Tls(e.to_string()))?;
         let exchange = async {
             let tcp = TcpStream::connect(("127.0.0.1", self.port))
                 .await

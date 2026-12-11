@@ -16,6 +16,9 @@ pub const TEST_OWNER: &str = "00000000-0000-4000-8000-000000000001";
 /// A second account, for the owner checks.
 pub const OTHER_OWNER: &str = "00000000-0000-4000-8000-000000000002";
 
+/// The audience of every test ticket: the host name of series `a`.
+pub const TEST_AUDIENCE: &str = "kbs-a.ontriton.io";
+
 /// The fixed test signing key. Its public half is in `tests/data/test-ticket-keys.json`.
 pub fn test_key() -> SigningKey {
     SigningKey::from_slice(&[0x11; 48]).expect("fixed test scalar")
@@ -30,6 +33,7 @@ pub fn forged_key() -> SigningKey {
 #[derive(Debug, Clone)]
 pub struct Claims {
     pub owner: String,
+    pub aud: String,
     pub iat: i64,
     pub ttl: i64,
     pub jti: String,
@@ -40,6 +44,7 @@ impl Claims {
     pub fn new(owner: &str, iat: i64) -> Self {
         Self {
             owner: owner.into(),
+            aud: TEST_AUDIENCE.into(),
             iat,
             ttl: 300,
             jti: format!("{:016x}{:016x}", iat, 0x5eed),
@@ -55,7 +60,7 @@ impl Claims {
             ("iss", json!(crate::ticket::ISSUER)),
             ("sub", json!(self.owner)),
             ("account_id", json!(self.owner)),
-            ("aud", json!(crate::ticket::AUDIENCE)),
+            ("aud", json!(self.aud)),
             ("iat", json!(self.iat)),
             ("exp", json!(self.iat + self.ttl)),
             ("jti", json!(self.jti)),

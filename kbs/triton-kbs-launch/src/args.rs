@@ -22,6 +22,9 @@ usage: triton-kbs-launch run --image DIR [--disk FILE] [options]
 run options:
   --image DIR          the kbs-image folder; every file must match its SHA256SUMS
   --disk FILE          the raw data disk; default $TRITON_KBS_DISK
+  --series LABEL       the series label, such as a; default $TRITON_KBS_SERIES. A blank disk
+                       needs it: genesis binds it for good. On a later boot it is only
+                       compared with the series of the disk.
   --memory MIB         guest memory; default 2048
   --host-port PORT     the host port forwarded to the guest listener; default 443
   --bind ADDR          the IPv4 address for the forwarded port; default all
@@ -62,6 +65,7 @@ pub struct Run {
     pub common: Common,
     pub image: PathBuf,
     pub disk: Option<PathBuf>,
+    pub series: Option<String>,
     pub memory: u32,
     pub host_port: u16,
     pub bind: Option<Ipv4Addr>,
@@ -162,9 +166,10 @@ impl Flags {
 }
 
 const COMMON: [(&str, bool); 3] = [("cache", true), ("device", true), ("product", true)];
-const RUN: [(&str, bool); 8] = [
+const RUN: [(&str, bool); 9] = [
     ("image", true),
     ("disk", true),
+    ("series", true),
     ("memory", true),
     ("host-port", true),
     ("bind", true),
@@ -195,6 +200,19 @@ pub fn disk(f: &Flags) -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("TRITON_KBS_DISK").map(PathBuf::from))
         .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// The series label: `--series`, else `$TRITON_KBS_SERIES`. A malformed label is a usage error.
+pub fn series(f: &Flags) -> Result<Option<String>, Usage> {
+    series_from(f.get("series"), std::env::var("TRITON_KBS_SERIES").ok())
+}
+
+fn series_from(flag: Option<&str>, env: Option<String>) -> Result<Option<String>, Usage> {
+    let Some(label) = flag.map(str::to_owned).or(env.filter(|l| !l.is_empty())) else {
+        return Ok(None);
+    };
+    triton_attest::series::check_label(&label).map_err(|e| Usage::Bad(format!("--series: {e}")))?;
+    Ok(Some(label))
 }
 
 /// Parses a TCB folder name such as `bl10_tee00_snp30_ucode88`, with `_fmcNN` on Turin only.
@@ -338,6 +356,7 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
                 common: common(&f)?,
                 image: f.required("image")?.into(),
                 disk: disk(&f),
+                series: series(&f)?,
                 memory: f.number("memory", 2048)?,
                 host_port: f.number("host-port", 443)?,
                 bind: f.bind()?,
@@ -385,9 +404,39 @@ mod tests {
     }
 
     #[test]
+    fn the_series_label_comes_from_the_flag_then_the_environment() {
+        let Command::Run(r) = parse(&args("run --image /i --series b2")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.series.as_deref(), Some("b2"));
+        let env = |v: &str| Some(v.to_owned());
+        assert_eq!(series_from(None, None).unwrap(), None);
+        assert_eq!(series_from(None, env("")).unwrap(), None);
+        assert_eq!(series_from(None, env("a")).unwrap().as_deref(), Some("a"));
+        let both = series_from(Some("b"), env("a")).unwrap();
+        assert_eq!(both.as_deref(), Some("b"));
+        for bad in ["A", "a b", "a,file=/etc/passwd", "kbs-a"] {
+            assert!(
+                matches!(series_from(None, env(bad)), Err(Usage::Bad(_))),
+                "{bad}"
+            );
+            assert!(
+                matches!(series_from(Some(bad), None), Err(Usage::Bad(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn bad_usage_fails() {
         for bad in [
             "run --image /i --certs /x",
+            "run --image /i --series A",
+            "run --image /i --series a-b",
+            "run --image /i --series a,string=b",
+            "run --image /i --series a23456789",
+            "run --image /i --series",
+            "run --image /i --series=",
             "run --disk /d",
             "run --image /i --image /j",
             "run --image /i --memory lots",

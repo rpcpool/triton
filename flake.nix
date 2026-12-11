@@ -105,7 +105,10 @@
         inherit pkgs kata qemu;
         launcher = kbs-launcher;
         check = kbs-check;
-        kbsHost = builtins.head (lib.splitString " " serverNames);
+        kbsSeries = snpCheckSeries;
+        kbsHost = builtins.replaceStrings [ "{series}" ] [ snpCheckSeries ] (
+          builtins.head (lib.splitString " " serverNameTemplates)
+        );
         inherit (image) image diagImage diagMatrix;
       };
 
@@ -117,9 +120,11 @@
         inherit (image) image;
       };
 
-      # The DNS names and IP addresses in the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
-      # Clients in the cluster connect by name too, so the leaf names no IP address.
-      serverNames = "kbs.ontriton.io";
+      # The DNS name templates of the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
+      # The series label of the genesis record replaces {series}, so one build serves every series.
+      serverNameTemplates = "kbs-{series}.ontriton.io";
+      # The series label of the scratch genesis in the SNP hardware check.
+      snpCheckSeries = "a";
 
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
 
@@ -180,7 +185,7 @@
           TRITON_KBS_DATA_FSTYPE = "ext4";
           # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
           TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer; /sbin/triton-kbs-front";
-          TRITON_KBS_SERVER_NAMES = serverNames;
+          TRITON_KBS_SERVER_NAME_TEMPLATES = serverNameTemplates;
         };
         configurePhase = ''
           runHook preConfigure

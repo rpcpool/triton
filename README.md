@@ -7,6 +7,12 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - `kbs/triton-kbs-launch`: the static host launcher for the KBS VM.
 - `crates/triton-attest`: the SNP report, certificate chain, TCB floor, RA-TLS and genesis record checks that the CLI and the KBS share.
 
+## KBS series
+
+- A series is one KBS master key and everything descended from it. It starts at a genesis record, and its genesis hash is the value that clients pin. A short label such as `a` names it.
+- A generation is one VM that holds the key of a series. Each handoff raises it by one.
+- Each series is served at `https://kbs-<series>.ontriton.io`. `triton kbs verify --series a` selects one.
+
 ## Build
 
 `rust-toolchain.toml` pins the toolchain, and rustup installs it on the first build. `nix develop` provides the pinned `bpf-linker` that the optional `shreds` feature needs.

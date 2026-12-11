@@ -324,6 +324,18 @@ pub async fn run(service: Service, policy: Policy) -> Error {
     }
 }
 
+/// Gives the writer among `services` the ticket audience of this series as an argument. The
+/// writer accepts a ticket for this audience only.
+pub fn name_audience(services: Vec<Service>, audience: &str) -> Vec<Service> {
+    let named = |mut s: Service| {
+        if s.path() == confine::WRITER_BINARY {
+            s.argv.push(audience.to_owned());
+        }
+        s
+    };
+    services.into_iter().map(named).collect()
+}
+
 /// Links the front among `services` to the key holder. A build without the front has no
 /// public listener, so it does not start.
 #[cfg(target_os = "linux")]
@@ -374,6 +386,17 @@ mod tests {
         max_failures: 3,
         healthy_after: Duration::from_secs(60),
     };
+
+    #[test]
+    fn only_the_writer_gets_the_ticket_audience() {
+        let commands = ["/sbin/kbs", confine::WRITER_BINARY, confine::FRONT_BINARY];
+        let services = commands.map(|c| Service::unconfined(&[c])).to_vec();
+        let named = name_audience(services, "kbs-a.ontriton.io");
+        let argv: Vec<&[String]> = named.iter().map(|s| s.argv.as_slice()).collect();
+        assert_eq!(argv[0], ["/sbin/kbs"]);
+        assert_eq!(argv[1], [confine::WRITER_BINARY, "kbs-a.ontriton.io"]);
+        assert_eq!(argv[2], [confine::FRONT_BINARY]);
+    }
 
     #[test]
     fn backoff_doubles_to_the_cap_then_gives_up() {

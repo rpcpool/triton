@@ -10,7 +10,9 @@ const NOW: i64 = 1_765_280_100;
 const IAT: i64 = 1_765_280_000;
 
 fn keys() -> Keys {
-    Keys::from_json(testing::TEST_TICKET_KEYS).unwrap()
+    Keys::from_json(testing::TEST_TICKET_KEYS)
+        .and_then(|keys| keys.for_audience(testing::TEST_AUDIENCE))
+        .unwrap()
 }
 
 fn claims() -> Claims {
@@ -29,7 +31,7 @@ fn with(f: impl FnOnce(&mut serde_json::Map<String, Value>)) -> String {
 
 /// The scheduler's exact bytes: serde_json without `preserve_order` sorts object keys.
 const GOLDEN_HEADER: &str = r#"{"alg":"ES384","kid":"triton-kbs-test-ticket-v1","typ":"JWT"}"#;
-const GOLDEN_CLAIMS: &str = r#"{"account_id":"00000000-0000-4000-8000-000000000001","aud":"kbs.ontriton.io","exp":1765280300,"iat":1765280000,"iss":"https://api.ontriton.io","jti":"5f0c1e2d3a4b5c6d7e8f901a2b3c4d5e","scope":"kbs:write","sub":"00000000-0000-4000-8000-000000000001"}"#;
+const GOLDEN_CLAIMS: &str = r#"{"account_id":"00000000-0000-4000-8000-000000000001","aud":"kbs-a.ontriton.io","exp":1765280300,"iat":1765280000,"iss":"https://api.ontriton.io","jti":"5f0c1e2d3a4b5c6d7e8f901a2b3c4d5e","scope":"kbs:write","sub":"00000000-0000-4000-8000-000000000001"}"#;
 /// GOLDEN_HEADER and GOLDEN_CLAIMS signed by the test key (RFC 6979, so the bytes are fixed).
 const GOLDEN: &str = include_str!("../../tests/data/golden-ticket.txt");
 
@@ -355,12 +357,65 @@ fn claims_are_checked() {
         assert_eq!(verify(&token), Err(want));
     }
     for ok in [
-        with(|c| drop(c.insert("aud".into(), json!(["x", AUDIENCE])))),
+        with(|c| drop(c.insert("aud".into(), json!(["x", testing::TEST_AUDIENCE])))),
         with(|c| drop(c.insert("scope".into(), json!("pull kbs:write")))),
         with(|c| drop(c.insert("scope".into(), json!(["kbs:write"])))),
         with(|c| drop(c.insert("extra".into(), json!({"any": 1})))),
     ] {
         assert!(verify(&ok).is_ok());
+    }
+}
+
+/// A ticket names the series of this writer. The bare name and another series are refused.
+#[test]
+fn a_ticket_for_another_series_or_for_no_series_is_refused() {
+    let aud = |aud: serde_json::Value| with(|c| drop(c.insert("aud".into(), aud)));
+    for other in [
+        json!("kbs.ontriton.io"),
+        json!("kbs-b.ontriton.io"),
+        json!(["kbs.ontriton.io", "kbs-b.ontriton.io"]),
+        json!("KBS-A.ontriton.io"),
+        json!("kbs-a.ontriton.io."),
+        json!("kbs-receive-mode.ontriton.io"),
+        json!(""),
+    ] {
+        assert_eq!(
+            verify(&aud(other.clone())),
+            Err(TicketError::Claim("aud")),
+            "{other}"
+        );
+    }
+    // The same ticket verifies at the writer of series b alone.
+    let b = Keys::from_json(testing::TEST_TICKET_KEYS)
+        .and_then(|keys| keys.for_audience("kbs-b.ontriton.io"))
+        .unwrap();
+    assert!(b.verify(&aud(json!("kbs-b.ontriton.io")), NOW).is_ok());
+    assert_eq!(
+        b.verify(&testing::ticket(&claims()), NOW),
+        Err(TicketError::Claim("aud"))
+    );
+}
+
+/// Keys without an audience verify no ticket, and an audience is a lowercase DNS name.
+#[test]
+fn the_audience_is_set_once_and_is_a_host_name() {
+    let unbound = Keys::from_json(testing::TEST_TICKET_KEYS).unwrap();
+    assert_eq!(unbound.audience(), None);
+    assert_eq!(
+        unbound.verify(&testing::ticket(&claims()), NOW),
+        Err(TicketError::Claim("aud"))
+    );
+    assert_eq!(keys().audience(), Some(testing::TEST_AUDIENCE));
+    for bad in [
+        "",
+        "kbs",
+        "Kbs-a.ontriton.io",
+        "kbs-a.ontriton.io.",
+        "kbs a.io",
+        "-a.io",
+        "a..io",
+    ] {
+        assert!(unbound.clone().for_audience(bad).is_err(), "{bad:?}");
     }
 }
 

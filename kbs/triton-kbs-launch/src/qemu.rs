@@ -17,6 +17,8 @@ pub const FW_CFG_RESERVED: [&str; 2] = [FW_CFG_BOOT_MODE, FW_CFG_ADOPT_SEAL];
 
 /// The fw_cfg file that the init reads the certificate table from.
 pub const FW_CFG_NAME: &str = "opt/one.triton/snp-certs";
+/// The fw_cfg item that the init reads the series label from.
+pub const FW_CFG_SERIES: &str = "opt/one.triton/series";
 /// The fw_cfg file that the init reads the guest VCEK list from.
 pub const FW_CFG_GUEST_VCEKS: &str = "opt/one.triton/guest-vceks";
 
@@ -50,7 +52,8 @@ impl Launch {
     }
 }
 
-/// The host-side choices: memory, the forwarded port, the QEMU binary and the guest VCEK list.
+/// The host-side choices: memory, the forwarded port, the QEMU binary, the guest VCEK list and
+/// the series label.
 /// fw_cfg files are not part of the launch measurement, so none of these changes the identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -59,6 +62,7 @@ pub struct Options {
     pub bind: Option<Ipv4Addr>,
     pub qemu: String,
     pub guest_vceks: Option<PathBuf>,
+    pub series: Option<String>,
 }
 
 /// The vCPU model for each product. `launch.json` lists the measured ones.
@@ -126,6 +130,10 @@ pub fn argv(
         return Err(err!(
             "--memory must be at least 128 and --host-port nonzero"
         ));
+    }
+    // The label goes into a QEMU argument, so only a well-formed one reaches the command.
+    if let Some(label) = &opts.series {
+        triton_attest::series::check_label(label).map_err(|e| err!("{e}"))?;
     }
     let image_dir = check_path("image", image)?;
     let certs = check_path("certificate table", certs)?;
@@ -204,6 +212,12 @@ pub fn argv(
             format!("name={FW_CFG_GUEST_VCEKS},file={path}"),
         ]);
     }
+    if let Some(label) = &opts.series {
+        argv.extend([
+            "-fw_cfg".into(),
+            format!("name={FW_CFG_SERIES},string={label}"),
+        ]);
+    }
     Ok(argv)
 }
 
@@ -257,6 +271,7 @@ mod tests {
             bind: None,
             qemu: "qemu-system-x86_64".into(),
             guest_vceks: None,
+            series: None,
         }
     }
 
@@ -323,6 +338,27 @@ mod tests {
                 "name=opt/one.triton/guest-vceks,file=/c/guest-vceks/ab.bin".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn the_series_label_is_a_fw_cfg_string() {
+        let f = Fixture::new("series");
+        assert!(!f.argv().iter().any(|a| a.contains(FW_CFG_SERIES)));
+        let mut o = opts();
+        o.series = Some("a".into());
+        let argv = f.argv_with(&o).unwrap();
+        assert_eq!(
+            argv[argv.len() - 2..],
+            [
+                "-fw_cfg".to_owned(),
+                "name=opt/one.triton/series,string=a".to_owned()
+            ]
+        );
+        // A label that could add a QEMU option makes no command.
+        for bad in ["", "A", "a,file=/etc/shadow", "a b", "a23456789"] {
+            o.series = Some(bad.into());
+            assert!(f.argv_with(&o).is_err(), "{bad}");
+        }
     }
 
     #[test]

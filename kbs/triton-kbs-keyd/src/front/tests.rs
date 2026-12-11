@@ -23,7 +23,7 @@ const RELEASE: &str = "kbs-v0.1.0";
 
 fn context_with(reports: Arc<dyn ReportSource>, limits: Limits) -> Arc<Context> {
     let keys = DerivedKeys::derive(&[5; 32], 0);
-    let names = ServerNames::parse("kbs.ontriton.io").unwrap();
+    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
     let issuer = Issuer::new(&keys, 0, &[0x11; 64], RELEASE, &names).unwrap();
     Arc::new(Context::new(
         issuer,

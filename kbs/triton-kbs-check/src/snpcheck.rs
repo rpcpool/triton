@@ -45,6 +45,8 @@ pub struct Config {
     pub kata_qemu: PathBuf,
     /// The DNS name of the RA-TLS leaf.
     pub host: String,
+    /// The series label that every launch passes. The scratch genesis of the release run binds it.
+    pub series: String,
     pub work: PathBuf,
     pub run_timeout: Duration,
     pub release_timeout: Duration,
@@ -97,6 +99,7 @@ impl Config {
             qemu: path("qemu")?,
             kata_qemu: path("kata-qemu")?,
             host: paths["host"].clone(),
+            series: series(&paths["series"])?,
             run_timeout: Duration::from_secs(number(&env, "KBS_CHECK_RUN_TIMEOUT", 120)?),
             release_timeout: Duration::from_secs(number(&env, "KBS_CHECK_RELEASE_TIMEOUT", 300)?),
             debug_lines: number(&env, "KBS_CHECK_DEBUGCON_LINES", 200)?,
@@ -105,6 +108,12 @@ impl Config {
             work,
         })
     }
+}
+
+/// A series label as the launcher takes it. A malformed label stops the check before any launch.
+fn series(label: &str) -> std::result::Result<String, String> {
+    triton_attest::series::check_label(label).map_err(|e| format!("--series: {e}"))?;
+    Ok(label.to_owned())
 }
 
 /// One launch: the layer choices of a run, from `key=value` words.
@@ -653,6 +662,8 @@ impl<W: Write> Check<'_, W> {
         argv.extend([
             "--disk".to_owned(),
             disk,
+            "--series".to_owned(),
+            cfg.series.clone(),
             "--cache".to_owned(),
             cfg.cert_cache.display().to_string(),
         ]);
