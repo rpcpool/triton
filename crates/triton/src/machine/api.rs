@@ -85,6 +85,9 @@ impl std::fmt::Debug for KbsTicket {
     }
 }
 
+/// The longest pull token the API issues: 30 days.
+pub const MAX_PULL_TTL_SECONDS: u64 = 30 * 24 * 3600;
+
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
 
@@ -146,6 +149,13 @@ impl Client {
         if let Some(ttl) = ttl_seconds {
             body["ttl_seconds"] = ttl.into();
         }
+        self.must(Method::POST, "/v1/registry/token", Some(&body))
+            .await
+    }
+
+    /// A pull-only token for the caller's repositories, valid for `ttl_seconds`.
+    pub async fn registry_pull_token(&self, ttl_seconds: u64) -> anyhow::Result<RegistryToken> {
+        let body = serde_json::json!({ "scope": "pull", "ttl_seconds": ttl_seconds });
         self.must(Method::POST, "/v1/registry/token", Some(&body))
             .await
     }
@@ -304,7 +314,7 @@ fn snippet(body: &[u8]) -> String {
     }
 }
 
-/// A mock Triton API for the account and the KBS write ticket.
+/// A mock Triton API for the account, the KBS write ticket and registry tokens.
 #[cfg(test)]
 pub(crate) mod mock {
     use std::sync::{Arc, Mutex};
@@ -317,6 +327,9 @@ pub(crate) mod mock {
     use super::{Client, Token};
 
     pub(crate) const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    /// The registry user of every token. It differs from [`OWNER`] to show which one is used.
+    pub(crate) const REGISTRY_USER: &str = "registry-user-1";
+    pub(crate) const MACHINE: &str = "0123456789abcdef";
 
     /// Each call: its name and its JSON body.
     pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
@@ -325,11 +338,37 @@ pub(crate) mod mock {
         h.get("x-token").is_some_and(|v| v == "tok-1")
     }
 
-    /// Serves the API for [`OWNER`].
-    pub(crate) async fn serve() -> (Client, Seen) {
+    /// Serves the API for [`OWNER`]. Registry tokens name `registry`.
+    pub(crate) async fn serve(registry: &'static str) -> (Client, Seen) {
+        serve_machine(registry, None).await
+    }
+
+    /// [`serve`] with the machine [`MACHINE`], whose record carries `init_data`.
+    pub(crate) async fn serve_machine(
+        registry: &'static str,
+        init_data: Option<String>,
+    ) -> (Client, Seen) {
         let seen = Seen::default();
-        let s1 = seen.clone();
+        let (s1, s2, s3) = (seen.clone(), seen.clone(), seen.clone());
+        let machine = move |status: &str| {
+            Json(json!({
+                "id": MACHINE, "owner": OWNER, "status": status, "init_data": init_data,
+                "spec": {"image": "registry.ontriton.io/a/b@sha256:00", "vcpus": 1, "memory_mb": 512},
+            }))
+        };
+        let started = machine.clone();
         let app = axum::Router::new()
+            .route(
+                &format!("/v1/machines/{MACHINE}"),
+                get(move || async move { machine("stopped") }),
+            )
+            .route(
+                &format!("/v1/machines/{MACHINE}/start"),
+                post(move || async move {
+                    s3.lock().unwrap().push(("start".into(), Value::Null));
+                    started("starting")
+                }),
+            )
             .route(
                 "/v1/account",
                 get(|h: HeaderMap| async move {
@@ -348,6 +387,20 @@ pub(crate) mod mock {
                             Json(json!({
                                 "ticket": crate::kbs::write::double::ticket_for(OWNER, &audience),
                                 "expires_at": 1_900_000_000,
+                            }))
+                        })
+                        .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                }),
+            )
+            .route(
+                "/v1/registry/token",
+                post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+                    s2.lock().unwrap().push(("registry-token".into(), b));
+                    authed(&h)
+                        .then(|| {
+                            Json(json!({
+                                "registry": registry, "username": REGISTRY_USER, "token": "pull-jwt",
+                                "expires_at": "2027-01-08T12:00:00Z",
                             }))
                         })
                         .ok_or(axum::http::StatusCode::UNAUTHORIZED)
@@ -539,10 +592,12 @@ mod tests {
         assert_eq!(c.account().await.unwrap(), OWNER);
         let t = c.registry_push_token().await.unwrap();
         assert_eq!((t.username.as_str(), t.token.as_str()), (OWNER, "jwt-1"));
+        c.registry_pull_token(MAX_PULL_TTL_SECONDS).await.unwrap();
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].0, "account");
         assert_eq!(seen[1].0, "registry-token");
         assert_eq!(seen[1].4, json!({"scope": "push"}));
+        assert_eq!(seen[2].4, json!({"scope": "pull", "ttl_seconds": 2592000}));
         for (what, tok, auth, owner, _) in seen.iter() {
             assert_eq!(tok.as_deref(), Some("tok-1"), "{what}");
             assert_eq!((auth, owner), (&None, &None), "{what}");
@@ -584,7 +639,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_kbs_ticket_comes_from_the_token_and_never_prints() {
-        let (c, seen) = mock::serve().await;
+        let (c, seen) = mock::serve("registry.ontriton.io").await;
         let t = c.kbs_ticket("b").await.unwrap();
         crate::kbs::write::check_ticket(&t.ticket, "kbs-b.ontriton.io").unwrap();
         assert!(crate::kbs::write::check_ticket(&t.ticket, "kbs-a.ontriton.io").is_err());

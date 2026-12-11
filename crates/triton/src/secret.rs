@@ -495,7 +495,7 @@ mod tests {
 
     async fn session(genesis: &str) -> (Session, double::Store) {
         let (writer, store) = double::writer().await;
-        let (api, _) = mock::serve().await;
+        let (api, _) = mock::serve("registry.ontriton.io").await;
         let owner = api.account().await.unwrap();
         let ticket = api.kbs_ticket(writer.series()).await.unwrap().ticket;
         let s = Session {

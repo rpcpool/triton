@@ -7,7 +7,8 @@ use toml::{Table, Value};
 
 use super::api::Client;
 use super::initdata::{self, InitData};
-use super::{kbs, render, store, template};
+use super::registry::Resolver;
+use super::{genpolicy, kbs, push, render, store, template};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -79,12 +80,26 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     }
     // `create` names the owner from the scheduler, so the record's owner rebuilds the same claim.
     let owner = (!m.owner.is_empty()).then_some(m.owner.as_str());
-    let base = kbs::initdata_toml(&m.id, owner, kbs.as_ref())?;
+    let base = kbs::initdata_toml(&m.id, owner, kbs.as_ref().map(|r| &r.kbs))?;
     let tpl = client
         .pod_template()
         .await
         .context("get the pod template")?;
     let tools = args.tools.tools().await?;
+    // genpolicy pulls the image. A short pull token serves when Docker has no credential.
+    let own = m
+        .spec
+        .image
+        .starts_with(&format!("{}/", push::DEFAULT_REGISTRY));
+    let fallback = match own {
+        true => kbs::mint_local_pull(client).await.ok(),
+        false => None,
+    };
+    let others = genpolicy::other_images()?;
+    let others: Vec<&str> = others.iter().map(String::as_str).collect();
+    let auth = Resolver::new()?
+        .for_genpolicy(&m.spec.image, fallback.as_ref(), &others)
+        .await?;
     let local = render::init_data(
         &tools,
         &tpl.template,
@@ -96,6 +111,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
             memory_mb: m.spec.memory_mb,
         },
         &base,
+        auth.as_ref(),
     )
     .await?
     .init;
