@@ -133,6 +133,8 @@ jobs:
           set -euo pipefail
           nix build -L --no-update-lock-file .#kbs-image .#kbs
           nix build -L --no-update-lock-file --no-link .#kbs-tests .#kbs-relverify-tests
+          # The Python reference tool gives every MEASUREMENT that triton-kbs-check wrote.
+          cat "$(nix build -L --no-update-lock-file --no-link --print-out-paths .#kbs-measurements-check)"
           (cd result && sha256sum -c SHA256SUMS)
 
       - name: Build and check the VM image
@@ -140,7 +142,8 @@ jobs:
         run: |
           set -euo pipefail
           build() { nix build -L --no-update-lock-file --no-link --print-out-paths ".#$1"; }
-          kbs/image/check-vm-image.sh "$(build kbs-vm)" "$(readlink -f result)" "$(build kbs-launcher)"
+          "$(build kbs-check)/bin/triton-kbs-check" vm-image --vm "$(build kbs-vm)" --image "$(readlink -f result)" \
+            --launcher "$(build kbs-launcher)"
           mkdir -p vm
           cp "$(build kbs-vm)" vm/kbs-vm.tar.gz
 

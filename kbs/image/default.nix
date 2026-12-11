@@ -10,8 +10,10 @@
 # `relverify` is the static triton-kbs-relverify, the one-run release verifier, in every initrd.
 # `diagInit` is the SNP diagnostic init; only `diagImage` and `diagMatrix` use it, never the release image.
 # `kata` holds the Kata reference parts (kata.nix); only `diagMatrix` uses them.
+# `check` is triton-kbs-check, which computes every MEASUREMENT at build time. No initrd holds it.
 {
   pkgs,
+  check,
   init,
   testInit,
   diagInit,
@@ -41,7 +43,7 @@ let
   kbs = "${trustee.kbs}/bin/kbs";
   grpcAs = "${trustee.as}/bin/grpc-as";
 
-  # The measured initrd files other than the init, as /path=file pairs for measure.py.
+  # The measured initrd files other than the init, as /path=file pairs for `triton-kbs-check measure`.
   sharedFiles = lib.concatStringsSep " " [
     "/sbin/tini=${tini}/bin/tini"
     "/sbin/dmsetup=${dmsetup}"
@@ -55,6 +57,7 @@ let
     "/etc/trustee/as.json=${trusteeAsConfig}"
   ];
 
+  # The Python reference tool. Only `measurementsCheck` runs it, to cross-check triton-kbs-check.
   sev-snp-measure = pkgs.python3Packages.buildPythonApplication rec {
     pname = "sev-snp-measure";
     version = "0.0.13";
@@ -66,6 +69,19 @@ let
     dependencies = [ pkgs.python3Packages.cryptography ];
     meta.mainProgram = "sev-snp-measure";
   };
+  # measurements.json names the reference tool, so that a reader can compute the values again with it.
+  referenceTool = "sev-snp-measure ${sev-snp-measure.version}";
+
+  # mkMeasurements NAME LAUNCH INITRD LABEL INIT: measurements.json for one launch.json and initrd.
+  mkMeasurements =
+    name: launchJson: initrd: label: init:
+    pkgs.runCommand name { } ''
+      mkdir $out
+      ${check} measure --launch ${launchJson} --ovmf ${ovmf}/OVMF.fd --kernel ${kernel}/bzImage \
+        --initrd ${initrd}/initrd.cpio --init ${label} --trustee-tag v${trustee.version} \
+        --trustee-commit ${trustee.rev} --reference-tool ${lib.escapeShellArg referenceTool} \
+        /sbin/triton-kbs-keyd=${init} ${sharedFiles} > $out/measurements.json
+    '';
 
   # OVMF for SEV-SNP direct boot. The empty grub.efi leaves out the encrypted-disk boot path.
   # The fixed random seed makes the LTO output the same on every build.
@@ -211,20 +227,7 @@ let
   testInitrd = mkInitrd "triton-kbs-test-initrd" testInit testWriter;
   diagInitrd = mkInitrd "triton-kbs-diag-initrd" diagInit writer;
 
-  measurements =
-    pkgs.runCommand "triton-kbs-measurements"
-      {
-        nativeBuildInputs = [
-          sev-snp-measure
-          pkgs.python3
-        ];
-      }
-      ''
-        mkdir $out
-        python3 ${./measure.py} ${./launch.json} ${ovmf}/OVMF.fd ${kernel}/bzImage \
-          ${initrd}/initrd.cpio ${initLabel} v${trustee.version} ${trustee.rev} \
-          /sbin/triton-kbs-keyd=${init} ${sharedFiles} > $out/measurements.json
-      '';
+  measurements = mkMeasurements "triton-kbs-measurements" ./launch.json initrd initLabel init;
 
   # The diagnostic image: the release OVMF and kernel with the diagnostic initrd. Variant `a` uses
   # the release command line; `b` adds one ignored parameter, so only its MEASUREMENT differs.
@@ -241,21 +244,9 @@ let
   };
   diagMeasurements = lib.mapAttrs (
     v: l:
-    pkgs.runCommand "triton-kbs-diag-measurements-${v}"
-      {
-        nativeBuildInputs = [
-          sev-snp-measure
-          pkgs.python3
-        ];
-        launch = builtins.toJSON l;
-        passAsFile = [ "launch" ];
-      }
-      ''
-        mkdir $out
-        python3 ${./measure.py} $launchPath ${ovmf}/OVMF.fd ${kernel}/bzImage \
-          ${diagInitrd}/initrd.cpio triton-kbs-diag v${trustee.version} ${trustee.rev} \
-          /sbin/triton-kbs-keyd=${diagInit} ${sharedFiles} > $out/measurements.json
-      ''
+    mkMeasurements "triton-kbs-diag-measurements-${v}" (pkgs.writeText "launch-${v}.json" (
+      builtins.toJSON l
+    )) diagInitrd "triton-kbs-diag" diagInit
   ) diagLaunch;
 
   diagImage = pkgs.runCommand "triton-kbs-diag-image" { } ''
@@ -288,10 +279,7 @@ let
   diagMatrix =
     pkgs.runCommand "triton-kbs-diag-matrix"
       {
-        nativeBuildInputs = [
-          sev-snp-measure
-          pkgs.jq
-        ];
+        nativeBuildInputs = [ pkgs.jq ];
       }
       ''
         mkdir $out
@@ -309,9 +297,8 @@ let
         for o in ours kata; do
           for k in ours earlycon kata; do
             for c in ${lib.concatStringsSep " " (lib.attrNames matrixCmdlines)}; do
-              m=$(sev-snp-measure --mode ${launch.mode} --vcpus ${toString launch.vcpus} --vcpu-type EPYC-Turin \
-                --vmm-type ${launch.vmm_type} --guest-features ${launch.guest_features} --ovmf OVMF-$o.fd \
-                --kernel bzImage-$k --initrd initrd.cpio --append "$(cat cmdline-$c)" --output-format hex | tail -n 1)
+              m=$(${check} launch-digest --launch ${./launch.json} --vcpu-type EPYC-Turin --ovmf OVMF-$o.fd \
+                --kernel bzImage-$k --initrd initrd.cpio --cmdline cmdline-$c)
               [ "''${#m}" = 96 ]
               printf '%s %s\n' "$o/$k/$c" "$m"
             done
@@ -329,9 +316,59 @@ let
     cd $out
     sha256sum OVMF.fd bzImage cmdline initrd.cpio kernel.config launch.json measurements.json > SHA256SUMS
   '';
+
+  # The cross-check of triton-kbs-check against the Python reference tool, sev-snp-measure. It fails
+  # when one MEASUREMENT of the release image, the diagnostic image or the matrix differs.
+  measurementsCheck =
+    pkgs.runCommand "triton-kbs-measurements-check"
+      {
+        nativeBuildInputs = [
+          sev-snp-measure
+          pkgs.jq
+        ];
+      }
+      ''
+        # reference VCPU_TYPE OVMF KERNEL INITRD CMDLINE_FILE: the MEASUREMENT from the Python tool.
+        reference() {
+          sev-snp-measure --mode ${launch.mode} --vcpus ${toString launch.vcpus} --vcpu-type "$1" \
+            --vmm-type ${launch.vmm_type} --guest-features ${launch.guest_features} --ovmf "$2" \
+            --kernel "$3" --initrd "$4" --append "$(cat "$5")" --output-format hex | tail -n 1
+        }
+        # same LABEL GOT WANT: both are one 96-digit MEASUREMENT.
+        same() {
+          echo "$1 $2" | tee -a $out
+          if [ "''${#3}" != 96 ] || [ "$2" != "$3" ]; then echo "$1: sev-snp-measure gives $3"; exit 1; fi
+        }
+        # document FILE OVMF KERNEL INITRD CMDLINE_FILE: every vCPU type of a measurements.json.
+        document() {
+          test "$(jq -r .tool "$1")" = "$(sev-snp-measure --version 2>&1)"
+          for t in $(jq -r '.measurements | keys[]' "$1"); do
+            same "$1 $t" "$(jq -r --arg t "$t" '.measurements[$t]' "$1")" "$(reference "$t" "$2" "$3" "$4" "$5")"
+          done
+        }
+        document ${image}/measurements.json ${image}/OVMF.fd ${image}/bzImage ${image}/initrd.cpio ${image}/cmdline
+        for v in ${lib.concatStringsSep " " (lib.attrNames diagLaunch)}; do
+          document ${diagImage}/measurements-$v.json ${diagImage}/OVMF.fd ${diagImage}/bzImage \
+            ${diagImage}/initrd.cpio ${diagImage}/cmdline-$v
+        done
+        cd ${diagMatrix}
+        for key in $(jq -r 'keys[]' measurements.json); do
+          IFS=/ read -r o k c <<< "$key"
+          same "matrix $key" "$(jq -r --arg k "$key" '.[$k]' measurements.json)" \
+            "$(reference EPYC-Turin OVMF-$o.fd bzImage-$k initrd.cpio cmdline-$c)"
+        done
+        test "$(wc -l < $out)" = ${
+          toString (
+            lib.length launch.vcpu_types
+            + lib.length (lib.attrNames diagLaunch) * lib.length diagLaunch.a.vcpu_types
+            + 2 * 3 * lib.length (lib.attrNames matrixCmdlines)
+          )
+        }
+      '';
 in
 {
   inherit
+    measurementsCheck
     ovmf
     kernel
     initrd

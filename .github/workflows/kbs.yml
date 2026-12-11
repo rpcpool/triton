@@ -481,6 +481,10 @@ jobs:
       - name: nix flake check
         run: nix flake check -L --no-update-lock-file
 
+      - name: Cross-check the launch measurements
+        # triton-kbs-check computes every MEASUREMENT. The Python reference tool must give the same values.
+        run: cat "$(nix build -L --no-update-lock-file --no-link --print-out-paths .#kbs-measurements-check)"
+
       - name: Check the KBS GoReleaser config
         run: nix develop --no-update-lock-file -c goreleaser check --config .goreleaser.kbs.yaml
 
@@ -563,6 +567,10 @@ jobs:
           done
           # The release key holder holds no TLS stack: its only peer is the front's channel.
           if grep -aqE 'rustls|hyper|axum' init.bin; then echo "the release key holder names a TLS or HTTP crate"; exit 1; fi
+          # No measured file names the cargo vendor folder, whose store path follows the lock file.
+          if grep -aq -e '-cargo-vendor-dir' result/initrd.cpio; then echo "the initrd names the cargo vendor folder"; exit 1; fi
+          # The store paths that the initrd still names.
+          { grep -ao '/nix/store/[a-z0-9]\{32\}-[A-Za-z0-9._+-]*' result/initrd.cpio || true; } | sort | uniq -c
           test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-relverify /sbin/triton-kbs-writer"
           printf '%s  %s\n' "$init_initrd" sbin/triton-kbs-keyd "$tini_initrd" sbin/tini > init.sha256
           cat tools.sha256 >> init.sha256
@@ -637,7 +645,8 @@ jobs:
         run: |
           set -euo pipefail
           build() { nix build --no-update-lock-file --no-link --print-out-paths ".#$1"; }
-          kbs/image/check-vm-image.sh "$(build kbs-vm)" "$(readlink -f result)" "$(build kbs-launcher)" "$(build kbs-vm-test)"
+          "$(build kbs-check)/bin/triton-kbs-check" vm-image --vm "$(build kbs-vm)" --image "$(readlink -f result)" \
+            --launcher "$(build kbs-launcher)" --test-vm "$(build kbs-vm-test)"
           # The release packages neither image, and the release binaries hold no check tool.
           if grep -E 'kbs-vm|triton-kbs-launch|triton-kbs-check' dist/triton-kbs-checksums.txt; then echo "the release lists a VM image file"; exit 1; fi
           test ! -e target/kbs/bin/triton-kbs-check
@@ -1632,6 +1641,9 @@ jobs:
           runner=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-snp-check-runner)
           # A file, so grep -q cannot close the pipe on nix path-info under pipefail.
           nix path-info -r "$runner" > runner-closure.txt
+          # The image holds no shell and no interpreter package.
+          cat runner-closure.txt
+          if grep -E -e '-(bash|busybox|dash|zsh|python3?|perl)(-|$)' runner-closure.txt; then echo "the image holds a shell or an interpreter"; exit 1; fi
           for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-kata kbs-check kbs-launcher; do
             path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
             want=$(awk -v p="$p" '$1 == p {print $2 " " $3}' verified/nar-hashes.txt)
