@@ -25,9 +25,8 @@ use triton_attest::{
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
 
-use super::http;
 use super::release::{self, Releases};
-use super::series;
+use super::{floor, http, series};
 use crate::machine::config;
 
 /// The path where the KBS serves its genesis record.
@@ -323,6 +322,9 @@ pub struct Checked {
     /// The genesis CA certificate, PEM. Its key is the genesis `ca_pub`.
     pub ca_certificate: String,
     pub pin: String,
+    /// The DER of every leaf this run verified. The writer connects only to one of them.
+    #[serde(skip)]
+    pub leaves: Vec<Vec<u8>>,
 }
 
 /// Resolves the series once, runs every check against its KBS and handles the pin of that
@@ -419,6 +421,7 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
             format!("trusted on first use and saved to {}", path.display())
         }
     };
+    floor::advance(&floor::root()?, &checked.genesis, checked.generation)?;
     Ok(checked)
 }
 
@@ -508,6 +511,7 @@ pub fn check(
         evidence_tcb: evidence.tcb.to_string(),
         ca_certificate,
         pin: String::new(),
+        leaves: session.leaves.clone(),
     })
 }
 

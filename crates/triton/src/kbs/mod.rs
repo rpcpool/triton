@@ -1,10 +1,12 @@
 //! `triton kbs`: check the confidential KBS before you trust it with secrets.
 
 pub mod entry;
+pub mod floor;
 mod http;
 pub mod release;
 pub mod series;
 pub mod verify;
+pub mod write;
 
 use std::path::PathBuf;
 

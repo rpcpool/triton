@@ -8,6 +8,7 @@ mod kbs;
 mod machine;
 #[cfg(all(feature = "shreds", target_os = "linux"))]
 mod receive;
+mod secret;
 #[cfg(feature = "shreds")]
 mod status;
 
@@ -15,7 +16,7 @@ mod status;
 #[command(
     name = "triton",
     version,
-    about = "Triton customer CLI: verify the confidential KBS (`triton kbs`) and run confidential machines (`triton machine`)"
+    about = "Triton customer CLI: verify the confidential KBS (`triton kbs`), store secrets in it (`triton secret`) and run confidential machines (`triton machine`)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,6 +34,9 @@ enum Command {
     /// Verify the confidential KBS and pin its genesis identity.
     #[command(subcommand, after_help = kbs::EXAMPLES)]
     Kbs(kbs::Command),
+    /// Store, list and delete secrets in the confidential KBS for your machines.
+    #[command(after_help = secret::EXAMPLES)]
+    Secret(secret::Args),
 }
 
 #[cfg(feature = "shreds")]
@@ -54,6 +58,7 @@ async fn main() -> ExitCode {
         Command::Shreds(Shreds::Status(args)) => status::run(args).await,
         Command::Machine(args) => machine::run(args).await,
         Command::Kbs(command) => kbs::run(command).await,
+        Command::Secret(args) => secret::run(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

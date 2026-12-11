@@ -1,0 +1,1019 @@
+//! Writes owner resources to the KBS over TLS that ends inside the attested KBS VM. The
+//! connection accepts only a leaf that the same run verified against the release policy.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail, ensure};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use reqwest::{Method, StatusCode};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use triton_attest::check_server_name;
+use triton_attest::genesis::check_issued_by;
+use triton_attest::series::{HOST_TEMPLATE, host_name};
+use x509_cert::Certificate;
+use x509_cert::der::{DecodePem as _, Encode as _};
+
+use super::verify::{Checked, check_url};
+use super::{floor, http};
+
+/// The largest value the KBS stores.
+pub const MAX_VALUE: usize = 64 * 1024;
+/// The most resources that the KBS stores for one account.
+pub const MAX_RESOURCES: usize = 1000;
+/// The issuer that the KBS writer requires in a write ticket.
+pub const TICKET_ISSUER: &str = "https://api.ontriton.io";
+/// The longest write ticket that the KBS writer reads.
+const MAX_TICKET_LEN: usize = 4096;
+/// The writer API path on the KBS listener.
+pub const RESOURCE_PATH: &str = "/triton/v1/resource";
+const MAX_LIST: usize = 1024 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The resource types an owner can write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The image pull credentials. The secret commands only tell them apart in a list.
+    #[cfg(test)]
+    Registry,
+    Secret,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            #[cfg(test)]
+            Kind::Registry => "registry",
+            Kind::Secret => "secret",
+        }
+    }
+}
+
+/// One stored resource, by name only. The KBS never returns a value to a writer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resource {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub tag: String,
+}
+
+#[derive(Deserialize)]
+struct List {
+    resources: Vec<Resource>,
+}
+
+/// Resource names: `[a-z0-9][a-z0-9._-]{0,62}`.
+pub fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=63).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-".contains(c))
+}
+
+/// The account IDs that the KBS writer accepts: a lowercase UUID.
+pub fn valid_owner(owner: &str) -> bool {
+    let b = owner.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => matches!(c, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+/// The host name that a write ticket for `series` must name as its audience.
+pub fn audience_of(series: &str) -> anyhow::Result<String> {
+    Ok(host_name(HOST_TEMPLATE, series)?)
+}
+
+/// The claims of a write ticket that the CLI reads. The KBS verifies the signature.
+#[derive(Deserialize)]
+struct Claims {
+    iss: String,
+    aud: Audience,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize)]
+struct TicketHeader {
+    alg: String,
+}
+
+/// Checks that `ticket` is an ES384 JWT from the Triton API for the KBS host `audience`, so a
+/// ticket for another series or for the bare name never leaves this machine.
+pub fn check_ticket(ticket: &str, audience: &str) -> anyhow::Result<()> {
+    ensure!(
+        ticket.len() <= MAX_TICKET_LEN,
+        "the KBS write ticket is longer than {MAX_TICKET_LEN} bytes"
+    );
+    let mut parts = ticket.split('.');
+    let (Some(header), Some(claims), Some(_), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        bail!("the KBS write ticket is not a signed token of three parts");
+    };
+    let part = |text: &str, what: &str| {
+        URL_SAFE_NO_PAD
+            .decode(text)
+            .with_context(|| format!("decode the {what} of the KBS write ticket"))
+    };
+    let header: TicketHeader = serde_json::from_slice(&part(header, "header")?)
+        .context("parse the header of the KBS write ticket")?;
+    ensure!(
+        header.alg == "ES384",
+        "the KBS write ticket is signed with {}; the KBS accepts ES384 only",
+        header.alg
+    );
+    let claims: Claims = serde_json::from_slice(&part(claims, "claims")?)
+        .context("parse the claims of the KBS write ticket")?;
+    ensure!(
+        claims.iss == TICKET_ISSUER,
+        "the KBS write ticket comes from {:?}; the KBS accepts tickets from {TICKET_ISSUER} only",
+        claims.iss
+    );
+    let named = match &claims.aud {
+        Audience::One(a) => std::slice::from_ref(a),
+        Audience::Many(a) => a.as_slice(),
+    };
+    ensure!(
+        named.iter().any(|a| a == audience),
+        "the API issued a KBS write ticket for {}, and this KBS series needs one for {audience}. The API may not issue tickets for this series yet",
+        named.join(", ")
+    );
+    Ok(())
+}
+
+/// `kbs:///<owner>/<type>/<name>`, the URI a machine reads the resource with.
+pub fn uri(owner: &str, kind: Kind, name: &str) -> String {
+    format!("kbs:///{owner}/{}/{name}", kind.as_str())
+}
+
+/// A client for the KBS writer API. Each call needs a write ticket from the Triton API.
+pub struct Writer {
+    base: String,
+    /// The label of the verified series, and its host name. The KBS accepts a ticket for
+    /// this audience only.
+    series: String,
+    audience: String,
+    /// The generation floor that every request holds. None only in tests without a floor.
+    floor: Option<Verified>,
+    http: reqwest::Client,
+}
+
+/// The floor folder, the genesis hash and the generation that the run verified.
+struct Verified {
+    root: PathBuf,
+    genesis: String,
+    generation: u64,
+}
+
+impl Writer {
+    /// Connects to the KBS that [`super::verify::establish`] checked. TLS accepts only a leaf
+    /// that `checked` verified, so an instance that fails the policy never receives a value.
+    pub fn connect(checked: &Checked) -> anyhow::Result<Self> {
+        let base = check_url(&checked.url)?;
+        let audience = audience_of(&checked.series)?;
+        let host = reqwest::Url::parse(&base)
+            .with_context(|| format!("parse {base}"))?
+            .host_str()
+            .with_context(|| format!("the KBS URL {base:?} names no host"))?
+            .to_owned();
+        let verifier = Arc::new(GenesisLeaf {
+            ca_pub: ca_pub(&checked.ca_certificate)?,
+            host,
+            leaves: checked.leaves.clone(),
+            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        });
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+        let http = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            .timeout(TIMEOUT)
+            .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        Ok(Self {
+            base,
+            series: checked.series.clone(),
+            audience,
+            floor: Some(Verified {
+                root: floor::root()?,
+                genesis: checked.genesis.clone(),
+                generation: checked.generation,
+            }),
+            http,
+        })
+    }
+
+    /// The series label in the verified genesis record. A write ticket names this series.
+    pub fn series(&self) -> &str {
+        &self.series
+    }
+
+    /// The ticket audience: `kbs-<series>.ontriton.io` of the verified series.
+    pub fn audience(&self) -> &str {
+        &self.audience
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_client(base: &str, http: reqwest::Client) -> Self {
+        Self {
+            base: base.trim_end_matches('/').to_owned(),
+            series: double::SERIES.to_owned(),
+            audience: double::AUDIENCE.to_owned(),
+            floor: None,
+            http,
+        }
+    }
+
+    /// The same writer with the floor at `root` for a run that verified `generation`.
+    #[cfg(test)]
+    pub(crate) fn verified_at(mut self, root: &std::path::Path, generation: u64) -> Self {
+        self.floor = Some(Verified {
+            root: root.to_owned(),
+            genesis: "aa".into(),
+            generation,
+        });
+        self
+    }
+
+    /// Stores `value` at `<owner>/<kind>/<name>`. It replaces an existing value.
+    pub async fn put(
+        &self,
+        ticket: &str,
+        owner: &str,
+        kind: Kind,
+        name: &str,
+        value: Vec<u8>,
+    ) -> anyhow::Result<()> {
+        ensure!(!value.is_empty(), "the value is empty");
+        ensure!(
+            value.len() <= MAX_VALUE,
+            "the value is {} bytes; the KBS stores at most {MAX_VALUE} bytes",
+            value.len()
+        );
+        let path = resource_path(owner, Some((kind, name)))?;
+        let resp = self.send(Method::PUT, &path, ticket, Some(value)).await?;
+        check(resp, Method::PUT, kind, name).await.map(drop)
+    }
+
+    /// Deletes `<owner>/<kind>/<name>`. False when the KBS holds no such resource.
+    pub async fn delete(
+        &self,
+        ticket: &str,
+        owner: &str,
+        kind: Kind,
+        name: &str,
+    ) -> anyhow::Result<bool> {
+        let path = resource_path(owner, Some((kind, name)))?;
+        let resp = self.send(Method::DELETE, &path, ticket, None).await?;
+        if resp.status() != StatusCode::NOT_FOUND {
+            return check(resp, Method::DELETE, kind, name).await.map(|_| true);
+        }
+        // A KBS without the writer also answers 404. Only its list proves the name is absent.
+        let listed = self.list(ticket, owner).await?;
+        ensure!(
+            !listed
+                .iter()
+                .any(|r| r.kind == kind.as_str() && r.tag == name),
+            "the KBS lists {} {name} and answered 404 for its delete",
+            kind.as_str()
+        );
+        Ok(false)
+    }
+
+    /// The names of every resource the owner stored.
+    pub async fn list(&self, ticket: &str, owner: &str) -> anyhow::Result<Vec<Resource>> {
+        let path = resource_path(owner, None)?;
+        let resp = self.send(Method::GET, &path, ticket, None).await?;
+        let body = check(resp, Method::GET, Kind::Secret, "").await?;
+        let list: List = serde_json::from_slice(&body).context("decode the KBS resource list")?;
+        Ok(list.resources)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        ticket: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<reqwest::Response> {
+        check_ticket(ticket, &self.audience)?;
+        // The hold guards the dispatch: it lasts until the answer or until the request fails.
+        let _hold = match &self.floor {
+            Some(v) => {
+                let (root, genesis, generation) = (v.root.clone(), v.genesis.clone(), v.generation);
+                Some(
+                    tokio::task::spawn_blocking(move || floor::hold(&root, &genesis, generation))
+                        .await??,
+                )
+            }
+            None => None,
+        };
+        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {ticket}"))
+            .context("the write ticket is not a valid header value")?;
+        auth.set_sensitive(true);
+        let mut req = self
+            .http
+            .request(method.clone(), format!("{}{path}", self.base))
+            .header(reqwest::header::AUTHORIZATION, auth);
+        if let Some(b) = body {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(b);
+        }
+        let sent = req.send().await;
+        let unknown = sent.as_ref().is_err_and(|e| !never_sent(e)) && method != Method::GET;
+        let sent = sent.with_context(|| format!("{method} {}{path}", self.base));
+        match unknown {
+            true => sent.context(UnknownOutcome),
+            false => sent,
+        }
+    }
+}
+
+/// Whether the request failed before any of it reached the KBS.
+fn never_sent(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_builder()
+}
+
+/// A change that was sent and got no answer. The KBS can still apply it after this run.
+#[derive(Debug)]
+pub struct UnknownOutcome;
+
+impl std::fmt::Display for UnknownOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the request was sent and the KBS gave no answer, so the outcome is unknown: the \
+             KBS may still apply the change",
+        )
+    }
+}
+
+fn resource_path(owner: &str, item: Option<(Kind, &str)>) -> anyhow::Result<String> {
+    ensure!(
+        valid_owner(owner),
+        "owner {owner:?} is not a valid account ID: the KBS stores resources for a lowercase UUID"
+    );
+    match item {
+        None => Ok(format!("{RESOURCE_PATH}/{owner}")),
+        Some((kind, name)) => {
+            ensure!(
+                valid_name(name),
+                "the name {name:?} must match [a-z0-9][a-z0-9._-]{{0,62}}"
+            );
+            Ok(format!("{RESOURCE_PATH}/{owner}/{}/{name}", kind.as_str()))
+        }
+    }
+}
+
+/// Turns the writer's status codes into plain errors and returns the body of a success.
+async fn check(
+    resp: reqwest::Response,
+    method: Method,
+    kind: Kind,
+    name: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let status = resp.status();
+    if status.is_success() {
+        return http::read_bounded(resp, MAX_LIST).await;
+    }
+    let what = if name.is_empty() {
+        "the resource list".to_owned()
+    } else {
+        format!("{} {name}", kind.as_str())
+    };
+    match status {
+        StatusCode::UNAUTHORIZED => bail!(
+            "the KBS refused the write ticket for {what}: it expired, or this KBS release does \
+             not trust the key that signed it. Run the command again"
+        ),
+        StatusCode::FORBIDDEN => {
+            bail!("the KBS refused {method} {what}: the ticket is for another account")
+        }
+        StatusCode::NOT_FOUND => bail!(
+            "the KBS answered 404 for {method} {what}: this KBS release may not accept writes \
+             or this resource type"
+        ),
+        StatusCode::BAD_REQUEST => bail!("the KBS refused {what}: the value is empty"),
+        StatusCode::PAYLOAD_TOO_LARGE => {
+            bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
+        }
+        StatusCode::CONFLICT => bail!(
+            "the KBS refused {what}: your account already stores {MAX_RESOURCES} resources, \
+             the most the KBS keeps for one account. Delete one with `triton secret rm` first"
+        ),
+        StatusCode::SERVICE_UNAVAILABLE => bail!(
+            "{method} {what}: the KBS is starting and its resource index is not ready yet. \
+             Nothing changed; try again in a minute"
+        ),
+        StatusCode::BAD_GATEWAY => bail!(
+            "{method} {what}: the KBS could not reach its store, so the change may not be \
+             saved. Run the command again"
+        ),
+        s => bail!("{method} {what}: the KBS answered {s}"),
+    }
+}
+
+/// The base64url SPKI of a PEM certificate, as the genesis doc writes `ca_pub`.
+fn ca_pub(pem: &str) -> anyhow::Result<String> {
+    let cert = Certificate::from_pem(pem.as_bytes()).context("parse the genesis CA certificate")?;
+    let spki = cert.tbs_certificate().subject_public_key_info().to_der()?;
+    Ok(URL_SAFE_NO_PAD.encode(spki))
+}
+
+/// Accepts a leaf only if the genesis CA key signed it, it names the KBS host and it is one of
+/// the leaves that the verification run checked against the release policy.
+#[derive(Debug)]
+struct GenesisLeaf {
+    ca_pub: String,
+    host: String,
+    leaves: Vec<Vec<u8>>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl GenesisLeaf {
+    fn check(&self, leaf: &[u8]) -> Result<(), rustls::Error> {
+        check_issued_by(leaf, &self.ca_pub)
+            .map_err(|e| rustls::Error::General(format!("the KBS leaf: {e}")))?;
+        check_server_name(leaf, &self.host)
+            .map_err(|e| rustls::Error::General(format!("the KBS leaf: {e}")))?;
+        if !self.leaves.iter().any(|l| l == leaf) {
+            return Err(rustls::Error::General(
+                "the KBS presented a certificate that this run did not verify; run the command \
+                 again"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl ServerCertVerifier for GenesisLeaf {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.check(end_entity)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// An in-process double of the KBS writer API, over plain HTTP. It answers with the writer's
+/// status codes and reads the ticket claims without a signature check.
+#[cfg(test)]
+pub(crate) mod double {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::body::Bytes;
+    use axum::extract::{DefaultBodyLimit, Path, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, put};
+    use axum::{Json, Router};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde_json::{Value, json};
+
+    use super::{MAX_RESOURCES, MAX_VALUE, TICKET_ISSUER, valid_name, valid_owner};
+
+    /// The series of the double and its audience, the host name of that series.
+    pub(crate) const SERIES: &str = "a";
+    pub(crate) const AUDIENCE: &str = "kbs-a.ontriton.io";
+
+    /// What the double stores: `(owner, type, tag)` → value.
+    pub(crate) type Store = Arc<Mutex<BTreeMap<(String, String, String), Vec<u8>>>>;
+
+    #[derive(Clone)]
+    struct Double {
+        store: Store,
+        /// False while the double plays a writer whose index is not ready.
+        ready: Arc<AtomicBool>,
+    }
+
+    /// A ticket with these claims and no real signature.
+    pub(crate) fn ticket_with(claims: Value) -> String {
+        let part = |v: &Value| URL_SAFE_NO_PAD.encode(v.to_string());
+        let header = json!({"alg": "ES384", "kid": "machine-scheduler-kbs-v1", "typ": "JWT"});
+        format!("{}.{}.c2ln", part(&header), part(&claims))
+    }
+
+    /// A ticket for `owner` and the series whose host name is `audience`.
+    pub(crate) fn ticket_for(owner: &str, audience: &str) -> String {
+        ticket_with(json!({
+            "iss": TICKET_ISSUER, "aud": audience, "sub": owner, "account_id": owner,
+            "scope": "kbs:write", "iat": 1_900_000_000, "exp": 1_900_000_300, "jti": "t-1",
+        }))
+    }
+
+    pub(crate) fn ticket(owner: &str) -> String {
+        ticket_for(owner, AUDIENCE)
+    }
+
+    /// The owner of a ticket for this double. 401 for any other ticket, as the writer answers.
+    fn owner_of(h: &HeaderMap) -> Result<String, StatusCode> {
+        let claims = h
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .and_then(|t| t.split('.').nth(1))
+            .and_then(|c| URL_SAFE_NO_PAD.decode(c).ok())
+            .and_then(|c| serde_json::from_slice::<Value>(&c).ok())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if claims["iss"] != TICKET_ISSUER || claims["aud"] != AUDIENCE {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        claims["sub"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(StatusCode::UNAUTHORIZED)
+    }
+
+    fn checked(h: &HeaderMap, owner: &str, kind: &str, tag: &str) -> Result<(), StatusCode> {
+        if !valid_owner(owner) || !matches!(kind, "registry" | "secret") || !valid_name(tag) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if owner_of(h)? != owner {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+
+    fn ready(d: &Double) -> Result<(), StatusCode> {
+        d.ready
+            .load(Ordering::Acquire)
+            .then_some(())
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    async fn serve_double(double: Double) -> String {
+        let app = Router::new()
+            .route(
+                "/triton/v1/resource/{owner}/{kind}/{tag}",
+                put(
+                    |State(d): State<Double>,
+                     Path((o, k, t)): Path<(String, String, String)>,
+                     h: HeaderMap,
+                     body: Bytes| async move {
+                        checked(&h, &o, &k, &t)?;
+                        if body.is_empty() {
+                            return Err(StatusCode::BAD_REQUEST);
+                        }
+                        if body.len() > MAX_VALUE {
+                            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                        }
+                        ready(&d)?;
+                        let mut store = d.store.lock().unwrap();
+                        let key = (o, k, t);
+                        let held = store.keys().filter(|(owner, _, _)| *owner == key.0).count();
+                        if !store.contains_key(&key) && held >= MAX_RESOURCES {
+                            return Err(StatusCode::CONFLICT);
+                        }
+                        store.insert(key, body.to_vec());
+                        Ok(StatusCode::NO_CONTENT)
+                    },
+                )
+                .delete(
+                    |State(d): State<Double>,
+                     Path((o, k, t)): Path<(String, String, String)>,
+                     h: HeaderMap| async move {
+                        checked(&h, &o, &k, &t)?;
+                        ready(&d)?;
+                        match d.store.lock().unwrap().remove(&(o, k, t)) {
+                            Some(_) => Ok(StatusCode::NO_CONTENT),
+                            None => Err(StatusCode::NOT_FOUND),
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/triton/v1/resource/{owner}",
+                get(
+                    |State(d): State<Double>, Path(o): Path<String>, h: HeaderMap| async move {
+                        if !valid_owner(&o) {
+                            return Err(StatusCode::NOT_FOUND);
+                        }
+                        if owner_of(&h)? != o {
+                            return Err(StatusCode::FORBIDDEN);
+                        }
+                        ready(&d)?;
+                        let resources: Vec<_> = d
+                            .store
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .filter(|(owner, _, _)| *owner == o)
+                            .map(|(_, k, t)| json!({"type": k, "tag": t}))
+                            .collect();
+                        Ok(Json(json!({ "resources": resources })))
+                    },
+                ),
+            )
+            .layer(DefaultBodyLimit::max(2 * MAX_VALUE))
+            .with_state(double);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    pub(crate) async fn serve() -> (String, Store) {
+        let store = Store::default();
+        let double = Double {
+            store: store.clone(),
+            ready: Arc::new(AtomicBool::new(true)),
+        };
+        (serve_double(double).await, store)
+    }
+
+    pub(crate) async fn writer() -> (super::Writer, Store) {
+        let (base, store) = serve().await;
+        (
+            super::Writer::with_client(&base, reqwest::Client::new()),
+            store,
+        )
+    }
+
+    /// A writer double whose index is not ready: every authorised request gets 503.
+    pub(crate) async fn starting_writer() -> super::Writer {
+        let double = Double {
+            store: Store::default(),
+            ready: Arc::new(AtomicBool::new(false)),
+        };
+        super::Writer::with_client(&serve_double(double).await, reqwest::Client::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kbs::verify::tests::{CA, GENESIS, LEAF};
+    use triton_attest::GenesisRecord;
+    use x509_cert::der::{Decode as _, EncodePem as _, pem::LineEnding};
+
+    const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    const B: &str = "0b7d3c2a-1e4f-4a8b-9c6d-5e2f1a0b3c4d";
+    const AUD: &str = double::AUDIENCE;
+
+    #[test]
+    fn names_follow_the_contract() {
+        for good in ["a", "0", "db.password", "api_key-2", &"a".repeat(63)] {
+            assert!(valid_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            ".a",
+            "-a",
+            "_a",
+            "A",
+            "a/b",
+            "a b",
+            "ä",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+        assert_eq!(uri(A, Kind::Secret, "x"), format!("kbs:///{A}/secret/x"));
+    }
+
+    #[tokio::test]
+    async fn put_list_delete_against_the_double() {
+        let (w, store) = double::writer().await;
+        let t = double::ticket(A);
+        w.put(&t, A, Kind::Secret, "db", b"v1".to_vec())
+            .await
+            .unwrap();
+        w.put(&t, A, Kind::Secret, "db", b"v2".to_vec())
+            .await
+            .unwrap();
+        w.put(&t, A, Kind::Registry, "auth", b"{}".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
+            b"v2"
+        );
+        let mut l = w.list(&t, A).await.unwrap();
+        l.sort_by(|a, b| a.tag.cmp(&b.tag));
+        assert_eq!(
+            l,
+            vec![
+                Resource {
+                    kind: "registry".into(),
+                    tag: "auth".into()
+                },
+                Resource {
+                    kind: "secret".into(),
+                    tag: "db".into()
+                }
+            ]
+        );
+        assert!(w.delete(&t, A, Kind::Secret, "db").await.unwrap());
+        assert!(!w.delete(&t, A, Kind::Secret, "db").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn writer_errors_are_plain() {
+        let (w, _) = double::writer().await;
+        let e = w
+            .put(&double::ticket(B), A, Kind::Secret, "db", b"v".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("another account"), "{e}");
+        let e = w
+            .put("forged", A, Kind::Secret, "db", b"v".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("three parts"), "{e}");
+        let e = w.list(&double::ticket(B), A).await.unwrap_err();
+        assert!(e.to_string().contains("another account"), "{e}");
+    }
+
+    #[test]
+    fn a_ticket_must_name_the_series_host() {
+        assert_eq!(audience_of("a").unwrap(), "kbs-a.ontriton.io");
+        assert_eq!(audience_of("b2").unwrap(), "kbs-b2.ontriton.io");
+        assert!(audience_of("kbs").is_ok() && audience_of("A").is_err());
+        check_ticket(&double::ticket(A), "kbs-a.ontriton.io").unwrap();
+        let both = serde_json::json!({
+            "iss": TICKET_ISSUER, "aud": ["kbs-a.ontriton.io", "kbs-b.ontriton.io"],
+        });
+        check_ticket(&double::ticket_with(both), "kbs-b.ontriton.io").unwrap();
+        // A ticket for another series, and one for the bare name that is no KBS.
+        for aud in ["kbs-b.ontriton.io", "kbs.ontriton.io"] {
+            let e = check_ticket(&double::ticket_for(A, aud), "kbs-a.ontriton.io").unwrap_err();
+            let e = e.to_string();
+            assert!(e.contains(aud) && e.contains("kbs-a.ontriton.io"), "{e}");
+        }
+        let other_issuer = serde_json::json!({"iss": "https://example.org", "aud": AUD});
+        let e = check_ticket(&double::ticket_with(other_issuer), AUD).unwrap_err();
+        assert!(e.to_string().contains("https://api.ontriton.io"), "{e}");
+        let no_audience = serde_json::json!({"iss": TICKET_ISSUER});
+        assert!(check_ticket(&double::ticket_with(no_audience), AUD).is_err());
+        // Another algorithm, and a ticket longer than the writer reads.
+        let claims = double::ticket(A);
+        let claims = claims.split('.').nth(1).unwrap();
+        let es256 = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","kid":"k","typ":"JWT"}"#);
+        let e = check_ticket(&format!("{es256}.{claims}.c2ln"), AUD).unwrap_err();
+        assert!(e.to_string().contains("ES384 only"), "{e}");
+        let long = format!("{}.{}", double::ticket(A), "a".repeat(MAX_TICKET_LEN));
+        assert!(check_ticket(&long, AUD).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_change_without_an_answer_has_an_unknown_outcome() {
+        // This KBS takes the request and never answers.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = l.accept().await {
+                open.push(socket);
+            }
+        });
+        let quick = || {
+            let timeout = Duration::from_millis(300);
+            reqwest::Client::builder().timeout(timeout).build().unwrap()
+        };
+        let w = Writer::with_client(&silent, quick());
+        let t = double::ticket(A);
+        let unknown = |e: &anyhow::Error| e.downcast_ref::<UnknownOutcome>().is_some();
+        let e = w.put(&t, A, Kind::Secret, "db", b"v".to_vec()).await;
+        let e = e.unwrap_err();
+        assert!(unknown(&e), "{e:#}");
+        assert!(format!("{e:#}").contains("outcome is unknown"), "{e:#}");
+        let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
+        assert!(unknown(&e), "{e:#}");
+        // A list changes nothing, so its failure is a plain error.
+        assert!(!unknown(&w.list(&t, A).await.unwrap_err()));
+        // A request that never left is a plain error too: the KBS holds what it held.
+        let refused = Writer::with_client("http://127.0.0.1:1", quick());
+        let e = refused.put(&t, A, Kind::Secret, "db", b"v".to_vec()).await;
+        assert!(!unknown(&e.unwrap_err()));
+        assert!(!unknown(
+            &refused.delete(&t, A, Kind::Secret, "db").await.unwrap_err()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_for_another_series_is_never_sent() {
+        let (w, store) = double::writer().await;
+        assert_eq!((w.series(), w.audience()), (double::SERIES, AUD));
+        let bare = double::ticket_for(A, "kbs.ontriton.io");
+        let e = w
+            .put(&bare, A, Kind::Secret, "db", b"v".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("needs one for kbs-a"), "{e}");
+        assert!(w.list(&bare, A).await.is_err());
+        assert!(w.delete(&bare, A, Kind::Secret, "db").await.is_err());
+        assert!(store.lock().unwrap().is_empty());
+        // No request left: a server that is not there gives the same error.
+        let down = Writer::with_client("http://127.0.0.1:1", reqwest::Client::new());
+        let e = down.list(&bare, A).await.unwrap_err();
+        assert!(e.to_string().contains("needs one for kbs-a"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_owner_limit_and_a_starting_kbs_are_named() {
+        let (w, store) = double::writer().await;
+        let t = double::ticket(A);
+        for i in 0..MAX_RESOURCES {
+            let key = (A.to_owned(), "secret".to_owned(), format!("s{i}"));
+            store.lock().unwrap().insert(key, b"v".to_vec());
+        }
+        let e = w
+            .put(&t, A, Kind::Secret, "one-more", b"v".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("already stores 1000"), "{e}");
+        // A name that is there already is replaced at the limit.
+        w.put(&t, A, Kind::Secret, "s0", b"v2".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(w.list(&t, A).await.unwrap().len(), MAX_RESOURCES);
+
+        let starting = double::starting_writer().await;
+        let e = starting
+            .put(&t, A, Kind::Secret, "db", b"v".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("index is not ready"), "{e}");
+        let e = starting.list(&t, A).await.unwrap_err();
+        assert!(e.to_string().contains("index is not ready"), "{e}");
+        let e = starting
+            .delete(&t, A, Kind::Secret, "db")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("try again"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_generation_gets_no_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, store) = double::serve().await;
+        let at = |generation| {
+            Writer::with_client(&base, reqwest::Client::new()).verified_at(dir.path(), generation)
+        };
+        let t = double::ticket(A);
+        at(1)
+            .put(&t, A, Kind::Secret, "db", b"v1".to_vec())
+            .await
+            .unwrap();
+        // Another run verifies generation 2. The run that verified generation 1 sends nothing.
+        floor::advance(dir.path(), "aa", 2).unwrap();
+        let old = at(1);
+        let e = old
+            .put(&t, A, Kind::Secret, "db", b"old".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("recorded generation 2"), "{e}");
+        assert!(old.list(&t, A).await.is_err());
+        assert!(old.delete(&t, A, Kind::Secret, "db").await.is_err());
+        let key = (A.to_owned(), "secret".to_owned(), "db".to_owned());
+        assert_eq!(store.lock().unwrap()[&key], b"v1");
+        at(2)
+            .put(&t, A, Kind::Secret, "db", b"v2".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(store.lock().unwrap()[&key], b"v2");
+    }
+
+    #[tokio::test]
+    async fn a_404_for_a_delete_needs_the_list_to_prove_absence() {
+        // A KBS release without the writer answers 404 for every writer path.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, axum::Router::new()).await.unwrap() });
+        let w = Writer::with_client(&format!("http://{addr}"), reqwest::Client::new());
+        let e = w
+            .delete(&double::ticket(A), A, Kind::Secret, "db")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("may not accept writes"), "{e}");
+        // With the writer, a 404 and a list without the name mean the secret is absent.
+        let (w, _) = double::writer().await;
+        assert!(
+            !w.delete(&double::ticket(A), A, Kind::Secret, "db")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn bad_input_never_reaches_the_kbs() {
+        let w = Writer::with_client("http://127.0.0.1:1", reqwest::Client::new());
+        let t = double::ticket(A);
+        let big = vec![0u8; MAX_VALUE + 1];
+        let e = w.put(&t, A, Kind::Secret, "db", big).await.unwrap_err();
+        assert!(e.to_string().contains("at most 65536"), "{e}");
+        let e = w.put(&t, A, Kind::Secret, "db", vec![]).await.unwrap_err();
+        assert!(e.to_string().contains("empty"), "{e}");
+        let e = w
+            .put(&t, A, Kind::Secret, "../x", b"v".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("must match"), "{e}");
+        for other in ["../other", "acct-1"] {
+            let e = w.list(&t, other).await.unwrap_err();
+            assert!(e.to_string().contains("lowercase UUID"), "{e}");
+        }
+        // The largest value passes the local check.
+        let e = w
+            .put(&t, A, Kind::Secret, "db", vec![0u8; MAX_VALUE])
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("PUT"), "{e}");
+    }
+
+    #[test]
+    fn tls_accepts_only_a_genesis_leaf_for_the_host() {
+        let record = GenesisRecord::from_json(GENESIS).unwrap();
+        let pem = Certificate::from_der(CA)
+            .unwrap()
+            .to_pem(LineEnding::LF)
+            .unwrap();
+        assert_eq!(ca_pub(&pem).unwrap(), record.doc.ca_pub);
+        let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let good = GenesisLeaf {
+            ca_pub: record.doc.ca_pub.clone(),
+            host: "kbs-a.ontriton.io".into(),
+            leaves: vec![LEAF.to_vec()],
+            algorithms,
+        };
+        good.check(LEAF).unwrap();
+        let other_host = GenesisLeaf {
+            host: "other.ontriton.io".into(),
+            ..good
+        };
+        assert!(other_host.check(LEAF).is_err());
+        let other_ca = GenesisLeaf {
+            ca_pub: URL_SAFE_NO_PAD.encode(b"not a key"),
+            host: "kbs-a.ontriton.io".into(),
+            ..other_host
+        };
+        assert!(other_ca.check(LEAF).is_err());
+        let mut good = GenesisLeaf {
+            ca_pub: record.doc.ca_pub,
+            ..other_ca
+        };
+        let other_leaf: &[u8] = include_bytes!("testdata/other-leaf.der");
+        assert!(good.check(other_leaf).is_err());
+        // A genesis leaf for the host that this run did not verify is refused.
+        for leaves in [vec![], vec![other_leaf.to_vec()]] {
+            let unverified = GenesisLeaf { leaves, ..good };
+            let err = unverified.check(LEAF).unwrap_err().to_string();
+            assert!(err.contains("did not verify"), "{err}");
+            good = GenesisLeaf {
+                leaves: vec![LEAF.to_vec()],
+                ..unverified
+            };
+        }
+        good.check(LEAF).unwrap();
+    }
+}
