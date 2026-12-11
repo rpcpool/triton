@@ -35,6 +35,14 @@ fn symlink(path: impl Into<String>, target: &str) -> Item {
     }
 }
 
+fn hard_link(path: impl Into<String>, target: &str) -> Item {
+    Item {
+        kind: tar::EntryType::Link,
+        link: target.into(),
+        ..file(path, 0o444, "")
+    }
+}
+
 /// A VM image and the host files that the check compares it with.
 struct Fixture {
     dir: PathBuf,
@@ -293,6 +301,28 @@ fn the_image_files_must_equal_the_build() {
     let extra = format!("{}/extra", f.image.display());
     f.layers[1].push(file(extra, 0o444, "extra"));
     assert!(f.refusal().contains("/extra"));
+    // A hard link keeps the bytes of its target when a later layer replaces the target.
+    let mut f = Fixture::new();
+    let ovmf = format!("{}/OVMF.fd", f.image.display());
+    f.layers[1][1] = file("/opt/first", 0o444, "other ovmf");
+    f.layers[1].push(hard_link(ovmf, "opt/first"));
+    f.layers.push(vec![file("/opt/first", 0o444, "ovmf")]);
+    assert!(f.refusal().contains("the image files differ"));
+    let mut f = Fixture::new();
+    f.layers[1][1] = file("/opt/first", 0o444, "ovmf");
+    f.layers[1].push(hard_link("/opt/second", "opt/first"));
+    let ovmf = format!("{}/OVMF.fd", f.image.display());
+    f.layers.push(vec![
+        hard_link(ovmf, "opt/second"),
+        file("/opt/first", 0o444, "new"),
+    ]);
+    f.check().0.unwrap();
+    let mut f = Fixture::new();
+    f.layers[1].push(hard_link("/opt/link", "opt/none"));
+    assert!(
+        f.refusal()
+            .contains("the hard link /opt/link names no file")
+    );
     // SHA256SUMS in both places lists a hash that the file does not have.
     let mut f = Fixture::new();
     let sums = "00  OVMF.fd\n";
@@ -381,6 +411,14 @@ fn a_shell_or_an_interpreter_is_refused() {
         });
         assert!(f.refusal().contains(refused), "{package}");
     }
+    // A layer that leaves out the folder of the package.
+    let mut f = Fixture::new();
+    f.layers[0].push(file(
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-python3-3.13.9/share/doc",
+        0o444,
+        "doc",
+    ));
+    assert!(f.refusal().contains("-python3-3.13.9\""));
     // Names that only resemble one pass.
     let mut f = Fixture::new();
     f.layers[0].push(file(
