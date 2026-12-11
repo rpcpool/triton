@@ -16,6 +16,7 @@ use tokio::io::AsyncWriteExt as _;
 use triton_machine_image::Digest;
 
 use super::apicred::ApiCredential;
+use super::push::DEFAULT_REGISTRY;
 
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
 application/vnd.docker.distribution.manifest.list.v2+json, \
@@ -139,6 +140,8 @@ pub(super) enum Access<'a> {
     Shared(Option<String>),
     /// The client of the API credential: Basic, or the bearer token that the credential got.
     Api(&'a ApiCredential, Option<String>),
+    /// A Docker credential for a Triton registry, bound to that registry's origin like `Api`.
+    Bound(ApiCredential, Option<String>),
 }
 
 /// Whether a redirect leaves HTTPS. Such a hop could carry a credential in the clear.
@@ -259,6 +262,7 @@ impl Resolver {
                 })
             }
             Access::Api(api, bearer) => api.request(method, url, bearer.as_deref()),
+            Access::Bound(cred, bearer) => cred.request(method, url, bearer.as_deref()),
         }
     }
 
@@ -273,10 +277,20 @@ impl Resolver {
         scope: Option<&str>,
     ) -> anyhow::Result<Access<'a>> {
         let docker = (self.creds)(&r.registry).await?;
-        match (docker, api.filter(|a| a.serves(r, base))) {
+        let api = api.filter(|a| a.serves(r, base));
+        match (docker, api) {
             (None, Some(api)) => {
                 let bearer = api.answer(r, challenge, scope).await?;
                 Ok(Access::Api(api, bearer))
+            }
+            // A Docker credential for a Triton registry stays inside that registry's origin.
+            (Some(c), api) if api.is_some() || r.registry == DEFAULT_REGISTRY => {
+                let cred = match api {
+                    Some(api) => api.with(&c.username, &c.secret)?,
+                    None => ApiCredential::new(&r.registry, &c.username, &c.secret)?,
+                };
+                let bearer = cred.answer(r, challenge, scope).await?;
+                Ok(Access::Bound(cred, bearer))
             }
             (docker, _) => {
                 let auth = self.authorize(r, challenge, docker.as_ref(), scope);
@@ -300,10 +314,11 @@ impl Resolver {
         let Some(api) = api.filter(|a| a.serves(&r, &base)) else {
             return Ok(None);
         };
+        // genpolicy may send the caller's Docker credential, so the realm must be inside too.
+        api.check_realm().await?;
         if (self.creds)(&r.registry).await?.is_some() {
             return Ok(None);
         }
-        api.check_realm().await?;
         // The private config replaces the caller's, so it carries the caller's credentials too.
         let mut others = Vec::new();
         for other in also {
@@ -853,6 +868,31 @@ mod tests {
             Box::pin(async move { Ok(c) })
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_docker_credential_for_a_triton_registry_stays_in_its_origin() {
+        let (elsewhere, seen_elsewhere) = challenger(None).await;
+        let realm = format!("http://{elsewhere}/token");
+        let (host, seen) = challenger(Some(&realm)).await;
+        let (image, bound) = (format!("{host}/acct/app:v1"), api(&host));
+        // With the API credential for the registry, Docker's credential is bound to it.
+        let err = resolver(up()).resolve(&image, Some(&bound)).await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("outside the registry"));
+        let err = resolver(up())
+            .for_genpolicy(&pinned(&host), Some(&bound), &[])
+            .await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("outside the registry"));
+        // Without it, the default Triton registry is bound by name.
+        let r = Reference::parse("registry.ontriton.io/acct/app:1").unwrap();
+        let base = reqwest::Url::parse(&r.base_url()).unwrap();
+        let challenge = format!(r#"Bearer realm="{realm}",service="reg""#);
+        let got = resolver(up())
+            .access(&r, &base, &challenge, None, None)
+            .await;
+        assert!(format!("{:#}", got.err().unwrap()).contains("outside the registry"));
+        assert!(seen_elsewhere.lock().unwrap().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
     }
 
     fn up() -> Option<Creds> {

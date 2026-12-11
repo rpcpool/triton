@@ -75,6 +75,11 @@ impl ApiCredential {
         })
     }
 
+    /// Another credential for the same registry and origin, such as one from the Docker config.
+    pub(super) fn with(&self, username: &str, secret: &str) -> anyhow::Result<Self> {
+        Self::bound(self.origin.clone(), &self.registry, username, secret)
+    }
+
     /// Whether `r` is in this registry and `base`, its API URL, is the origin of the credential.
     pub(super) fn serves(&self, r: &Reference, base: &Url) -> bool {
         r.registry == self.registry && same_origin(base, &self.origin)

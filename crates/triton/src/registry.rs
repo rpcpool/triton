@@ -405,10 +405,10 @@ enum Entry<'a> {
     Auth(&'a str),
 }
 
-/// Replaces every `credHelpers` and `auths` entry that names `host` with `entry`, under `host`
-/// and under each host spelling the config already had for it. Returns those spellings.
+/// Replaces every `credHelpers` and `auths` entry that names `host` with `entry`, under `host`,
+/// its lower-case form without `:443`, and each spelling the config had. Returns those spellings.
 fn install(c: &mut Map<String, Value>, host: &str, entry: Entry) -> anyhow::Result<Vec<String>> {
-    let mut hosts = std::collections::BTreeSet::from([host.to_owned()]);
+    let mut hosts = std::collections::BTreeSet::from([host.to_owned(), registry_host(host)?]);
     for key in ["credHelpers", "auths"] {
         if let Some(m) = c.get(key).filter(|v| !v.is_null()) {
             let m = m
@@ -1545,6 +1545,31 @@ mod tests {
         // No helper mapping is left to shadow the stored token for any spelling.
         let helpers = json!({"gcr.io": "gcloud"});
         assert_eq!(read(&cfg), json!({"credHelpers": helpers, "auths": auths}));
+    }
+
+    #[tokio::test]
+    async fn both_logins_cover_the_plain_host_on_a_fresh_config() {
+        for api in ["Registry.OnTriton.io", "registry.ontriton.io:443"] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = dir.path().join("config.json");
+            let (c, _) = serve(StatusCode::OK, api).await;
+            let on_path = helper_on_path(dir.path());
+            let out = login_helper(&c, &cfg, on_path, Path::new("/x/t"))
+                .await
+                .unwrap();
+            let mut want = vec![api, DEFAULT_REGISTRY];
+            want.sort();
+            assert_eq!(out["hosts"], json!(want), "{api}");
+            assert_eq!(read(&cfg)["credHelpers"][DEFAULT_REGISTRY], HELPER, "{api}");
+            std::fs::remove_file(&cfg).unwrap();
+            let (c, _) = serve(StatusCode::OK, api).await;
+            let out = login_static(&c, &cfg).await.unwrap();
+            assert_eq!(out["hosts"], json!(want), "{api}");
+            assert!(
+                read(&cfg)["auths"][DEFAULT_REGISTRY]["auth"].is_string(),
+                "{api}"
+            );
+        }
     }
 
     #[test]
