@@ -170,6 +170,10 @@ pub struct Recorded {
     pub url: String,
     /// The genesis CA certificate, PEM, that the guest trusts.
     pub cert: String,
+    /// The resource that the guest reads its registry credentials from.
+    pub uri: String,
+    /// The registry prefixes that the guest pulls from with those credentials.
+    pub registries: Vec<String>,
 }
 
 /// The KBS in the init-data TOML of a machine that pulls with registry credentials from it.
@@ -183,13 +187,19 @@ pub fn recorded_registry_kbs(init_data: &str) -> anyhow::Result<Option<Recorded>
         .as_str()
         .and_then(|text| text.parse().ok())
         .context("cdh.toml in the init-data is not TOML")?;
-    let uses = cdh
-        .get("image")
-        .and_then(|image| image.get("authenticated_registry_credentials_uri"))
-        .is_some();
-    if !uses {
+    let image = cdh.get("image");
+    let Some(uri) = image.and_then(|i| i.get("authenticated_registry_credentials_uri")) else {
         return Ok(None);
-    }
+    };
+    let uri = uri
+        .as_str()
+        .context("the registry credentials URI in the init-data is not a string")?;
+    let registries = image
+        .and_then(|i| i.get("registry_config")?.get("registry")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some(r.get("prefix")?.as_str()?.to_owned()))
+        .collect();
     let field = |name: &str| {
         let value = cdh.get("kbc").and_then(|kbc| kbc.get(name));
         value
@@ -199,7 +209,27 @@ pub fn recorded_registry_kbs(init_data: &str) -> anyhow::Result<Option<Recorded>
     Ok(Some(Recorded {
         url: verify::check_url(field("url")?)?,
         cert: field("kbs_cert")?.to_owned(),
+        uri: uri.to_owned(),
+        registries,
     }))
+}
+
+/// Requires that the machine reads `<owner>/registry/auth` and pulls with it from the Triton
+/// registry alone: a refresh stores exactly that credential there.
+pub fn check_refreshable(recorded: &Recorded, owner: &str) -> anyhow::Result<()> {
+    let uri = registry_auth_uri(owner);
+    ensure!(
+        recorded.uri == uri,
+        "the machine reads its registry credentials from {}, and a refresh writes {uri}",
+        recorded.uri
+    );
+    ensure!(
+        recorded.registries == [DEFAULT_REGISTRY],
+        "the machine pulls from {:?} with its stored credentials, and a refresh stores \
+         credentials for {DEFAULT_REGISTRY} alone, so nothing was written",
+        recorded.registries
+    );
+    Ok(())
 }
 
 /// The trust flags that reach the KBS in `recorded`. A URL or series flag that names another
@@ -252,13 +282,18 @@ pub async fn refresh_registry_auth(
 ) -> anyhow::Result<Refreshed> {
     let owner = client.account().await.context("look up your account")?;
     let trust = match recorded {
-        Some(r) => trust_for(trust, r)?,
+        Some(r) => {
+            check_refreshable(r, &owner)?;
+            trust_for(trust, r)?
+        }
         None => trust.clone(),
     };
-    let checked = verify::establish(&trust).await?;
-    if let Some(r) = recorded {
-        check_recorded(&checked.url, &checked.ca_certificate, r)?;
-    }
+    // The record is checked before the run saves a first-use pin or the generation floor.
+    let accept = |c: &Checked| match recorded {
+        Some(r) => check_recorded(&c.url, &c.ca_certificate, r),
+        None => Ok(()),
+    };
+    let checked = verify::establish_for(&trust, accept).await?;
     let writer = Writer::connect(&checked)?;
     let token = mint_registry_auth(client).await?;
     store_registry_auth(client, &writer, &owner, &token).await?;
@@ -525,6 +560,54 @@ mod tests {
         assert!(recorded_registry_kbs("[data]\n\"cdh.toml\" = \"[\"\n").is_err());
     }
 
+    fn recorded() -> Recorded {
+        Recorded {
+            url: URL.into(),
+            cert: format!("{CERT}\n"),
+            uri: registry_auth_uri("acct-1"),
+            registries: vec![DEFAULT_REGISTRY.into()],
+        }
+    }
+
+    #[test]
+    fn a_refresh_needs_the_resource_and_the_registry_that_it_writes() {
+        let with = Kbs::new(URL, CERT.into(), true).unwrap();
+        let toml = initdata_toml(ID, Some("acct-1"), Some(&with)).unwrap();
+        let ours = recorded_registry_kbs(&toml).unwrap().unwrap();
+        assert_eq!(ours, recorded_with(&ours.cert));
+        check_refreshable(&ours, "acct-1").unwrap();
+        // Another owner's resource, another tag and another registry get no write.
+        let err = check_refreshable(&ours, "acct-2").unwrap_err().to_string();
+        assert!(err.contains("kbs:///acct-1/registry/auth"), "{err}");
+        let other = |uri: &str, registries: &[&str]| Recorded {
+            uri: uri.into(),
+            registries: registries.iter().map(|r| (*r).to_owned()).collect(),
+            ..recorded()
+        };
+        let uri = registry_auth_uri("acct-1");
+        for bad in [
+            other("kbs:///acct-1/registry/other", &[DEFAULT_REGISTRY]),
+            other(&uri, &["registry.internal:5000"]),
+            other(&uri, &[DEFAULT_REGISTRY, "registry.internal:5000"]),
+            other(&uri, &[]),
+        ] {
+            assert!(check_refreshable(&bad, "acct-1").is_err(), "{bad:?}");
+        }
+        // The prefixes come from the init-data of the machine.
+        let legacy = toml.replace(DEFAULT_REGISTRY, "registry.internal:5000");
+        let legacy = recorded_registry_kbs(&legacy).unwrap().unwrap();
+        assert_eq!(legacy.registries, ["registry.internal:5000"]);
+        let err = check_refreshable(&legacy, "acct-1").unwrap_err();
+        assert!(err.to_string().contains("nothing was written"), "{err}");
+    }
+
+    fn recorded_with(cert: &str) -> Recorded {
+        Recorded {
+            cert: cert.into(),
+            ..recorded()
+        }
+    }
+
     fn trust(args: &[&str]) -> TrustArgs {
         use clap::Parser as _;
         #[derive(clap::Parser)]
@@ -547,10 +630,7 @@ mod tests {
 
     #[test]
     fn a_refresh_targets_the_kbs_that_the_machine_reads() {
-        let recorded = Recorded {
-            url: URL.into(),
-            cert: format!("{CERT}\n"),
-        };
+        let recorded = recorded();
         // No flag: the recorded URL, so the config series and the pointer are never asked.
         let t = trust_for(&trust(&[]), &recorded).unwrap();
         assert_eq!((t.url.as_deref(), t.series), (Some(URL), None));
@@ -581,10 +661,7 @@ mod tests {
 
     #[test]
     fn the_verified_kbs_must_be_the_recorded_identity() {
-        let recorded = Recorded {
-            url: URL.into(),
-            cert: format!("{CERT}\n"),
-        };
+        let recorded = recorded();
         check_recorded(URL, CERT, &recorded).unwrap();
         let err = check_recorded("https://kbs-b.ontriton.io", CERT, &recorded).unwrap_err();
         assert!(err.to_string().contains("the machine reads"), "{err}");

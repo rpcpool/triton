@@ -135,8 +135,34 @@ impl Picked {
 fn pick_creds(r: &Reference, docker: Option<Creds>, fallback: Option<&Fallback>) -> Option<Picked> {
     docker.map(Picked::Docker).or_else(|| {
         fallback
-            .filter(|f| f.registry == r.registry && r.base_url().starts_with("https://"))
+            .filter(|f| f.applies(r))
             .map(|f| Picked::Api(f.creds.clone()))
+    })
+}
+
+impl Fallback {
+    /// Whether `r` is in the registry of this credential and is reached over HTTPS.
+    fn applies(&self, r: &Reference) -> bool {
+        self.registry == r.registry && r.base_url().starts_with("https://")
+    }
+}
+
+/// Whether a redirect leaves HTTPS. Such a hop could carry a credential in the clear.
+fn downgrades(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    from.scheme() == "https" && to.scheme() != "https"
+}
+
+/// Follows at most ten redirects, and none that leaves HTTPS.
+fn redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let from = attempt.previous().last();
+        if from.is_some_and(|from| downgrades(from, attempt.url())) {
+            attempt.error("the registry redirects from HTTPS to plain HTTP")
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
     })
 }
 
@@ -168,6 +194,7 @@ impl Resolver {
         let http = reqwest::Client::builder()
             .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(60))
+            .redirect(redirects())
             .build()?;
         Ok(Self { http, creds })
     }
@@ -228,17 +255,62 @@ impl Resolver {
         req.send().await.with_context(|| format!("GET {url}"))
     }
 
-    /// The fallback when it is the credential that pulls `image`: Docker has none for it.
+    /// The fallback when it is the credential that pulls `image`: Docker has none for it and
+    /// the registry asks for tokens inside its own origin.
     pub async fn api_creds(
         &self,
         image: &str,
         fallback: Option<&Fallback>,
     ) -> anyhow::Result<Option<Fallback>> {
         let r = Reference::parse(image)?;
-        let picked = pick_creds(&r, (self.creds)(&r.registry).await?, fallback);
-        Ok(fallback
-            .filter(|_| matches!(picked, Some(Picked::Api(_))))
-            .cloned())
+        self.api_creds_at(&r, &r.base_url(), fallback).await
+    }
+
+    /// `api_creds` for the registry API at `base`. Docker is asked only when the fallback
+    /// applies to `r`.
+    async fn api_creds_at(
+        &self,
+        r: &Reference,
+        base: &str,
+        fallback: Option<&Fallback>,
+    ) -> anyhow::Result<Option<Fallback>> {
+        let Some(fallback) = fallback.filter(|f| f.applies(r)) else {
+            return Ok(None);
+        };
+        if (self.creds)(&r.registry).await?.is_some() {
+            return Ok(None);
+        }
+        self.check_realm(r, base).await?;
+        Ok(Some(fallback.clone()))
+    }
+
+    /// Asks the registry at `base` for its challenge, without credentials, and refuses a
+    /// bearer realm outside the registry: another program is about to send the credential.
+    async fn check_realm(&self, r: &Reference, base: &str) -> anyhow::Result<()> {
+        let url = format!("{base}/v2/");
+        let resp = self.http.get(&url).send().await;
+        let resp = resp.with_context(|| format!("GET {url}"))?;
+        if resp.status() != StatusCode::UNAUTHORIZED {
+            return Ok(());
+        }
+        let challenge = resp.headers().get(WWW_AUTHENTICATE);
+        let challenge = challenge.and_then(|v| v.to_str().ok()).unwrap_or_default();
+        let (scheme, params) = parse_challenge(challenge);
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return Ok(());
+        }
+        let realm = params
+            .get("realm")
+            .context("bearer challenge has no realm")?;
+        let origin = reqwest::Url::parse(base)?;
+        ensure!(
+            reqwest::Url::parse(realm).is_ok_and(|u| same_origin(&u, &origin)),
+            "{} asks for a token at {realm}, outside the registry: the Triton credential is \
+             not sent there. Run docker login for {}",
+            r.registry,
+            r.registry
+        );
+        Ok(())
     }
 
     /// Answers a 401 challenge and returns the Authorization header value. `scope` replaces the
@@ -598,13 +670,13 @@ mod tests {
                 secret: "s".into(),
             },
         };
-        let image = "registry.ontriton.io/acct/app:1";
+        let r = Reference::parse("registry.ontriton.io/acct/app:1").unwrap();
+        let other = Reference::parse("ghcr.io/acct/app:1").unwrap();
+        // The registry asks for tokens at its own origin.
+        let (base, _) = challenger(None).await;
         let none = Resolver::with_creds(Box::new(|_| Box::pin(async { Ok(None) }))).unwrap();
-        let got = none.api_creds(image, Some(&fallback)).await.unwrap();
+        let got = none.api_creds_at(&r, &base, Some(&fallback)).await.unwrap();
         assert_eq!(got.unwrap().creds, fallback.creds);
-        assert!(none.api_creds(image, None).await.unwrap().is_none());
-        let other = none.api_creds("ghcr.io/acct/app:1", Some(&fallback)).await;
-        assert!(other.unwrap().is_none());
         let docker = Resolver::with_creds(Box::new(|_| {
             Box::pin(async {
                 Ok(Some(Creds {
@@ -614,13 +686,97 @@ mod tests {
             })
         }))
         .unwrap();
+        let got = docker.api_creds_at(&r, &base, Some(&fallback)).await;
+        assert!(got.unwrap().is_none());
+        // Without a fallback for the image, Docker is never asked: a broken config is no error.
+        let broken = Resolver::with_creds(Box::new(|_| {
+            Box::pin(async { Err(anyhow::anyhow!("the Docker config does not parse")) })
+        }))
+        .unwrap();
         assert!(
-            docker
-                .api_creds(image, Some(&fallback))
+            broken
+                .api_creds_at(&r, &base, None)
                 .await
                 .unwrap()
                 .is_none()
         );
+        let got = broken.api_creds_at(&other, &base, Some(&fallback)).await;
+        assert!(got.unwrap().is_none());
+        let image = "registry.ontriton.io/acct/app@sha256:".to_owned() + &"a".repeat(64);
+        assert!(broken.api_creds(&image, None).await.unwrap().is_none());
+        assert!(
+            broken
+                .api_creds_at(&r, &base, Some(&fallback))
+                .await
+                .is_err()
+        );
+    }
+
+    /// A registry whose `/v2/` answers 401 with a bearer realm: `realm`, or its own `/token`.
+    /// It records every Authorization header that it sees.
+    async fn challenger(
+        realm: Option<&str>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let realm = realm.map_or_else(|| format!("{base}/token"), str::to_owned);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let app = axum::Router::new().fallback(move |h: HeaderMap| {
+            let (realm, s) = (realm.clone(), s.clone());
+            async move {
+                if let Some(a) = h.get("authorization") {
+                    s.lock().unwrap().push(a.to_str().unwrap().to_owned());
+                }
+                let challenge = format!(r#"Bearer realm="{realm}",service="reg""#);
+                (S::UNAUTHORIZED, [("www-authenticate", challenge)])
+            }
+        });
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (base, seen)
+    }
+
+    #[tokio::test]
+    async fn genpolicy_gets_no_api_credential_for_a_realm_outside_the_registry() {
+        let fallback = Fallback {
+            registry: "registry.ontriton.io".into(),
+            creds: Creds {
+                username: "api".into(),
+                secret: "s".into(),
+            },
+        };
+        // The image is pinned by digest, so no manifest request checked the realm before.
+        let image = "registry.ontriton.io/acct/app@sha256:".to_owned() + &"a".repeat(64);
+        let r = Reference::parse(&image).unwrap();
+        let none = Resolver::with_creds(Box::new(|_| Box::pin(async { Ok(None) }))).unwrap();
+        for realm in [
+            "https://auth.example/token",
+            "http://127.0.0.1:1/token",
+            "x",
+        ] {
+            let (base, seen) = challenger(Some(realm)).await;
+            let err = none.api_creds_at(&r, &base, Some(&fallback)).await;
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains("outside the registry"), "{err}");
+            // The probe itself carries no credential.
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_redirect_never_leaves_https() {
+        let url = |u: &str| reqwest::Url::parse(u).unwrap();
+        let https = url("https://registry.ontriton.io/v2/");
+        assert!(downgrades(
+            &https,
+            &url("http://registry.ontriton.io:443/v2/")
+        ));
+        assert!(downgrades(&https, &url("http://other.example/")));
+        assert!(!downgrades(&https, &url("https://blobs.example/x")));
+        // A local plain-HTTP registry may redirect as before.
+        let http = url("http://127.0.0.1:5000/v2/");
+        assert!(!downgrades(&http, &url("http://127.0.0.1:5001/blob")));
+        assert!(!downgrades(&http, &url("https://blobs.example/x")));
     }
 
     #[test]

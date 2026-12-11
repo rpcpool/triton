@@ -330,6 +330,15 @@ pub struct Checked {
 /// Resolves the series once, runs every check against its KBS and handles the pin of that
 /// series. The result holds the genesis CA that `triton machine` hands to the guest.
 pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
+    establish_for(args, |_| Ok(())).await
+}
+
+/// `establish` with a last check of the caller. A KBS that `accept` refuses leaves no pin and
+/// no generation floor.
+pub async fn establish_for(
+    args: &TrustArgs,
+    accept: impl FnOnce(&Checked) -> anyhow::Result<()>,
+) -> anyhow::Result<Checked> {
     if let Some(url) = &args.url {
         check_url(url)?;
     }
@@ -408,6 +417,19 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
         args.tofu,
         &path,
     )?;
+    commit(&mut checked, action, &path, &floor::root()?, accept)?;
+    Ok(checked)
+}
+
+/// Asks `accept`, then stores what this run trusts: a first-use pin and the generation floor.
+fn commit(
+    checked: &mut Checked,
+    action: PinAction,
+    config: &Path,
+    floor_root: &Path,
+    accept: impl FnOnce(&Checked) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    accept(checked)?;
     checked.pin = match action {
         PinAction::Matched => "matched".into(),
         PinAction::Trust => {
@@ -417,12 +439,11 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
                  controls. Compare this hash with the published value.",
                 checked.genesis, checked.series
             );
-            series::save_pin(&path, &checked.series, &checked.genesis)?;
-            format!("trusted on first use and saved to {}", path.display())
+            series::save_pin(config, &checked.series, &checked.genesis)?;
+            format!("trusted on first use and saved to {}", config.display())
         }
     };
-    floor::advance(&floor::root()?, &checked.genesis, checked.generation)?;
-    Ok(checked)
+    floor::advance(floor_root, &checked.genesis, checked.generation)
 }
 
 /// Trims the URL and requires https://.
@@ -1562,6 +1583,27 @@ pub(crate) mod tests {
     fn the_handshake_offers_secp384r1_only() {
         let groups: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(groups, [rustls::NamedGroup::secp384r1]);
+    }
+
+    #[test]
+    fn a_refused_kbs_leaves_no_pin_and_no_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, floors) = (dir.path().join("config.toml"), dir.path().join("floors"));
+        let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        let refuse = |_: &Checked| bail!("another genesis CA");
+        let err = commit(&mut c, PinAction::Trust, &config, &floors, refuse).unwrap_err();
+        assert!(err.to_string().contains("another genesis CA"), "{err}");
+        assert!(!config.exists() && !floors.exists());
+        // A matched pin is no reason to raise the floor for a refused KBS either.
+        let refuse = |_: &Checked| bail!("another genesis CA");
+        assert!(commit(&mut c, PinAction::Matched, &config, &floors, refuse).is_err());
+        assert!(!floors.exists());
+        // An accepted KBS gets both.
+        commit(&mut c, PinAction::Trust, &config, &floors, |_| Ok(())).unwrap();
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(saved.contains(&c.genesis), "{saved}");
+        assert!(floors.join(&c.genesis).exists());
+        assert!(c.pin.starts_with("trusted on first use"), "{}", c.pin);
     }
 
     #[tokio::test]

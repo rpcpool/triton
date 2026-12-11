@@ -689,7 +689,16 @@ mod tests {
             Err(std::fs::TryLockError::WouldBlock)
         ));
         drop(held);
-        second.try_lock().unwrap();
+        // A child that another test forks can hold a copy of the descriptor until its exec.
+        let mut free = second.try_lock();
+        for _ in 0..100 {
+            if free.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            free = second.try_lock();
+        }
+        free.unwrap();
     }
 
     #[test]

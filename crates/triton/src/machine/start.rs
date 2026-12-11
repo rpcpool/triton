@@ -149,6 +149,40 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn registry_auth_writes_nothing_for_a_machine_that_reads_other_credentials() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            trust: TrustArgs,
+        }
+        let trust = Cli::try_parse_from(["t", "--no-revocations"])
+            .unwrap()
+            .trust;
+        let kbs = kbs::Kbs::new("https://kbs-a.ontriton.io", CERT.into(), true).unwrap();
+        let toml = kbs::initdata_toml(mock::MACHINE, Some(mock::OWNER), Some(&kbs)).unwrap();
+        let uri = kbs::registry_auth_uri(mock::OWNER);
+        let cases = [
+            (
+                toml.replace("registry.ontriton.io", "registry.internal:5000"),
+                "nothing was written",
+            ),
+            (toml.replace(&uri, &format!("{uri}-2")), "a refresh writes"),
+        ];
+        for (toml, want) in cases {
+            let init = Some(encode(toml.as_bytes()));
+            let (api, seen) = mock::serve_machine("registry.ontriton.io", init).await;
+            let err = refresh(&api, &trust, Some(mock::MACHINE))
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains(want), "{err:#}");
+            // The check runs before the KBS is asked and before a token is minted.
+            assert!(seen.lock().unwrap().is_empty());
+        }
+    }
+
     fn starts(seen: &mock::Seen) -> usize {
         let seen = seen.lock().unwrap();
         seen.iter().filter(|(what, _)| what == "start").count()

@@ -303,13 +303,14 @@ mod tests {
         assert!(docker_config(work.path(), &fallback()).is_err());
     }
 
-    /// Runs a stand-in genpolicy that records its DOCKER_CONFIG and the config in it.
+    /// Runs a stand-in genpolicy that records its DOCKER_CONFIG and the config in its work folder.
     #[cfg(all(unix, target_os = "linux", target_arch = "x86_64"))]
     #[tokio::test]
     async fn genpolicy_gets_the_api_credential_only_when_it_is_given() {
         let tools_dir = tempfile::tempdir().unwrap();
+        // It reads only the config in its work folder, never the one of the test's caller.
         let script = "#!/bin/sh\nprintf '%s' \"${DOCKER_CONFIG-unset}\" > seen-dir\n\
-                      cat \"$DOCKER_CONFIG/config.json\" > seen-config 2>/dev/null\nexit 1\n";
+                      cat docker/config.json > seen-config 2>/dev/null\nexit 1\n";
         let bin = tools_dir.path().join("genpolicy");
         write_file(&bin, script.as_bytes(), true).unwrap();
         let other = tools_dir.path().join("rules");
