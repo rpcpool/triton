@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use triton_attest::{CertTable, Product};
+use triton_attest::{CertTable, Product, guestvceks};
 
 use crate::args::{Usage, disk, flags};
 use crate::qemu::{self, Options, cpu_model};
@@ -21,6 +21,7 @@ pub const MARKER: &str = "INSECURE TEST LAUNCHER";
 pub const USAGE: &str = "\
 usage: triton-kbs-launch-test run --image DIR --certs FILE [--disk FILE] [--memory MIB]
                               [--host-port PORT] [--bind ADDR] [--qemu PATH]
+                              [--guest-vceks FILE] [--series LABEL]
 INSECURE TEST LAUNCHER: QEMU TCG with no SEV-SNP. Never for production.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +51,8 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
             ("host-port", true),
             ("bind", true),
             ("qemu", true),
+            ("guest-vceks", true),
+            ("series", true),
         ],
     )?;
     Ok(TestRun {
@@ -61,6 +64,8 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
             host_port: f.number("host-port", 443)?,
             bind: f.bind()?,
             qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
+            guest_vceks: f.get("guest-vceks").map(PathBuf::from),
+            series: crate::args::series(&f)?,
         },
     })
 }
@@ -106,6 +111,10 @@ pub async fn run(t: TestRun) -> Result<u8> {
     let launch = app::image(&t.image)?;
     let raw = std::fs::read(&t.certs).map_err(|e| err!("read {}: {e}", t.certs.display()))?;
     CertTable::parse(&raw).map_err(|e| err!("{}: {e}", t.certs.display()))?;
+    if let Some(path) = &t.opts.guest_vceks {
+        let raw = std::fs::read(path).map_err(|e| err!("read {}: {e}", path.display()))?;
+        guestvceks::parse(&raw).map_err(|e| err!("{}: {e}", path.display()))?;
+    }
     let product = Product::ALL
         .into_iter()
         .find(|p| launch.vcpu_types.iter().any(|t| t == cpu_model(*p)))

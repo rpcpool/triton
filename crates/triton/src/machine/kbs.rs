@@ -18,6 +18,8 @@ pub const OWNER_KEY: &str = "triton.owner";
 pub const MACHINE_KEY: &str = "triton.machine";
 /// The resource name of the registry credentials under `<owner>/registry/`.
 pub const REGISTRY_AUTH_TAG: &str = "auth";
+/// The guest TEE key type in `aa.toml`. The KBS encrypts each released value to this key.
+const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct KbsArgs {
@@ -32,10 +34,12 @@ pub struct KbsArgs {
     trust: TrustArgs,
 }
 
-/// A verified KBS endpoint for the guest.
+/// A verified KBS endpoint for the guest. `series` is the label in its genesis record: the
+/// series that holds the secrets of a machine made with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kbs {
     pub url: String,
+    pub series: String,
     /// The genesis CA certificate, PEM. The guest trusts the KBS through it alone.
     pub cert: String,
     pub registry_auth: bool,
@@ -48,24 +52,25 @@ pub struct Resolved {
 }
 
 impl KbsArgs {
-    /// Runs every `triton kbs verify` check and returns the KBS with its genesis CA.
-    /// None with `--no-kbs`.
+    /// Resolves the series once, runs every `triton kbs verify` check and returns the KBS with
+    /// its genesis CA. None with `--no-kbs`.
     pub async fn resolve(&self) -> anyhow::Result<Option<Resolved>> {
         if self.no_kbs {
             return Ok(None);
         }
         let checked = verify::establish(&self.trust).await?;
-        let kbs = Kbs::new(
+        let mut kbs = Kbs::new(
             &checked.url,
             checked.ca_certificate.clone(),
             !self.no_registry_auth,
         )?;
+        kbs.series = checked.series.clone();
         Ok(Some(Resolved { kbs, checked }))
     }
 }
 
 impl Kbs {
-    /// `cert` must be the PEM CA from [`verify::establish`].
+    /// `cert` must be the PEM CA from [`verify::establish`]. The series label starts empty.
     pub fn new(url: &str, cert: String, registry_auth: bool) -> anyhow::Result<Self> {
         let url = verify::check_url(url)?;
         let cert = cert.trim().to_owned() + "\n";
@@ -74,6 +79,7 @@ impl Kbs {
         }
         Ok(Self {
             url,
+            series: String::new(),
             cert,
             registry_auth,
         })
@@ -106,7 +112,7 @@ pub async fn store_registry_auth(
         );
     }
     let ticket = client
-        .kbs_ticket()
+        .kbs_ticket(writer.series())
         .await
         .context("get a KBS write ticket")?;
     let value = registry_auth_json(DEFAULT_REGISTRY, owner, &token.token);
@@ -149,6 +155,7 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
         let mut token = table([("url", k.url.clone().into())]);
         let mut kbc = table([("name", "cc_kbc".into()), ("url", k.url.clone().into())]);
         token.insert("cert".into(), k.cert.clone().into());
+        token.insert("tee_key_algorithm".into(), TEE_KEY_ALGORITHM.into());
         kbc.insert("kbs_cert".into(), k.cert.clone().into());
         let aa = table([(
             "token_configs",
@@ -192,6 +199,7 @@ mod tests {
 
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
     const ID: &str = "0123456789abcdef";
+    const URL: &str = "https://kbs-a.ontriton.io";
 
     fn data(toml: &str) -> Table {
         let doc: Table = toml.parse().unwrap();
@@ -206,23 +214,27 @@ mod tests {
 
     #[test]
     fn init_data_carries_owner_and_kbs() {
-        let kbs = Kbs::new("https://kbs.ontriton.io/", CERT.into(), false).unwrap();
+        let kbs = Kbs::new("https://kbs-a.ontriton.io/", CERT.into(), false).unwrap();
         let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
         assert_eq!(d[OWNER_KEY].as_str(), Some("acct-1"));
         let aa = sub(&d, "aa.toml");
         let token = &aa["token_configs"]["kbs"];
-        assert_eq!(token["url"].as_str(), Some(verify::DEFAULT_URL));
+        assert_eq!(token["url"].as_str(), Some(URL));
         assert_eq!(token["cert"].as_str(), Some(format!("{CERT}\n").as_str()));
+        assert_eq!(
+            token["tee_key_algorithm"].as_str(),
+            Some("ECDH-ES+A256KW-P521")
+        );
         let cdh = sub(&d, "cdh.toml");
         assert_eq!(cdh["kbc"]["name"].as_str(), Some("cc_kbc"));
-        assert_eq!(cdh["kbc"]["url"].as_str(), Some(verify::DEFAULT_URL));
+        assert_eq!(cdh["kbc"]["url"].as_str(), Some(URL));
         assert_eq!(cdh["kbc"]["kbs_cert"].as_str(), token["cert"].as_str());
         assert!(cdh.get("image").is_none());
     }
 
     #[test]
     fn registry_auth_points_cdh_at_the_owner_resource() {
-        let kbs = Kbs::new(verify::DEFAULT_URL, CERT.into(), true).unwrap();
+        let kbs = Kbs::new(URL, CERT.into(), true).unwrap();
         let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
         let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
         assert_eq!(
@@ -255,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn the_kbs_flags_default_to_the_verified_public_kbs() {
+    fn the_kbs_flags_name_no_series_and_no_url_by_default() {
         use clap::Parser as _;
         #[derive(clap::Parser)]
         struct Cli {
@@ -263,7 +275,14 @@ mod tests {
             kbs: KbsArgs,
         }
         let cli = Cli::try_parse_from(["t"]).unwrap();
-        assert_eq!(cli.kbs.trust.url, verify::DEFAULT_URL);
+        if std::env::var_os("TRITON_KBS_URL").is_none() {
+            assert_eq!(cli.kbs.trust.url, None);
+        }
+        if std::env::var_os("TRITON_KBS_SERIES").is_none() {
+            assert_eq!(cli.kbs.trust.series, None);
+        }
+        let cli = Cli::try_parse_from(["t", "--series", "b"]).unwrap();
+        assert_eq!(cli.kbs.trust.series.as_deref(), Some("b"));
         assert!(!cli.kbs.no_kbs);
         assert!(!cli.kbs.no_registry_auth);
         assert!(Cli::try_parse_from(["t", "--kbs-registry-auth"]).is_err());
@@ -319,7 +338,9 @@ mod tests {
             seen[0].1,
             serde_json::json!({"scope": "pull", "ttl_seconds": 2592000})
         );
+        // The ticket request names the series that the writer verified.
         assert_eq!(seen[1].0, "kbs-ticket");
+        assert_eq!(seen[1].1, serde_json::json!({"series": "a"}));
     }
 
     #[tokio::test]

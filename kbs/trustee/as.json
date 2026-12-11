@@ -1,6 +1,10 @@
 {
   "attestation_token_broker": {
-    "duration_min": 5
+    "duration_min": 5,
+    "signer": {
+      "cert_path": "/run/triton-kbs/token/token.crt",
+      "key_path": "/run/triton-kbs/token/token.key"
+    }
   },
   "rvps_config": {
     "type": "BuiltIn"

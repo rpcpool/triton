@@ -2,21 +2,21 @@
 
 use triton_attest::genesis::{MAX_RECORD_LEN, parse_pin};
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{
-    Allowlist, Error, Expectations, GenesisDoc, GenesisRecord, Revocations, Roots,
-};
+use triton_attest::{Allowlist, Error, Expectations, GenesisDoc, GenesisRecord, Revocations};
 
 const MEASUREMENT: [u8; 48] = [0x11; 48];
 
 fn doc() -> GenesisDoc {
     GenesisDoc {
-        v: 1,
+        v: 2,
         genesis_id: "ab".repeat(16),
         release: "kbs-v0.1.0".into(),
+        series: "a".into(),
         ca_epoch: 0,
         ca_pub: "Y2E".into(),
         token_pub: "dG9rZW4".into(),
         reg_pub: "cmVn".into(),
+        handoff_authority: "a7".repeat(64),
     }
 }
 
@@ -110,6 +110,40 @@ fn a_changed_doc_no_longer_matches_report_data() {
     assert!(matches!(err, Error::ReportData), "{err}");
 }
 
+/// The report binds the series label: another label gives another hash, and the pin and the
+/// report both refuse it.
+#[test]
+fn the_genesis_hash_covers_the_series_label() {
+    let mut r = record();
+    let pinned = r.hash().unwrap();
+    r.doc.series = "b".into();
+    assert_ne!(r.hash().unwrap(), pinned);
+    let err = check(&r, &allowlist(MEASUREMENT, "0x30000")).unwrap_err();
+    assert!(matches!(err, Error::ReportData), "{err}");
+}
+
+/// A record of the format before the label, and a record whose doc has no label, do not parse.
+#[test]
+fn a_record_without_a_series_label_is_refused() {
+    let text = String::from_utf8(record().to_json().unwrap()).unwrap();
+    assert!(text.contains(r#"\"series\":\"a\","#), "{text}");
+    let unlabelled = text.replace(r#"\"series\":\"a\","#, "");
+    let err = GenesisRecord::from_json(unlabelled.as_bytes()).unwrap_err();
+    assert!(matches!(err, Error::Genesis(_)), "{err}");
+    let old = unlabelled
+        .replace(r#"\"v\":2"#, r#"\"v\":1"#)
+        .replace(r#""v":2"#, r#""v":1"#);
+    let err = GenesisRecord::from_json(old.as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("version 1"), "{err}");
+    for bad in ["", "A", "1a", "a-b", "a23456789"] {
+        let labelled = text.replace(r#"\"series\":\"a\""#, &format!(r#"\"series\":\"{bad}\""#));
+        assert!(
+            GenesisRecord::from_json(labelled.as_bytes()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn a_debug_policy_or_low_tcb_fails() {
     let debug = record_with(ReportFields {
@@ -161,7 +195,10 @@ fn malformed_records_are_rejected() {
             m.insert("vcek".into(), serde_json::Value::Null);
         }),
         mutate(&|m| {
-            m.insert("v".into(), 2.into());
+            m.insert("v".into(), 1.into());
+        }),
+        mutate(&|m| {
+            m.insert("v".into(), 3.into());
         }),
         mutate(&|m| {
             m.insert("report".into(), "AQID".into());
@@ -229,30 +266,4 @@ fn kds_urls_name_the_chip_and_tcb() {
             ),
         ]
     );
-}
-
-#[test]
-fn the_origin_check_ignores_releases_and_still_binds_the_report() {
-    // A MEASUREMENT that no allowlist holds: the origin check passes, the full check fails.
-    let old = record_with(ReportFields {
-        report_data: doc().hash().unwrap(),
-        measurement: [0x33; 48],
-        ..ReportFields::default()
-    });
-    let vcek = testing::VCEK_DER;
-    let o = old.verify_origin(vcek, &testing::roots()).unwrap();
-    assert_eq!(o.measurement, [0x33; 48]);
-    assert_eq!(o.tcb, testing::TCB);
-    assert_eq!(o.chip_id, testing::chip_id());
-    assert!(check(&old, &allowlist(MEASUREMENT, "0x30000")).is_err());
-    // The chain, the signature and REPORT_DATA still hold.
-    let err = old.verify_origin(vcek, &Roots::pinned().unwrap());
-    assert!(err.is_err());
-    let unbound = record_with(ReportFields::default());
-    let err = unbound.verify_origin(vcek, &testing::roots()).unwrap_err();
-    assert!(matches!(err, Error::ReportData), "{err}");
-    let mut forged = old.clone();
-    forged.report[0x90] ^= 1;
-    let err = forged.verify_origin(vcek, &testing::roots()).unwrap_err();
-    assert!(matches!(err, Error::BadSignature), "{err}");
 }

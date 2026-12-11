@@ -1,0 +1,1158 @@
+//! The writer API against a fake Trustee that checks admin tokens as Trustee's `bearer_jwt`
+//! and `regex_acl` do, and records every call and whether the name had a marker at that call.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Bytes;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p384::ecdsa::signature::Verifier as _;
+use p384::ecdsa::{Signature, SigningKey, VerifyingKey};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+use super::*;
+use crate::admin::{self, AdminKey};
+use crate::index::Index;
+use crate::testing::{self, Claims, OTHER_OWNER, TEST_OWNER};
+use crate::ticket::Keys;
+use crate::trustee::Trustee;
+
+const NOW: i64 = 1_765_280_100;
+
+thread_local! {
+    /// The clock of one test. The test runtime runs the writer and the fake Trustee on the test's thread.
+    static CLOCK: std::cell::Cell<i64> = const { std::cell::Cell::new(NOW) };
+}
+
+fn clock() -> i64 {
+    CLOCK.get()
+}
+
+#[derive(Default)]
+struct Fake {
+    store: BTreeMap<String, Vec<u8>>,
+    calls: Vec<(Method, String, bool)>,
+    /// Answers the name list with 500, as Trustee does when its store cannot list.
+    list_fails: bool,
+    /// Answers every write and delete with 500 and changes nothing.
+    writes_fail: bool,
+    /// Sends the name list in pieces of this size, with a short wait before each, as a large
+    /// list arrives from Trustee.
+    list_pieces: Option<usize>,
+    /// The writer's index directory, and for each write or delete whether the marker was there.
+    index: std::path::PathBuf,
+    marked: Vec<(Method, bool)>,
+}
+
+type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
+
+/// Trustee's admin check: an ES384 JWT from the admin key, the issuer, audience and role from
+/// `kbs.toml`, an unexpired `exp`, and the ACL path regex.
+fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
+    let Some(token) = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = token.split('.').collect();
+    let [h, c, s] = parts[..] else { return false };
+    let Ok(sig) = Signature::from_slice(&URL_SAFE_NO_PAD.decode(s).unwrap_or_default()) else {
+        return false;
+    };
+    if key.verify(format!("{h}.{c}").as_bytes(), &sig).is_err() {
+        return false;
+    }
+    let header: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(h).unwrap()).unwrap();
+    if header["alg"] != "ES384" {
+        return false;
+    }
+    let claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(c).unwrap()).unwrap();
+    let path = request.uri().path();
+    let acl = path == "/kbs/v0/resource"
+        || path
+            .strip_prefix("/kbs/v0/resource/")
+            .is_some_and(|r| r.split('/').count() == 3 && !r.split('/').any(str::is_empty));
+    claims["iss"] == admin::ISSUER
+        && claims["aud"] == admin::AUDIENCE
+        && claims["role"] == admin::ROLE
+        && claims["exp"].as_i64().is_some_and(|e| e > clock())
+        && request.uri().query().is_none()
+        && acl
+}
+
+/// A body that sends its pieces one at a time, with a wait of 2 ms before each.
+struct Pieces {
+    pieces: std::collections::VecDeque<Bytes>,
+    wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl hyper::body::Body for Pieces {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        use std::future::Future as _;
+        let this = &mut *self;
+        let wait = this.wait.get_or_insert_with(|| {
+            Box::pin(tokio::time::sleep(std::time::Duration::from_millis(2)))
+        });
+        if wait.as_mut().poll(cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        this.wait = None;
+        std::task::Poll::Ready(
+            this.pieces
+                .pop_front()
+                .map(|p| Ok(hyper::body::Frame::data(p))),
+        )
+    }
+}
+
+async fn fake_trustee(State(shared): State<Shared>, request: Request) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let pieces = {
+        let (fake, _) = &*shared;
+        fake.lock().unwrap().list_pieces
+    };
+    let (status, body) = fake_answer(shared, request).await;
+    match pieces {
+        Some(size) if status == StatusCode::OK && body.len() > size => {
+            let pieces = body.chunks(size).map(Bytes::copy_from_slice).collect();
+            let body = axum::body::Body::new(Pieces { pieces, wait: None });
+            (status, body).into_response()
+        }
+        _ => (status, body).into_response(),
+    }
+}
+
+async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
+    let (fake, key) = &*shared;
+    let admin = admin_ok(key, &request);
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let mut fake = fake.lock().unwrap();
+    fake.calls.push((method.clone(), path.clone(), admin));
+    let rest = path.strip_prefix("/kbs/v0/resource");
+    if let Some(name) = rest.filter(|r| r.len() > 1) {
+        let marker = fake.index.join(&name[1..]).is_file();
+        fake.marked.push((method.clone(), marker));
+        if fake.writes_fail {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new());
+        }
+    }
+    match (method, rest) {
+        (Method::GET, Some("")) if admin && fake.list_fails => {
+            (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new())
+        }
+        (Method::GET, Some("")) if admin => {
+            let names: Vec<&String> = fake.store.keys().collect();
+            (StatusCode::OK, serde_json::to_vec(&names).unwrap().into())
+        }
+        (Method::POST, Some(r)) if admin => {
+            fake.store.insert(r[1..].to_owned(), body.to_vec());
+            (StatusCode::OK, Bytes::new())
+        }
+        (Method::DELETE, Some(r)) if admin => {
+            fake.store.remove(&r[1..]);
+            (StatusCode::OK, Bytes::new())
+        }
+        _ => (StatusCode::UNAUTHORIZED, Bytes::new()),
+    }
+}
+
+struct Harness {
+    writer: SocketAddr,
+    shared: Shared,
+    app: Arc<App>,
+    index: std::path::PathBuf,
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.index);
+    }
+}
+
+/// A new empty index directory for one test.
+fn index_dir() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("writer-index-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A writer on a new index and an empty fake Trustee, reconciled as at its start.
+async fn harness() -> Harness {
+    let h = harness_on(index_dir(), BTreeMap::new()).await;
+    reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+    h.shared.0.lock().unwrap().calls.clear();
+    h
+}
+
+/// A writer on the index at `index` and a fake Trustee that holds `store`. Not reconciled.
+async fn harness_on(index: std::path::PathBuf, store: BTreeMap<String, Vec<u8>>) -> Harness {
+    harness_with(index, store, std::time::Duration::from_secs(10)).await
+}
+
+/// The same with a Trustee time limit of `limit`.
+async fn harness_with(
+    index: std::path::PathBuf,
+    store: BTreeMap<String, Vec<u8>>,
+    limit: std::time::Duration,
+) -> Harness {
+    let admin = SigningKey::from_slice(&[0x33; 48]).unwrap();
+    let fake = Fake {
+        store,
+        index: index.clone(),
+        ..Fake::default()
+    };
+    let shared: Shared = Arc::new((Mutex::new(fake), *admin.verifying_key()));
+    let trustee = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trustee_addr = trustee.local_addr().unwrap();
+    let fake = Router::new()
+        .fallback(fake_trustee)
+        .with_state(shared.clone());
+    tokio::spawn(async move { axum::serve(trustee, fake).await.unwrap() });
+    let app = App::new(
+        Keys::from_json(testing::TEST_TICKET_KEYS)
+            .and_then(|keys| keys.for_audience(testing::TEST_AUDIENCE))
+            .unwrap(),
+        Trustee::new(trustee_addr, AdminKey::from_signing_key(admin)).with_timeout(limit),
+        clock,
+        Index::open(&index).unwrap(),
+    );
+    let app = Arc::new(app.unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let writer = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
+    Harness {
+        writer,
+        shared,
+        app,
+        index,
+    }
+}
+
+struct Answer {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+async fn call(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: &[u8],
+) -> Answer {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: kbs.ontriton.io\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(auth) = auth {
+        head.push_str(&format!("Authorization: {auth}\r\n"));
+    }
+    head.push_str("\r\n");
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(body).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tcp.read_to_end(&mut raw).await;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    Answer {
+        status: head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        head: head.to_owned(),
+        body: body.to_owned(),
+    }
+}
+
+fn bearer(owner: &str) -> String {
+    format!("Bearer {}", testing::ticket(&Claims::new(owner, NOW - 10)))
+}
+
+fn path(owner: &str, kind: &str, tag: &str) -> String {
+    format!("/triton/v1/resource/{owner}/{kind}/{tag}")
+}
+
+impl Harness {
+    fn stored(&self) -> BTreeMap<String, Vec<u8>> {
+        self.shared.0.lock().unwrap().store.clone()
+    }
+
+    fn calls(&self) -> Vec<(Method, String, bool)> {
+        self.shared.0.lock().unwrap().calls.clone()
+    }
+
+    /// The marker files of the index, as `<owner>/<type>/<tag>`, sorted.
+    fn markers(&self) -> Vec<String> {
+        let all = self.app.index.all().unwrap();
+        all.iter()
+            .map(|r| format!("{}/{}/{}", r.owner, r.kind, r.tag))
+            .collect()
+    }
+
+    async fn put(&self, owner: &str, tag: &str) -> u16 {
+        let auth = bearer(owner);
+        let p = path(owner, "secret", tag);
+        call(self.writer, "PUT", &p, Some(&auth), b"v").await.status
+    }
+
+    async fn delete(&self, owner: &str, tag: &str) -> u16 {
+        let auth = bearer(owner);
+        let p = path(owner, "secret", tag);
+        call(self.writer, "DELETE", &p, Some(&auth), b"")
+            .await
+            .status
+    }
+
+    async fn list(&self, owner: &str) -> Answer {
+        let auth = bearer(owner);
+        let p = format!("/triton/v1/resource/{owner}");
+        call(self.writer, "GET", &p, Some(&auth), b"").await
+    }
+
+    /// The writer never asks Trustee for a value or for its list, every call carries a valid
+    /// admin token, a write finds its marker made, and a delete finds its marker still there.
+    fn check_calls(&self) {
+        for (method, marked) in &self.shared.0.lock().unwrap().marked {
+            assert!(marked, "{method} ran without its marker");
+        }
+        for (method, path, admin) in self.calls() {
+            assert!(admin, "{method} {path} without a valid admin token");
+            let segments = path
+                .trim_start_matches("/kbs/v0/resource")
+                .split('/')
+                .count();
+            assert!(
+                method != Method::GET,
+                "the writer read from Trustee: {path}"
+            );
+            assert_eq!(segments, 4, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn write_list_delete() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let value = br#"{"auths":{"registry.ontriton.io":{"auth":"eDp5"}}}"#;
+    let a = call(
+        h.writer,
+        "PUT",
+        &path(TEST_OWNER, "registry", "auth"),
+        Some(&auth),
+        value,
+    )
+    .await;
+    assert_eq!(a.status, 204);
+    let a = call(
+        h.writer,
+        "PUT",
+        &path(TEST_OWNER, "secret", "db.password-1"),
+        Some(&auth),
+        b"s3cret",
+    )
+    .await;
+    assert_eq!(a.status, 204);
+    // A second PUT replaces the value.
+    let a = call(
+        h.writer,
+        "PUT",
+        &path(TEST_OWNER, "secret", "db.password-1"),
+        Some(&auth),
+        b"v2",
+    )
+    .await;
+    assert_eq!(a.status, 204);
+    let stored = h.stored();
+    assert_eq!(stored[&format!("{TEST_OWNER}/registry/auth")], value);
+    assert_eq!(stored[&format!("{TEST_OWNER}/secret/db.password-1")], b"v2");
+
+    let a = call(
+        h.writer,
+        "GET",
+        &format!("/triton/v1/resource/{TEST_OWNER}"),
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(a.status, 200);
+    assert!(
+        a.head
+            .to_ascii_lowercase()
+            .contains("content-type: application/json")
+    );
+    assert_eq!(
+        a.body,
+        r#"{"resources":[{"type":"registry","tag":"auth"},{"type":"secret","tag":"db.password-1"}]}"#
+    );
+    assert!(!a.body.contains("s3cret") && !a.body.contains("v2"));
+
+    let a = call(
+        h.writer,
+        "DELETE",
+        &path(TEST_OWNER, "registry", "auth"),
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(a.status, 204);
+    let a = call(
+        h.writer,
+        "DELETE",
+        &path(TEST_OWNER, "registry", "auth"),
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(a.status, 404);
+    let a = call(
+        h.writer,
+        "GET",
+        &format!("/triton/v1/resource/{TEST_OWNER}"),
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(
+        a.body,
+        r#"{"resources":[{"type":"secret","tag":"db.password-1"}]}"#
+    );
+    h.check_calls();
+}
+
+#[tokio::test]
+async fn owners_are_isolated() {
+    let h = harness().await;
+    let mine = bearer(TEST_OWNER);
+    let theirs = bearer(OTHER_OWNER);
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &path(OTHER_OWNER, "secret", "x"),
+            Some(&theirs),
+            b"b"
+        )
+        .await
+        .status,
+        204
+    );
+    for (method, p) in [
+        ("PUT", path(OTHER_OWNER, "secret", "x")),
+        ("DELETE", path(OTHER_OWNER, "secret", "x")),
+        ("GET", format!("/triton/v1/resource/{OTHER_OWNER}")),
+    ] {
+        let a = call(h.writer, method, &p, Some(&mine), b"a").await;
+        assert_eq!(a.status, 403, "{method} {p}");
+    }
+    assert_eq!(h.stored()[&format!("{OTHER_OWNER}/secret/x")], b"b");
+    // The list holds only the caller's names.
+    call(
+        h.writer,
+        "PUT",
+        &path(TEST_OWNER, "secret", "y"),
+        Some(&mine),
+        b"a",
+    )
+    .await;
+    let a = call(
+        h.writer,
+        "GET",
+        &format!("/triton/v1/resource/{TEST_OWNER}"),
+        Some(&mine),
+        b"",
+    )
+    .await;
+    assert_eq!(a.body, r#"{"resources":[{"type":"secret","tag":"y"}]}"#);
+    h.check_calls();
+}
+
+#[tokio::test]
+async fn bad_tickets_get_401() {
+    let h = harness().await;
+    let p = path(TEST_OWNER, "secret", "x");
+    let forged = testing::sign(
+        &testing::forged_key(),
+        &testing::header(testing::TEST_KID),
+        &Claims::new(TEST_OWNER, NOW).to_value(),
+    );
+    let expired = testing::ticket(&Claims::new(TEST_OWNER, NOW - 1000));
+    let mut read_scope = Claims::new(TEST_OWNER, NOW);
+    read_scope.scope = serde_json::json!("pull");
+    let read_scope = testing::ticket(&read_scope);
+    for auth in [
+        None,
+        Some(format!("Bearer {forged}")),
+        Some(format!("Bearer {expired}")),
+        Some(format!("Bearer {read_scope}")),
+        Some("Bearer".to_string()),
+        Some("Bearer ".to_string()),
+        Some(format!(
+            "Basic {}",
+            testing::ticket(&Claims::new(TEST_OWNER, NOW))
+        )),
+    ] {
+        for (method, p) in [
+            ("PUT", p.clone()),
+            ("DELETE", p.clone()),
+            ("GET", format!("/triton/v1/resource/{TEST_OWNER}")),
+        ] {
+            let a = call(h.writer, method, &p, auth.as_deref(), b"v").await;
+            assert_eq!(a.status, 401, "{method} {p} {auth:?}");
+            assert!(
+                a.head
+                    .to_ascii_lowercase()
+                    .contains("www-authenticate: bearer")
+            );
+        }
+    }
+    assert!(h.stored().is_empty());
+    assert!(h.calls().is_empty(), "a refused ticket reached Trustee");
+}
+
+#[tokio::test]
+async fn sizes_and_names_are_checked() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let max = vec![b'a'; MAX_VALUE];
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &path(TEST_OWNER, "secret", "max"),
+            Some(&auth),
+            &max
+        )
+        .await
+        .status,
+        204
+    );
+    let over = vec![b'a'; MAX_VALUE + 1];
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &path(TEST_OWNER, "secret", "over"),
+            Some(&auth),
+            &over
+        )
+        .await
+        .status,
+        413
+    );
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &path(TEST_OWNER, "secret", "empty"),
+            Some(&auth),
+            b""
+        )
+        .await
+        .status,
+        400
+    );
+    let long = "a".repeat(64);
+    for p in [
+        path(TEST_OWNER, "image-kek", "x"),
+        path(TEST_OWNER, "Secret", "x"),
+        path(TEST_OWNER, "secret", "X"),
+        path(TEST_OWNER, "secret", ".x"),
+        path(TEST_OWNER, "secret", "-x"),
+        path(TEST_OWNER, "secret", &long),
+        path(TEST_OWNER, "secret", "a%2fb"),
+        path(TEST_OWNER, "secret", "a%20b"),
+        path("default", "secret", "x"),
+        path(&TEST_OWNER.replace('0', "A"), "secret", "x"),
+        format!("/triton/v1/resource/{TEST_OWNER}/secret"),
+        format!("/triton/v1/resource/{TEST_OWNER}/secret/x/y"),
+        "/triton/v1/resource".to_string(),
+        "/triton/v1/resource/".to_string(),
+        "/kbs/v0/resource".to_string(),
+        "/".to_string(),
+    ] {
+        let a = call(h.writer, "PUT", &p, Some(&auth), b"v").await;
+        assert!(matches!(a.status, 404 | 405), "{p}: {}", a.status);
+    }
+    assert!(tag_ok(&"a".repeat(63)));
+    assert_eq!(h.stored().len(), 1);
+    h.check_calls();
+}
+
+/// With Trustee down a put and a delete fail with 502. The list still answers from the index,
+/// and it shows the name whose write failed until a delete or the next start removes it.
+#[tokio::test]
+async fn trustee_down_is_502_for_writes_and_the_list_still_answers() {
+    let index = index_dir();
+    let app = App::new(
+        Keys::from_json(testing::TEST_TICKET_KEYS)
+            .and_then(|keys| keys.for_audience(testing::TEST_AUDIENCE))
+            .unwrap(),
+        Trustee::new(
+            "127.0.0.1:1".parse().unwrap(),
+            AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 48]).unwrap()),
+        ),
+        clock,
+        Index::open(&index).unwrap(),
+    );
+    let app = Arc::new(app.unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let writer = listener.local_addr().unwrap();
+    let served = app.clone();
+    tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
+    let auth = bearer(TEST_OWNER);
+    let p = path(TEST_OWNER, "secret", "x");
+    let list = format!("/triton/v1/resource/{TEST_OWNER}");
+    // An empty index does not cover the store until it is reconciled once.
+    assert!(reconcile(&app).await.is_err());
+    for (method, p) in [("PUT", &p), ("DELETE", &p), ("GET", &list)] {
+        assert_eq!(call(writer, method, p, Some(&auth), b"v").await.status, 503);
+    }
+    assert!(app.index.all().unwrap().is_empty() && !app.index.complete().unwrap());
+    app.ready.store(true, Ordering::Release);
+    assert_eq!(call(writer, "PUT", &p, Some(&auth), b"v").await.status, 502);
+    let a = call(writer, "GET", &list, Some(&auth), b"").await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.body, r#"{"resources":[{"type":"secret","tag":"x"}]}"#);
+    assert_eq!(
+        call(writer, "DELETE", &p, Some(&auth), b"").await.status,
+        502
+    );
+    assert_eq!(app.index.all().unwrap().len(), 1);
+    std::fs::remove_dir_all(&index).unwrap();
+}
+
+/// No request needs Trustee's list: every call works while Trustee cannot list.
+#[tokio::test]
+async fn every_request_works_when_trustee_cannot_list() {
+    let h = harness().await;
+    h.shared.0.lock().unwrap().list_fails = true;
+    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
+    let a = h.list(TEST_OWNER).await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.body, r#"{"resources":[{"type":"secret","tag":"x"}]}"#);
+    // Another owner's ticket still gets 403, and the resource stays.
+    let other = bearer(OTHER_OWNER);
+    let p = path(TEST_OWNER, "secret", "x");
+    assert_eq!(
+        call(h.writer, "DELETE", &p, Some(&other), b"").await.status,
+        403
+    );
+    assert_eq!(h.stored().len(), 1);
+    assert_eq!(h.delete(TEST_OWNER, "x").await, 204);
+    assert_eq!(h.delete(TEST_OWNER, "x").await, 404);
+    assert!(h.stored().is_empty() && h.markers().is_empty());
+    h.check_calls();
+    assert!(reconcile(&h.app).await.is_err());
+}
+
+#[tokio::test]
+async fn an_owner_has_a_resource_limit() {
+    let h = harness().await;
+    for i in 0..MAX_RESOURCES_PER_OWNER - 1 {
+        let r = Resource::parse(TEST_OWNER, "secret", &format!("s{i}")).unwrap();
+        h.app.index.mark(&r).unwrap();
+    }
+    assert_eq!(h.put(TEST_OWNER, "last").await, 204);
+    assert_eq!(h.put(TEST_OWNER, "over").await, 409);
+    // The refused name got no marker and no write.
+    assert_eq!(h.markers().len(), MAX_RESOURCES_PER_OWNER);
+    assert!(
+        !h.stored()
+            .contains_key(&format!("{TEST_OWNER}/secret/over"))
+    );
+    // An existing name is still replaced, another owner still writes, and a delete frees a place.
+    assert_eq!(h.put(TEST_OWNER, "last").await, 204);
+    assert_eq!(h.put(OTHER_OWNER, "other").await, 204);
+    assert_eq!(h.delete(TEST_OWNER, "s0").await, 204);
+    assert_eq!(h.put(TEST_OWNER, "over").await, 204);
+    assert_eq!(h.put(TEST_OWNER, "more").await, 409);
+    assert_eq!(h.markers().len(), MAX_RESOURCES_PER_OWNER + 1);
+    // The limit needs no list from Trustee.
+    h.shared.0.lock().unwrap().list_fails = true;
+    assert_eq!(h.put(TEST_OWNER, "last").await, 204);
+    assert_eq!(h.put(TEST_OWNER, "more").await, 409);
+    h.check_calls();
+}
+
+/// Parallel puts of new names at the limit: exactly the free places are taken.
+#[tokio::test]
+async fn parallel_puts_do_not_pass_the_limit() {
+    let h = Arc::new(harness().await);
+    for i in 0..MAX_RESOURCES_PER_OWNER - 2 {
+        let r = Resource::parse(TEST_OWNER, "secret", &format!("s{i}")).unwrap();
+        h.app.index.mark(&r).unwrap();
+    }
+    let puts: Vec<_> = (0..6)
+        .map(|i| {
+            let h = h.clone();
+            tokio::spawn(async move { h.put(TEST_OWNER, &format!("new{i}")).await })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for put in puts {
+        statuses.push(put.await.unwrap());
+    }
+    statuses.sort_unstable();
+    assert_eq!(statuses, [204, 204, 409, 409, 409, 409]);
+    assert_eq!(h.markers().len(), MAX_RESOURCES_PER_OWNER);
+    assert_eq!(h.stored().len(), 2);
+}
+
+/// The marker is made before the write and removed after the delete. A failure between the
+/// two steps leaves the marker, and the name is listed until a delete or a reconcile.
+#[tokio::test]
+async fn a_failure_between_the_two_steps_leaves_only_a_marker() {
+    let h = harness().await;
+    assert_eq!(h.put(TEST_OWNER, "kept").await, 204);
+    h.shared.0.lock().unwrap().writes_fail = true;
+    // A put whose write fails: the marker is there, the value is not.
+    assert_eq!(h.put(TEST_OWNER, "lost").await, 502);
+    // A delete whose Trustee call fails: the marker and the value both stay.
+    assert_eq!(h.delete(TEST_OWNER, "kept").await, 502);
+    let both = r#"{"resources":[{"type":"secret","tag":"kept"},{"type":"secret","tag":"lost"}]}"#;
+    assert_eq!(h.list(TEST_OWNER).await.body, both);
+    assert_eq!(h.stored().len(), 1);
+    h.shared.0.lock().unwrap().writes_fail = false;
+    // The marker without a resource: a put fills it, or a delete removes it.
+    assert_eq!(h.delete(TEST_OWNER, "lost").await, 204);
+    assert_eq!(h.delete(TEST_OWNER, "lost").await, 404);
+    assert_eq!(h.put(TEST_OWNER, "lost").await, 204);
+    assert_eq!(h.stored().len(), 2);
+    assert_eq!(h.markers().len(), 2);
+    // The fake saw the marker at every write and every delete, the failed ones too.
+    assert_eq!(h.shared.0.lock().unwrap().marked.len(), 5);
+    h.check_calls();
+}
+
+/// The states that a stop of the VM can leave, and what the next start makes of each.
+#[tokio::test]
+async fn a_start_reconciles_the_index_with_the_store() {
+    let index = index_dir();
+    let name = |owner: &str, tag: &str| format!("{owner}/secret/{tag}");
+    let mark = |tag: &str| {
+        let r = Resource::parse(TEST_OWNER, "secret", tag).unwrap();
+        Index::open(&index).unwrap().mark(&r).unwrap();
+    };
+    // Stopped after the marker and before the write, or after the delete and before the
+    // marker removal: a marker with no resource.
+    mark("no-resource");
+    mark("stored");
+    Index::open(&index).unwrap().set_complete().unwrap();
+    let store: BTreeMap<String, Vec<u8>> = [
+        (name(TEST_OWNER, "stored"), vec![1]),
+        // Written by a build without an index: a resource with no marker.
+        (name(TEST_OWNER, "old"), vec![1]),
+        (name(OTHER_OWNER, "old"), vec![1]),
+        // Names that are no writer resources stay out of the index.
+        ("default/key/1".to_owned(), vec![1]),
+        (format!("{TEST_OWNER}/image-kek/k"), vec![1]),
+    ]
+    .into();
+    let h = harness_on(index.clone(), store).await;
+    // The index was reconciled in an earlier run, so the writer serves at once.
+    let a = h.list(TEST_OWNER).await;
+    let before =
+        r#"{"resources":[{"type":"secret","tag":"no-resource"},{"type":"secret","tag":"stored"}]}"#;
+    assert_eq!((a.status, a.body.as_str()), (200, before));
+    let done = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+    let want = Reconciled {
+        stored: 3,
+        added: 2,
+        removed: 1,
+    };
+    assert_eq!(done, want);
+    let after = r#"{"resources":[{"type":"secret","tag":"old"},{"type":"secret","tag":"stored"}]}"#;
+    assert_eq!(h.list(TEST_OWNER).await.body, after);
+    assert_eq!(
+        h.list(OTHER_OWNER).await.body,
+        r#"{"resources":[{"type":"secret","tag":"old"}]}"#
+    );
+    assert_eq!(h.stored().len(), 5);
+    // A second run changes nothing.
+    let again = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+    assert_eq!((again.added, again.removed), (0, 0));
+    // A resource from before the index is deleted like any other.
+    assert_eq!(h.delete(TEST_OWNER, "old").await, 204);
+}
+
+/// A new index over a store that holds names is rebuilt once, and serves only after that.
+#[tokio::test]
+async fn an_empty_index_is_rebuilt_from_the_store_before_it_serves() {
+    let store: BTreeMap<String, Vec<u8>> = (0..3)
+        .map(|i| (format!("{TEST_OWNER}/secret/s{i}"), vec![1]))
+        .collect();
+    let h = harness_on(index_dir(), store).await;
+    assert_eq!(h.list(TEST_OWNER).await.status, 503);
+    assert_eq!(h.put(TEST_OWNER, "x").await, 503);
+    assert_eq!(h.delete(TEST_OWNER, "s0").await, 503);
+    assert!(h.markers().is_empty());
+    h.shared.0.lock().unwrap().list_fails = true;
+    assert!(reconcile(&h.app).await.is_err());
+    assert_eq!(h.list(TEST_OWNER).await.status, 503);
+    h.shared.0.lock().unwrap().list_fails = false;
+    reconcile_until_done(h.app.clone()).await;
+    assert_eq!(h.markers().len(), 3);
+    assert_eq!(h.delete(TEST_OWNER, "s0").await, 204);
+    let a = h.list(TEST_OWNER).await;
+    let want = r#"{"resources":[{"type":"secret","tag":"s1"},{"type":"secret","tag":"s2"}]}"#;
+    assert_eq!((a.status, a.body.as_str()), (200, want));
+    // The next start needs no list, also when the owner deleted every name.
+    for tag in ["s1", "s2"] {
+        assert_eq!(h.delete(TEST_OWNER, tag).await, 204);
+    }
+    assert!(h.markers().is_empty());
+    let again = harness_on(h.index.clone(), BTreeMap::new()).await;
+    again.shared.0.lock().unwrap().list_fails = true;
+    assert_eq!(again.list(TEST_OWNER).await.status, 200);
+    assert_eq!(again.put(TEST_OWNER, "x").await, 204);
+}
+
+#[tokio::test]
+async fn a_put_that_waited_uses_a_fresh_admin_token() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let queue = h.app.writes.owner(TEST_OWNER).await;
+    let p = path(TEST_OWNER, "secret", "x");
+    let writer = h.writer;
+    let put = tokio::spawn(async move { call(writer, "PUT", &p, Some(&auth), b"v").await.status });
+    // The put passes the ticket check and waits for the lock. Then the clock moves past the
+    // 60 s life of an admin token made before the wait.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(h.calls().is_empty());
+    CLOCK.set(NOW + 120);
+    drop(queue);
+    assert_eq!(put.await.unwrap(), 204);
+    h.check_calls();
+}
+
+/// A put that waits holds up its own owner and no other.
+#[tokio::test]
+async fn owners_do_not_wait_for_each_other() {
+    let h = Arc::new(harness().await);
+    let mine = Writes::lock_of(TEST_OWNER);
+    let other = (0..99)
+        .map(|i| format!("00000000-0000-4000-8000-0000000009{i:02}"))
+        .find(|o| Writes::lock_of(o) != mine)
+        .unwrap();
+    let held = h.app.writes.owner(TEST_OWNER).await;
+    let waiting = {
+        let h = h.clone();
+        tokio::spawn(async move { h.put(TEST_OWNER, "x").await })
+    };
+    assert_eq!(h.put(&other, "x").await, 204);
+    assert_eq!(h.delete(&other, "x").await, 204);
+    assert_eq!(h.list(TEST_OWNER).await.status, 200);
+    assert!(!waiting.is_finished());
+    assert!(!h.stored().contains_key(&format!("{TEST_OWNER}/secret/x")));
+    drop(held);
+    assert_eq!(waiting.await.unwrap(), 204);
+    // The set of locks is fixed: any number of owners shares it.
+    assert!((0..10_000).all(|i| Writes::lock_of(&i.to_string()) < Writes::LOCKS));
+}
+
+/// The names of other owners cost a request nothing: with more than 4 MiB of them in the
+/// store, where Trustee's list fails, every request of this owner still works.
+#[tokio::test]
+async fn other_owners_names_do_not_reach_a_request() {
+    let h = harness().await;
+    {
+        let mut fake = h.shared.0.lock().unwrap();
+        for owner in 0..40 {
+            for i in 0..1000 {
+                let name = format!(
+                    "00000000-0000-4000-8000-0000000001{owner:02}/secret/{i:04}{}",
+                    "t".repeat(59)
+                );
+                fake.store.insert(name, vec![1]);
+            }
+        }
+        let size: usize = fake.store.keys().map(|k| k.len() + 3).sum();
+        assert!(size > 4 * 1024 * 1024);
+        fake.list_fails = true;
+    }
+    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
+    let a = h.list(TEST_OWNER).await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.body, r#"{"resources":[{"type":"secret","tag":"x"}]}"#);
+    assert_eq!(h.delete(TEST_OWNER, "x").await, 204);
+    assert_eq!(h.delete(TEST_OWNER, "x").await, 404);
+    h.check_calls();
+}
+
+#[test]
+fn request_ids_are_short_hex() {
+    for ok in ["0", "2a", "0123456789abcdef"] {
+        assert!(request_id_ok(ok), "{ok}");
+    }
+    for bad in ["", "-", "2A", "a b", "status=200", "0123456789abcdef0"] {
+        assert!(!request_id_ok(bad), "{bad}");
+    }
+}
+
+#[test]
+fn audit_line_is_one_line_with_the_error_as_reason() {
+    let r = Resource::parse(TEST_OWNER, "secret", "x").unwrap();
+    let ok = audit_line(
+        "put",
+        TEST_OWNER,
+        Some(&r),
+        3,
+        ("j1", "2a"),
+        None,
+        StatusCode::NO_CONTENT,
+    );
+    assert_eq!(
+        ok,
+        format!(
+            "triton-kbs-writer: op=put owner={TEST_OWNER} type=secret tag=x size=3 jti=j1 rid=2a status=204"
+        )
+    );
+    let e = crate::trustee::StoreError::Unreachable("connect: refused\n(os error 111)".into());
+    let line = audit_line(
+        "list",
+        TEST_OWNER,
+        None,
+        0,
+        ("j1", "-"),
+        Some(&e),
+        StatusCode::BAD_GATEWAY,
+    );
+    assert_eq!(
+        line,
+        format!(
+            "triton-kbs-writer: op=list owner={TEST_OWNER} type=- tag=- size=0 jti=j1 rid=- \
+             reason=Trustee_is_unreachable:_connect:_refused__os_error_111_ status=502"
+        )
+    );
+    let long = crate::trustee::StoreError::Unreachable("x y=z ".repeat(100));
+    let line = audit_line(
+        "put",
+        "-",
+        None,
+        0,
+        ("-", "-"),
+        Some(&long),
+        StatusCode::BAD_GATEWAY,
+    );
+    assert_eq!(line.matches(' ').count(), 9);
+    assert_eq!(line.matches('=').count(), 9);
+    assert!(line.ends_with(" status=502") && line.len() < 256);
+}
+
+/// A put whose marker sync failed writes nothing. The next put syncs the marker again before
+/// its Trustee write, so a stop of the VM cannot leave the value without its marker.
+#[tokio::test]
+async fn a_put_after_a_failed_sync_syncs_the_marker_first() {
+    let h = harness().await;
+    assert_eq!(h.put(TEST_OWNER, "first").await, 204);
+    h.shared.0.lock().unwrap().calls.clear();
+    let secrets = h.index.join(TEST_OWNER).join("secret");
+    h.app.index.fail_syncs(&secrets, 1);
+    assert_eq!(h.put(TEST_OWNER, "x").await, 500);
+    assert!(h.calls().is_empty(), "a put wrote after a failed sync");
+    assert!(secrets.join("x").is_file());
+    let before = h.app.index.syncs();
+    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
+    assert!(
+        h.app.index.syncs() > before,
+        "the put wrote with no sync of its marker"
+    );
+    assert_eq!(h.stored().len(), 2);
+    h.check_calls();
+}
+
+/// A store of `n` names of one owner, none in the index yet.
+fn big_store(n: usize) -> BTreeMap<String, Vec<u8>> {
+    (0..n)
+        .map(|i| (format!("{TEST_OWNER}/secret/s{i:04}"), vec![1]))
+        .collect()
+}
+
+/// A rebuild on a slow disk takes longer than the Trustee time limit, which bounds each wait
+/// for Trustee and not the work on the index.
+#[tokio::test]
+async fn a_rebuild_slower_than_the_trustee_limit_completes() {
+    let limit = std::time::Duration::from_millis(300);
+    let h = harness_with(index_dir(), big_store(60), limit).await;
+    h.shared.0.lock().unwrap().list_pieces = Some(256);
+    h.app.index.slow_syncs(std::time::Duration::from_millis(10));
+    let started = std::time::Instant::now();
+    let done = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+    assert!(started.elapsed() > limit);
+    assert_eq!((done.stored, done.added, done.removed), (60, 60, 0));
+    assert_eq!(h.markers().len(), 60);
+}
+
+/// A full queue waits for the index as long as it needs: the Trustee time limit bounds the
+/// waits for Trustee alone.
+#[tokio::test]
+async fn a_slow_index_does_not_fail_the_list() {
+    let limit = std::time::Duration::from_millis(100);
+    let h = harness_with(index_dir(), big_store(12), limit).await;
+    h.shared.0.lock().unwrap().list_pieces = Some(256);
+    // Each new marker takes three syncs, longer than the limit.
+    h.app.index.slow_syncs(std::time::Duration::from_millis(50));
+    let done = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+    assert_eq!((done.stored, done.added), (12, 12));
+}
+
+/// The index work of a rebuild runs off the request threads: a timer on the same runtime fires
+/// on time while the rebuild runs.
+#[tokio::test]
+async fn a_rebuild_does_not_hold_up_the_runtime() {
+    let h = harness_with(
+        index_dir(),
+        big_store(60),
+        std::time::Duration::from_secs(10),
+    )
+    .await;
+    h.shared.0.lock().unwrap().list_pieces = Some(1024);
+    h.app.index.slow_syncs(std::time::Duration::from_millis(10));
+    let app = h.app.clone();
+    let rebuild = tokio::spawn(async move { reconcile(&app).await.map_err(|e| e.to_string()) });
+    let mut late = std::time::Duration::ZERO;
+    while !rebuild.is_finished() {
+        let started = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        late = late.max(started.elapsed());
+    }
+    rebuild.await.unwrap().unwrap();
+    assert_eq!(h.markers().len(), 60);
+    assert!(
+        late < std::time::Duration::from_millis(200),
+        "a timer fired {late:?} late"
+    );
+}
+
+#[test]
+fn seen_names_are_never_missed() {
+    let mut seen = Seen::new();
+    let name = |i: u32| format!("{TEST_OWNER}/secret/s{i}");
+    (0..5000).for_each(|i| seen.add(&name(i)));
+    assert!((0..5000).all(|i| seen.has(&name(i))));
+    // A name that was not added is taken for a seen one only by rare chance.
+    assert!((5000..10_000).filter(|i| seen.has(&name(*i))).count() < 5);
+}
+
+#[test]
+fn stored_names_parse_only_as_writer_resources() {
+    let ok = Resource::from_stored(&format!("{TEST_OWNER}/registry/auth")).unwrap();
+    assert_eq!((ok.kind.as_str(), ok.tag.as_str()), ("registry", "auth"));
+    for bad in [
+        format!("{TEST_OWNER}/image-kek/k"),
+        format!("{TEST_OWNER}/secret"),
+        format!("{TEST_OWNER}/secret/a/b"),
+        format!("{TEST_OWNER}/secret/../x"),
+        "default/secret/a".to_string(),
+        String::new(),
+    ] {
+        assert!(Resource::from_stored(&bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn admin_tokens_verify_with_the_admin_key() {
+    let key = SigningKey::from_slice(&[0x33; 48]).unwrap();
+    let token = AdminKey::from_signing_key(key.clone()).token(NOW);
+    let request = Request::builder()
+        .uri("/kbs/v0/resource")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert!(admin_ok(key.verifying_key(), &request));
+    let request = Request::builder()
+        .uri("/kbs/v0/resource-policy")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert!(!admin_ok(key.verifying_key(), &request));
+}
+
+/// A delete runs to its end when its client goes away: the owner lock stays held until the
+/// marker is gone, so no later put of the name runs between the two steps.
+#[tokio::test]
+async fn a_dropped_delete_keeps_the_owner_lock_until_it_ends() {
+    let h = harness().await;
+    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
+    h.shared.0.lock().unwrap().calls.clear();
+    h.app.index.slow_syncs(std::time::Duration::from_secs(1));
+    let (addr, auth, p) = (
+        h.writer,
+        bearer(TEST_OWNER),
+        path(TEST_OWNER, "secret", "x"),
+    );
+    let client = tokio::spawn(async move { call(addr, "DELETE", &p, Some(&auth), b"").await });
+    while h.calls().is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    client.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let wait = std::time::Duration::from_millis(200);
+    let held = tokio::time::timeout(wait, h.app.writes.owner(TEST_OWNER))
+        .await
+        .is_err();
+    assert!(
+        held,
+        "a dropped delete let the owner lock go before its marker was removed"
+    );
+    drop(h.app.writes.owner(TEST_OWNER).await);
+    assert!(h.markers().is_empty());
+    assert!(h.stored().is_empty());
+}
+
+/// A put whose client goes away while it waits for the owner lock ends there: it holds no
+/// memory and writes nothing later.
+#[tokio::test]
+async fn a_put_dropped_while_it_waits_never_runs() {
+    let h = harness().await;
+    let held = h.app.writes.owner(TEST_OWNER).await;
+    let (addr, auth, p) = (
+        h.writer,
+        bearer(TEST_OWNER),
+        path(TEST_OWNER, "secret", "x"),
+    );
+    let client = tokio::spawn(async move { call(addr, "PUT", &p, Some(&auth), b"v").await });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    client.abort();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    drop(held);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(h.calls().is_empty(), "a dropped put ran after its wait");
+    assert!(h.markers().is_empty());
+}
+
+#[test]
+fn each_reconcile_hashes_the_names_anew() {
+    let name = format!("{TEST_OWNER}/secret/a");
+    let places: std::collections::BTreeSet<_> = (0..4).map(|_| Seen::new().places(&name)).collect();
+    assert!(
+        places.len() > 1,
+        "every filter puts a name in the same places"
+    );
+}

@@ -132,12 +132,23 @@ async fn launch(run: Run) -> Result<u8> {
         .clone()
         .ok_or_else(|| err!("no data disk: pass --disk or set TRITON_KBS_DISK"))?;
     let launch = image(&run.image)?;
+    // Guest fetches can take minutes, so they run before the host TCB settles in `platform_certs`.
+    let guest_vceks = cache::guest_vceks(
+        &run.common.cache,
+        &Roots::pinned().map_err(|e| err!("{e}"))?,
+        &run.guest_chips,
+        kds::KDS,
+        &Client::new()?,
+    )
+    .await?;
     let (want, raw, certs) = platform_certs(&run.common).await?;
     let opts = Options {
         memory: run.memory,
         host_port: run.host_port,
         bind: run.bind,
         qemu: run.qemu.clone(),
+        guest_vceks,
+        series: run.series.clone(),
     };
     let argv = qemu::argv(&launch, &run.image, want.product, &certs, &disk, &opts)?;
     if run.dry_run {

@@ -1,6 +1,6 @@
 //! The host-side launcher of the KBS VM. It checks the image files against `SHA256SUMS`, reads
 //! the chip ID and REPORTED_TCB from `/dev/sev`, fetches and verifies the VCEK chain from AMD KDS,
-//! writes it as a GHCB certificate table and supervises QEMU. See `kbs/README.md`.
+//! writes it as a GHCB certificate table and supervises QEMU.
 
 pub mod app;
 pub mod args;
@@ -36,9 +36,10 @@ macro_rules! err {
     ($($arg:tt)*) => { $crate::Error(format!($($arg)*)) };
 }
 
-/// Writes one launcher log line to stderr.
+/// Writes one launcher log line to stderr in one `write` call.
 pub fn log(msg: impl fmt::Display) {
-    eprintln!("triton-kbs-launch: {msg}");
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(format!("triton-kbs-launch: {msg}\n").as_bytes());
 }
 
 /// Quotes argv for a log line, in a form a POSIX shell reads back.

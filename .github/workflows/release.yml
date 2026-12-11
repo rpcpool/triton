@@ -228,7 +228,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          notes="Verify the binaries with triton-checksums.txt, its cosign bundle and the provenance attestation. See Releasing in README.md."
+          notes="Verify the binaries with triton-checksums.txt, its cosign bundle and the provenance attestation."
           flags=(--verify-tag --title "$TAG" --generate-notes --notes "$notes")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" release/assets/*

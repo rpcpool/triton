@@ -119,10 +119,12 @@ impl Client {
             .await
     }
 
-    /// A KBS write ticket for the caller's account. It is valid for five minutes.
-    pub async fn kbs_ticket(&self) -> anyhow::Result<KbsTicket> {
+    /// A KBS write ticket for the caller's account and the KBS of `series`. It is valid for
+    /// five minutes, and its audience is the host name of that series.
+    pub async fn kbs_ticket(&self, series: &str) -> anyhow::Result<KbsTicket> {
+        let body = serde_json::json!({ "series": series });
         let t: KbsTicket = self
-            .must(Method::POST, "/v1/kbs/ticket", None::<&()>)
+            .must(Method::POST, "/v1/kbs/ticket", Some(&body))
             .await?;
         if t.ticket.is_empty() || !t.ticket.bytes().all(|b| b.is_ascii_graphic()) {
             bail!("the API answered an invalid KBS write ticket");
@@ -307,12 +309,13 @@ pub(crate) mod mock {
             )
             .route(
                 "/v1/kbs/ticket",
-                post(move |h: HeaderMap| async move {
-                    s1.lock().unwrap().push(("kbs-ticket".into(), Value::Null));
+                post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+                    let audience = format!("kbs-{}.ontriton.io", b["series"].as_str().unwrap());
+                    s1.lock().unwrap().push(("kbs-ticket".into(), b));
                     authed(&h)
                         .then(|| {
                             Json(json!({
-                                "ticket": crate::kbs::write::double::ticket(OWNER),
+                                "ticket": crate::kbs::write::double::ticket_for(OWNER, &audience),
                                 "expires_at": 1_900_000_000,
                             }))
                         })
@@ -534,13 +537,15 @@ mod tests {
     #[tokio::test]
     async fn the_kbs_ticket_comes_from_the_token_and_never_prints() {
         let (c, seen) = mock::serve("registry.ontriton.io").await;
-        let t = c.kbs_ticket().await.unwrap();
-        assert_eq!(t.ticket, format!("ticket:{}", mock::OWNER));
-        assert!(!format!("{t:?}").contains("ticket:"));
-        assert_eq!(seen.lock().unwrap()[0].0, "kbs-ticket");
+        let t = c.kbs_ticket("b").await.unwrap();
+        crate::kbs::write::check_ticket(&t.ticket, "kbs-b.ontriton.io").unwrap();
+        assert!(crate::kbs::write::check_ticket(&t.ticket, "kbs-a.ontriton.io").is_err());
+        assert!(!format!("{t:?}").contains(&t.ticket));
+        let call = seen.lock().unwrap()[0].clone();
+        assert_eq!(call, ("kbs-ticket".into(), json!({"series": "b"})));
         let bad = Client::new(&c.base, Token::new("wrong").unwrap()).unwrap();
         assert!(
-            bad.kbs_ticket()
+            bad.kbs_ticket("a")
                 .await
                 .unwrap_err()
                 .to_string()

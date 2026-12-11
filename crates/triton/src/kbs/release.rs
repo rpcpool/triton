@@ -1,25 +1,22 @@
 //! KBS release measurements from signed release assets. `measurements.json` counts only when
 //! `SHA256SUMS` lists its hash and the release workflow of this repository signed `SHA256SUMS`.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail, ensure};
-use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
+use anyhow::{Context as _, ensure};
+use sha2::Digest as _;
 use triton_attest::allowlist::check_release_tag;
+use triton_attest::release::{Measurements, listed_measurements};
 use triton_attest::{Allowlist, AllowlistEntry, GuestPolicy, Product};
 
-use sigstore_verify::trust_root::TrustedRoot;
-
-use super::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer};
+use triton_release::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer, TrustedRoot};
 
 /// The repository whose `kbs-release.yml` workflow signs KBS releases.
-pub const REPOSITORY: &str = "rpcpool/triton";
+pub const REPOSITORY: &str = triton_attest::authority::REPOSITORY;
 /// GitHub's numeric ID of [`REPOSITORY`].
-pub const REPOSITORY_ID: &str = "1482033464";
+pub const REPOSITORY_ID: &str = triton_attest::authority::REPOSITORY_ID;
 /// The release assets that `fetch-release` saves and every check reads.
 pub const ASSETS: [&str; 3] = [
     "SHA256SUMS",
@@ -83,77 +80,22 @@ impl Releases {
     }
 }
 
-/// A release's `measurements.json`: one MEASUREMENT per vCPU type and the launch policy.
-#[derive(Deserialize)]
-struct ImageMeasurements {
-    measurements: BTreeMap<String, String>,
-    launch: Launch,
-}
-
-#[derive(Deserialize)]
-struct Launch {
-    policy: GuestPolicy,
-}
-
-/// The CPU product of a measured vCPU type. The launcher runs `EPYC-<product>` on each product.
-fn product(vcpu_type: &str) -> Option<Product> {
-    match vcpu_type {
-        "EPYC-Milan" => Some(Product::Milan),
-        "EPYC-Genoa" => Some(Product::Genoa),
-        "EPYC-Turin" => Some(Product::Turin),
-        _ => None,
-    }
-}
-
 /// Parses a `measurements.json` that is already verified for `tag`.
 pub fn parse_measurements(tag: &str, raw: &[u8]) -> anyhow::Result<Vec<(Measured, GuestPolicy)>> {
     check_release_tag(tag)?;
-    let image: ImageMeasurements =
-        serde_json::from_slice(raw).context("parse measurements.json")?;
-    image.launch.policy.check_confidential()?;
-    let mut out = Vec::new();
-    for (cpu, m) in &image.measurements {
-        let Some(product) = product(cpu) else {
-            continue;
-        };
-        let mut measurement = [0u8; 48];
-        if m.len() != 96 || m.bytes().any(|b| b.is_ascii_uppercase()) {
-            bail!("the {cpu} MEASUREMENT is not 96 lowercase hex characters");
-        }
-        hex::decode_to_slice(m, &mut measurement)
-            .with_context(|| format!("the {cpu} MEASUREMENT"))?;
-        let measured = Measured {
-            release: tag.to_owned(),
-            product,
-            measurement,
-        };
-        out.push((measured, image.launch.policy));
-    }
-    ensure!(
-        !out.is_empty(),
-        "measurements.json holds no MEASUREMENT for a known CPU"
-    );
-    Ok(out)
-}
-
-/// The hash that `SHA256SUMS` lists for `name`. It must list the name exactly once.
-fn listed_sha256(sums: &[u8], name: &str) -> anyhow::Result<String> {
-    let text = std::str::from_utf8(sums).context("SHA256SUMS is not text")?;
-    let mut found = None;
-    for line in text.lines() {
-        let Some((hash, file)) = line.split_once("  ").or_else(|| line.split_once(" *")) else {
-            continue;
-        };
-        if file == name {
-            ensure!(found.is_none(), "SHA256SUMS lists {name} twice");
-            ensure!(
-                hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-                "SHA256SUMS has a bad hash for {name}"
-            );
-            found = Some(hash.to_owned());
-        }
-    }
-    found.with_context(|| format!("SHA256SUMS does not list {name}"))
+    let parsed = Measurements::parse(raw)?;
+    Ok(parsed
+        .products
+        .into_iter()
+        .map(|(product, measurement)| {
+            let measured = Measured {
+                release: tag.to_owned(),
+                product,
+                measurement,
+            };
+            (measured, parsed.policy)
+        })
+        .collect())
 }
 
 /// Verifies the three release assets of `tag` and returns its MEASUREMENTs.
@@ -167,11 +109,8 @@ pub fn verify_assets(
     check_release_tag(tag)?;
     sigstore::verify_blob(sums, bundle, &signer(tag), root)
         .with_context(|| format!("the cosign bundle of {tag} SHA256SUMS"))?;
-    let want = listed_sha256(sums, "measurements.json")?;
-    ensure!(
-        hex::encode(Sha256::digest(measurements)) == want,
-        "the {tag} measurements.json does not match its signed SHA256SUMS"
-    );
+    listed_measurements(sums, measurements)
+        .with_context(|| format!("the {tag} measurements.json and its signed SHA256SUMS"))?;
     parse_measurements(tag, measurements)
 }
 
@@ -284,6 +223,22 @@ fn open_lock(path: &Path) -> anyhow::Result<File> {
 }
 
 /// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.
+/// Reads and verifies the assets of `tag` from `dir/<tag>/`, for the check of a successor
+/// entry: the hash of the signed `SHA256SUMS` and the `measurements.json` that it lists.
+pub fn signed(
+    dir: &Path,
+    tag: &str,
+    root: &TrustedRoot,
+) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
+    check_release_tag(tag)?;
+    let [sums, bundle, json] = read_assets(dir, tag)?;
+    verify_assets(tag, &sums, &bundle, &json, root)?;
+    Ok(triton_attest::handoff::chain::SignedRelease {
+        sums_sha256: sha2::Sha256::digest(&sums).into(),
+        measurements: listed_measurements(&sums, &json)?,
+    })
+}
+
 fn read_assets(dir: &Path, tag: &str) -> anyhow::Result<[Vec<u8>; 3]> {
     let path = lock_path(dir, tag);
     // A cache this user cannot write is read unlocked. A mixed read then fails verification.
@@ -322,6 +277,7 @@ fn verifies(folder: &Path, tag: &str, root: &TrustedRoot) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Sha256;
     use triton_attest::testing;
 
     pub(crate) const TAG: &str = "kbs-v0.1.0";
@@ -351,21 +307,6 @@ mod tests {
     }
 
     #[test]
-    fn sha256sums_must_list_the_file_once() {
-        let h = "ab".repeat(32);
-        let sums = format!("{h}  OVMF.fd\n{h}  measurements.json\n");
-        assert_eq!(
-            listed_sha256(sums.as_bytes(), "measurements.json").unwrap(),
-            h
-        );
-        let twice = format!("{sums}{h}  measurements.json\n");
-        assert!(listed_sha256(twice.as_bytes(), "measurements.json").is_err());
-        assert!(listed_sha256(format!("{h}  x.json\n").as_bytes(), "measurements.json").is_err());
-        let upper = format!("{}  measurements.json\n", h.to_uppercase());
-        assert!(listed_sha256(upper.as_bytes(), "measurements.json").is_err());
-    }
-
-    #[test]
     fn unsigned_or_mismatched_assets_fail() {
         let root = sigstore::trusted_root().unwrap();
         let json = measurements_json(testing::ReportFields::default().measurement);
@@ -374,14 +315,53 @@ mod tests {
             hex::encode(Sha256::digest(&json))
         );
         // A real GitHub Actions bundle from another repository and workflow.
-        let bundle = include_bytes!("testdata/sigstore/goreleaser-checksums.txt.sigstore.json");
+        let bundle = include_bytes!(
+            "../../../triton-release/testdata/goreleaser-checksums.txt.sigstore.json"
+        );
         let err = verify_assets(TAG, sums.as_bytes(), bundle, json.as_bytes(), &root).unwrap_err();
         assert!(format!("{err:#}").contains("cosign bundle"), "{err:#}");
-        let blob = include_bytes!("testdata/sigstore/goreleaser-checksums.txt");
+        let blob = include_bytes!("../../../triton-release/testdata/goreleaser-checksums.txt");
         assert!(verify_assets(TAG, blob, bundle, json.as_bytes(), &root).is_err());
         assert_eq!(
             signer(TAG).san(),
             "https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/kbs-v0.1.0"
+        );
+    }
+
+    #[test]
+    fn the_handoff_authority_descriptor_names_this_release_policy() {
+        use triton_attest::authority::{self, Authority};
+        // The descriptor is recomputed here from the files and constants that the checks use.
+        let workflow = include_str!("../../../../.github/workflows/kbs-release.yml");
+        let pipeline = authority::pipeline();
+        assert_eq!(
+            pipeline.trusted_root_sha256,
+            hex::encode(sigstore::trusted_root_sha256())
+        );
+        assert!(workflow.contains(&format!("re='{}'\n", pipeline.tag_pattern)));
+        assert_eq!(pipeline.issuer, GITHUB_ACTIONS_ISSUER);
+        assert_eq!(pipeline.identity(TAG), signer(TAG).san());
+        assert_eq!(pipeline.repository_id, signer(TAG).repository_id);
+        assert_eq!(
+            pipeline.workflow,
+            format!(".github/workflows/{}", signer(TAG).workflow)
+        );
+        let descriptor = authority::descriptor();
+        assert_eq!(
+            descriptor.require[0],
+            Authority::SigstoreGithubRelease(pipeline)
+        );
+        // An approval key adds one entry. Without it the sender refuses every upgrade.
+        assert_eq!(
+            descriptor.require.len(),
+            1 + usize::from(authority::APPROVAL_KEY.is_some())
+        );
+        // The test genesis record carries the hash of this descriptor.
+        let record =
+            triton_attest::GenesisRecord::from_json(super::super::verify::tests::GENESIS).unwrap();
+        assert_eq!(
+            record.doc.handoff_authority,
+            hex::encode(descriptor.hash().unwrap())
         );
     }
 

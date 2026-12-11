@@ -1,24 +1,50 @@
-# The KBS resource policy, built into Trustee in place of its default.rego.
-# It releases nothing until the triton plugin exists. platform_ok holds the platform rules
-# that every later allow rule must also meet. min_tcb is the lowest value of each component
-# in MIN_SEAL_TCB in triton-kbs-init: the claims name no product. The init enforces each row.
+# The KBS resource policy: a guest reads `<owner>/<type>/<tag>` only for the owner in its init-data.
+# It checks signed SNP claims and AS-checked init-data directly, never the EAR status.
+# triton-kbs-keyd appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
 package policy
 
 import rego.v1
 
 default allow := false
 
-min_tcb := {"bootloader": 2, "tee": 0, "snp": 6, "microcode": 88}
+cpu := input.submods.cpu0
 
-platform_ok if {
-	cpu := input.submods.cpu0
-	cpu.ear_status == "affirming"
+snp := cpu.ear_attester_claims.claims
+
+# The AS adds the parsed init-data only after it checks its digest against HOST_DATA.
+owner := cpu.ear_verifier_claims.init_data["triton.owner"]
+
+path := data["resource-path"]
+
+allow if {
+	data.plugin == "resource"
 	cpu.ear_attester_claims.tee == "snp"
-	claims := cpu.ear_attester_claims.claims
-	claims.policy_debug_allowed == false
-	claims.policy_migrate_ma == false
-	claims.reported_tcb_bootloader >= min_tcb.bootloader
-	claims.reported_tcb_tee >= min_tcb.tee
-	claims.reported_tcb_snp >= min_tcb.snp
-	claims.reported_tcb_microcode >= min_tcb.microcode
+	platform_ok
+	owner_ok
+	path_ok
+}
+
+# A listed chip at its generation's floor, a listed Kata launch, no debug and no migration agent.
+platform_ok if {
+	floor := min_tcb[chips[snp.chip_id]]
+	snp.reported_tcb_bootloader >= floor.bootloader
+	snp.reported_tcb_tee >= floor.tee
+	snp.reported_tcb_snp >= floor.snp
+	snp.reported_tcb_microcode >= floor.microcode
+	snp.measurement in measurements
+	snp.policy_debug_allowed == false
+	snp.policy_migrate_ma == false
+}
+
+owner_ok if {
+	is_string(owner)
+	regex.match(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, owner)
+	path[0] == owner
+}
+
+path_ok if {
+	count(path) == 3
+	path[1] in {"registry", "secret"}
+	is_string(path[2])
+	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
 }

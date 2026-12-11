@@ -1,9 +1,10 @@
 //! `triton kbs`: check the confidential KBS before you trust it with secrets.
 
+pub mod entry;
 pub mod floor;
 mod http;
 pub mod release;
-pub mod sigstore;
+pub mod series;
 pub mod verify;
 pub mod write;
 
@@ -14,10 +15,12 @@ Examples:
   # Download kbs-v0.1.0 and check its signed measurements.json
   triton kbs fetch-release kbs-v0.1.0
 
-  # Verify the public KBS against that release and a pinned genesis hash
-  triton kbs verify --release kbs-v0.1.0 --revocations revocations.json --genesis <128 hex>
+  # Verify KBS series a against that release and a pinned genesis hash
+  triton kbs verify --series a --release kbs-v0.1.0 --revocations revocations.json --genesis <128 hex>
 
-  # The same, with the pin in ~/.config/triton/config.toml (kbs_genesis = \"...\")
+  # The same, with kbs_series = \"a\" and the pin in ~/.config/triton/config.toml:
+  #   [kbs_genesis]
+  #   a = \"<128 hex>\"
   TRITON_KBS_RELEASES=kbs-v0.1.0 triton kbs verify --no-revocations";
 
 #[derive(clap::Subcommand)]
@@ -30,6 +33,9 @@ pub enum Command {
     /// SHA256SUMS, and save it for `verify` and `machine`.
     #[command(after_help = EXAMPLES)]
     FetchRelease(FetchArgs),
+    /// Write and check a successor entry: the approval of an upgrade handoff.
+    #[command(subcommand)]
+    Entry(entry::Command),
 }
 
 #[derive(clap::Args)]
@@ -44,6 +50,7 @@ pub struct FetchArgs {
 pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Verify(args) => verify::run(args).await,
+        Command::Entry(command) => entry::run(command).await,
         Command::FetchRelease(args) => {
             let dir = match args.measurements {
                 Some(d) => d,

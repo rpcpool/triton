@@ -28,8 +28,8 @@ const FAILURE_MARKERS: [&str; 5] = [
     "Kernel panic",
     "Attempted to kill init",
     "reboot: Restarting system",
-    "triton-kbs-init: fatal:",
-    "triton-kbs-init: power off failed",
+    "triton-kbs-keyd: fatal:",
+    "triton-kbs-keyd: power off failed",
 ];
 /// The kernel's last line on a clean power-off.
 const POWER_DOWN: &str = "reboot: Power down";
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(exit_code(status(0), None, &clean).0, 0);
         let panic = console("Kernel panic - not syncing: x\nreboot: Restarting system\n");
         assert_eq!(exit_code(status(0), None, &panic).0, EXIT_GUEST_FAILED);
-        let fatal = console("triton-kbs-init: fatal: no disk; powering off\nreboot: Power down\n");
+        let fatal = console("triton-kbs-keyd: fatal: no disk; powering off\nreboot: Power down\n");
         assert_eq!(exit_code(status(0), None, &fatal).0, EXIT_GUEST_FAILED);
         assert_eq!(
             exit_code(status(0), None, &Console::default()).0,
@@ -370,14 +370,19 @@ mod tests {
         );
     }
 
+    /// Counts checks once the child has written its pidfile, so a stop never races the write.
     struct After {
         calls: Arc<AtomicU32>,
         at: u32,
         then: fn() -> Result<Check>,
+        pidfile: std::path::PathBuf,
     }
 
     impl Monitor for After {
         async fn check(&mut self) -> Result<Check> {
+            if !self.pidfile.exists() {
+                return Ok(Check::Continue);
+            }
             if self.calls.fetch_add(1, Ordering::SeqCst) + 1 >= self.at {
                 (self.then)()
             } else {
@@ -386,9 +391,15 @@ mod tests {
         }
     }
 
+    /// Writes the shell's pid through a rename, so the pidfile is absent or complete.
+    fn write_pid(pidfile: &std::path::Path) -> String {
+        let p = pidfile.display();
+        format!("echo $$ > {p}.tmp && mv {p}.tmp {p}")
+    }
+
     /// A child that records its pid and runs until stopped.
     fn long_child(pidfile: &std::path::Path) -> Vec<String> {
-        sh(&format!("echo $$ > {}; exec sleep 60", pidfile.display()))
+        sh(&format!("{}; exec sleep 60", write_pid(pidfile)))
     }
 
     fn gone(pidfile: &std::path::Path) -> bool {
@@ -402,10 +413,12 @@ mod tests {
     }
 
     fn pidfile(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "triton-kbs-launch-{tag}-{}.pid",
             std::process::id()
-        ))
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
     }
 
     #[tokio::test]
@@ -415,8 +428,9 @@ mod tests {
             calls: calls.clone(),
             at: 2,
             then: || Ok(Check::Stop(EXIT_TCB_CHANGED)),
+            pidfile: pidfile("stop"),
         };
-        let file = pidfile("stop");
+        let file = m.pidfile.clone();
         let code = supervise(
             &long_child(&file),
             Some((Duration::from_millis(100), m)),
@@ -436,8 +450,9 @@ mod tests {
             calls: Arc::default(),
             at: 1,
             then: || Err(err!("read /dev/sev")),
+            pidfile: pidfile("error"),
         };
-        let file = pidfile("error");
+        let file = m.pidfile.clone();
         let e = supervise(
             &long_child(&file),
             Some((Duration::from_millis(100), m)),
@@ -456,11 +471,12 @@ mod tests {
             calls: Arc::default(),
             at: 1,
             then: || Ok(Check::Stop(EXIT_TCB_CHANGED)),
+            pidfile: pidfile("grace"),
         };
-        let file = pidfile("grace");
+        let file = m.pidfile.clone();
         let script = format!(
-            "trap '' TERM; echo $$ > {}; while :; do sleep 0.1; done",
-            file.display()
+            "trap '' TERM; {}; while :; do sleep 0.1; done",
+            write_pid(&file)
         );
         let started = std::time::Instant::now();
         let code = supervise(

@@ -17,8 +17,8 @@ use crate::machine::api::Client;
 
 pub const EXAMPLES: &str = "\
 Examples:
-  # Store a secret from a file, then from stdin
-  triton secret put db-password --from-file ./db-password.txt --no-revocations
+  # Store a secret in KBS series a from a file, then from stdin
+  triton secret put db-password --series a --from-file ./db-password.txt --no-revocations
   printf '%s' \"$API_KEY\" | triton secret put api-key --no-revocations
 
   # List and delete secrets
@@ -78,6 +78,8 @@ pub struct RmArgs {
 pub struct Session {
     pub owner: String,
     pub url: String,
+    /// The series label in the verified genesis record.
+    pub series: String,
     /// The genesis hash of the KBS identity.
     pub genesis: String,
     pub ticket: String,
@@ -91,12 +93,14 @@ impl Session {
         let checked = verify::establish(trust).await?;
         let writer = Writer::connect(&checked)?;
         let ticket = client
-            .kbs_ticket()
+            .kbs_ticket(&checked.series)
             .await
             .context("get a KBS write ticket")?;
+        write::check_ticket(&ticket.ticket, writer.audience())?;
         Ok(Self {
             owner,
             url: checked.url,
+            series: checked.series,
             genesis: checked.genesis,
             ticket: ticket.ticket,
             writer,
@@ -116,7 +120,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let missing = put(&s, &root, &a.name, value).await?;
             let uri = write::uri(&s.owner, Kind::Secret, &a.name);
             if json {
-                print_json(&json!({ "name": a.name, "uri": uri, "genesis": s.genesis }))?;
+                print_json(&json!({
+                    "name": a.name, "uri": uri, "series": s.series, "genesis": s.genesis,
+                }))?;
             } else {
                 println!("stored secret {} at {uri}", a.name);
             }
@@ -128,6 +134,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let (names, missing) = ls(&s, &root).await?;
             if json {
                 print_json(&json!({
+                    "series": s.series,
                     "genesis": s.genesis,
                     "secrets": names,
                     "missing_since_identity_change": missing,
@@ -416,16 +423,18 @@ mod tests {
 
     const G1: &str = "aa";
     const G2: &str = "bb";
+    const URL: &str = "https://kbs-a.ontriton.io";
     const OTHER: &str = "0b7d3c2a-1e4f-4a8b-9c6d-5e2f1a0b3c4d";
 
     async fn session(genesis: &str) -> (Session, double::Store) {
         let (writer, store) = double::writer().await;
         let (api, _) = mock::serve("registry.ontriton.io").await;
         let owner = api.account().await.unwrap();
-        let ticket = api.kbs_ticket().await.unwrap().ticket;
+        let ticket = api.kbs_ticket(writer.series()).await.unwrap().ticket;
         let s = Session {
             owner,
-            url: verify::DEFAULT_URL.into(),
+            url: URL.into(),
+            series: writer.series().into(),
             genesis: genesis.into(),
             ticket,
             writer,
@@ -588,8 +597,8 @@ mod tests {
         );
         assert!(check_name("db.password").is_ok());
         assert!(check_name("DB").is_err());
-        assert!(Names::path(dir.path(), "../x", verify::DEFAULT_URL, mock::OWNER).is_err());
-        assert!(Names::path(dir.path(), G1, verify::DEFAULT_URL, "../x").is_err());
+        assert!(Names::path(dir.path(), "../x", URL, mock::OWNER).is_err());
+        assert!(Names::path(dir.path(), G1, URL, "../x").is_err());
     }
 
     #[test]
