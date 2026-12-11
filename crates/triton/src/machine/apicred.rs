@@ -164,15 +164,16 @@ impl ApiCredential {
         Ok(())
     }
 
-    /// Checks one `WWW-Authenticate` value, which can hold several challenges. The realm of
-    /// a bearer challenge, and any realm that is a URL, must be in the registry.
+    /// Checks one `WWW-Authenticate` value. It passes when the whole value parses and every
+    /// challenge is Basic or Bearer with its realm in the registry.
     fn check_challenges(&self, value: &str) -> anyhow::Result<()> {
-        for (scheme, realm) in challenges(value) {
-            let bearer = scheme.eq_ignore_ascii_case("bearer");
-            match realm {
-                Some(realm) if bearer || realm.contains("://") => drop(self.realm(&realm)?),
-                None if bearer => bail!("bearer challenge has no realm"),
-                _ => {}
+        let refused = || format!("{} sent the challenge {value:?}", self.registry);
+        for (scheme, realm) in challenges(value).with_context(refused)? {
+            match (scheme, realm) {
+                (Scheme::Bearer, None) => bail!("{}: bearer challenge has no realm", refused()),
+                (Scheme::Basic, Some(label)) if !label.contains("://") => {}
+                (Scheme::Basic, None) => {}
+                (_, Some(realm)) => drop(self.realm(&realm)?),
             }
         }
         Ok(())
@@ -200,33 +201,98 @@ impl ApiCredential {
     }
 }
 
-/// The challenges in one `WWW-Authenticate` value: each scheme and its realm.
-fn challenges(value: &str) -> Vec<(String, Option<String>)> {
-    let mut found: Vec<(String, Option<String>)> = Vec::new();
-    // Commas split the parameters and the challenges, except inside a quoted string.
-    let mut quoted = false;
-    let items = value.split(|c| {
-        quoted ^= c == '"';
-        c == ',' && !quoted
-    });
-    for item in items.map(str::trim).filter(|i| !i.is_empty()) {
-        // A new challenge starts with a scheme: a word before the first parameter, or alone.
-        let (word, rest) = item.split_once(' ').unwrap_or((item, ""));
-        let param = match word.contains('=') {
-            true => item,
-            false => {
-                found.push((word.to_owned(), None));
-                rest.trim()
-            }
-        };
-        let Some((name, text)) = param.split_once('=') else {
-            continue;
-        };
-        if let (true, Some(last)) = (name.trim().eq_ignore_ascii_case("realm"), found.last_mut()) {
-            last.1 = Some(text.trim().trim_matches('"').to_owned());
+/// The auth schemes that the probe accepts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Scheme {
+    Basic,
+    Bearer,
+}
+
+/// The challenges in one `WWW-Authenticate` value: each scheme and its realm. The value is
+/// `scheme name=value, name=value, scheme ...` and any other text is an error.
+fn challenges(value: &str) -> anyhow::Result<Vec<(Scheme, Option<String>)>> {
+    let visible = value.bytes().all(|b| (b' '..=b'~').contains(&b));
+    ensure!(visible, "it has a character outside visible ASCII");
+    let mut found: Vec<(Scheme, Option<String>)> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = value.trim_matches(' ');
+    loop {
+        let (word, after) = token(rest);
+        ensure!(!word.is_empty(), "a scheme or a parameter name is missing");
+        rest = after;
+        // A word without `=` is a scheme. A parameter may follow it after spaces.
+        let mut name = word;
+        if !rest.starts_with('=') {
+            let scheme = match word.to_ascii_lowercase().as_str() {
+                "basic" => Scheme::Basic,
+                "bearer" => Scheme::Bearer,
+                _ => bail!("the scheme {word} is not Basic or Bearer"),
+            };
+            found.push((scheme, None));
+            names.clear();
+            let spaced = rest.trim_start_matches(' ');
+            (name, rest) = match spaced.len() < rest.len() {
+                true => token(spaced),
+                false => ("", rest),
+            };
         }
+        if !name.is_empty() || rest.starts_with('=') {
+            ensure!(!name.is_empty(), "a parameter has no name");
+            let text = rest.strip_prefix('=');
+            let text = text.with_context(|| format!("the parameter {name} has no value"))?;
+            let (text, after) = param_value(text).with_context(|| format!("parameter {name}"))?;
+            rest = after;
+            let name = name.to_ascii_lowercase();
+            let last = found.last_mut().context("a parameter has no scheme")?;
+            ensure!(
+                !names.contains(&name),
+                "the parameter {name} is there twice"
+            );
+            if name == "realm" {
+                last.1 = Some(text);
+            }
+            names.push(name);
+        }
+        rest = rest.trim_start_matches(' ');
+        if rest.is_empty() {
+            return Ok(found);
+        }
+        let next = rest.strip_prefix(',');
+        rest = next.context("a comma is missing")?.trim_start_matches(' ');
     }
-    found
+}
+
+/// Splits `text` after its leading HTTP token, which is empty when no token starts it.
+fn token(text: &str) -> (&str, &str) {
+    let part = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+    text.split_at(text.find(|c| !part(c)).unwrap_or(text.len()))
+}
+
+/// Reads a parameter value, a token or a quoted string, and returns it with the text after
+/// it. A backslash in a quoted string escapes the next character.
+fn param_value(text: &str) -> anyhow::Result<(String, &str)> {
+    let Some(quoted) = text.strip_prefix('"') else {
+        let (word, rest) = token(text);
+        ensure!(
+            !word.is_empty(),
+            "the value is not a token or a quoted string"
+        );
+        return Ok((word.to_owned(), rest));
+    };
+    let (mut out, mut escaped) = (String::new(), false);
+    for (i, c) in quoted.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => {
+                escaped = true;
+                continue;
+            }
+            '"' => return Ok((out, &quoted[i + 1..])),
+            _ => {}
+        }
+        out.push(c);
+    }
+    bail!("the quoted string does not end")
 }
 
 /// `host` or `host:port` of `url`, as a registry reference writes it.
@@ -459,14 +525,77 @@ mod tests {
         let own = format!(r#"Basic realm="r", Bearer realm="{}token""#, api.origin);
         api.check_challenges(&own).unwrap();
         let want = [
-            ("Basic".to_owned(), Some("r".to_owned())),
-            ("Bearer".to_owned(), Some(format!("{}token", api.origin))),
+            (Scheme::Basic, Some("r".to_owned())),
+            (Scheme::Bearer, Some(format!("{}token", api.origin))),
         ];
-        assert_eq!(challenges(&own), want);
-        // A comma inside a quoted realm splits nothing.
-        let quoted = challenges(r#"Basic realm="a, Bearer b", Negotiate"#);
-        assert_eq!(quoted.len(), 2);
-        assert_eq!(quoted[0].1.as_deref(), Some("a, Bearer b"));
+        assert_eq!(challenges(&own).unwrap(), want);
+    }
+
+    #[tokio::test]
+    async fn the_probe_passes_only_a_challenge_that_it_reads_completely() {
+        let (api, _) = challenging(S::OK, &[]).await;
+        let own = format!("{}token", api.origin);
+        let out = "https://auth.example/token";
+        // An escaped quote ends no quoted string, so the outside realm after it is seen.
+        let escaped = format!(r#"Basic realm="{own}/a\"b", Bearer realm="{out}""#);
+        assert!(api.check_challenges(&escaped).is_err());
+        let inside = format!(r#"Basic realm="{own}/a\"b", Bearer realm="{own}""#);
+        api.check_challenges(&inside).unwrap();
+        let read = challenges(r#"Basic realm="a, \"Bearer\" \\ b""#).unwrap();
+        assert_eq!(
+            read,
+            [(Scheme::Basic, Some(r#"a, "Bearer" \ b"#.to_owned()))]
+        );
+
+        let refused = [
+            // A quoted string without an end, also when a backslash eats the last quote.
+            format!(r#"Basic realm="r, Bearer realm="{own}"#),
+            r#"Basic realm="r\""#.to_owned(),
+            // A scheme other than Basic and Bearer, alone or beside a good challenge.
+            "Negotiate".to_owned(),
+            r#"Basic realm="r", Digest realm="r""#.to_owned(),
+            // A realm that is there twice, in any case of the name.
+            format!(r#"Bearer realm="{own}",realm="{out}""#),
+            format!(r#"Bearer realm="{out}",REALM="{own}""#),
+            r#"Basic realm="r",realm="r""#.to_owned(),
+            // A tab, a control character and a character outside ASCII.
+            format!("Bearer\trealm=\"{own}\""),
+            "Basic realm=\"r\u{7f}\"".to_owned(),
+            "Basic realm=\"r\u{e9}\"".to_owned(),
+            // Text that is no parameter: spaces around `=`, a bare word, a token68, no name,
+            // no value, a value that is no token, text after a quoted string.
+            format!(r#"Bearer realm ="{own}""#),
+            format!(r#"Bearer realm= "{own}""#),
+            format!(r#"Bearer realm="{own}" service"#),
+            "Basic dXNlcjpwYXNz==".to_owned(),
+            r#"Basic ="r""#.to_owned(),
+            "Basic realm=".to_owned(),
+            format!("Bearer realm={own}"),
+            r#"Basic realm="r"x"#.to_owned(),
+            // Two challenges without a comma between them.
+            format!(r#"Basic realm="r" Bearer realm="{own}""#),
+            // A parameter before any scheme, an empty element and a comma at the end.
+            r#"realm="r""#.to_owned(),
+            r#"Basic realm="r",,charset="UTF-8""#.to_owned(),
+            r#"Basic realm="r","#.to_owned(),
+            ",".to_owned(),
+            // A Basic realm that is a URL outside the registry.
+            format!(r#"Basic realm="{out}""#),
+        ];
+        for value in &refused {
+            assert!(api.check_challenges(value).is_err(), "{value:?}");
+        }
+        let passes = [
+            r#"Basic realm="Registry Realm""#.to_owned(),
+            "Basic".to_owned(),
+            r#"basic realm=r, charset="UTF-8""#.to_owned(),
+            format!(r#"Bearer realm="{own}",service="reg",scope="repository:a/b:pull""#),
+            format!(r#"BEARER service="reg" , REALM="{own}",error="invalid_token""#),
+            format!(r#"Basic realm="{own}", Bearer realm="{own}", Basic"#),
+        ];
+        for value in &passes {
+            api.check_challenges(value).unwrap();
+        }
     }
 
     #[tokio::test]
