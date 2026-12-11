@@ -502,6 +502,7 @@ fn es256_tickets_and_p256_keys_are_refused() {
 }
 
 /// Deterministic mutations of a good ticket: every changed ticket fails, none panics.
+/// The signature checks run on every core, because one takes milliseconds in a debug build.
 #[test]
 fn mutated_tickets_fail() {
     let good = testing::ticket(&claims());
@@ -514,6 +515,7 @@ fn mutated_tickets_fail() {
         state
     };
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.=+/ ";
+    let mut tokens = Vec::new();
     for _ in 0..5_000 {
         let mut bytes = good.clone().into_bytes();
         for _ in 0..=(next() % 3) {
@@ -528,8 +530,20 @@ fn mutated_tickets_fail() {
         }
         let token = String::from_utf8(bytes).unwrap();
         if token != good {
-            // base64url's last character carries spare bits; decoding with those bits set fails.
-            assert!(k.verify(&token, NOW).is_err(), "{token}");
+            tokens.push(token);
         }
     }
+    assert!(tokens.len() > 4_000);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let k = &k;
+    std::thread::scope(|scope| {
+        for part in tokens.chunks(tokens.len().div_ceil(workers)) {
+            scope.spawn(move || {
+                for token in part {
+                    // base64url's last character carries spare bits; decoding with those bits set fails.
+                    assert!(k.verify(token, NOW).is_err(), "{token}");
+                }
+            });
+        }
+    });
 }

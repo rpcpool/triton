@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use triton_kbs_sandbox::console;
 
 use triton_attest::genesis::MAX_RECORD_LEN;
 use triton_attest::{GenesisDoc, GenesisRecord, Report, Roots, Tcb, Vcek};
@@ -51,7 +52,7 @@ pub fn check_format(dir: &Path, release: &str) -> Result<u32> {
     let path = dir.join(FORMAT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
     if !exists(&path)? {
-        eprintln!("triton-kbs-keyd: no {FORMAT_FILE}: the data area has layout 1");
+        console!("triton-kbs-keyd: no {FORMAT_FILE}: the data area has layout 1");
         write_format(dir, release)?;
         return Ok(1);
     }
@@ -293,7 +294,7 @@ pub fn read_header(disk: &dyn Storage) -> Result<Header> {
     if !slots.iter().any(|s| matches!(s.parsed, Ok(Some(_)))) {
         for s in &slots {
             if let Err(e) = &s.parsed {
-                eprintln!("triton-kbs-keyd: data disk slot {} unusable: {e}", s.slot);
+                console!("triton-kbs-keyd: data disk slot {} unusable: {e}", s.slot);
             }
         }
         return Err(Error::NoUsableSlot);
@@ -321,7 +322,7 @@ pub fn start(
                         .into(),
                 ));
             };
-            eprintln!("triton-kbs-keyd: data disk header is blank: genesis");
+            console!("triton-kbs-keyd: data disk header is blank: genesis");
             let state = genesis(disk, psp, me, release, min_tcb, series)?;
             Ok(Booted {
                 state,
@@ -393,7 +394,7 @@ fn newest(
         }
     }
     for (slot, reason) in &ignored {
-        eprintln!("triton-kbs-keyd: data disk slot {slot} unusable: {reason}");
+        console!("triton-kbs-keyd: data disk slot {slot} unusable: {reason}");
     }
     Err(Error::NoUsableSlot)
 }
@@ -463,10 +464,10 @@ fn boot_checked(
 ) -> Result<Booted> {
     let (mut slot, unsealed, ignored) = newest(slots, psp, me, min_tcb)?;
     for (slot, reason) in &ignored {
-        eprintln!("triton-kbs-keyd: data disk slot {slot} ignored: {reason}");
+        console!("triton-kbs-keyd: data disk slot {slot} ignored: {reason}");
     }
     let mut generation = unsealed.generation;
-    eprintln!("triton-kbs-keyd: data disk slot {slot} generation {generation}");
+    console!("triton-kbs-keyd: data disk slot {slot} generation {generation}");
     let state = unsealed.state;
     let resealed = unsealed.tcb_moved;
     // A data area that this build refuses keeps both header slots as they are.
@@ -477,7 +478,7 @@ fn boot_checked(
     hold_floor(disk.state_dir(), me, &state)?;
     if resealed {
         (slot, generation) = commit(disk, psp, me, &state, slot, generation)?;
-        eprintln!("triton-kbs-keyd: resealed into data disk slot {slot} generation {generation}");
+        console!("triton-kbs-keyd: resealed into data disk slot {slot} generation {generation}");
     }
     let origin = if exists(&disk.state_dir().join(GENESIS_PENDING_FILE))? {
         Origin::Genesis
@@ -527,11 +528,11 @@ pub fn start_adopting(
     };
     let state = match (transfer, &opened) {
         (Err(why), _) => {
-            eprintln!("triton-kbs-keyd: transfer seal ignored: {why}");
+            console!("triton-kbs-keyd: transfer seal ignored: {why}");
             return boot_checked(disk, slots, psp, me, min_tcb, Some(release));
         }
         (Ok(state), Some((_, held, _))) if state.generation <= held.generation => {
-            eprintln!(
+            console!(
                 "triton-kbs-keyd: transfer seal ignored: generation {} is in the header",
                 held.generation
             );
@@ -594,7 +595,7 @@ pub fn start_adopting(
     let (slot, generation) = commit(disk, psp, me, &state, target.other(), top)?;
     crate::handoff::adopt::promote_chain(dir, &chain)?;
     hold_floor(dir, me, &state)?;
-    eprintln!(
+    console!(
         "triton-kbs-keyd: adopted generation {} into data disk slot {slot} generation {generation}",
         state.generation
     );

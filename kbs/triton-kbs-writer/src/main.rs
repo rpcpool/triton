@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use triton_kbs_sandbox::console;
+
 use triton_kbs_writer::admin::AdminKey;
 use triton_kbs_writer::api::{self, App};
 use triton_kbs_writer::index::Index;
@@ -11,7 +13,7 @@ use triton_kbs_writer::ticket::Keys;
 use triton_kbs_writer::trustee::Trustee;
 
 fn fail(what: &str, e: impl std::fmt::Display) -> ! {
-    eprintln!("triton-kbs-writer: fatal: {what}: {e}");
+    console!("triton-kbs-writer: fatal: {what}: {e}");
     std::process::exit(1)
 }
 
@@ -37,8 +39,9 @@ fn arguments() -> (String, Index) {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    triton_kbs_sandbox::console::panic_hook("triton-kbs-writer");
     #[cfg(feature = "insecure-test-keys")]
-    eprintln!(
+    console!(
         "triton-kbs-writer: {}: trusts the test ticket key",
         triton_kbs_writer::MARKER
     );
@@ -77,13 +80,13 @@ fn main() {
         let listener =
             tokio::net::TcpListener::from_std(listener).unwrap_or_else(|e| fail("listen", e));
         triton_kbs_writer::sandbox::seal().unwrap_or_else(|e| fail("seccomp", e));
-        eprintln!(
+        console!(
             "triton-kbs-writer: listening on {} with {} ticket keys [{}]",
             triton_kbs_writer::LISTEN,
             app.keys.len(),
             app.keys.kids().collect::<Vec<_>>().join(" ")
         );
-        eprintln!("triton-kbs-writer: accepts tickets for {audience} only");
+        console!("triton-kbs-writer: accepts tickets for {audience} only");
         tokio::spawn(api::reconcile_until_done(app.clone()));
         if let Err(e) = axum::serve(listener, api::router(app)).await {
             fail("serve", e);
@@ -93,6 +96,6 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("triton-kbs-writer: the KBS VM runs Linux only");
+    console!("triton-kbs-writer: the KBS VM runs Linux only");
     std::process::exit(1);
 }

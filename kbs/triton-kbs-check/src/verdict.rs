@@ -1,4 +1,4 @@
-//! The pass/fail decisions of the SNP hardware check. `snp-check.sh` boots the runs and writes
+//! The pass/fail decisions of the SNP hardware check. `snp-check` boots the runs and writes
 //! their file paths as JSON; every decision is made here, from the files themselves.
 
 use std::collections::BTreeMap;
@@ -66,7 +66,7 @@ pub struct Release {
     pub scratch: PathBuf,
 }
 
-/// The input that `snp-check.sh` writes.
+/// The input that `snp-check` writes.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Input {
     /// The first diagnostic run with a predicted measurement that reached the report.

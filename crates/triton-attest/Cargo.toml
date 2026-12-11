@@ -9,6 +9,8 @@ version = "0.1.0"
 [features]
 # A fake AMD chain and report signer for tests. Never enable it in a release build.
 testing = []
+# The launch MEASUREMENT from the image files. It reads files; build and check tools enable it.
+measure = []
 
 [dependencies]
 base64 = "0.22"

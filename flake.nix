@@ -85,6 +85,8 @@
         front = "${kbs}/bin/triton-kbs-front";
         # The release verifier is one binary for every initrd too.
         relverify = "${kbs-relverify}/bin/triton-kbs-relverify";
+        # The build tool that writes measurements.json. No initrd holds it.
+        check = "${kbs-check}/bin/triton-kbs-check";
         dmsetup = "${dmsetup}/libexec/dmsetup";
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
@@ -188,9 +190,8 @@
           [source.vendored-sources]
           directory = "${vendor}"
           EOF
-          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo${
-            lib.optionalString noRefs " --remap-path-prefix=${vendor}=/cargo/vendor"
-          }${
+          # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.
+          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor${
             # Only the target link sees the static libc. Build scripts link the shared one.
             lib.optionalString (target != musl) " -C target-feature=+crt-static -L native=${pkgs.glibc.static}/lib"
           }"
@@ -250,7 +251,7 @@
         pname = "triton-kbs-diag";
         features = [ "triton-kbs-keyd/snp-diag" ];
       };
-      # The SNP hardware check verdict, triton-kbs-check. It is never released.
+      # triton-kbs-check: the launch measurements, the VM image check and the SNP hardware check. It is never measured.
       kbs-check = mkKbs {
         pname = "triton-kbs-check";
         packages = "-p triton-kbs-check";
@@ -299,6 +300,7 @@
         inherit kbs-launcher kbs-launcher-test;
         kbs-vm = vm.release;
         kbs-vm-test = vm.test;
+        kbs-measurements-check = image.measurementsCheck;
         inherit (image) sev-snp-measure;
         default = kbs;
       };
@@ -315,6 +317,8 @@
       checks.${system} = {
         inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
         kbs-image = image.image;
+        # The Python reference tool gives every MEASUREMENT that triton-kbs-check wrote.
+        kbs-measurements-check = image.measurementsCheck;
       };
     };
 }

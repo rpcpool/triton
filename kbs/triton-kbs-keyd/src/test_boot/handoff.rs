@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use triton_kbs_sandbox::console;
 
 use sha2::{Digest as _, Sha256};
 use tokio::time::{Instant, sleep};
@@ -115,7 +116,7 @@ fn confined(pid: u32) -> Result<()> {
     if fds != 4 {
         return Err(bad(format!("the verifier holds {fds} descriptors, want 4")));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: {} runs as {} (uid {}) under 4 seccomp filters with one socket \
          and cannot be dumped",
         confine::RELVERIFY_BINARY,
@@ -148,7 +149,7 @@ pub fn verifier(spawned: &Spawned) -> Result<()> {
     {
         return Err(bad(format!("the verifier answered {verdict:?}")));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: the release verifier accepted a signed file, signed at {}, and \
          exited",
         verdict.signed_time
@@ -169,7 +170,7 @@ pub fn verifier(spawned: &Spawned) -> Result<()> {
     if verdict != Verdict::refused(Sha256::digest(&frame).into()) {
         return Err(bad(format!("a malformed question got {verdict:?}")));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: the release verifier refused a changed file and a malformed \
          question"
     );
@@ -276,7 +277,7 @@ pub async fn probe(client: &Client, record: &GenesisRecord) -> Result<()> {
     if answer.status != 403 || !answer.body.is_empty() {
         return Err(bad(format!("an unsigned upgrade got {}", answer.status)));
     }
-    eprintln!("triton-kbs-keyd: test: handoff: an upgrade without signatures refused 403");
+    console!("triton-kbs-keyd: test: handoff: an upgrade without signatures refused 403");
 
     let own = testing::ReportFields::default().measurement;
     let (receiver, request) = receiver(client, record, RELEASE, own).await?;
@@ -307,10 +308,11 @@ pub async fn probe(client: &Client, record: &GenesisRecord) -> Result<()> {
             state.generation, state.grants, before.generation, before.grants
         )));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: handoff: a receiver of the same build got the identity: \
          generation {} after {}, the record and the sender's report verified",
-        state.generation, before.generation
+        state.generation,
+        before.generation
     );
 
     // The same request again: its nonce is used up.
@@ -323,7 +325,7 @@ pub async fn probe(client: &Client, record: &GenesisRecord) -> Result<()> {
             return Err(bad(format!("a replayed request got {}", again.status)));
         }
     }
-    eprintln!("triton-kbs-keyd: test: handoff: a replayed request refused 403");
+    console!("triton-kbs-keyd: test: handoff: a replayed request refused 403");
 
     // The front stops after the grant. The next leaf names the new grant count.
     let started = Instant::now();
@@ -345,7 +347,7 @@ pub async fn probe(client: &Client, record: &GenesisRecord) -> Result<()> {
             after.grants, after.generation
         )));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: handoff: the new leaf names one more grant at the same \
          generation"
     );

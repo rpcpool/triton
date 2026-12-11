@@ -3,6 +3,7 @@
 //! repeated failures the caller powers the VM off. tini, PID 1, reaps orphans.
 
 use std::time::Duration;
+use triton_kbs_sandbox::console;
 
 use crate::confine::{self, User};
 use crate::{Error, Result};
@@ -292,9 +293,10 @@ pub async fn run(service: Service, policy: Policy) -> Error {
 
     let path = service.path();
     if let Some(user) = service.user {
-        eprintln!(
+        console!(
             "triton-kbs-keyd: {path} runs as {} (uid {})",
-            user.name, user.id
+            user.name,
+            user.id
         );
     }
     let mut restarts = Restarts::new(policy);
@@ -309,7 +311,7 @@ pub async fn run(service: Service, policy: Policy) -> Error {
         };
         match restarts.exited(started.elapsed()) {
             Decision::Restart(delay) => {
-                eprintln!("triton-kbs-keyd: {path} {outcome}; restart in {delay:?}");
+                console!("triton-kbs-keyd: {path} {outcome}; restart in {delay:?}");
                 tokio::time::sleep(delay).await;
             }
             Decision::GiveUp => {

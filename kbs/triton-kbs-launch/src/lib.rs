@@ -36,9 +36,10 @@ macro_rules! err {
     ($($arg:tt)*) => { $crate::Error(format!($($arg)*)) };
 }
 
-/// Writes one launcher log line to stderr.
+/// Writes one launcher log line to stderr in one `write` call.
 pub fn log(msg: impl fmt::Display) {
-    eprintln!("triton-kbs-launch: {msg}");
+    use std::io::Write as _;
+    let _ = std::io::stderr().write_all(format!("triton-kbs-launch: {msg}\n").as_bytes());
 }
 
 /// Quotes argv for a log line, in a form a POSIX shell reads back.

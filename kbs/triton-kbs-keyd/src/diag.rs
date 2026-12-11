@@ -32,8 +32,7 @@ const ROOT_KEY_VLEK: u32 = 2 << 1;
 
 /// Writes one log line in one write, so a kernel message cannot land inside it.
 fn say(line: std::fmt::Arguments<'_>) {
-    use std::io::Write as _;
-    let _ = std::io::stderr().write_all(format!("triton-kbs-diag: {line}\n").as_bytes());
+    triton_kbs_sandbox::console!("triton-kbs-diag: {line}");
 }
 
 /// Runs the diagnostic and returns the reason to power off.

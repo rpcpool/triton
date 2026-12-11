@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::sync::Arc;
+use triton_kbs_sandbox::console;
 
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -72,7 +73,7 @@ fn endorsed() -> Result<Arc<Endorsed>> {
         })?,
         None => Endorsed::new(Arc::new(TestReports), &roots, &|| Ok(None))?,
     };
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: VCEK from {}: {} chip {} tcb {}",
         reports.source,
         reports.product(),
@@ -124,9 +125,10 @@ pub fn run(
             adopt.as_ref().map(|a| &a.chain),
             &testing::roots(),
         )?;
-        eprintln!(
+        console!(
             "triton-kbs-keyd: generation {} with {} grants",
-            state.generation, state.grants
+            state.generation,
+            state.grants
         );
         if services.is_empty() {
             return Ok(());
@@ -191,7 +193,7 @@ fn receive(
     services: Vec<crate::supervise::Service>,
     series: Option<String>,
 ) -> Error {
-    eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
+    console!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let station = endorsed().and_then(|reports| {
         let build = crate::handoff::Build {
             floors: vec![(reports.product(), handoff::ZERO_TCB)],
@@ -205,7 +207,7 @@ fn receive(
         )?
         .for_series(series);
         let locked = crate::confine::lock_devices(std::path::Path::new("/dev"))?;
-        eprintln!(
+        console!(
             "triton-kbs-keyd: locked {} device nodes for root alone",
             locked.len()
         );
@@ -223,7 +225,7 @@ fn boot_once(
     adopt: Option<&crate::handoff::adopt::Adopt>,
     series: Option<&str>,
 ) -> Result<(State, GenesisRecord)> {
-    eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
+    console!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let min = handoff::ZERO_TCB;
     // The same header rules as the release boot: only a blank header runs genesis.
     let header = boot::read_header(disk)?;
@@ -243,12 +245,12 @@ fn boot_once(
     };
     let state = match header {
         Header::Blank => {
-            eprintln!("triton-kbs-keyd: test: genesis formatted the data disk");
+            console!("triton-kbs-keyd: test: genesis formatted the data disk");
             booted.state
         }
         Header::Sealed(_) if booted.origin == Origin::Adopted => booted.state,
         Header::Sealed(_) => {
-            eprintln!(
+            console!(
                 "triton-kbs-keyd: test: unsealed TMK and opened the data disk ({:?})",
                 booted.origin
             );
@@ -261,7 +263,7 @@ fn boot_once(
                 booted.slot,
                 booted.generation,
             )?;
-            eprintln!("triton-kbs-keyd: test: resealed into slot {slot} generation {generation}");
+            console!("triton-kbs-keyd: test: resealed into slot {slot} generation {generation}");
             booted.state
         }
     };
@@ -270,13 +272,13 @@ fn boot_once(
         let label = boot::pending_series(dir)?;
         let roots = testing::roots();
         boot::write_genesis_record(dir, &state.tmk, RELEASE, &label, &TestReports, &roots)?;
-        eprintln!("triton-kbs-keyd: test: wrote the genesis record");
+        console!("triton-kbs-keyd: test: wrote the genesis record");
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
     boot::check_authority(&record.doc, state.generation)?;
     boot::check_series(&record.doc, series)?;
-    eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
-    eprintln!("triton-kbs-keyd: series {}", record.doc.series);
+    console!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
+    console!("triton-kbs-keyd: series {}", record.doc.series);
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
     let count: u32 = match fs::read_to_string(&path) {
@@ -291,6 +293,6 @@ fn boot_once(
     let mut file = fs::File::create(&path).map_err(io)?;
     writeln!(file, "{count}").map_err(io)?;
     file.sync_all().map_err(io)?;
-    eprintln!("triton-kbs-keyd: test: boot count {count}");
+    console!("triton-kbs-keyd: test: boot count {count}");
     Ok((state, record))
 }
