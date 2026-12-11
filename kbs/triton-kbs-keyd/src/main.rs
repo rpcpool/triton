@@ -4,6 +4,8 @@
 //! channel. It accepts no network connection itself: once the services run, a seccomp filter
 //! refuses it every network call. Every fatal error powers the VM off. Logs hold no keys.
 
+use triton_kbs_sandbox::console;
+
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     use triton_kbs_keyd::{Error, config, confine, disk, fatal, mounts, net, supervise};
@@ -31,19 +33,22 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
     // Before any other process exists: no ptrace attach and no core dump for the life of the VM.
     confine::apply_sysctls(std::path::Path::new(config::SYSCTL_DIR))?;
-    eprintln!("triton-kbs-keyd: ptrace scope 3, core dumps off");
+    console!("triton-kbs-keyd: ptrace scope 3, core dumps off");
     let mode = triton_kbs_keyd::boot::BootMode::read()?;
     let receive = mode == triton_kbs_keyd::boot::BootMode::Receive;
     if receive {
-        eprintln!("triton-kbs-keyd: boot mode receive: the data disk stays closed");
+        console!("triton-kbs-keyd: boot mode receive: the data disk stays closed");
     } else {
         mounts::wait_for(device, &mounts::System)?;
     }
     let n = &config::GUEST_NET;
     net::configure(n)?;
-    eprintln!(
+    console!(
         "triton-kbs-keyd: network {} {}/{} via {}",
-        n.interface, n.address, n.prefix, n.gateway
+        n.interface,
+        n.address,
+        n.prefix,
+        n.gateway
     );
     let services = supervise::services(config::CHILD_COMMAND)?;
 
@@ -109,7 +114,7 @@ fn receive_mode(
     let reports = Arc::new(Endorsed::new(guest.clone(), &roots, &|| {
         endorse::read_fw_cfg(endorse::FW_CFG_CERTS)
     })?);
-    eprintln!(
+    console!(
         "triton-kbs-keyd: VCEK from {}: {} chip {} tcb {}",
         reports.source,
         reports.product(),
@@ -123,7 +128,7 @@ fn receive_mode(
         roots,
     )?;
     let locked = confine::lock_devices(std::path::Path::new("/dev"))?;
-    eprintln!(
+    console!(
         "triton-kbs-keyd: locked {} device nodes for root alone",
         locked.len()
     );
@@ -158,7 +163,7 @@ fn serve(
     let reports = Arc::new(Endorsed::new(guest.clone(), &roots, &|| {
         endorse::read_fw_cfg(endorse::FW_CFG_CERTS)
     })?);
-    eprintln!(
+    console!(
         "triton-kbs-keyd: VCEK from {}: {} chip {} tcb {}",
         reports.source,
         reports.product(),
@@ -172,7 +177,7 @@ fn serve(
     )?;
     let guests = trustee::guest_vceks(raw.as_deref(), &roots)?;
     for (vcek, _) in &guests {
-        eprintln!(
+        console!(
             "triton-kbs-keyd: guest VCEK chip {} tcb {}",
             hex::encode(vcek.hw_id()),
             vcek.tcb()
@@ -215,17 +220,17 @@ fn serve(
         ),
     };
     let boot::Booted { state, origin, .. } = booted?;
-    eprintln!("triton-kbs-keyd: {} TMK: {origin:?}", config::RELEASE);
+    console!("triton-kbs-keyd: {} TMK: {origin:?}", config::RELEASE);
 
     let dir = disk.state_dir();
     if origin == Origin::Genesis {
         let path =
             boot::write_genesis_record(dir, &state.tmk, config::RELEASE, reports.as_ref(), &roots)?;
-        eprintln!("triton-kbs-keyd: wrote {}", path.display());
+        console!("triton-kbs-keyd: wrote {}", path.display());
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;
     boot::check_authority(&record.doc, state.generation)?;
-    eprintln!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
+    console!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
     let chain_doc = handoff::adopt::load_chain(
         dir,
         &record.hash()?,
@@ -233,9 +238,10 @@ fn serve(
         adopt.as_ref().map(|a| &a.chain),
         &roots,
     )?;
-    eprintln!(
+    console!(
         "triton-kbs-keyd: generation {} with {} grants",
-        state.generation, state.grants
+        state.generation,
+        state.grants
     );
     let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
     // The sender unseals the state again for each grant. It keeps no copy of TMK.
@@ -306,7 +312,7 @@ fn serve(
     let services = supervise::link_front(services, link)?;
     // The network is up and the listener is bound. This thread needs no network call again.
     sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
-    eprintln!("triton-kbs-keyd: the key holder makes no network call from here on");
+    console!("triton-kbs-keyd: the key holder makes no network call from here on");
     Err(runtime.block_on(supervise::run_all(services)))
 }
 
@@ -348,6 +354,6 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("triton-kbs-keyd: SEV-SNP guests run Linux only");
+    console!("triton-kbs-keyd: SEV-SNP guests run Linux only");
     std::process::exit(1);
 }

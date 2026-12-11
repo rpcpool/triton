@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use triton_kbs_sandbox::console;
 
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -116,7 +117,7 @@ pub fn serve_and_probe(
             return Err(Error::Supervise("test probe: staged VCEK differs".into()));
         }
     }
-    eprintln!("triton-kbs-keyd: test: staged the VCEK for Trustee");
+    console!("triton-kbs-keyd: test: staged the VCEK for Trustee");
     trustee::stage_guest_vceks(store, guests)?;
     for (vcek, der) in guests {
         let [path, _] = trustee::vcek_paths(store, vcek);
@@ -127,7 +128,7 @@ pub fn serve_and_probe(
             ));
         }
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: staged {} guest VCEKs for Trustee",
         guests.len()
     );
@@ -187,12 +188,12 @@ pub fn serve_and_probe(
         let result = runtime.and_then(|runtime| {
             runtime.block_on(async {
                 if serve_only {
-                    eprintln!("triton-kbs-keyd: test: serving until the runner stops this boot");
+                    console!("triton-kbs-keyd: test: serving until the runner stops this boot");
                     return match timeout(SERVE_TIMEOUT, external.notified()).await {
                         Ok(()) => {
                             // The answer to the stop request leaves before the power-off.
                             sleep(Duration::from_secs(2)).await;
-                            eprintln!("triton-kbs-keyd: test: the runner stopped this boot");
+                            console!("triton-kbs-keyd: test: the runner stopped this boot");
                             Ok(())
                         }
                         Err(_) => Err(Error::Supervise("test: no stop request".into())),
@@ -200,9 +201,9 @@ pub fn serve_and_probe(
                 }
                 probe(port, &ca, &state_dir, &keys, probe_link, &record, verifier).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
-                    Ok(()) => eprintln!("triton-kbs-keyd: test: request over the forwarded port"),
+                    Ok(()) => console!("triton-kbs-keyd: test: request over the forwarded port"),
                     Err(_) => {
-                        eprintln!("triton-kbs-keyd: test: no request over the forwarded port")
+                        console!("triton-kbs-keyd: test: no request over the forwarded port")
                     }
                 }
                 outbound().await;
@@ -217,7 +218,7 @@ pub fn serve_and_probe(
         .map_err(|e| Error::Io("probe thread".into(), e))?;
     // As in the release boot: this thread enters the filter, then supervises.
     crate::sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
-    eprintln!("triton-kbs-keyd: the key holder makes no network call from here on");
+    console!("triton-kbs-keyd: the key holder makes no network call from here on");
     let check = |thread: &str| {
         crate::sandbox::check_key_holder_thread()
             .map_err(|why| Error::Supervise(format!("test probe: key holder {thread}: {why}")))
@@ -231,7 +232,7 @@ pub fn serve_and_probe(
                 .await
                 .map_err(|e| Error::Supervise(format!("test probe: key holder: {e}")))??;
         }
-        eprintln!(
+        console!(
             "triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or \
              listen, no ptrace, mount or namespace; the channel socket pair still opens"
         );
@@ -248,8 +249,8 @@ pub fn serve_and_probe(
 async fn outbound() {
     let target = (config::GUEST_NET.gateway, OUTBOUND_PORT);
     match timeout(Duration::from_secs(5), TcpStream::connect(target)).await {
-        Ok(Ok(_)) => eprintln!("triton-kbs-keyd: test: outbound connection to the host succeeded"),
-        _ => eprintln!("triton-kbs-keyd: test: outbound connection to the host blocked"),
+        Ok(Ok(_)) => console!("triton-kbs-keyd: test: outbound connection to the host succeeded"),
+        _ => console!("triton-kbs-keyd: test: outbound connection to the host blocked"),
     }
 }
 
@@ -285,7 +286,7 @@ async fn probe(
     if auth.status != 200 || !auth.body.contains("\"nonce\"") {
         return Err(failed("kbs auth", &auth));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: kbs auth {} with a nonce",
         auth.status
     );
@@ -301,7 +302,7 @@ async fn probe(
     if attest.status != 401 {
         return Err(failed("kbs attest without evidence", &attest));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: kbs attest without evidence {}",
         attest.status
     );
@@ -312,7 +313,7 @@ async fn probe(
     if resource.status != 401 {
         return Err(failed("kbs resource without a token", &resource));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: kbs resource without a token {}",
         resource.status
     );
@@ -322,7 +323,7 @@ async fn probe(
         return Err(failed("evidence", &answer));
     }
     check_evidence(&answer)?;
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: evidence {}, verified for the live leaf",
         answer.status
     );
@@ -332,7 +333,7 @@ async fn probe(
         return Err(failed("genesis", &answer));
     }
     check_genesis(answer.body.as_bytes(), &answer.leaf)?;
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: genesis {}, record and live leaf verified",
         answer.status
     );
@@ -340,9 +341,10 @@ async fn probe(
     for (method, path) in ADMIN {
         let public = client.tls(method, path, &[], "{}").await?;
         let direct = client.trustee(method, path, "{}").await?;
-        eprintln!(
+        console!(
             "triton-kbs-keyd: test: admin {method} {path}: proxy {}, trustee {}",
-            public.status, direct.status
+            public.status,
+            direct.status
         );
         if public.status != 404 || direct.status != 401 {
             return Err(Error::Supervise(format!(
@@ -372,7 +374,7 @@ async fn probe(
                 })
                 .unwrap_or(0)
         };
-        eprintln!(
+        console!(
             "triton-kbs-keyd: test: memory {} MiB available of {} MiB",
             kib("MemAvailable:") / 1024,
             kib("MemTotal:") / 1024
@@ -385,11 +387,11 @@ async fn probe(
             "test probe: stored resource policy differs".into(),
         ));
     }
-    eprintln!("triton-kbs-keyd: test: stored resource policy matches the image");
+    console!("triton-kbs-keyd: test: stored resource policy matches the image");
     // The next boot must put the image policy back before Trustee starts.
     std::fs::write(&policy, "package policy\ndefault allow := true\n").map_err(io)?;
-    eprintln!("triton-kbs-keyd: test: tampered with the stored resource policy");
-    eprintln!("triton-kbs-keyd: test: kbs probes passed");
+    console!("triton-kbs-keyd: test: tampered with the stored resource policy");
+    console!("triton-kbs-keyd: test: kbs probes passed");
     Ok(())
 }
 
@@ -430,7 +432,7 @@ async fn signer(keys: &DerivedKeys) -> Result<()> {
     if *jwk != want || x.len() != 48 {
         return Err(bad(&format!("the AS holds {jwk}")));
     }
-    eprintln!("triton-kbs-keyd: test: the AS signs ES384 with the P-384 token key alone");
+    console!("triton-kbs-keyd: test: the AS signs ES384 with the P-384 token key alone");
     Ok(())
 }
 
@@ -474,7 +476,7 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
         let answer = client
             .tls("GET", &path, &[("authorization", &bearer)], "")
             .await?;
-        eprintln!(
+        console!(
             "triton-kbs-keyd: test: resource with a token from {what}: {}",
             answer.status
         );
@@ -538,7 +540,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
         let answer = client
             .tls("GET", path, &[("authorization", &bearer)], "")
             .await?;
-        eprintln!(
+        console!(
             "triton-kbs-keyd: test: stored secret for {what}: {}",
             answer.status
         );
@@ -572,7 +574,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
                     header["epk"]["crv"]
                 )));
             }
-            eprintln!("triton-kbs-keyd: test: the stored secret reached its owner as a JWE");
+            console!("triton-kbs-keyd: test: the stored secret reached its owner as a JWE");
         }
     }
     Ok(())
@@ -688,7 +690,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
             _ => sleep(Duration::from_secs(1)).await,
         }
     };
-    eprintln!("triton-kbs-keyd: test: writer list {}", listed.body);
+    console!("triton-kbs-keyd: test: writer list {}", listed.body);
     if listed.body.contains(r#"{"type":"secret","tag":"probe"}"#) {
         // Trustee's LocalFs keeps a resource as the file `repository/<owner>\x2F<type>\x2F<tag>`.
         let file = trustee::storage_dir(state_dir)
@@ -700,12 +702,12 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
                 "test probe: the stored writer resource lost its value".into(),
             ));
         }
-        eprintln!(
+        console!(
             "triton-kbs-keyd: test: writer resource from an earlier boot survived the restart"
         );
     }
     let expect = |what: &str, r: &Response, status: u16| {
-        eprintln!("triton-kbs-keyd: test: writer {what} {}", r.status);
+        console!("triton-kbs-keyd: test: writer {what} {}", r.status);
         if r.status == status {
             Ok(())
         } else {
@@ -728,7 +730,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     if r.status != 200 || r.body != want {
         return Err(failed("writer list after writes", &r));
     }
-    eprintln!("triton-kbs-keyd: test: writer list after writes {}", r.body);
+    console!("triton-kbs-keyd: test: writer list after writes {}", r.body);
 
     let other = bearer(&Claims::new(writer_testing::OTHER_OWNER, now()));
     let r = client
@@ -796,7 +798,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
             "test probe: the admin token is not ES384".into(),
         ));
     }
-    eprintln!("triton-kbs-keyd: test: admin token alg ES384, signature 96 bytes");
+    console!("triton-kbs-keyd: test: admin token alg ES384, signature 96 bytes");
     let token = format!("Bearer {token}");
     for (method, p, status) in [
         ("GET", "/kbs/v0/resource".to_string(), 200),
@@ -807,7 +809,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         ("POST", "/kbs/v0/reference-value".to_string(), 401),
     ] {
         let r = client.trustee_with(method, &p, &token, "{}").await?;
-        eprintln!(
+        console!(
             "triton-kbs-keyd: test: admin token {method} {p}: trustee {}",
             r.status
         );
@@ -828,7 +830,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     if r.status != 200 || r.body != r#"{"resources":[{"type":"secret","tag":"probe"}]}"# {
         return Err(failed("writer list after delete", &r));
     }
-    eprintln!("triton-kbs-keyd: test: writer probes passed");
+    console!("triton-kbs-keyd: test: writer probes passed");
     Ok(())
 }
 
@@ -893,7 +895,7 @@ async fn writer_index(client: &Client, state_dir: &Path) -> Result<()> {
     if secrets.join("orphan").exists() || !secrets.join("probe").is_file() {
         return Err(bad("the restart did not reconcile the markers"));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: the writer restarted and reconciled its index: the marker \
          without a resource is gone and the resource without a marker is listed"
     );
@@ -1008,7 +1010,7 @@ async fn restart(client: &Client) -> Result<()> {
     if super::confined::pid_of(confine::FRONT_BINARY).is_none_or(|new| new == pid) {
         return Err(Error::Supervise("test probe: no new front process".into()));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: the front restarted with a new leaf from the same CA; genesis \
          and evidence verified"
     );

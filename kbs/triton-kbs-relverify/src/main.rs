@@ -8,6 +8,7 @@ mod linux {
 
     use triton_kbs_ipc::Channel;
     use triton_kbs_relverify::{answer, sandbox};
+    use triton_kbs_sandbox::console;
 
     fn option(fd: RawFd, name: libc::c_int) -> Option<libc::c_int> {
         let mut value: libc::c_int = 0;
@@ -57,7 +58,7 @@ mod linux {
             .ok_or("the key holder closed the socket")?;
         let (id, verdict, why) = answer(&frame);
         if let Some(why) = &why {
-            eprintln!("triton-kbs-relverify: refused: {why}");
+            console!("triton-kbs-relverify: refused: {why}");
         }
         channel
             .send(&verdict.encode(id))
@@ -70,17 +71,18 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 fn main() {
+    triton_kbs_sandbox::console::panic_hook("triton-kbs-relverify");
     let e = match linux::run() {
         Ok(never) => match never {},
         Err(e) => e,
     };
-    eprintln!("triton-kbs-relverify: stopped: {e}");
+    triton_kbs_sandbox::console!("triton-kbs-relverify: stopped: {e}");
     // SAFETY: _exit takes a status and does not return.
     unsafe { libc::_exit(1) }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("triton-kbs-relverify: the KBS VM runs Linux only");
+    triton_kbs_sandbox::console!("triton-kbs-relverify: the KBS VM runs Linux only");
     std::process::exit(1);
 }
