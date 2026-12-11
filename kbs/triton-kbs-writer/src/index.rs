@@ -1,15 +1,7 @@
-//! The writer's own list of stored names: one empty marker file per resource, at
-//! `<owner>/<type>/<tag>` under the index directory on the data disk. The list, the missing
-//! check and the owner limit read one owner's directory and never ask Trustee.
-//!
-//! A marker is made before the resource is written and removed after the resource is deleted.
-//! So at every point a stored resource has a marker. A marker whose resource is missing is
-//! harmless: the name is listed, its value reads as missing, and a delete removes it.
-//! [`crate::api::reconcile`] sets both sides equal when the writer starts. Its first success
-//! leaves the file `.complete`: from then on the index covers the store.
-//!
-//! A failed sync closes the index: every call fails until a sync of the whole file system
-//! succeeds. A later sync of one directory does not prove that the failed change is on disk.
+//! The writer's index of names: one empty marker file per resource under `<owner>/<type>/` on
+//! the data disk. A pending marker `.<tag>` is made before a write or a delete. The listed
+//! marker `<tag>` exists only after Trustee stored the value. See `kbs/README.md`.
+//! A failed sync closes the index until a sync of the whole file system succeeds.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -52,6 +44,33 @@ struct TestHooks {
 
 /// The file in the index directory that says the index covers the store. No owner has this name.
 const COMPLETE: &str = ".complete";
+
+/// The file name of the pending marker of `tag`. No tag starts with a dot.
+fn pending(tag: &str) -> String {
+    format!(".{tag}")
+}
+
+/// True for the file name of a marker, pending or listed.
+fn marker_ok(name: &str) -> bool {
+    tag_ok(name.strip_prefix('.').unwrap_or(name))
+}
+
+/// True when `name` in `dir` is a regular file. A link or a directory in its place is an error.
+fn marker_at(dir: &impl AsFd, name: &str) -> io::Result<bool> {
+    match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(true),
+        Ok(_) => Err(invalid("the marker is no regular file")),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Makes the empty marker file `name` in `dir`. A name that is there already is an error.
+fn create(dir: &impl AsFd, name: &str) -> io::Result<()> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?;
+    Ok(())
+}
 
 fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
@@ -239,8 +258,16 @@ impl Index {
             .ok_or_else(|| invalid("not a resource name"))
     }
 
-    /// The names of `owner`, sorted.
-    pub fn list(&self, owner: &str) -> io::Result<Vec<Name>> {
+    /// The type directory of `resource`. `None` when the owner has no name of that type.
+    fn kind_dir(&self, resource: &Resource) -> io::Result<Option<OwnedFd>> {
+        let Some(owner) = subdir(&self.root, &resource.owner)? else {
+            return Ok(None);
+        };
+        subdir(&owner, &resource.kind)
+    }
+
+    /// The markers of `owner` whose file name passes `keep`, by the tag they name, sorted.
+    fn markers(&self, owner: &str, keep: fn(&str) -> bool) -> io::Result<Vec<Name>> {
         self.usable()?;
         if !owner_ok(owner) {
             return Err(invalid("not an owner"));
@@ -253,65 +280,98 @@ impl Index {
             let Some(dir) = subdir(&owner, kind)? else {
                 continue;
             };
-            for tag in entries(&dir, FileType::RegularFile, tag_ok)? {
+            for file in entries(&dir, FileType::RegularFile, keep)? {
                 names.push(Name {
                     kind: kind.to_owned(),
-                    tag,
+                    tag: file.strip_prefix('.').unwrap_or(&file).to_owned(),
                 });
             }
         }
         names.sort();
+        names.dedup();
         Ok(names)
     }
 
-    /// True when `resource` has a marker.
+    /// The names of `owner` whose values are stored, sorted. A pending name is left out.
+    pub fn list(&self, owner: &str) -> io::Result<Vec<Name>> {
+        self.markers(owner, tag_ok)
+    }
+
+    /// Every name of `owner` that has a marker, pending or listed. The owner limit counts these.
+    pub fn held(&self, owner: &str) -> io::Result<Vec<Name>> {
+        self.markers(owner, marker_ok)
+    }
+
+    /// True when `resource` has a marker, pending or listed.
     pub fn contains(&self, resource: &Resource) -> io::Result<bool> {
         Self::checked(resource)?;
         self.usable()?;
-        let Some(owner) = subdir(&self.root, &resource.owner)? else {
+        let Some(kind) = self.kind_dir(resource)? else {
             return Ok(false);
         };
-        let Some(kind) = subdir(&owner, &resource.kind)? else {
-            return Ok(false);
+        let listed = match rustix::fs::statat(&kind, &*resource.tag, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+            Err(Errno::NOENT) => false,
+            Err(e) => return Err(e.into()),
         };
-        match rustix::fs::statat(&kind, &*resource.tag, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile),
-            Err(Errno::NOENT) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        Ok(listed || marker_at(&kind, &pending(&resource.tag))?)
     }
 
-    /// Makes the marker of `resource`. The marker and its directories are on the disk before
-    /// this returns, also when the marker was there already. True when the marker is new.
+    /// Makes a pending marker for `resource` unless it has a marker already. The marker and its
+    /// directories are on the disk before this returns. True when the marker is new.
     pub fn mark(&self, resource: &Resource) -> io::Result<bool> {
         Self::checked(resource)?;
         let _changes = self.lock_owner(&resource.owner);
         self.usable()?;
         let owner = subdir_or_new(self, &self.root, &resource.owner)?;
         let kind = subdir_or_new(self, &owner, &resource.kind)?;
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match openat(&kind, &*resource.tag, flags, Mode::RUSR | Mode::WUSR) {
-            Ok(_) => {
-                self.sync(&kind)?;
-                Ok(true)
-            }
-            // A link or a directory in the place of the marker is no marker.
-            Err(Errno::EXIST) => {
-                let stat = rustix::fs::statat(&kind, &*resource.tag, AtFlags::SYMLINK_NOFOLLOW)?;
-                if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
-                    self.sync(&kind)?;
-                    Ok(false)
-                } else {
-                    Err(invalid("the marker is no regular file"))
-                }
-            }
-            Err(e) => Err(e.into()),
+        let name = pending(&resource.tag);
+        let new = !marker_at(&kind, &resource.tag)? && !marker_at(&kind, &name)?;
+        if new {
+            create(&kind, &name)?;
         }
+        self.sync(&kind)?;
+        Ok(new)
     }
 
-    /// Removes the marker of `resource`, and the directories that it leaves empty. True when
-    /// there was a marker.
+    /// Lists `resource`: its pending marker becomes the listed one, on the disk before this
+    /// returns. The caller knows that Trustee stores the value. An error when it has no marker.
+    pub fn confirm(&self, resource: &Resource) -> io::Result<()> {
+        self.relabel(resource, &pending(&resource.tag), &resource.tag)
+    }
+
+    /// Takes `resource` off the list: its listed marker becomes the pending one, on the disk
+    /// before this returns. An error when it has no marker.
+    pub fn suspend(&self, resource: &Resource) -> io::Result<()> {
+        self.relabel(resource, &resource.tag, &pending(&resource.tag))
+    }
+
+    /// Replaces the marker `from` of `resource` by `to`. The new marker is on the disk before
+    /// the old one goes, so the name has a marker at every point.
+    fn relabel(&self, resource: &Resource, from: &str, to: &str) -> io::Result<()> {
+        Self::checked(resource)?;
+        let _changes = self.lock_owner(&resource.owner);
+        self.usable()?;
+        let kind = self
+            .kind_dir(resource)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let old = marker_at(&kind, from)?;
+        if !marker_at(&kind, to)? {
+            if !old {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            create(&kind, to)?;
+            self.sync(&kind)?;
+        }
+        if old {
+            unlinkat(&kind, from, AtFlags::empty())?;
+            self.sync(&kind)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the marker of `resource`, pending or listed, and the directories that it leaves
+    /// empty. True when there was a marker.
     pub fn unmark(&self, resource: &Resource) -> io::Result<bool> {
         Self::checked(resource)?;
         let _changes = self.lock_owner(&resource.owner);
@@ -322,14 +382,17 @@ impl Index {
         let Some(kind) = subdir(&owner, &resource.kind)? else {
             return Ok(false);
         };
-        let removed = match unlinkat(&kind, &*resource.tag, AtFlags::empty()) {
-            Ok(()) => {
-                self.sync(&kind)?;
-                true
+        let mut removed = false;
+        for name in [pending(&resource.tag), resource.tag.clone()] {
+            match unlinkat(&kind, &*name, AtFlags::empty()) {
+                Ok(()) => removed = true,
+                Err(Errno::NOENT) => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(Errno::NOENT) => false,
-            Err(e) => return Err(e.into()),
-        };
+        }
+        if removed {
+            self.sync(&kind)?;
+        }
         if prune(self, &owner, &resource.kind)? {
             prune(self, &self.root, &resource.owner)?;
         }
@@ -354,8 +417,8 @@ impl Index {
         self.sync(&self.root)
     }
 
-    /// Calls `each` with the names of one owner after another. It reads the index directory as
-    /// a stream, so the memory it uses is that of one owner.
+    /// Calls `each` with the names of one owner after another, pending or listed. It reads the
+    /// index directory as a stream, so the memory it uses is that of one owner.
     pub fn each_owner(
         &self,
         mut each: impl FnMut(&str, Vec<Name>) -> io::Result<()>,
@@ -368,13 +431,13 @@ impl Index {
             };
             // A name that is no owner, and an owner entry that is no directory, hold no marker.
             if owner_ok(owner) && subdir(&self.root, owner).is_ok_and(|dir| dir.is_some()) {
-                each(owner, self.list(owner)?)?;
+                each(owner, self.held(owner)?)?;
             }
         }
         Ok(())
     }
 
-    /// Every name in the index.
+    /// Every name in the index, pending or listed.
     pub fn all(&self) -> io::Result<BTreeSet<Resource>> {
         let mut all = BTreeSet::new();
         self.each_owner(|owner, names| {

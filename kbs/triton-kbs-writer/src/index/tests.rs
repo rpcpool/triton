@@ -33,6 +33,22 @@ fn tags(index: &Index, owner: &str) -> Vec<String> {
         .collect()
 }
 
+/// The names of `owner` that have a marker, pending or listed.
+fn held(index: &Index, owner: &str) -> Vec<String> {
+    let names = index.held(owner).unwrap();
+    names
+        .iter()
+        .map(|n| format!("{}/{}", n.kind, n.tag))
+        .collect()
+}
+
+/// Marks and lists `r`, as a put whose write succeeded. True when the marker is new.
+fn store(index: &Index, r: &Resource) -> bool {
+    let new = index.mark(r).unwrap();
+    index.confirm(r).unwrap();
+    new
+}
+
 #[test]
 fn markers_are_empty_files_under_owner_and_type() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -43,14 +59,20 @@ fn markers_are_empty_files_under_owner_and_type() {
     assert!(!index.mark(&r).unwrap());
     assert!(index.contains(&r).unwrap());
     let file = dir.0.join(OWNER).join("secret").join("db.password-1");
-    let meta = std::fs::metadata(&file).unwrap();
-    assert!(meta.is_file() && meta.len() == 0);
-    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    let pending = file.with_file_name(".db.password-1");
+    // The pending marker, and after the write the listed one: each alone, empty, mode 0600.
+    for (now, other) in [(&pending, &file), (&file, &pending)] {
+        let meta = std::fs::metadata(now).unwrap();
+        assert!(meta.is_file() && meta.len() == 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(!other.exists());
+        index.confirm(&r).unwrap();
+    }
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&dir.0.join(OWNER)), 0o700);
     assert_eq!(mode(&dir.0.join(OWNER).join("secret")), 0o700);
-    assert!(index.mark(&resource(OWNER, "registry", "auth")).unwrap());
-    assert!(index.mark(&resource(OWNER, "secret", "a")).unwrap());
+    assert!(store(&index, &resource(OWNER, "registry", "auth")));
+    assert!(store(&index, &resource(OWNER, "secret", "a")));
     assert_eq!(
         tags(&index, OWNER),
         ["registry/auth", "secret/a", "secret/db.password-1"]
@@ -65,7 +87,7 @@ fn removing_the_last_marker_removes_its_directories() {
         resource(OWNER, "secret", "a"),
         resource(OWNER, "registry", "b"),
     );
-    index.mark(&a).unwrap();
+    store(&index, &a);
     index.mark(&b).unwrap();
     assert!(index.unmark(&a).unwrap());
     assert!(!index.unmark(&a).unwrap());
@@ -77,7 +99,7 @@ fn removing_the_last_marker_removes_its_directories() {
     assert!(tags(&index, OWNER).is_empty());
     assert!(!index.unmark(&resource(OTHER, "secret", "a")).unwrap());
     // The name can come back.
-    assert!(index.mark(&a).unwrap());
+    assert!(store(&index, &a));
     assert_eq!(tags(&index, OWNER), ["secret/a"]);
 }
 
@@ -85,11 +107,9 @@ fn removing_the_last_marker_removes_its_directories() {
 fn each_owner_has_its_own_directory() {
     let (_dir, index) = Temp::new("owners");
     for i in 0..5 {
-        index
-            .mark(&resource(OWNER, "secret", &format!("s{i}")))
-            .unwrap();
+        store(&index, &resource(OWNER, "secret", &format!("s{i}")));
     }
-    index.mark(&resource(OTHER, "secret", "s0")).unwrap();
+    store(&index, &resource(OTHER, "secret", "s0"));
     assert_eq!(index.list(OWNER).unwrap().len(), 5);
     assert_eq!(tags(&index, OTHER), ["secret/s0"]);
     assert!(index.unmark(&resource(OTHER, "secret", "s0")).unwrap());
@@ -120,8 +140,13 @@ fn names_that_are_no_resource_names_never_reach_the_disk() {
             let e = result.unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{r:?}");
         }
+        for result in [index.confirm(&r), index.suspend(&r)] {
+            let e = result.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{r:?}");
+        }
     }
     assert!(index.list("..").is_err() && index.list("").is_err());
+    assert!(index.held("..").is_err() && index.held("").is_err());
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
 }
 
@@ -143,12 +168,16 @@ fn links_and_foreign_entries_are_never_followed_or_listed() {
     // The link is no owner directory, so the whole index does not name it.
     assert!(index.all().unwrap().is_empty());
     // A marker that is a link, a directory, or has a name that is no tag.
-    index.mark(&resource(OWNER, "secret", "real")).unwrap();
+    store(&index, &resource(OWNER, "secret", "real"));
     let kind = dir.0.join(OWNER).join("secret");
     symlink(outside.join("secret/planted"), kind.join("linked")).unwrap();
     std::fs::create_dir(kind.join("dir")).unwrap();
     std::fs::write(kind.join("UPPER"), "").unwrap();
-    std::fs::write(kind.join(".hidden"), "").unwrap();
+    std::fs::write(kind.join(".UPPER"), "").unwrap();
+    std::fs::write(kind.join("..hidden"), "").unwrap();
+    // The same in the place of a pending marker.
+    symlink(outside.join("secret/planted"), kind.join(".plinked")).unwrap();
+    std::fs::create_dir(kind.join(".pdir")).unwrap();
     std::fs::create_dir(dir.0.join(OWNER).join("image-kek")).unwrap();
     std::fs::write(dir.0.join("not-an-owner"), "").unwrap();
     assert_eq!(tags(&index, OWNER), ["secret/real"]);
@@ -158,11 +187,15 @@ fn links_and_foreign_entries_are_never_followed_or_listed() {
             .unwrap()
     );
     assert!(!index.contains(&resource(OWNER, "secret", "dir")).unwrap());
+    assert_eq!(held(&index, OWNER), ["secret/real"]);
     // A put over the link or the directory fails and writes nothing through it.
-    for tag in ["linked", "dir"] {
-        let e = index.mark(&resource(OWNER, "secret", tag)).unwrap_err();
+    for tag in ["linked", "dir", "plinked", "pdir"] {
+        let r = resource(OWNER, "secret", tag);
+        let e = index.mark(&r).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{tag}");
+        assert!(index.confirm(&r).is_err() && index.suspend(&r).is_err());
     }
+    assert_eq!(tags(&index, OWNER), ["secret/real"]);
     assert_eq!(std::fs::read(outside.join("secret/planted")).unwrap(), b"");
     assert_eq!(index.all().unwrap().len(), 1);
     std::fs::remove_dir_all(&outside).unwrap();
@@ -228,7 +261,8 @@ fn a_failed_sync_closes_the_index_until_the_file_system_syncs() {
     assert!(index.unmark(&r).is_err() && index.complete().is_err());
     // The faults are spent: the next call syncs the file system and answers again.
     assert!(index.contains(&r).unwrap());
-    assert_eq!(tags(&index, OWNER), ["secret/a", "secret/other"]);
+    assert_eq!(held(&index, OWNER), ["secret/a", "secret/other"]);
+    assert!(tags(&index, OWNER).is_empty());
 }
 
 /// A change for one owner holds up that owner alone.
@@ -301,4 +335,88 @@ fn a_directory_removed_under_a_list_is_empty() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A pending name has a marker and a place, and the list leaves it out. The listed marker
+/// comes with `confirm` and goes with `suspend`.
+#[test]
+fn a_pending_name_is_held_and_not_listed() {
+    let (dir, index) = Temp::new("pending");
+    let r = resource(OWNER, "secret", "a");
+    let missing = |result: io::Result<()>| result.unwrap_err().kind() == io::ErrorKind::NotFound;
+    // A name with no marker gets none from a state change.
+    assert!(missing(index.confirm(&r)) && missing(index.suspend(&r)));
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+    store(&index, &resource(OWNER, "secret", "other"));
+    assert!(missing(index.confirm(&r)) && missing(index.suspend(&r)));
+    assert!(!index.contains(&r).unwrap());
+
+    assert!(index.mark(&r).unwrap());
+    assert!(index.contains(&r).unwrap());
+    assert_eq!(tags(&index, OWNER), ["secret/other"]);
+    assert_eq!(held(&index, OWNER), ["secret/a", "secret/other"]);
+    assert_eq!(index.all().unwrap().len(), 2);
+    for _ in 0..2 {
+        index.confirm(&r).unwrap();
+        assert_eq!(tags(&index, OWNER), ["secret/a", "secret/other"]);
+        assert_eq!(held(&index, OWNER), ["secret/a", "secret/other"]);
+    }
+    // A mark of a listed name leaves it listed, as a put over a stored value does.
+    assert!(!index.mark(&r).unwrap());
+    assert_eq!(tags(&index, OWNER), ["secret/a", "secret/other"]);
+    for _ in 0..2 {
+        index.suspend(&r).unwrap();
+        assert!(index.contains(&r).unwrap());
+        assert_eq!(tags(&index, OWNER), ["secret/other"]);
+        assert_eq!(held(&index, OWNER), ["secret/a", "secret/other"]);
+    }
+    assert!(index.unmark(&r).unwrap());
+    assert!(!index.contains(&r).unwrap());
+    assert_eq!(held(&index, OWNER), ["secret/other"]);
+}
+
+/// A stop between the two steps of a state change leaves both markers. The name is one name:
+/// listed once, held once, and gone with one delete.
+#[test]
+fn a_name_with_both_markers_is_one_listed_name() {
+    let (dir, index) = Temp::new("both");
+    let r = resource(OWNER, "secret", "a");
+    store(&index, &r);
+    let kind = dir.0.join(OWNER).join("secret");
+    for next in [Index::confirm, Index::suspend] {
+        std::fs::write(kind.join(".a"), "").unwrap();
+        std::fs::write(kind.join("a"), "").unwrap();
+        assert!(index.contains(&r).unwrap());
+        assert!(!index.mark(&r).unwrap());
+        assert_eq!(tags(&index, OWNER), ["secret/a"]);
+        assert_eq!(held(&index, OWNER), ["secret/a"]);
+        assert_eq!(index.all().unwrap().len(), 1);
+        next(&index, &r).unwrap();
+        assert!(kind.join(".a").exists() != kind.join("a").exists());
+    }
+    std::fs::write(kind.join("a"), "").unwrap();
+    assert!(index.unmark(&r).unwrap());
+    assert!(!dir.0.join(OWNER).exists());
+}
+
+/// A state change whose sync fails reports the failure, and the name keeps a marker.
+#[test]
+fn a_state_change_whose_sync_fails_keeps_a_marker() {
+    let (dir, index) = Temp::new("relabel-sync");
+    let r = resource(OWNER, "secret", "a");
+    let kind = dir.0.join(OWNER).join("secret");
+    index.mark(&r).unwrap();
+    for (change, from) in [
+        (Index::confirm as fn(&Index, &Resource) -> _, ".a"),
+        (Index::suspend, "a"),
+    ] {
+        // The sync of the new marker fails: the old marker is still there.
+        index.fail_syncs(&kind, 1);
+        assert!(change(&index, &r).is_err());
+        assert!(kind.join(from).is_file());
+        assert!(index.contains(&r).unwrap());
+        change(&index, &r).unwrap();
+        assert!(!kind.join(from).exists());
+        assert!(index.contains(&r).unwrap());
+    }
 }
