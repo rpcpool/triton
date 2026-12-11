@@ -149,7 +149,12 @@ impl Fixture {
                 header.set_mode(item.mode);
                 header.set_size(item.data.len() as u64);
                 let path = format!(".{}", item.path);
-                if item.link.is_empty() {
+                if let Some(name) = item.path.strip_prefix("raw:") {
+                    // A name that the builder refuses to write, as it is.
+                    header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+                    header.set_cksum();
+                    inner.append(&header, item.data.as_slice()).unwrap();
+                } else if item.link.is_empty() {
                     inner
                         .append_data(&mut header, path, item.data.as_slice())
                         .unwrap();
@@ -572,4 +577,195 @@ fn a_test_image_needs_the_test_launcher_with_its_marker() {
             .unwrap_err()
             .contains("the image files differ")
     );
+}
+
+fn folder(path: &str) -> Item {
+    Item {
+        kind: tar::EntryType::Directory,
+        ..file(path, 0o755, "")
+    }
+}
+
+/// An image whose CA bundle is at `path`.
+fn with_bundle_at(path: &str, items: Vec<Item>) -> Fixture {
+    let mut f = Fixture::new();
+    f.env = vec![format!("SSL_CERT_FILE={path}")];
+    f.layers[1].extend(items);
+    f
+}
+
+#[test]
+fn a_layer_applies_in_archive_order() {
+    let _serial = crate::serial();
+    // The later of two entries with one path stays.
+    let mut f = Fixture::new();
+    f.layers[0].push(file("/opt/tool", 0o555, "INSECURE TEST BUILD"));
+    f.layers[0].push(file("/opt/tool", 0o555, "tool"));
+    f.check().0.unwrap();
+    let mut f = Fixture::new();
+    f.layers[0].push(file("/opt/tool", 0o555, "tool"));
+    f.layers[0].push(file("/opt/tool", 0o555, "INSECURE TEST BUILD"));
+    assert!(f.refusal().contains("marker"));
+    // A file or a symlink in place of a folder removes the paths below it, in one layer or two.
+    for (replacement, later) in [
+        (file("/opt/dir", 0o444, "x"), false),
+        (file("/opt/dir", 0o444, "x"), true),
+        (symlink("/opt/dir", "/etc"), true),
+    ] {
+        let mut f = Fixture::new();
+        f.layers[0].push(folder("/opt/dir"));
+        f.layers[0].push(file("/opt/dir/sub/python3", 0o555, "x"));
+        assert!(f.refusal().contains("a shell or an interpreter"));
+        if later {
+            f.layers.push(vec![replacement]);
+        } else {
+            f.layers[0].push(replacement);
+        }
+        f.check().0.unwrap();
+    }
+    // A folder in place of a file keeps what follows.
+    let mut f = Fixture::new();
+    f.layers[0].push(file("/opt/dir", 0o444, "x"));
+    f.layers[1].push(folder("/opt/dir"));
+    f.layers[1].push(file("/opt/dir/python3", 0o555, "x"));
+    assert!(f.refusal().contains("a shell or an interpreter"));
+    // No path is below a file or a symlink.
+    for parent in [file("/opt/dir", 0o444, "x"), symlink("/opt/dir", "/etc")] {
+        let mut f = Fixture::new();
+        f.layers[0].push(parent);
+        f.layers[1].push(file("/opt/dir/sub/file", 0o444, "x"));
+        assert!(
+            f.refusal()
+                .contains("is below /opt/dir, which is not a folder")
+        );
+    }
+}
+
+#[test]
+fn links_stay_inside_the_image() {
+    let _serial = crate::serial();
+    let bundle = "/etc/ssl/ca-bundle.crt";
+    // A symlink may be relative, absolute, above the root or through a symlinked folder.
+    for (path, items) in [
+        (
+            "/opt/a",
+            vec![symlink("/opt/a", "../etc/ssl/ca-bundle.crt")],
+        ),
+        ("/opt/a", vec![symlink("/opt/a", bundle)]),
+        (
+            "/opt/a",
+            vec![symlink("/opt/a", "../../../../etc/./ssl/ca-bundle.crt")],
+        ),
+        (
+            "/opt/ssl/ca-bundle.crt",
+            vec![symlink("/opt/ssl", "/etc/ssl")],
+        ),
+        (
+            "/opt/a",
+            vec![
+                symlink("/opt/a", "b"),
+                symlink("/opt/b", "ssl/ca-bundle.crt"),
+                symlink("/opt/ssl", "../etc/ssl"),
+            ],
+        ),
+    ] {
+        with_bundle_at(path, items).check().0.unwrap();
+    }
+    // A loop, a missing target and a folder are no CA bundle.
+    for items in [
+        vec![symlink("/opt/a", "b"), symlink("/opt/b", "a")],
+        vec![symlink("/opt/a", "/etc/none")],
+        vec![symlink("/opt/a", "/etc/ssl")],
+    ] {
+        assert!(
+            with_bundle_at("/opt/a", items)
+                .refusal()
+                .contains("holds no CA bundle")
+        );
+    }
+    // A hard link names a file by its own path.
+    with_bundle_at("/opt/a", vec![hard_link("/opt/a", "etc/ssl/ca-bundle.crt")])
+        .check()
+        .0
+        .unwrap();
+    for (items, target) in [
+        (vec![], "opt/a"),
+        (vec![], "etc/ssl"),
+        (vec![folder("/etc/ssl")], "etc/ssl"),
+        (
+            vec![symlink("/opt/ssl", "/etc/ssl")],
+            "opt/ssl/ca-bundle.crt",
+        ),
+        (vec![symlink("/opt/b", bundle)], "opt/b"),
+    ] {
+        let mut items = items;
+        items.push(hard_link("/opt/a", target));
+        assert!(
+            with_bundle_at("/opt/a", items)
+                .refusal()
+                .contains("the hard link /opt/a names no file"),
+            "{target}"
+        );
+    }
+    let mut f = Fixture::new();
+    f.layers[1].push(Item {
+        link: "../etc/ssl/ca-bundle.crt".into(),
+        ..hard_link("/opt/a", "x")
+    });
+    assert!(f.refusal().contains("unsupported path component"));
+}
+
+#[test]
+fn names_and_special_files() {
+    let _serial = crate::serial();
+    // `./name`, `name`, `/name` and `name/` are one path.
+    for name in [
+        "raw:opt/bundle",
+        "raw:/opt/bundle",
+        "raw:./opt//bundle",
+        "raw:opt/./bundle",
+    ] {
+        with_bundle_at("/opt/bundle", vec![file(name, 0o444, "certs")])
+            .check()
+            .0
+            .unwrap();
+    }
+    let mut f = Fixture::new();
+    f.layers[1].push(file("raw:opt/../etc/ssl/ca-bundle.crt", 0o444, ""));
+    assert!(f.refusal().contains("unsupported path component"));
+    for kind in [
+        tar::EntryType::Fifo,
+        tar::EntryType::Char,
+        tar::EntryType::Block,
+    ] {
+        let mut f = Fixture::new();
+        f.layers[1].push(Item {
+            kind,
+            ..file("/opt/special", 0o644, "")
+        });
+        assert!(
+            f.refusal().contains("/opt/special is a special file"),
+            "{kind:?}"
+        );
+    }
+    let mut f = Fixture::new();
+    f.layers[1].push(Item {
+        kind: tar::EntryType::GNUSparse,
+        ..file("/opt/special", 0o644, "")
+    });
+    f.refusal();
+    let mut f = Fixture::new();
+    f.layers[1].push(file("/etc/ssl/.wh..wh..opq", 0o444, ""));
+    assert!(f.refusal().contains("holds the whiteout"));
+    let mut f = Fixture::new();
+    f.layers[1].push(file("raw:./", 0o444, ""));
+    assert!(f.refusal().contains("the root of a layer is not a folder"));
+    // The executable check reads the mode of the file, not of a symlink to it.
+    let mut f = Fixture::new();
+    let launcher = std::mem::replace(
+        &mut f.layers[1][0],
+        file("/opt/launcher", 0o444, "launcher"),
+    );
+    f.layers[1].push(symlink(launcher.path, "/opt/launcher"));
+    assert!(f.refusal().contains("the image holds no executable"));
 }
