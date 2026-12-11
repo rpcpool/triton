@@ -25,10 +25,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
 
 [dev-dependencies]
 # Only the tests that an ES256 ticket and a P-256 key are refused.

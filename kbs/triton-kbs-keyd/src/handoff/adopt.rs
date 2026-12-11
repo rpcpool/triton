@@ -4,6 +4,7 @@
 
 use std::io::Read as _;
 use std::path::Path;
+use triton_kbs_sandbox::console;
 
 use triton_attest::Roots;
 use triton_attest::handoff::chain::{Chain, MAX_CHAIN_LEN};
@@ -157,7 +158,7 @@ pub fn load_chain(
     // An adoption that stopped after its slot write left the chain of that slot staged.
     if let Ok(chain) = fits(STAGED_CHAIN_FILE) {
         promote_chain(dir, &chain)?;
-        eprintln!("triton-kbs-keyd: took the staged chain of the adoption ({why})");
+        console!("triton-kbs-keyd: took the staged chain of the adoption ({why})");
         return Ok(chain);
     }
     let Some(offered) = offered else {
@@ -169,6 +170,6 @@ pub fn load_chain(
     };
     let chain = check_chain(offered, genesis_hash, state, roots)?;
     store_chain(dir, &chain)?;
-    eprintln!("triton-kbs-keyd: restored the chain from the adoption file ({why})");
+    console!("triton-kbs-keyd: restored the chain from the adoption file ({why})");
     Ok(chain)
 }

@@ -436,13 +436,16 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
     }
     let sums = std::fs::read_to_string(image.join("SHA256SUMS"))
         .map_err(|e| format!("{image_dir}/SHA256SUMS: {e}"))?;
-    for line in sums.lines() {
-        let (hash, name) = line
-            .split_once("  ")
-            .ok_or("SHA256SUMS: a line has no file name")?;
-        if shipped.get(&format!("/{name}")).map(String::as_str) != Some(hash) {
+    let records = crate::snpcheck::text::sums(&sums).map_err(|e| format!("SHA256SUMS: {e}"))?;
+    for (name, hash) in &records {
+        if shipped.get(&format!("/{name}")) != Some(hash) {
             return Err(format!("{name} in the image does not match SHA256SUMS"));
         }
+    }
+    // The list covers every other file of the folder.
+    let unlisted = |n: &&String| *n != "/SHA256SUMS" && !records.contains_key(&n[1..]);
+    if let Some(name) = shipped.keys().find(unlisted) {
+        return Err(format!("SHA256SUMS has no record for {name}"));
     }
     lines.push(format!("image files: {image_dir}"));
     Ok(())

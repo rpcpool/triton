@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use triton_kbs_sandbox::console;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -481,7 +482,7 @@ pub fn serve(
         let front = services.into_iter().filter(|s| s.is_front()).collect();
         let services = crate::supervise::link_front(front, link)?;
         crate::sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
-        eprintln!(
+        console!(
             "triton-kbs-keyd: receive mode: no identity and no data disk; waiting for a grant"
         );
         Ok(services)

@@ -2,9 +2,9 @@
 //! prints every console log. `verdict` makes every pass/fail decision from the files of the runs.
 
 mod host;
-mod text;
+pub(crate) mod text;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -250,6 +250,8 @@ struct Check<'a, W: Write> {
     probes: BTreeMap<&'static str, Probe>,
     kmsg_seq: u64,
     runs: Vec<Run>,
+    /// The files that the matrix folder's SHA256SUMS lists.
+    matrix_files: BTreeSet<String>,
 }
 
 impl<W: Write> Check<'_, W> {
@@ -303,8 +305,24 @@ impl<W: Write> Check<'_, W> {
             ("diag", &cfg.diag),
             ("matrix", &cfg.matrix),
         ];
-        for (_, dir) in images {
-            text::check_sums(dir).map_err(|e| Stop(1, e))?;
+        // Each list covers the files that the check reads from its folder.
+        let needed: [&[&str]; 3] = [
+            &[
+                "OVMF.fd",
+                "bzImage",
+                "initrd.cpio",
+                "cmdline",
+                "launch.json",
+                "measurements.json",
+            ],
+            &[],
+            &["initrd.cpio", "measurements.json"],
+        ];
+        for ((_, dir), needed) in images.iter().zip(needed) {
+            let listed = text::check_sums(dir, needed).map_err(|e| Stop(1, e))?;
+            if *dir == &cfg.matrix {
+                self.matrix_files = listed;
+            }
         }
         for (label, dir) in images {
             let sums = std::fs::read(dir.join("SHA256SUMS")).or_else(stop("SHA256SUMS"))?;
@@ -463,13 +481,17 @@ impl<W: Write> Check<'_, W> {
         let [fw, kernel, initrd, cmdline] = if spec.image == "release" {
             ["OVMF.fd", "bzImage", "initrd.cpio", "cmdline"].map(|f| cfg.release.join(f))
         } else {
-            [
+            let names = [
                 format!("OVMF-{}.fd", spec.fw),
                 format!("bzImage-{}", spec.kernel),
                 "initrd.cpio".into(),
                 format!("cmdline-{}", spec.cmd),
-            ]
-            .map(|f| cfg.matrix.join(f))
+            ];
+            if let Some(name) = names.iter().find(|n| !self.matrix_files.contains(*n)) {
+                let list = cfg.matrix.join("SHA256SUMS");
+                return Err(Stop(1, format!("{}: no record for {name}", list.display())));
+            }
+            names.map(|f| cfg.matrix.join(f))
         };
         let status = if spec.launched() {
             self.launch(name, &spec, &mkey, [&fw, &kernel, &initrd, &cmdline])?
@@ -911,6 +933,7 @@ pub fn run(cfg: &Config, out: impl Write) -> Result<bool> {
         probes: BTreeMap::new(),
         kmsg_seq: 0,
         runs: Vec::new(),
+        matrix_files: BTreeSet::new(),
     };
     let result = check.run();
     if let Err(Stop(_, message)) = &result {

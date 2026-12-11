@@ -7,6 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use triton_kbs_sandbox::console;
 
 use sha2::{Digest as _, Sha256};
 use triton_kbs_ipc::{Channel, Refusal, Request, Response};
@@ -434,7 +435,7 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
     let name = user.name;
     let mut failures = 0;
     let mut fail = |what: String| {
-        eprintln!("triton-kbs-keyd: test: sandboxed {name}: FAILED: {what}");
+        console!("triton-kbs-keyd: test: sandboxed {name}: FAILED: {what}");
         failures += 1;
     };
     // SAFETY: these calls take no argument and cannot fail.
@@ -492,7 +493,7 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
         }
     }
     match ports(&rules.bind, &rules.connect) {
-        Ok(summary) => eprintln!("triton-kbs-keyd: test: sandboxed {name}: {summary}"),
+        Ok(summary) => console!("triton-kbs-keyd: test: sandboxed {name}: {summary}"),
         Err(why) => fail(why),
     }
     let calls = refused_calls();
@@ -504,7 +505,7 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
     if failures > 0 {
         return 1;
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: sandboxed {name}: Landlock ABI {abi}; {denied} opens and writes \
          outside its rules denied, {opened} of its own paths open; {} system calls refused",
         calls.len()
@@ -516,9 +517,9 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
         None => return 0,
     };
     match own {
-        Ok(summary) => eprintln!("triton-kbs-keyd: test: sandboxed {name}: own layer: {summary}"),
+        Ok(summary) => console!("triton-kbs-keyd: test: sandboxed {name}: own layer: {summary}"),
         Err(why) => {
-            eprintln!("triton-kbs-keyd: test: sandboxed {name}: FAILED: own layer: {why}");
+            console!("triton-kbs-keyd: test: sandboxed {name}: FAILED: own layer: {why}");
             return 1;
         }
     }
@@ -607,7 +608,7 @@ fn child(name: &str, args: &[String]) -> i32 {
     }
     let mut failures = 0;
     let mut fail = |what: String| {
-        eprintln!("triton-kbs-keyd: test: confined {name}: FAILED: {what}");
+        console!("triton-kbs-keyd: test: confined {name}: FAILED: {what}");
         failures += 1;
     };
     let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -704,14 +705,14 @@ fn child(name: &str, args: &[String]) -> i32 {
     }
     if user == confine::FRONT {
         match front_channel(args) {
-            Ok(summary) => eprintln!("triton-kbs-keyd: test: confined front channel: {summary}"),
+            Ok(summary) => console!("triton-kbs-keyd: test: confined front channel: {summary}"),
             Err(why) => fail(format!("channel: {why}")),
         }
     }
     if failures > 0 {
         return 1;
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: confined {name}: uid {} alone, no groups, no capabilities, \
          no_new_privs; {denied} opens denied, {} of its own paths open, the memory of {} processes \
          denied",
@@ -788,10 +789,11 @@ fn running(binary: &str, user: User) -> Result<()> {
             "can be dumped: /proc/{pid} belongs to {owner}"
         )));
     }
-    eprintln!(
+    console!(
         "triton-kbs-keyd: test: {binary} runs as {} (uid {}) under {filters} seccomp filters and \
          cannot be dumped",
-        user.name, user.id
+        user.name,
+        user.id
     );
     Ok(())
 }
@@ -824,7 +826,7 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
             )));
         }
     }
-    eprintln!("triton-kbs-keyd: test: confined probes passed");
+    console!("triton-kbs-keyd: test: confined probes passed");
     for (_, user) in confine::SERVICES {
         let argv = [SELF, ARG, user.name, SANDBOXED].map(str::to_owned).into();
         let io = |e| Error::Io(format!("sandboxed probe as {}", user.name), e);
@@ -845,12 +847,12 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
             )));
         }
         if own {
-            eprintln!(
+            console!(
                 "triton-kbs-keyd: test: sandboxed {}: killed by SIGSYS at a call outside its list",
                 user.name
             );
         }
     }
-    eprintln!("triton-kbs-keyd: test: sandboxed probes passed");
+    console!("triton-kbs-keyd: test: sandboxed probes passed");
     Ok(())
 }

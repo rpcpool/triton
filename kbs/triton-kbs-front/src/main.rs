@@ -9,6 +9,7 @@ mod linux {
 
     use triton_kbs_front::{Error, Result, config, keyd, proxy, sandbox, tls};
     use triton_kbs_ipc::Channel;
+    use triton_kbs_sandbox::console;
 
     fn option(fd: RawFd, name: libc::c_int) -> Result<libc::c_int> {
         let mut value: libc::c_int = 0;
@@ -46,21 +47,21 @@ mod linux {
 
     /// A broken channel ends the process. The key holder starts a new front with a new channel.
     fn stop(e: &Error) {
-        eprintln!("triton-kbs-front: stopped: {e}");
+        console!("triton-kbs-front: stopped: {e}");
         // SAFETY: _exit takes a status and does not return.
         unsafe { libc::_exit(1) }
     }
 
     /// The leaf names the grant count before the grant. The key holder starts a new front.
     fn after_grant() {
-        eprintln!("triton-kbs-front: a handoff grant ends this leaf");
+        console!("triton-kbs-front: a handoff grant ends this leaf");
         // SAFETY: _exit takes a status and does not return.
         unsafe { libc::_exit(0) }
     }
 
     /// The receiver holds the transfer seal's answer. The key holder powers the VM off.
     fn after_accept() {
-        eprintln!("triton-kbs-front: the accepted handoff ends this front");
+        console!("triton-kbs-front: the accepted handoff ends this front");
         // SAFETY: _exit takes a status and does not return.
         unsafe { libc::_exit(0) }
     }
@@ -118,9 +119,9 @@ mod linux {
             // The leaf is issued and the runtime runs. From here only the calls of a server.
             sandbox::seal().map_err(Error::Sandbox)?;
             if receive {
-                eprintln!("triton-kbs-front: serving in receive mode");
+                console!("triton-kbs-front: serving in receive mode");
             } else {
-                eprintln!("triton-kbs-front: serving with a new leaf");
+                console!("triton-kbs-front: serving with a new leaf");
             }
             tls::serve(listener, front.config, front.router, tls::Limits::default()).await?;
             Err(Error::Tls("the server stopped".into()))
@@ -134,7 +135,7 @@ mod linux {
                 .location()
                 .map(|l| format!("{}:{}", l.file(), l.line()))
                 .unwrap_or_default();
-            eprintln!("triton-kbs-front: stopped: panic at {at}");
+            console!("triton-kbs-front: stopped: panic at {at}");
             // SAFETY: _exit takes a status and does not return.
             unsafe { libc::_exit(101) }
         }));
@@ -142,7 +143,7 @@ mod linux {
             Ok(never) => match never {},
             Err(e) => e,
         };
-        eprintln!("triton-kbs-front: stopped: {err}");
+        console!("triton-kbs-front: stopped: {err}");
         std::process::exit(1);
     }
 }
@@ -154,6 +155,6 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("triton-kbs-front: the KBS VM runs Linux only");
+    triton_kbs_sandbox::console!("triton-kbs-front: the KBS VM runs Linux only");
     std::process::exit(1);
 }

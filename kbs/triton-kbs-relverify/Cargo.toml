@@ -13,11 +13,11 @@ path = "src/main.rs"
 [dependencies]
 sha2 = "0.10"
 triton-kbs-ipc = { path = "../triton-kbs-ipc" }
+triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
 triton-release = { path = "../../crates/triton-release" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
 
 [dev-dependencies]
 hex = "0.4"

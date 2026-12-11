@@ -354,10 +354,29 @@ fn the_image_files_must_equal_the_build() {
         f.refusal()
             .contains("the hard link /opt/link names no file")
     );
+    // The list is empty, has a second record for a file, or lacks a file of the folder.
+    let hash = crate::measure::sha256_file(&Fixture::new().image.join("OVMF.fd")).unwrap();
+    for (sums, problem) in [
+        (String::new(), "SHA256SUMS: the list has no record"),
+        (
+            format!("{hash}  OVMF.fd\n{hash}  OVMF.fd\n"),
+            "SHA256SUMS: OVMF.fd has two records",
+        ),
+        (format!("{hash}  ./OVMF.fd\n"), "SHA256SUMS: the line"),
+        (
+            format!("{hash}  OVMF.fd\n"),
+            "SHA256SUMS has no record for /initrd.cpio",
+        ),
+    ] {
+        let mut f = Fixture::new();
+        std::fs::write(f.image.join("SHA256SUMS"), &sums).unwrap();
+        f.layers[1][3].data = sums.into();
+        assert!(f.refusal().contains(problem), "{problem}");
+    }
     // SHA256SUMS in both places lists a hash that the file does not have.
     let mut f = Fixture::new();
-    let sums = "00  OVMF.fd\n";
-    std::fs::write(f.image.join("SHA256SUMS"), sums).unwrap();
+    let sums = format!("{}  OVMF.fd\n", "0".repeat(64));
+    std::fs::write(f.image.join("SHA256SUMS"), &sums).unwrap();
     f.layers[1][3].data = sums.into();
     assert!(f.refusal().contains("does not match SHA256SUMS"));
 }
@@ -510,9 +529,11 @@ fn the_initrd_must_hold_the_release_writer_and_the_front() {
     ] {
         let mut f = Fixture::new();
         std::fs::write(f.image.join("initrd.cpio"), initrd).unwrap();
+        let hash = |name: &str| crate::measure::sha256_file(&f.image.join(name)).unwrap();
         let sums = format!(
-            "{}  initrd.cpio\n",
-            crate::measure::sha256_file(&f.image.join("initrd.cpio")).unwrap()
+            "{}  OVMF.fd\n{}  initrd.cpio\n",
+            hash("OVMF.fd"),
+            hash("initrd.cpio")
         );
         std::fs::write(f.image.join("SHA256SUMS"), &sums).unwrap();
         f.layers[1][2].data = initrd.into();
