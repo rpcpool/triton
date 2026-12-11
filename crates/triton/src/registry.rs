@@ -541,7 +541,7 @@ fn object<'a>(
         .with_context(|| format!("the Docker config key {key:?} is not an object"))
 }
 
-/// Removes every entry under `key` that names `host`, with or without a scheme or path.
+/// Removes every entry under `key` that names `host` in any case, with or without a scheme or path.
 fn remove_host(c: &mut Map<String, Value>, key: &str, host: &str) -> anyhow::Result<bool> {
     let Some(v) = c.get_mut(key).filter(|v| !v.is_null()) else {
         return Ok(false);
@@ -550,7 +550,7 @@ fn remove_host(c: &mut Map<String, Value>, key: &str, host: &str) -> anyhow::Res
         .as_object_mut()
         .with_context(|| format!("the Docker config key {key:?} is not an object"))?;
     let n = m.len();
-    m.retain(|k, _| key_host(k) != host);
+    m.retain(|k, _| !key_host(k).eq_ignore_ascii_case(host));
     Ok(m.len() != n)
 }
 
@@ -1030,6 +1030,14 @@ mod tests {
             json!({"auths": {"ghcr.io": {}}, "credHelpers": {"gcr.io": "gcloud"}, "x": 1})
         );
         assert!(!logout(&cfg, DEFAULT_REGISTRY).unwrap());
+        // Host names match in any case, as DNS does.
+        std::fs::write(
+            &cfg,
+            r#"{"auths":{"Registry.OnTriton.io":{"auth":"eA=="}}}"#,
+        )
+        .unwrap();
+        assert!(logout(&cfg, "REGISTRY.ONTRITON.IO").unwrap());
+        assert_eq!(read(&cfg), json!({"auths": {}}));
     }
 
     #[test]
