@@ -93,7 +93,7 @@ impl Session {
         let checked = verify::establish(trust).await?;
         let writer = Writer::connect(&checked)?;
         let ticket = client
-            .kbs_ticket(&checked.series)
+            .kbs_ticket(writer.series())
             .await
             .context("get a KBS write ticket")?;
         write::check_ticket(&ticket.ticket, writer.audience())?;
