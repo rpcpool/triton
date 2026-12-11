@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 
-use super::{Record, SuccessorEntry, VERSION, bad};
+use super::{Record, ReleaseTag, SuccessorEntry, VERSION, bad, check_succession};
 use crate::authority::Descriptor;
 use crate::release::Measurements;
 use crate::{Error, GenesisDoc, Product, Report, Result, Roots, Tcb, Vcek};
@@ -316,6 +316,17 @@ impl Walk<'_> {
         if entry.release.as_str() != record.to.release {
             return fail("the entry names another release than the receiver");
         }
+        // The sender's order rule. The lowest release of an identity is never below genesis.
+        let own_build = entry
+            .product(from_product)
+            .is_some_and(|p| hex::encode(p.measurement) == record.from.measurement);
+        check_succession(
+            &ReleaseTag::parse(&record.from.release)?,
+            &entry.release,
+            own_build,
+            &ReleaseTag::parse(&self.genesis.release)?,
+        )
+        .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
         let to = entry.product(to_product).ok_or_else(|| {
             Error::Handoff(format!("record {i}: the entry has no receiver product"))
         })?;

@@ -480,7 +480,7 @@ pub fn start_adopting(
         Err(e) => Err(e.to_string()),
     };
     let opened = match newest(slots, psp, me, min_tcb) {
-        Ok((slot, unsealed, _)) => Some((slot, unsealed.state)),
+        Ok((slot, unsealed, _)) => Some((slot, unsealed.state, unsealed.generation)),
         Err(e @ Error::Firmware(_)) => return Err(e),
         Err(_) => None,
     };
@@ -489,14 +489,14 @@ pub fn start_adopting(
             eprintln!("triton-kbs-keyd: transfer seal ignored: {why}");
             return boot_checked(disk, slots, psp, me, min_tcb, Some(release));
         }
-        (Ok(state), Some((_, held))) if state.generation <= held.generation => {
+        (Ok(state), Some((_, held, _))) if state.generation <= held.generation => {
             eprintln!(
                 "triton-kbs-keyd: transfer seal ignored: generation {} is in the header",
                 held.generation
             );
             return boot_checked(disk, slots, psp, me, min_tcb, Some(release));
         }
-        (Ok(state), Some((_, held))) if genesis_id(&state.tmk) != genesis_id(&held.tmk) => {
+        (Ok(state), Some((_, held, _))) if genesis_id(&state.tmk) != genesis_id(&held.tmk) => {
             return Err(Error::Handoff(
                 "the transfer seal holds another identity than the header".into(),
             ));
@@ -521,13 +521,23 @@ pub fn start_adopting(
         })
         .collect();
     let target = match &opened {
-        Some((slot, _)) => slot.other(),
+        Some((slot, _, _)) => slot.other(),
         None => generations
             .iter()
             .min_by_key(|(_, generation)| *generation)
             .map_or(Slot::A, |(slot, _)| *slot),
     };
-    let top = generations.iter().map(|(_, g)| *g).max().unwrap_or(0);
+    // The seal authenticates the generation of the slot that opened. A slot that did not
+    // open sets the next generation only when no slot opened and its value leaves room.
+    let top = match &opened {
+        Some((_, _, generation)) => *generation,
+        None => generations
+            .iter()
+            .map(|(_, g)| *g)
+            .filter(|g| *g < u64::MAX)
+            .max()
+            .unwrap_or(0),
+    };
     let (slot, generation) = commit(disk, psp, me, &state, target.other(), top)?;
     hold_floor(dir, me, &state)?;
     eprintln!(
