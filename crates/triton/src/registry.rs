@@ -376,12 +376,14 @@ async fn login_helper(
         );
         bail!("{HELPER_BIN} is not on PATH; the Docker config is unchanged");
     }
+    let mut hosts = Vec::new();
     edit_config(path, &lock, false, |c| {
-        remove_host(c, "auths", &t.registry)?;
-        object(c, "credHelpers")?.insert(t.registry.clone(), HELPER.into());
+        hosts = install(c, &t.registry, Entry::Helper)?;
         Ok(())
     })?;
-    Ok(json!({ "registry": t.registry, "docker_config": path, "credential_helper": HELPER }))
+    Ok(json!({
+        "registry": t.registry, "hosts": hosts, "docker_config": path, "credential_helper": HELPER,
+    }))
 }
 
 /// Holds the config lock from the `credsStore` check through the mint to the write.
@@ -396,11 +398,10 @@ async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
         .context("mint a registry token")?;
     registry_origin(&t.registry)?;
     let auth = STANDARD.encode(format!("{}:{}", t.username, t.token));
+    let mut hosts = Vec::new();
     edit_config(path, &lock, true, |c| {
         refuse_creds_store(c, path)?;
-        remove_host(c, "credHelpers", &t.registry)?;
-        remove_host(c, "auths", &t.registry)?;
-        object(c, "auths")?.insert(t.registry.clone(), json!({ "auth": auth }));
+        hosts = install(c, &t.registry, Entry::Auth(&auth))?;
         Ok(())
     })?;
     eprintln!("the token expires at {}", t.expires_at);
@@ -410,7 +411,38 @@ async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
             t.registry
         );
     }
-    Ok(json!({ "registry": t.registry, "docker_config": path, "expires_at": t.expires_at }))
+    Ok(json!({
+        "registry": t.registry, "hosts": hosts, "docker_config": path, "expires_at": t.expires_at,
+    }))
+}
+
+enum Entry<'a> {
+    Helper,
+    Auth(&'a str),
+}
+
+/// Replaces every `credHelpers` and `auths` entry that names `host` with `entry`, under `host`
+/// and under each host spelling the config already had for it. Returns those spellings.
+fn install(c: &mut Map<String, Value>, host: &str, entry: Entry) -> anyhow::Result<Vec<String>> {
+    let mut hosts = std::collections::BTreeSet::from([host.to_owned()]);
+    for key in ["credHelpers", "auths"] {
+        if let Some(m) = c.get(key).filter(|v| !v.is_null()) {
+            let m = m
+                .as_object()
+                .with_context(|| format!("the Docker config key {key:?} is not an object"))?;
+            let named = m.keys().map(|k| key_host(k)).filter(|k| same_host(k, host));
+            hosts.extend(named.map(str::to_owned));
+        }
+    }
+    remove_host(c, "credHelpers", host)?;
+    remove_host(c, "auths", host)?;
+    for h in &hosts {
+        match entry {
+            Entry::Helper => object(c, "credHelpers")?.insert(h.clone(), HELPER.into()),
+            Entry::Auth(a) => object(c, "auths")?.insert(h.clone(), json!({ "auth": a })),
+        };
+    }
+    Ok(hosts.into_iter().collect())
 }
 
 /// Docker ignores `auths` passwords when `credsStore` is set, so a static token would not work.
@@ -1459,6 +1491,117 @@ mod tests {
         let (c, _) = serve(StatusCode::OK, "registry.ontriton.io").await;
         let err = helper("get", "registry.ontriton.io:444", || Ok(c)).await;
         assert_eq!(err.unwrap_err(), NOT_FOUND);
+    }
+
+    /// Entries for the registry under every spelling Docker may hold, and two that differ.
+    fn aliased() -> Value {
+        json!({
+            "credHelpers": {"Registry.OnTriton.io": "other", "gcr.io": "gcloud"},
+            "auths": {
+                "registry.ontriton.io:443": {"auth": "YQ=="},
+                "https://REGISTRY.ontriton.io": {"auth": "Yg=="},
+                "https://registry.ontriton.io/v1/": {"auth": "Yw=="},
+                "registry.ontriton.io/": {"auth": "ZA=="},
+                "http://registry.ontriton.io": {"auth": "ZQ=="},
+                "registry.ontriton.io:444": {"auth": "Zg=="},
+            },
+        })
+    }
+
+    const SPELLINGS: [&str; 4] = [
+        "REGISTRY.ontriton.io",
+        "Registry.OnTriton.io",
+        "registry.ontriton.io",
+        "registry.ontriton.io:443",
+    ];
+
+    #[tokio::test]
+    async fn helper_login_covers_every_spelling_the_config_had() {
+        let (c, _) = ok().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, aliased().to_string()).unwrap();
+        let out = login_helper(&c, &cfg, helper_on_path(dir.path()), Path::new("/x/t"))
+            .await
+            .unwrap();
+        assert_eq!(out["hosts"], json!(SPELLINGS));
+        let mut helpers = json!({"gcr.io": "gcloud"});
+        for h in SPELLINGS {
+            helpers[h] = HELPER.into();
+        }
+        let auths = json!({"registry.ontriton.io:444": {"auth": "Zg=="}});
+        assert_eq!(read(&cfg), json!({"credHelpers": helpers, "auths": auths}));
+    }
+
+    #[tokio::test]
+    async fn static_login_covers_every_spelling_the_config_had() {
+        let (c, _) = ok().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, aliased().to_string()).unwrap();
+        let out = login_static(&c, &cfg).await.unwrap();
+        assert_eq!(out["hosts"], json!(SPELLINGS));
+        let auth = json!({"auth": STANDARD.encode(format!("{OWNER}:jwt-1"))});
+        let mut auths = json!({"registry.ontriton.io:444": {"auth": "Zg=="}});
+        for h in SPELLINGS {
+            auths[h] = auth.clone();
+        }
+        // No helper mapping is left to shadow the stored token for any spelling.
+        let helpers = json!({"gcr.io": "gcloud"});
+        assert_eq!(read(&cfg), json!({"credHelpers": helpers, "auths": auths}));
+    }
+
+    #[test]
+    fn logout_removes_every_spelling_and_keeps_other_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(&cfg, aliased().to_string()).unwrap();
+        assert!(logout(&cfg, "registry.ontriton.io:443").unwrap());
+        let want = json!({
+            "credHelpers": {"gcr.io": "gcloud"},
+            "auths": {"registry.ontriton.io:444": {"auth": "Zg=="}},
+        });
+        assert_eq!(read(&cfg), want);
+    }
+
+    #[test]
+    fn host_spellings() {
+        for (a, b, same) in [
+            ("registry.ontriton.io", "registry.ontriton.io:443", true),
+            ("registry.ontriton.io", "REGISTRY.OnTriton.IO", true),
+            ("registry.ontriton.io", "registry.ontriton.io:444", false),
+            (
+                "registry.ontriton.io:443",
+                "registry.ontriton.io:444",
+                false,
+            ),
+            ("[::1]:5000", "[::1]:5000", true),
+            ("[::1]:443", "[::1]", true),
+            ("[::1]:5000", "[::1]:5001", false),
+            ("registry.ontriton.io", "registry.ontriton.io.evil", false),
+        ] {
+            assert_eq!(same_host(a, b), same, "{a} {b}");
+        }
+        for (key, host) in [
+            ("https://registry.ontriton.io/v1/", "registry.ontriton.io"),
+            ("registry.ontriton.io/", "registry.ontriton.io"),
+            ("http://[::1]:5000/", "[::1]:5000"),
+            ("HTTPS://registry.ontriton.io", "HTTPS:"),
+        ] {
+            assert_eq!(key_host(key), host);
+        }
+        let mut c = Map::new();
+        c.insert("auths".into(), json!({"[::1]:5000": {}, "[::1]:5001": {}}));
+        let hosts = install(&mut c, "[::1]:5000", Entry::Helper).unwrap();
+        assert_eq!(hosts, ["[::1]:5000"]);
+        assert_eq!(c["auths"], json!({"[::1]:5001": {}}));
+        for bad in [
+            "https://registry.ontriton.io",
+            "registry.ontriton.io/",
+            "registry.ontriton.io/v1/",
+        ] {
+            assert!(parse_registry(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

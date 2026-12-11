@@ -23,12 +23,12 @@ triton registry login
 docker push registry.ontriton.io/<account>/app:v1
 ```
 
-- `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key and removes a stored `auths` entry for the registry. Each edit holds a lock on `config.json.lock` next to the real config file.
+- `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key. It replaces the registry's `credHelpers` and `auths` entries under every spelling the config already has, such as `registry.ontriton.io:443` or another letter case. A different port is another registry. Each edit holds a lock on `config.json.lock` next to the real config file.
 - `docker-credential-triton` is the `triton` binary under another name. Docker runs it for each push and pull. It mints a short-lived push token and never writes it to disk.
 - `login` first checks that the API issues a token and that `docker-credential-triton` is on `PATH`. If the helper is missing, it prints the `ln -s` command and leaves the Docker config as it is.
 - Docker starts `docker-credential-triton` without flags. Set a non-default API with `TRITON_API` or `api` in the config file. `login` refuses an `--api` flag that the helper cannot see.
 - `login --static` stores a 12-hour push token in `auths` instead, and prints the expiry to stderr. It makes the Docker config readable by its owner only. It refuses a config that sets `credsStore`, because Docker then ignores `auths`.
-- `logout` removes the registry's `credHelpers` and `auths` entries, and every `credHelpers` entry for `triton`. `--registry` names another registry host that the API issued tokens for.
+- `logout` removes the registry's `credHelpers` and `auths` entries under every spelling, and every `credHelpers` entry for `triton`. `--registry` names another registry host that the API issued tokens for.
 - `triton registry usage` prints the stored size, object count and month-to-date activity of your account: requests, storage operations (Class A for writes and lists, Class B for reads), and manifest pushes and pulls. `--json` prints the registry's answer.
 - `triton registry token` prints one token on stdout, for CI. The user name is your account ID. `--scope pull` mints a pull token. `--ttl` sets the lifetime, such as `30m`, `12h` or `7d`: at most 12 hours for push and 30 days for pull. `--json` prints the whole answer, with `username`, `expires_at` and `repository_prefix`.
 
