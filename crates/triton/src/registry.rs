@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -54,7 +55,7 @@ pub enum Command {
     /// Configure Docker to get registry credentials from docker-credential-triton.
     Login(LoginArgs),
     /// Remove the registry credentials and helper from the Docker config.
-    Logout,
+    Logout(LogoutArgs),
     /// Show the account's stored size and month-to-date activity. --json prints the registry's answer.
     Usage,
 }
@@ -74,6 +75,13 @@ pub struct LoginArgs {
     /// Store a 12-hour push token in the Docker config instead of using the credential helper.
     #[arg(long = "static")]
     static_auth: bool,
+}
+
+#[derive(clap::Args)]
+pub struct LogoutArgs {
+    /// The registry host to remove, when the API names one other than the default.
+    #[arg(long, default_value = DEFAULT_REGISTRY, value_parser = parse_registry)]
+    registry: String,
 }
 
 /// The registry's answer to `GET /usage/v1/account`. Unknown fields are ignored.
@@ -111,16 +119,19 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
         .registry_token(RegistryScope::Pull, Some(USAGE_TOKEN_TTL))
         .await
         .context("mint a registry token")?;
-    let http = reqwest::Client::builder()
-        .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
-    let resp = http
-        .get(format!("{scheme}://{}/usage/v1/account", t.registry))
+    let mut origin = registry_origin(&t.registry)?;
+    if origin.scheme() != scheme {
+        origin
+            .set_scheme(scheme)
+            .map_err(|()| anyhow::anyhow!("bad scheme {scheme}"))?;
+    }
+    let resp = registry_client(&origin)?
+        .get(origin.join("/usage/v1/account")?)
         .basic_auth(&t.username, Some(&t.token))
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("reach {}: {}", t.registry, e.without_url()))?;
+        .map_err(|e| anyhow::Error::new(e.without_url()))
+        .with_context(|| format!("reach {}", t.registry))?;
     let status = resp.status();
     match status.as_u16() {
         200 => {}
@@ -133,6 +144,50 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
     resp.json()
         .await
         .context("read the registry's usage answer")
+}
+
+/// The HTTPS origin of `registry`, which must be exactly `host` or `host:port`.
+fn registry_origin(registry: &str) -> anyhow::Result<Url> {
+    Url::parse(&format!("https://{registry}"))
+        .ok()
+        .filter(|u| authority(u).as_deref() == Some(registry) && u.path() == "/")
+        .with_context(|| format!("{registry:?} is not a registry host (host or host:port)"))
+}
+
+fn parse_registry(s: &str) -> Result<String, String> {
+    registry_origin(s)
+        .map(|_| s.to_owned())
+        .map_err(|e| e.to_string())
+}
+
+/// `host` or `host:port` of `url`, without user info.
+fn authority(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
+}
+
+/// A client for the registry at `origin`. It refuses plain HTTP for an HTTPS origin and
+/// follows redirects only inside `origin`, so the registry token stays there.
+fn registry_client(origin: &Url) -> anyhow::Result<reqwest::Client> {
+    let own = origin.origin();
+    let inside = reqwest::redirect::Policy::custom(move |a| {
+        if a.url().origin() != own {
+            a.error("the registry redirects out of its origin")
+        } else if a.previous().len() > 10 {
+            a.error("too many redirects")
+        } else {
+            a.follow()
+        }
+    });
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(30))
+        .https_only(origin.scheme() == "https")
+        .redirect(inside)
+        .build()?)
 }
 
 fn format_bytes(n: u64) -> String {
@@ -190,6 +245,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
         }
         Command::Login(a) => {
+            if !a.static_auth {
+                check_helper_api(args.opts.api.as_deref(), std::env::var("TRITON_API").ok())?;
+            }
             let client = machine::client(&args.opts)?;
             let path = config_path()?;
             let out = if a.static_auth {
@@ -225,18 +283,16 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 println!("{}", render_usage(&u));
             }
         }
-        Command::Logout => {
+        Command::Logout(a) => {
             let path = config_path()?;
-            let removed = logout(&path, DEFAULT_REGISTRY)?;
+            let host = a.registry;
+            let removed = logout(&path, &host)?;
             if json {
-                println!(
-                    "{}",
-                    json!({ "registry": DEFAULT_REGISTRY, "removed": removed })
-                );
+                println!("{}", json!({ "registry": host, "removed": removed }));
             } else if removed {
-                println!("removed {DEFAULT_REGISTRY} from {}", path.display());
+                println!("removed {host} from {}", path.display());
             } else {
-                println!("{} has no entry for {DEFAULT_REGISTRY}", path.display());
+                println!("{} has no entry for {host}", path.display());
             }
         }
     }
@@ -275,6 +331,19 @@ fn check_ttl(scope: RegistryScope, ttl: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Docker starts the helper without flags, so the helper finds the API only through
+/// `TRITON_API` or the config file. A different `--api` would mint tokens elsewhere.
+fn check_helper_api(api: Option<&str>, env: Option<String>) -> anyhow::Result<()> {
+    let norm = |s: &str| s.trim_end_matches('/').to_owned();
+    match api {
+        Some(a) if env.as_deref().filter(|e| !e.is_empty()).map(norm) != Some(norm(a)) => bail!(
+            "{HELPER_BIN} runs without --api; set TRITON_API or `api` in the triton config \
+             file instead, or use --static. The Docker config is unchanged"
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn config_path() -> anyhow::Result<PathBuf> {
     docker_config_path().context("set DOCKER_CONFIG or HOME to find the Docker config")
 }
@@ -289,6 +358,7 @@ async fn login_helper(
         .registry_push_token()
         .await
         .context("mint a registry token")?;
+    registry_origin(&t.registry)?;
     if find_in_path(HELPER_BIN, path_env).is_none() {
         let dir = exe.parent().unwrap_or(Path::new("."));
         eprintln!(
@@ -298,7 +368,7 @@ async fn login_helper(
         );
         bail!("{HELPER_BIN} is not on PATH; the Docker config is unchanged");
     }
-    edit_config(path, |c| {
+    edit_config(path, false, |c| {
         remove_host(c, "auths", &t.registry)?;
         object(c, "credHelpers")?.insert(t.registry.clone(), HELPER.into());
         Ok(())
@@ -307,33 +377,51 @@ async fn login_helper(
 }
 
 async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
+    if let (_, Some((c, _))) = load_config(path)? {
+        refuse_creds_store(&c, path)?;
+    }
     let t = client
         .registry_token(RegistryScope::Push, Some(MAX_PUSH_TTL))
         .await
         .context("mint a registry token")?;
+    registry_origin(&t.registry)?;
     let auth = STANDARD.encode(format!("{}:{}", t.username, t.token));
-    let mut creds_store = false;
-    edit_config(path, |c| {
-        creds_store = c
-            .get("credsStore")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
+    edit_config(path, true, |c| {
+        refuse_creds_store(c, path)?;
         remove_host(c, "credHelpers", &t.registry)?;
         remove_host(c, "auths", &t.registry)?;
         object(c, "auths")?.insert(t.registry.clone(), json!({ "auth": auth }));
         Ok(())
     })?;
     eprintln!("the token expires at {}", t.expires_at);
-    if creds_store {
-        eprintln!("note: the Docker config sets credsStore, so Docker may ignore the stored token");
+    if t.registry != DEFAULT_REGISTRY {
+        eprintln!(
+            "remove it with: triton registry logout --registry {}",
+            t.registry
+        );
     }
     Ok(json!({ "registry": t.registry, "docker_config": path, "expires_at": t.expires_at }))
+}
+
+/// Docker ignores `auths` passwords when `credsStore` is set, so a static token would not work.
+fn refuse_creds_store(c: &Map<String, Value>, path: &Path) -> anyhow::Result<()> {
+    if c.get("credsStore")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        bail!(
+            "{} sets credsStore, so Docker ignores a token in auths; run triton registry login \
+             without --static. The Docker config is unchanged",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Removes the registry's `credHelpers` and `auths` entries, and every helper entry for triton.
 fn logout(path: &Path, host: &str) -> anyhow::Result<bool> {
     let mut removed = false;
-    edit_config(path, |c| {
+    edit_config(path, false, |c| {
         removed |= remove_host(c, "credHelpers", host)?;
         removed |= remove_host(c, "auths", host)?;
         if let Some(Value::Object(h)) = c.get_mut("credHelpers") {
@@ -346,13 +434,12 @@ fn logout(path: &Path, host: &str) -> anyhow::Result<bool> {
     Ok(removed)
 }
 
-/// Reads the Docker config, applies `f` and writes the file back atomically if it changed.
-/// A new file gets mode 0600. An existing file keeps its mode, and a symlink keeps its target.
-fn edit_config(
-    path: &Path,
-    f: impl FnOnce(&mut Map<String, Value>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let (path, old) = match std::fs::canonicalize(path) {
+type Loaded = (PathBuf, Option<(Map<String, Value>, std::fs::Permissions)>);
+
+/// The real path of the Docker config, and its content and mode when it exists.
+/// A link to a missing file is an error, so a write never replaces the link.
+fn load_config(path: &Path) -> anyhow::Result<Loaded> {
+    Ok(match std::fs::canonicalize(path) {
         Ok(real) => {
             let text = std::fs::read(&real).with_context(|| format!("read {}", real.display()))?;
             let v: Value = serde_json::from_slice(&text)
@@ -363,9 +450,27 @@ fn edit_config(
             let perm = std::fs::metadata(&real)?.permissions();
             (real, Some((m, perm)))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (path.to_owned(), None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!(
+                    "{} is a link to a missing file; create its target or remove the link",
+                    path.display()
+                );
+            }
+            (path.to_owned(), None)
+        }
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
+    })
+}
+
+/// Applies `f` to the Docker config and writes it back atomically if it changed. A new file
+/// gets mode 0600. An existing file keeps its mode, without group and other access if `secret`.
+fn edit_config(
+    path: &Path,
+    secret: bool,
+    f: impl FnOnce(&mut Map<String, Value>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let (path, old) = load_config(path)?;
     let before = old.as_ref().map(|(m, _)| m.clone()).unwrap_or_default();
     let mut cfg = before.clone();
     f(&mut cfg)?;
@@ -382,12 +487,25 @@ fn edit_config(
     text.push(b'\n');
     std::io::Write::write_all(&mut tmp, &text)?;
     if let Some((_, perm)) = old {
-        tmp.as_file().set_permissions(perm)?;
+        tmp.as_file()
+            .set_permissions(if secret { private(perm) } else { perm })?;
     }
     tmp.as_file().sync_all()?;
     tmp.persist(&path)
         .with_context(|| format!("write {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(unix)]
+fn private(mut p: std::fs::Permissions) -> std::fs::Permissions {
+    use std::os::unix::fs::PermissionsExt as _;
+    p.set_mode(p.mode() & 0o700);
+    p
+}
+
+#[cfg(not(unix))]
+fn private(p: std::fs::Permissions) -> std::fs::Permissions {
+    p
 }
 
 #[cfg(unix)]
@@ -995,6 +1113,185 @@ mod tests {
                 .unwrap_err()
                 .starts_with("usage")
         );
+    }
+
+    /// A mock API whose push and pull tokens name `registry`.
+    async fn api_naming(registry: String) -> (Client, Seen) {
+        let seen = Seen::default();
+        let s = seen.clone();
+        let app = axum::Router::new().route(
+            "/v1/registry/token",
+            post(move |Json(b): Json<Value>| async move {
+                s.lock().unwrap().push(b);
+                Json(json!({"registry": registry, "username": OWNER, "token": "jwt-1"}))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let c = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
+        (c, seen)
+    }
+
+    /// A server that records each request. The usage route redirects to `to` when it is set.
+    async fn recorder(to: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let (s, to) = (s.clone(), to.clone());
+            async move {
+                s.lock().unwrap().push(uri.path().to_owned());
+                match to {
+                    Some(to) => (StatusCode::FOUND, [("location", to)], "{}"),
+                    None => (StatusCode::OK, [("x", String::new())], "{}"),
+                }
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn usage_follows_no_redirect_out_of_the_registry() {
+        let (other, elsewhere) = recorder(None).await;
+        let (reg, seen) = recorder(Some(format!("http://{other}/usage/v1/account"))).await;
+        let (c, _) = api_naming(reg).await;
+        let err = fetch_usage(&c, "http").await.unwrap_err();
+        assert!(format!("{err:#}").contains("out of its origin"), "{err:#}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert!(elsewhere.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_and_login_refuse_a_registry_that_is_not_a_host() {
+        let (other, elsewhere) = recorder(None).await;
+        for bad in [
+            format!("u@{other}"),
+            format!("{other}/v2"),
+            format!("{other}?x"),
+            format!("https://{other}"),
+            "a b".into(),
+            String::new(),
+        ] {
+            let (c, _) = api_naming(bad.clone()).await;
+            let err = fetch_usage(&c, "http").await.unwrap_err().to_string();
+            assert!(err.contains("not a registry host"), "{bad}: {err}");
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = dir.path().join("config.json");
+            let on_path = helper_on_path(dir.path());
+            assert!(
+                login_helper(&c, &cfg, on_path, Path::new("/x/t"))
+                    .await
+                    .is_err()
+            );
+            assert!(login_static(&c, &cfg).await.is_err(), "{bad}");
+            assert!(!cfg.exists(), "{bad}");
+        }
+        assert!(elsewhere.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_https_registry_gets_no_plain_request() {
+        let (other, elsewhere) = recorder(None).await;
+        let origin = registry_origin(DEFAULT_REGISTRY).unwrap();
+        assert_eq!(origin.as_str(), "https://registry.ontriton.io/");
+        let http = registry_client(&origin).unwrap();
+        assert!(http.get(format!("http://{other}/")).send().await.is_err());
+        assert!(elsewhere.lock().unwrap().is_empty());
+        for ok in ["registry.example", "127.0.0.1:5000", "[::1]:5000"] {
+            assert!(registry_origin(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_login_makes_a_public_config_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        std::fs::write(&cfg, r#"{"auths":{}}"#).unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (c, _) = ok().await;
+        login_static(&c, &cfg).await.unwrap();
+        assert_eq!(mode(&cfg), 0o600);
+        // An edit that stores no secret keeps the mode.
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(logout(&cfg, DEFAULT_REGISTRY).unwrap());
+        assert_eq!(mode(&cfg), 0o644);
+    }
+
+    #[tokio::test]
+    async fn static_login_refuses_a_creds_store() {
+        let (c, seen) = ok().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let text = r#"{"credsStore":"desktop","credHelpers":{"registry.ontriton.io":"triton"}}"#;
+        std::fs::write(&cfg, text).unwrap();
+        let err = login_static(&c, &cfg).await.unwrap_err().to_string();
+        assert!(err.contains("credsStore"), "{err}");
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text);
+        assert!(seen.lock().unwrap().is_empty(), "no token was minted");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_a_missing_config_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("managed").join("config.json");
+        let cfg = dir.path().join("config.json");
+        std::os::unix::fs::symlink(&target, &cfg).unwrap();
+        let (c, _) = ok().await;
+        let on_path = helper_on_path(dir.path());
+        let err = login_helper(&c, &cfg, on_path, Path::new("/x/t"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("link to a missing file"), "{err}");
+        assert!(
+            std::fs::symlink_metadata(&cfg)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn helper_login_needs_the_api_the_helper_sees() {
+        let api = "https://api.example";
+        check_helper_api(None, None).unwrap();
+        check_helper_api(Some(api), Some(api.into())).unwrap();
+        check_helper_api(Some(api), Some(format!("{api}/"))).unwrap();
+        for env in [
+            None,
+            Some(String::new()),
+            Some("https://other.example".into()),
+        ] {
+            let err = check_helper_api(Some(api), env.clone()).unwrap_err();
+            assert!(err.to_string().contains("TRITON_API"), "{env:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn logout_takes_the_registry() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let host = |argv: &[&str]| -> Result<String, clap::Error> {
+            let cli = <Cli as clap::Parser>::try_parse_from(argv)?;
+            match cli.args.command {
+                Command::Logout(a) => Ok(a.registry),
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(host(&["t", "logout"]).unwrap(), DEFAULT_REGISTRY);
+        let other = host(&["t", "logout", "--registry", "registry.example"]);
+        assert_eq!(other.unwrap(), "registry.example");
+        assert!(host(&["t", "logout", "--registry", "a/b"]).is_err());
     }
 
     #[test]
