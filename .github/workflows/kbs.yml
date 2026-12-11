@@ -1088,7 +1088,7 @@ jobs:
           boot $test $(disk fallback.img)
           grep -Fx 'triton-kbs-keyd: data disk slot B ignored: the seal does not open on this chip and firmware' console.log
           grep -Fx 'triton-kbs-keyd: data disk slot A generation 3' console.log
-          fatal 'rollback refused: the header slot holds generation 0 with 1 grants, and this build sealed generation 0 with 2 grants on this disk before; the newest header slot is lost, and the identity returns to this disk by handoff from an instance that holds it'
+          fatal 'rollback refused: the sealed state holds generation 0 with 1 grants, and this build sealed generation 0 with 2 grants on this disk before; the newest header slot is lost, and the identity returns to this disk by handoff from an instance that holds it'
           if grep -E 'test: (resealed|boot count)' console.log; then bad "a slot below the floor booted"; fi
           no_trustee
           cmp fallback.header <(head -c 8192 fallback.img)
