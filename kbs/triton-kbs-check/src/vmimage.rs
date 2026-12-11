@@ -190,6 +190,27 @@ fn read_layer(layer: impl Read, files: &mut BTreeMap<String, Entry>) -> Result<(
     Ok(())
 }
 
+/// The file that the hard link at `path` names when its layer is applied over `below`. The link
+/// keeps these bytes when a later layer replaces the target.
+fn linked(
+    path: &str,
+    layer: &BTreeMap<String, Entry>,
+    below: &BTreeMap<String, Entry>,
+) -> Result<Entry> {
+    let mut at = path;
+    for _ in 0..40 {
+        match layer.get(at).or_else(|| below.get(at)) {
+            Some(Entry {
+                kind: Kind::Link(target),
+                ..
+            }) => at = target,
+            Some(entry) if entry.kind == Kind::File => return Ok(entry.clone()),
+            _ => break,
+        }
+    }
+    Err(format!("the hard link {path} names no file"))
+}
+
 /// Reads the image config and every layer of a `docker save` style tarball.
 fn unpack(tarball: &Path) -> Result<Image> {
     let err = |e: std::io::Error| format!("{}: {e}", tarball.display());
@@ -247,7 +268,16 @@ fn unpack(tarball: &Path) -> Result<Image> {
         return Err("the tarball lacks a layer that manifest.json names".into());
     }
     let mut files = BTreeMap::new();
-    for layer in layers.into_values() {
+    for mut layer in layers.into_values() {
+        let links: Vec<String> = layer
+            .iter()
+            .filter(|(_, e)| matches!(e.kind, Kind::Link(_)))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in links {
+            let linked = linked(&path, &layer, &files)?;
+            layer.insert(path, linked);
+        }
         files.extend(layer);
     }
     Ok(Image {
@@ -258,7 +288,7 @@ fn unpack(tarball: &Path) -> Result<Image> {
 }
 
 impl Image {
-    /// The entry at `path`, after every symlink and hard link on the way.
+    /// The entry at `path`, after every symlink on the way.
     fn resolve(&self, path: &str) -> Option<&Entry> {
         let mut todo: Vec<String> = path.split('/').rev().map(str::to_owned).collect();
         let mut at = String::new();
@@ -274,7 +304,7 @@ impl Image {
             }
             let next = format!("{at}/{part}");
             match self.files.get(&next).map(|e| &e.kind) {
-                Some(Kind::Symlink(target) | Kind::Link(target)) => {
+                Some(Kind::Symlink(target)) => {
                     hops += 1;
                     if hops > 40 {
                         return None;
@@ -488,18 +518,20 @@ pub fn check(
         ));
     }
     // No interpreter: no shell, Python or Perl binary, and no store path of those packages.
-    let mut found: Vec<&String> = img
+    let mut found: Vec<String> = img
         .files
         .iter()
-        .filter(|(p, e)| {
-            matches!(e.kind, Kind::File | Kind::Symlink(_) | Kind::Link(_)) && interpreter(&name(p))
-        })
-        .map(|(p, _)| p)
+        .filter(|(p, e)| matches!(e.kind, Kind::File | Kind::Symlink(_)) && interpreter(&name(p)))
+        .map(|(p, _)| p.clone())
         .collect();
-    found.extend(img.files.keys().filter(|p| {
-        p.strip_prefix("/nix/store/")
-            .is_some_and(|n| !n.contains('/') && package(n))
-    }));
+    // A layer may leave out the folder of a package, so every path names its package.
+    let packages: BTreeSet<&str> = img
+        .files
+        .keys()
+        .filter_map(|p| p.strip_prefix("/nix/store/")?.split('/').next())
+        .filter(|n| package(n))
+        .collect();
+    found.extend(packages.iter().map(|n| format!("/nix/store/{n}")));
     if !found.is_empty() {
         return Err(format!(
             "the VM image holds a shell or an interpreter: {found:?}"

@@ -683,15 +683,11 @@ impl<W: Write> Check<'_, W> {
         let cfg = self.cfg;
         let base = "/.well-known/triton-kbs";
         for _ in 0..cfg.release_timeout.as_secs() {
-            if run.exited() {
+            // No fetch outlasts the run: each one ends at the deadline of the VM.
+            let Some(max) = run.left(Duration::from_secs(5)).filter(|_| !run.exited()) else {
                 return false;
-            }
-            let genesis = crate::fetch::get(
-                &cfg.host,
-                cfg.port,
-                &format!("{base}/genesis"),
-                Duration::from_secs(5),
-            );
+            };
+            let genesis = crate::fetch::get(&cfg.host, cfg.port, &format!("{base}/genesis"), max);
             if let Ok(answer) = genesis.as_ref()
                 && (200..300).contains(&answer.status)
             {
@@ -702,8 +698,8 @@ impl<W: Write> Check<'_, W> {
                 };
                 let _ = std::fs::write(self.cfg.file("nonce"), &nonce);
                 let path = format!("{base}/evidence?nonce={nonce}");
-                if let Ok(answer) =
-                    crate::fetch::get(&cfg.host, cfg.port, &path, Duration::from_secs(60))
+                if let Some(max) = run.left(Duration::from_secs(60))
+                    && let Ok(answer) = crate::fetch::get(&cfg.host, cfg.port, &path, max)
                     && (200..300).contains(&answer.status)
                 {
                     let _ = std::fs::write(self.cfg.file("evidence.json"), &answer.body);

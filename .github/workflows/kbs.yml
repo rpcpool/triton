@@ -1638,9 +1638,9 @@ jobs:
           runner=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-snp-check-runner)
           # A file, so grep -q cannot close the pipe on nix path-info under pipefail.
           nix path-info -r "$runner" > runner-closure.txt
-          # The packages of the image, and the shells and interpreters among them.
+          # The image holds no shell and no interpreter package.
           cat runner-closure.txt
-          echo "shells and interpreters: $(grep -cE -e '-(bash|busybox|dash|python3?|perl|coreutils|curl|jq)(-|$)' runner-closure.txt || true)"
+          if grep -E -e '-(bash|busybox|dash|zsh|python3?|perl)(-|$)' runner-closure.txt; then echo "the image holds a shell or an interpreter"; exit 1; fi
           for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-kata kbs-check kbs-launcher; do
             path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
             want=$(awk -v p="$p" '$1 == p {print $2 " " $3}' verified/nar-hashes.txt)

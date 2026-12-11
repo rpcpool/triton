@@ -42,6 +42,12 @@ impl Running {
         })
     }
 
+    /// `max`, or the time to the deadline when that is shorter. None at the deadline.
+    pub fn left(&self, max: Duration) -> Option<Duration> {
+        let left = self.deadline.checked_duration_since(Instant::now())?;
+        (!left.is_zero()).then_some(left.min(max))
+    }
+
     /// Sends SIGTERM to the child when it still runs.
     pub fn terminate(&mut self) {
         if !self.exited() {

@@ -580,6 +580,16 @@ fn a_child_gets_its_exit_code_a_deadline_or_a_signal() {
     std::thread::sleep(Duration::from_millis(300));
     run.terminate();
     assert_eq!(run.wait(), 0);
+    // A fetch gets the time to the deadline at most, and none after it.
+    let run = start("exec sleep 30", Duration::from_millis(400));
+    assert_eq!(
+        run.left(Duration::from_millis(1)),
+        Some(Duration::from_millis(1))
+    );
+    assert!(run.left(Duration::from_secs(60)).unwrap() <= Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(450));
+    assert_eq!(run.left(Duration::from_secs(60)), None);
+    assert_eq!(run.wait(), host::TIMED_OUT);
     let missing = ["/nonexistent/qemu".to_owned()];
     let null = || std::fs::File::create("/dev/null").unwrap();
     let error = Running::start(&missing, null(), null(), Instant::now())
