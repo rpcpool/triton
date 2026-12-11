@@ -2,7 +2,8 @@
 //! panic it logs a reason without key material, syncs, and powers the VM off.
 
 use std::fmt::Display;
-use std::io::Write;
+
+use triton_kbs_sandbox::console;
 
 use crate::{Error, Result};
 
@@ -31,19 +32,12 @@ pub fn install_panic_hook() {
 /// Logs `reason`, syncs the data disk and powers off. If the kernel refuses, it aborts, so
 /// tini exits and the kernel halts the VM.
 pub fn power_off(reason: &dyn Display) -> ! {
-    let mut stderr = std::io::stderr();
-    log(&mut stderr, format_args!("fatal: {reason}; powering off"));
+    console!("triton-kbs-keyd: fatal: {reason}; powering off");
     rustix::fs::sync();
     if let Err(e) = rustix::system::reboot(rustix::system::RebootCommand::PowerOff) {
-        log(&mut stderr, format_args!("power off failed: {e}"));
+        console!("triton-kbs-keyd: power off failed: {e}");
     }
     std::process::abort()
-}
-
-/// Writes one log line in one write and ignores write errors, so a broken console cannot stop
-/// the power-off.
-fn log(out: &mut dyn Write, line: std::fmt::Arguments<'_>) {
-    let _ = out.write_all(format!("triton-kbs-keyd: {line}\n").as_bytes());
 }
 
 /// The shutdown signals, registered before any slow or secret-handling step. A signal that
@@ -94,26 +88,6 @@ mod tests {
 
     /// Signals go to the whole test process, so the signal tests run one at a time.
     static SIGNAL_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct Broken;
-
-    impl Write for Broken {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::from_raw_os_error(5))
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Err(std::io::Error::from_raw_os_error(5))
-        }
-    }
-
-    #[test]
-    fn logging_to_a_broken_console_does_not_panic() {
-        log(&mut Broken, format_args!("fatal: test"));
-        let mut buf = Vec::new();
-        log(&mut buf, format_args!("fatal: {}", 1));
-        assert_eq!(buf, b"triton-kbs-keyd: fatal: 1\n");
-    }
 
     #[test]
     fn the_watcher_fires_while_the_caller_is_blocked() {

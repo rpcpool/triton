@@ -1,7 +1,8 @@
 //! The sandbox of each process in the Triton confidential KBS VM: a Landlock rule set for files
 //! and TCP ports ([`fence`]) and a seccomp filter for system calls ([`filter`]). A process that
-//! the kernel does not confine does not start.
+//! the kernel does not confine does not start. [`console`] writes the log lines of each process.
 
+pub mod console;
 #[cfg(target_os = "linux")]
 pub mod fence;
 #[cfg(target_os = "linux")]

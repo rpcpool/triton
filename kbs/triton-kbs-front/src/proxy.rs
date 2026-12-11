@@ -240,8 +240,7 @@ fn writer_failure(op: &str, rid: &str, e: RelayError) -> String {
 
 /// Writes one log line in one write, so it stays whole next to the writer's own lines.
 fn log_line(line: String) {
-    use std::io::Write as _;
-    let _ = std::io::stderr().write_all((line + "\n").as_bytes());
+    triton_kbs_sandbox::console!("{line}");
 }
 
 /// A request that the proxy answers itself. `dispatched` is true when the request was sent on.

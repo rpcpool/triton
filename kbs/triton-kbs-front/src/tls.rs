@@ -4,6 +4,7 @@ use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use triton_kbs_sandbox::console;
 
 use axum::Router;
 use hyper::server::conn::http1;
@@ -207,7 +208,7 @@ pub async fn serve<I: Incoming>(
             }
             Err(e) => {
                 let delay = backoff.fail();
-                eprintln!("triton-kbs-front: accept: {e}; retrying in {delay:?}");
+                console!("triton-kbs-front: accept: {e}; retrying in {delay:?}");
                 drop(slot);
                 tokio::time::sleep(delay).await;
                 continue;
