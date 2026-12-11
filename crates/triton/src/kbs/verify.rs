@@ -28,7 +28,6 @@ use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, p
 
 use super::release::{self, Releases};
 use super::{floor, http, series};
-use crate::machine::config;
 
 /// The path where the KBS serves its genesis record.
 pub const GENESIS_PATH: &str = "/.well-known/triton-kbs/genesis";
@@ -61,8 +60,15 @@ pub struct TrustArgs {
         verbatim_doc_comment
     )]
     pub url: Option<String>,
-    /// KBS release tags to accept, such as kbs-v0.1.0. Repeat it or separate tags with commas.
-    #[arg(long = "release", env = "TRITON_KBS_RELEASES", value_delimiter = ',')]
+    /// Accept only these KBS release tags, such as kbs-v0.1.0. Repeat it or separate tags with
+    /// commas. Without it the CLI accepts the releases that the KBS of the pinned series names:
+    /// its genesis release and each approved successor, each with signed files.
+    #[arg(
+        long = "release",
+        env = "TRITON_KBS_RELEASES",
+        value_delimiter = ',',
+        verbatim_doc_comment
+    )]
     pub releases: Vec<String>,
     /// Folder of KBS release assets, one subfolder per tag [default: ~/.cache/triton/kbs-releases].
     /// `triton kbs fetch-release` saves each release's measurements.json, SHA256SUMS and
@@ -241,6 +247,7 @@ impl Policy<'_> {
 }
 
 /// What the TLS connections to the KBS returned.
+#[derive(Clone)]
 pub struct Session {
     pub genesis: Vec<u8>,
     pub evidence: Vec<u8>,
@@ -346,7 +353,7 @@ pub enum Target {
 impl Target {
     /// The trust flags that reach this target. A URL or series flag that names another KBS
     /// than the recorded one is refused, so a write never lands where the machine does not read.
-    fn flags(&self, flags: &TrustArgs) -> anyhow::Result<TrustArgs> {
+    pub(super) fn flags(&self, flags: &TrustArgs) -> anyhow::Result<TrustArgs> {
         let mut out = flags.clone();
         let Self::Recorded { url: recorded, .. } = self else {
             return Ok(out);
@@ -392,91 +399,16 @@ impl Target {
 
 /// `establish` for the KBS in `wanted`. A KBS that is not the target leaves no pin and no generation floor.
 pub async fn establish_at(args: &TrustArgs, wanted: &Target) -> anyhow::Result<Checked> {
-    let args = &wanted.flags(args)?;
-    if let Some(url) = &args.url {
-        check_url(url)?;
-    }
-    let revocations = match (&args.revocations, args.no_revocations) {
-        (Some(p), _) => {
-            let raw = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
-            Revocations::from_json(&raw).with_context(|| format!("parse {}", p.display()))?
-        }
-        (None, true) => Revocations::default(),
-        (None, false) => bail!(
-            "pass --revocations with the published revocations.json, or --no-revocations to \
-             accept every listed release"
-        ),
-    };
-    let path = config::path()?;
-    let file = config::load(&path)?;
-    let local = series::local(
-        args.series.as_deref(),
-        args.url.as_deref(),
-        file.kbs_series.as_deref(),
-    )?;
     let dir = match &args.measurements {
         Some(d) => d.clone(),
         None => release::default_dir()?,
     };
-    for tag in &args.releases {
-        triton_attest::allowlist::check_release_tag(tag)?;
-        if !release::complete(&dir.join(tag)) {
-            eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
-            release::fetch(&dir, tag).await?;
-        }
-    }
-    let releases = release::load(&dir, &args.releases)?;
-    let policy = Policy {
-        releases: &releases,
-        revocations: &revocations,
-        floor: triton_attest::tcb::floor,
-        raise: args.min_tcb.unwrap_or_default(),
-    };
-
-    let target = match local {
-        Some(target) => target,
-        None => series::from_pointer().await?,
-    };
-    let url = target.url.clone();
-    let mut session = fetch(&url).await?;
-    check_host(&url, &session.leaves)?;
-    // An upgrade in the chain counts only for a release whose workflow signed its files.
-    let root = triton_release::sigstore::trusted_root()?;
-    for tag in entry_releases(&session.handoffs)? {
-        if !release::complete(&dir.join(&tag)) {
-            eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
-            release::fetch(&dir, &tag).await?;
-        }
-        let signed = release::signed(&dir, &tag, &root)?;
-        session.signed.insert(tag, signed);
-    }
-    let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
-    let kds = match record.vcek {
-        Some(_) => None,
-        None => Some(fetch_kds_vcek(&record.report).await?),
-    };
-    let mut checked = check(&session, kds.as_deref(), &policy, &Roots::pinned()?)?;
-    checked.url = url;
-    series::check_target(&target, &checked.series)?;
-    let pin = series::resolve_pin(
-        args.genesis.as_deref(),
-        file.kbs_genesis.as_ref(),
-        &path,
-        &checked.series,
-    )?;
-    let action = check_pin(
-        &checked.series,
-        &checked.genesis,
-        pin.as_ref(),
-        args.tofu,
-        &path,
-    )?;
-    commit(&mut checked, action, &path, &floor::root()?, wanted)?;
-    Ok(checked)
+    let net = super::establish::Live::new(dir)?;
+    super::establish::run(args, wanted, &net, &super::establish::Ground::compiled()?).await
 }
 
 /// Checks the target, then stores what this run trusts: a first-use pin and the generation floor.
-fn commit(
+pub(super) fn commit(
     checked: &mut Checked,
     action: PinAction,
     config: &Path,
@@ -537,7 +469,8 @@ pub fn check(
         .context("verify the genesis record")?;
     let own = triton_attest::authority::descriptor();
     let own_authority = hex::encode(own.hash()?);
-    let end = walk(session, &record.doc, &genesis, &own, policy, roots)
+    let known = triton_attest::authority::known()?;
+    let end = walk(session, &record.doc, &genesis, &known, policy, roots)
         .context("verify the handoff chain from genesis")?;
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
@@ -635,7 +568,7 @@ fn check_evidence(
 }
 
 /// The release tags of the successor entries in a chain.
-fn entry_releases(json: &[u8]) -> anyhow::Result<Vec<String>> {
+pub(super) fn entry_releases(json: &[u8]) -> anyhow::Result<Vec<String>> {
     let chain = Chain::from_json(json).context("parse the handoff chain")?;
     let mut tags = Vec::new();
     for link in &chain.records {
@@ -663,12 +596,13 @@ fn chain_or_empty(fetched: Option<Vec<u8>>, genesis: &[u8]) -> anyhow::Result<Ve
     Ok(empty.to_json()?)
 }
 
-/// Walks the chain from the verified genesis. This build knows its own authority descriptor.
-fn walk(
+/// Walks the chain from the verified genesis. `authorities` are the descriptors that this
+/// build knows: an upgrade that another one approved fails.
+pub(super) fn walk(
     session: &Session,
     doc: &GenesisDoc,
     genesis: &Verified,
-    own: &triton_attest::authority::Descriptor,
+    authorities: &[triton_attest::authority::Descriptor],
     policy: &Policy<'_>,
     roots: &Roots,
 ) -> anyhow::Result<End> {
@@ -685,7 +619,7 @@ fn walk(
         genesis_measurement: genesis.measurement,
         genesis_chip,
         roots,
-        authorities: std::slice::from_ref(own),
+        authorities,
         release: &release,
         holder: &holder,
     }
@@ -892,7 +826,7 @@ pub fn render(c: &Checked) -> String {
 
 /// Fetches the VCEK for a report from AMD KDS. It tries each product that fits the report and
 /// retries transient errors. The caller checks the VCEK against the pinned roots.
-async fn fetch_kds_vcek(report: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(super) async fn fetch_kds_vcek(report: &[u8]) -> anyhow::Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
@@ -918,7 +852,7 @@ async fn fetch_kds_vcek(report: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 /// Fetches the genesis record and an evidence answer for a fresh random nonce, and returns them
 /// with every certificate the server presented.
-async fn fetch(url: &str) -> anyhow::Result<Session> {
+pub(super) async fn fetch(url: &str) -> anyhow::Result<Session> {
     let url = check_url(url)?;
     let capture = Arc::new(CaptureLeaves::new());
     let tls = rustls::ClientConfig::builder_with_provider(provider())

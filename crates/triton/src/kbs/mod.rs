@@ -1,6 +1,7 @@
 //! `triton kbs`: check the confidential KBS before you trust it with secrets.
 
 pub mod entry;
+mod establish;
 pub mod floor;
 mod http;
 pub mod release;
