@@ -93,7 +93,7 @@ impl Session {
         let checked = verify::establish(trust).await?;
         let writer = Writer::connect(&checked)?;
         let ticket = client
-            .kbs_ticket(&checked.series)
+            .kbs_ticket(writer.series())
             .await
             .context("get a KBS write ticket")?;
         write::check_ticket(&ticket.ticket, writer.audience())?;
@@ -471,7 +471,7 @@ mod tests {
 
     async fn session(genesis: &str) -> (Session, double::Store) {
         let (writer, store) = double::writer().await;
-        let (api, _) = mock::serve("registry.ontriton.io").await;
+        let (api, _) = mock::serve().await;
         let owner = api.account().await.unwrap();
         let ticket = api.kbs_ticket(writer.series()).await.unwrap().ticket;
         let s = Session {

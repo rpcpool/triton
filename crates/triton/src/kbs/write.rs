@@ -39,6 +39,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// The resource types an owner can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
+    /// The image pull credentials. The secret commands only tell them apart in a list.
+    #[cfg(test)]
     Registry,
     Secret,
 }
@@ -46,6 +48,7 @@ pub enum Kind {
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
+            #[cfg(test)]
             Kind::Registry => "registry",
             Kind::Secret => "secret",
         }
