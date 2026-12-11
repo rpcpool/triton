@@ -82,7 +82,11 @@ impl Fixture {
             &dir.join("release"),
             &[
                 &release[..],
-                &[("cmdline", "console=ttyS0"), ("launch.json", launch)],
+                &[
+                    ("cmdline", "console=ttyS0"),
+                    ("launch.json", launch),
+                    ("measurements.json", "{}"),
+                ],
             ]
             .concat(),
         );
@@ -249,7 +253,7 @@ fn a_base_run_that_reaches_the_report_boots_again_and_with_the_b_command_line() 
     assert_eq!(runs.lines().count(), 5);
     assert!(runs.contains(r#"{"name":"release-blank","mkey":null,"#));
     // The image folder of a matrix run verifies as the launcher verifies it.
-    text::check_sums(&f.cfg.file("base-b.image")).unwrap();
+    text::check_sums(&f.cfg.file("base-b.image"), &["OVMF.fd", "launch.json"]).unwrap();
     let launch: serde_json::Value =
         serde_json::from_str(&f.work("base-b.image/launch.json")).unwrap();
     assert_eq!(
@@ -380,6 +384,99 @@ fn an_image_that_fails_its_sums_stops_the_check() {
     );
     assert_eq!(lines.last().unwrap(), &message);
     assert!(matrix(&lines).is_empty());
+}
+
+/// The message of a check that stops before its first run.
+fn stopped(f: &Fixture) -> String {
+    let (result, lines) = f.run();
+    let Err(Stop(1, message)) = result else {
+        panic!("the check ran");
+    };
+    assert!(matrix(&lines).is_empty());
+    message
+}
+
+#[test]
+fn a_checksum_list_covers_what_the_check_reads() {
+    let _serial = crate::serial();
+    let hash = "0".repeat(64);
+    // No record, a line of another shape, two records for a name and a name outside the folder.
+    for (list, problem) in [
+        (String::new(), "the list has no record"),
+        ("\n".into(), "is not '<sha256>  <file name>'"),
+        (
+            format!("{hash} OVMF.fd\n"),
+            "is not '<sha256>  <file name>'",
+        ),
+        (format!("{hash}  \n"), "is not '<sha256>  <file name>'"),
+        (
+            format!("{}  OVMF.fd\n", &hash[1..]),
+            "is not '<sha256>  <file name>'",
+        ),
+        (
+            format!("{}  OVMF.fd\n", hash.replace('0', "A")),
+            "is not '<sha256>  <file name>'",
+        ),
+        (
+            format!("{hash}  ../release/OVMF.fd\n"),
+            "is not '<sha256>  <file name>'",
+        ),
+        (
+            format!("{hash}  /etc/hostname\n"),
+            "is not '<sha256>  <file name>'",
+        ),
+        (format!("{hash}  ..\n"), "is not '<sha256>  <file name>'"),
+        (
+            format!("{hash}  OVMF.fd\n{hash}  OVMF.fd\n"),
+            "OVMF.fd has two records",
+        ),
+    ] {
+        assert!(text::sums(&list).unwrap_err().contains(problem), "{list:?}");
+        let f = Fixture::new("nix-qemu");
+        std::fs::write(f.cfg.diag.join("SHA256SUMS"), &list).unwrap();
+        let message = stopped(&f);
+        assert!(
+            message.contains("diag/SHA256SUMS: ") && message.contains(problem),
+            "{message}"
+        );
+    }
+    // A list that is right for its records lacks a file that the check reads.
+    let drop = |dir: &Path, name: &str| {
+        let list = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        let kept: String = list
+            .lines()
+            .filter(|l| !l.ends_with(&format!("  {name}")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(kept, list);
+        std::fs::write(dir.join("SHA256SUMS"), kept).unwrap();
+    };
+    for name in [
+        "OVMF.fd",
+        "bzImage",
+        "initrd.cpio",
+        "cmdline",
+        "launch.json",
+        "measurements.json",
+    ] {
+        let f = Fixture::new("nix-qemu");
+        drop(&f.cfg.release, name);
+        assert!(stopped(&f).ends_with(&format!("release/SHA256SUMS: no record for {name}")));
+    }
+    for name in [
+        "initrd.cpio",
+        "measurements.json",
+        "OVMF-ours.fd",
+        "bzImage-ours",
+        "cmdline-a",
+    ] {
+        let f = Fixture::new("nix-qemu");
+        drop(&f.cfg.matrix, name);
+        assert!(
+            stopped(&f).ends_with(&format!("matrix/SHA256SUMS: no record for {name}")),
+            "{name}"
+        );
+    }
 }
 
 #[test]

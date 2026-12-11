@@ -1,7 +1,7 @@
 //! The text handling of the SNP hardware check: console log clean-up, bounded printing, the
 //! kernel log filter, shell quoting of an argv, and the image folder of a matrix run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::measure::sha256_file;
@@ -169,19 +169,41 @@ pub fn quote_all(argv: &[String]) -> String {
     argv.iter().map(|a| quote(a) + " ").collect()
 }
 
-/// Checks every file that `dir/SHA256SUMS` lists.
-pub fn check_sums(dir: &Path) -> Result<(), String> {
-    let sums = dir.join("SHA256SUMS");
-    let text = std::fs::read_to_string(&sums).map_err(|e| format!("{}: {e}", sums.display()))?;
+/// The records of a `SHA256SUMS` text: the sha256 by file name. Refuses an empty list, a line that
+/// is not `<sha256>  <name>`, a second record for a name and a name outside the folder.
+pub fn sums(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut records = BTreeMap::new();
     for line in text.lines() {
-        let (hash, name) = line
-            .split_once("  ")
-            .ok_or_else(|| format!("{}: a line has no file name", sums.display()))?;
-        if sha256_file(&dir.join(name))? != hash {
+        let (hash, name) = line.split_once("  ").unwrap_or_default();
+        let hex = hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !hex || name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(format!("the line {line:?} is not '<sha256>  <file name>'"));
+        }
+        if records.insert(name.to_owned(), hash.to_owned()).is_some() {
+            return Err(format!("{name} has two records"));
+        }
+    }
+    if records.is_empty() {
+        return Err("the list has no record".into());
+    }
+    Ok(records)
+}
+
+/// Checks every file that `dir/SHA256SUMS` lists, and that it lists each of `needed`. Returns the names.
+pub fn check_sums(dir: &Path, needed: &[&str]) -> Result<BTreeSet<String>, String> {
+    let list = dir.join("SHA256SUMS");
+    let err = |e: String| format!("{}: {e}", list.display());
+    let text = std::fs::read_to_string(&list).map_err(|e| err(e.to_string()))?;
+    let records = sums(&text).map_err(err)?;
+    if let Some(name) = needed.iter().find(|n| !records.contains_key(**n)) {
+        return Err(err(format!("no record for {name}")));
+    }
+    for (name, hash) in &records {
+        if sha256_file(&dir.join(name))? != *hash {
             return Err(format!("{}: sha256 mismatch", dir.join(name).display()));
         }
     }
-    Ok(())
+    Ok(records.into_keys().collect())
 }
 
 /// Writes the image folder of a matrix run: links to the firmware, kernel and initrd, the command
