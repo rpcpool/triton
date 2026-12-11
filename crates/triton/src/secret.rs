@@ -256,12 +256,12 @@ async fn record_put(s: &Session, root: &Path, name: &str) -> anyhow::Result<BTre
     }
 }
 
-/// Names the command that shows the state of the KBS after a change with an unknown outcome.
+/// Says what to do after a change with an unknown outcome: repeat it.
 fn hint_unknown(e: anyhow::Error) -> anyhow::Error {
     match e.downcast_ref::<write::UnknownOutcome>() {
         Some(_) => e.context(
-            "run `triton secret ls` to see what the KBS holds, then run this command again \
-             if the change is not there",
+            "run this command again: a repeated put or rm is safe. `triton secret ls` shows \
+             the names that the KBS holds, not their values, so it cannot confirm an overwrite",
         ),
         None => e,
     }
@@ -737,7 +737,8 @@ mod tests {
     async fn a_change_with_an_unknown_outcome_names_the_list_command() {
         let unknown = hint_unknown(anyhow::anyhow!("timed out").context(write::UnknownOutcome));
         let text = format!("{unknown:#}");
-        assert!(text.contains("`triton secret ls`"), "{text}");
+        assert!(text.contains("run this command again"), "{text}");
+        assert!(text.contains("`triton secret ls`") && text.contains("not their values"));
         assert!(text.contains("outcome is unknown"), "{text}");
         let plain = format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused")));
         assert_eq!(plain, "connection refused");
