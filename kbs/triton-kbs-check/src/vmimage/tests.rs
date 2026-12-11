@@ -411,6 +411,14 @@ fn the_image_files_must_equal_the_build() {
         f.layers[1][3].data = sums.into();
         assert!(f.refusal().contains(problem), "{problem}");
     }
+    // A folder that the build lacks, also an empty one.
+    let mut f = Fixture::new();
+    let extra = format!("{}/extra", f.image.display());
+    f.layers[1].push(folder(&extra));
+    assert!(f.refusal().contains("/extra/"));
+    let mut f = Fixture::new();
+    f.layers[1].push(folder(f.image.to_str().unwrap()));
+    f.check().0.unwrap();
     // SHA256SUMS in both places lists a hash that the file does not have.
     let mut f = Fixture::new();
     let sums = format!("{}  OVMF.fd\n", "0".repeat(64));
@@ -448,7 +456,18 @@ fn a_test_or_check_tool_is_refused() {
         let mut f = Fixture::new();
         f.layers[0].push(file(format!("/opt/bin/{name}"), 0o555, "tool"));
         assert!(f.refusal().contains("holds a test or check tool"), "{name}");
+        // A folder of that name, with and without its own entry.
+        let mut f = Fixture::new();
+        f.layers[0].push(file(format!("/opt/{name}/data"), 0o444, "x"));
+        assert!(f.refusal().contains("holds a test or check tool"), "{name}");
+        let mut f = Fixture::new();
+        f.layers[0].push(folder(&format!("/opt/{name}")));
+        assert!(f.refusal().contains("holds a test or check tool"), "{name}");
     }
+    // A name that only holds one passes.
+    let mut f = Fixture::new();
+    f.layers[0].push(file("/opt/triton-kbs-check-0.0.0.txt", 0o444, "x"));
+    f.check().0.unwrap();
 }
 
 #[test]

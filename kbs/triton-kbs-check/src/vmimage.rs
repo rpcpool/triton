@@ -391,9 +391,15 @@ fn same_folder(img: &Image, dir: &Path) -> Result<BTreeMap<String, String>> {
     let prefix = format!("{}/", dir.display());
     let mut shipped = BTreeMap::new();
     for (path, entry) in &img.files {
-        if let Some(below) = path.strip_prefix(&prefix)
-            && entry.kind != Kind::Dir
-        {
+        let Some(below) = path.strip_prefix(&prefix) else {
+            continue;
+        };
+        if entry.kind == Kind::Dir {
+            // A folder that the host lacks differs, as a file does.
+            if !dir.join(below).is_dir() {
+                shipped.insert(format!("/{below}/"), String::new());
+            }
+        } else {
             let hash = match &entry.kind {
                 Kind::Symlink(target) => format!("-> {target}"),
                 _ => hex::encode(entry.sha256),
@@ -552,10 +558,11 @@ pub fn check(
         return Err("the VM image holds a test or diagnostic marker".into());
     }
     let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
+    // A folder counts by its name too, also one that its layer has no entry for.
     let tools: Vec<_> = img
         .files
         .keys()
-        .filter(|p| TEST_TOOLS.contains(&name(p).as_str()))
+        .filter(|p| p.split('/').any(|part| TEST_TOOLS.contains(&part)))
         .collect();
     if !tools.is_empty() {
         return Err(format!(

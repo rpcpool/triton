@@ -12,29 +12,35 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
-      # Keep in sync with the members in kbs/workspace.toml.
+      # The members of the KBS workspace: the shared crates and every crate folder under kbs/.
       members = [
-        ./crates/triton-attest
-        ./crates/triton-release
-      ];
+        "crates/triton-attest"
+        "crates/triton-release"
+      ]
+      ++ map (n: "kbs/${n}") (
+        lib.attrNames (lib.filterAttrs (n: t: t == "directory" && lib.hasPrefix "triton-kbs-" n) (builtins.readDir ./kbs))
+      );
 
       filtered = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions (
-          [
-            ./kbs
-            (lib.fileset.maybeMissing ./flake.lock)
-          ]
-          ++ members
-        );
+        fileset = lib.fileset.unions [
+          ./kbs
+          ./crates/triton-attest
+          ./crates/triton-release
+          ./Cargo.lock
+          (lib.fileset.maybeMissing ./flake.lock)
+        ];
       };
 
-      # The KBS workspace root: kbs/workspace.toml and kbs/Cargo.lock become the root manifest and lock.
+      # The KBS workspace root: a manifest with the KBS members, and the lock file of the repository.
       src = pkgs.runCommand "triton-kbs-src" { } ''
         cp -r ${filtered} $out
         chmod -R u+w $out
-        cp $out/kbs/workspace.toml $out/Cargo.toml
-        cp $out/kbs/Cargo.lock $out/Cargo.lock
+        cp ${pkgs.writeText "Cargo.toml" ''
+          [workspace]
+          resolver = "3"
+          members = ${builtins.toJSON members}
+        ''} $out/Cargo.toml
       '';
 
       # PID 1. The initrd holds these exact bytes as /sbin/tini.
@@ -141,7 +147,8 @@
       # The Sigstore crates compile hosted C code, which the freestanding musl build cannot link.
       noSigstore = "--exclude triton-kbs-relverify --exclude triton-release";
 
-      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
+      # Every crate of the lock file. Cargo builds only the ones that the KBS members need.
+      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
       # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
@@ -199,7 +206,8 @@
         '';
         buildPhase = ''
           runHook preBuild
-          cargo ${if test then "test" else "build"} --release --locked --offline ${packages} ${
+          # --locked refuses a lock file with crates that no member needs. The vendor folder holds only locked crates.
+          cargo ${if test then "test" else "build"} --release --offline ${packages} ${
             lib.optionalString (features != [ ]) "--features ${lib.concatStringsSep "," features}"
           }
           runHook postBuild
