@@ -13,6 +13,10 @@ use triton_attest::testing::{self, ReportFields};
 use triton_attest::{BindingDoc, GenesisRecord};
 
 use super::receive::{Expect, Receiver};
+use crate::header::Slot;
+use crate::seal;
+
+mod station;
 use super::*;
 use crate::boot;
 use crate::doubles::{FakeDisk, FakePsp, FakeReports};
@@ -206,7 +210,30 @@ fn fixture(setup: Setup) -> Fixture {
     let header = boot::read_header(&disk).unwrap();
     let booted = boot::start(&disk, &header, &psp, &identity, release, &ZERO_TCB).unwrap();
     boot::write_genesis_record(&dir, &booted.state.tmk, release, own.as_ref(), &roots).unwrap();
+    let approval = SigningKey::from_slice(&[0x17; 48]).unwrap();
+    let descriptor = if setup.pipeline_only {
+        authority::descriptor_with(None)
+    } else {
+        approval_descriptor(&approval)
+    };
+    // The genesis doc names the authority of the build that ran genesis: this sender's.
+    let doc = triton_attest::GenesisDoc {
+        handoff_authority: hex::encode(descriptor.hash().unwrap()),
+        ..boot::genesis_doc(&booted.state.tmk, release).unwrap()
+    };
+    let evidence = own.report(&doc.hash().unwrap()).unwrap();
+    let record = GenesisRecord {
+        doc,
+        report: evidence.report,
+        vcek: Some(evidence.vcek),
+    };
+    std::fs::write(
+        dir.join(boot::GENESIS_RECORD_FILE),
+        record.to_json().unwrap(),
+    )
+    .unwrap();
     let genesis = boot::load_genesis_record(&dir, &booted.state.tmk).unwrap();
+    assert_eq!(genesis, record);
     let genesis_hash = genesis.hash().unwrap();
     let mut me = Me::from_report(
         own.as_ref(),
@@ -221,17 +248,12 @@ fn fixture(setup: Setup) -> Fixture {
     if let Some(chip) = setup.own_chip {
         me.chip_id = chip;
     }
-    let approval = SigningKey::from_slice(&[0x17; 48]).unwrap();
-    let descriptor = if setup.pipeline_only {
-        authority::descriptor_with(None)
-    } else {
-        approval_descriptor(&approval)
-    };
     let build = Build {
         release: release.to_owned(),
         descriptor,
         chips: setup.chips,
         floors: vec![(Product::Milan, setup.floor.unwrap_or(ZERO_TCB))],
+        predecessors: Vec::new(),
     };
     let chain = Arc::new(Chain::of(&booted.state, &genesis_hash));
     let tmk = *booted.state.tmk;
@@ -391,6 +413,14 @@ impl Fixture {
         assert_eq!(self.disk.writes(), writes);
         assert_eq!(self.chain.grants.load(Ordering::SeqCst), 0);
         assert_eq!(self.disk.state().grants, 0);
+    }
+
+    /// The request is denied with `why`, whatever was granted before.
+    fn denied_after(&self, request: &Grant, why: &str) {
+        match self.grant(request) {
+            Err(Refused::Denied(got)) => assert!(got.contains(why), "{got:?} lacks {why:?}"),
+            other => panic!("{other:?}, want a denial with {why:?}"),
+        }
     }
 
     fn asked(&self) -> usize {

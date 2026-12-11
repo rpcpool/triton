@@ -58,6 +58,13 @@ mod linux {
         unsafe { libc::_exit(0) }
     }
 
+    /// The receiver holds the transfer seal's answer. The key holder powers the VM off.
+    fn after_accept() {
+        eprintln!("triton-kbs-front: the accepted handoff ends this front");
+        // SAFETY: _exit takes a status and does not return.
+        unsafe { libc::_exit(0) }
+    }
+
     /// The leaf names a grant count that a grant has passed. An answer in flight leaves first.
     fn spent() {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -73,6 +80,11 @@ mod linux {
         let mut args = std::env::args().skip(1);
         let channel = take(args.next(), libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
         let listener = take(args.next(), libc::AF_INET, libc::SOCK_STREAM)?;
+        let receive = match args.next().as_deref() {
+            None => false,
+            Some(triton_kbs_ipc::RECEIVE_ARG) => true,
+            Some(_) => return Err(Error::Usage),
+        };
         if args.next().is_some()
             || option(
                 std::os::fd::AsRawFd::as_raw_fd(&listener),
@@ -92,7 +104,11 @@ mod linux {
             trustee: config::TRUSTEE,
             writer: config::WRITER,
         };
-        let front = triton_kbs_front::prepare(keyd, upstreams, after_grant)?;
+        let front = if receive {
+            triton_kbs_front::prepare_receive(keyd, after_accept)?
+        } else {
+            triton_kbs_front::prepare(keyd, upstreams, after_grant)?
+        };
         let listener = std::net::TcpListener::from(listener);
         let io = |e| Error::Io("listener".into(), e);
         listener.set_nonblocking(true).map_err(io)?;
@@ -101,7 +117,11 @@ mod linux {
             let listener = tokio::net::TcpListener::from_std(listener).map_err(io)?;
             // The leaf is issued and the runtime runs. From here only the calls of a server.
             sandbox::seal().map_err(Error::Sandbox)?;
-            eprintln!("triton-kbs-front: serving with a new leaf");
+            if receive {
+                eprintln!("triton-kbs-front: serving in receive mode");
+            } else {
+                eprintln!("triton-kbs-front: serving with a new leaf");
+            }
             tls::serve(listener, front.config, front.router, tls::Limits::default()).await?;
             Err(Error::Tls("the server stopped".into()))
         })

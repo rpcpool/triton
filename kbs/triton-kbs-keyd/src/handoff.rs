@@ -26,8 +26,8 @@ use crate::seal::{Identity, State};
 use crate::snp::ReportSource;
 use crate::{Error, Result};
 
+pub mod adopt;
 pub mod hpke;
-#[cfg(any(test, feature = "insecure-test-boot"))]
 pub mod receive;
 #[cfg(target_os = "linux")]
 pub mod relverify;
@@ -80,14 +80,57 @@ pub fn parse_chips(json: &str) -> Result<Vec<(Product, [u8; 64])>> {
     Ok(chips)
 }
 
-/// What the build compiles into its sender: its tag, its authority, its chip list and its
-/// TCB floors.
+/// The builds that may send the identity to this build, by product.
+/// `kbs/handoff/predecessors.json` lists their MEASUREMENTs:
+/// `{"predecessors":{"<product>":["<96 hex>",..]},"v":1}`.
+const PREDECESSORS_JSON: &str = include_str!("../../handoff/predecessors.json");
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PredecessorsFile {
+    predecessors: std::collections::BTreeMap<String, Vec<String>>,
+    v: u32,
+}
+
+/// Parses a predecessor list file. A MEASUREMENT may appear once per product.
+pub fn parse_predecessors(json: &str) -> Result<Vec<(Product, [u8; 48])>> {
+    let bad = |m: &str| Error::Config(format!("predecessor list: {m}"));
+    let file: PredecessorsFile = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
+    if file.v != 1 {
+        return Err(bad("unknown version"));
+    }
+    let mut out = Vec::new();
+    for (key, list) in &file.predecessors {
+        let product = Product::ALL
+            .into_iter()
+            .find(|p| product_key(*p) == key)
+            .ok_or_else(|| bad("unknown product"))?;
+        for hex_measurement in list {
+            let mut measurement = [0u8; 48];
+            let lower = hex_measurement
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !lower || hex::decode_to_slice(hex_measurement, &mut measurement).is_err() {
+                return Err(bad("a MEASUREMENT is not 96 lowercase hex characters"));
+            }
+            if out.contains(&(product, measurement)) {
+                return Err(bad("a MEASUREMENT repeats"));
+            }
+            out.push((product, measurement));
+        }
+    }
+    Ok(out)
+}
+
+/// What the build compiles into its sender and its receiver: its tag, its authority, its chip
+/// list, its TCB floors and its predecessors.
 #[derive(Debug, Clone)]
 pub struct Build {
     pub release: String,
     pub descriptor: Descriptor,
     pub chips: Vec<(Product, [u8; 64])>,
     pub floors: Vec<(Product, Tcb)>,
+    pub predecessors: Vec<(Product, [u8; 48])>,
 }
 
 impl Build {
@@ -100,10 +143,11 @@ impl Build {
             descriptor,
             chips: parse_chips(CHIPS_JSON)?,
             floors: triton_attest::tcb::FLOORS.to_vec(),
+            predecessors: parse_predecessors(PREDECESSORS_JSON)?,
         })
     }
 
-    fn floor(&self, product: Product) -> std::result::Result<Tcb, Refused> {
+    pub(crate) fn floor(&self, product: Product) -> std::result::Result<Tcb, Refused> {
         self.floors
             .iter()
             .find(|(p, _)| *p == product)
@@ -263,15 +307,15 @@ impl std::fmt::Display for Refused {
     }
 }
 
-fn denied<T>(why: impl std::fmt::Display) -> std::result::Result<T, Refused> {
+pub(crate) fn denied<T>(why: impl std::fmt::Display) -> std::result::Result<T, Refused> {
     Err(Refused::Denied(why.to_string()))
 }
 
-fn deny(e: impl std::fmt::Display) -> Refused {
+pub(crate) fn deny(e: impl std::fmt::Display) -> Refused {
     Refused::Denied(e.to_string())
 }
 
-fn failed(e: impl std::fmt::Display) -> Refused {
+pub(crate) fn failed(e: impl std::fmt::Display) -> Refused {
     Refused::Failed(e.to_string())
 }
 
@@ -408,6 +452,10 @@ impl Sender {
         let Ok(_one) = self.granting.try_lock() else {
             return Err(Refused::Busy);
         };
+        // A chain holds one record per generation, up to its limit.
+        if self.chain.generation >= triton_attest::handoff::chain::MAX_RECORDS as u64 {
+            return denied("this identity is at the last generation of a chain");
+        }
         // The offer names this identity and a nonce that this sender gave and nobody used.
         let offer = Offer::from_canonical_json(&request.offer).map_err(deny)?;
         if !self.take_nonce(&offer.nonce().map_err(deny)?) {

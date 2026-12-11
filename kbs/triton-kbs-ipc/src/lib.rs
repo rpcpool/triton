@@ -41,6 +41,16 @@ pub const MAX_MEASUREMENTS: usize = 4 * 1024;
 pub const MAX_RECORD: usize = 4 * 1024;
 pub const MAX_SEALED: usize = 1024;
 
+/// The third argument of a front in receive mode, after its two descriptors.
+pub const RECEIVE_ARG: &str = "receive";
+/// A genesis hash: SHA-512.
+pub const GENESIS_HASH_LEN: usize = 64;
+/// A genesis ID: 16 bytes, 32 hex characters in the docs.
+pub const GENESIS_ID_LEN: usize = 16;
+/// Bounds on the byte strings of the receiver's answers and of one chain record.
+pub const MAX_TRANSFER_SEAL: usize = 512;
+pub const MAX_LINK: usize = 56 * 1024;
+
 const _: () = assert!(
     HEAD_LEN
         + 8 * 4
@@ -57,6 +67,14 @@ const _: () = assert!(
 const _: () =
     assert!(HEAD_LEN + 16 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED <= MAX_FRAME);
 
+const _: () = assert!(
+    HEAD_LEN + 24 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED + MAX_GENESIS + MAX_ENTRY
+        <= MAX_FRAME
+);
+const _: () = assert!(HEAD_LEN + 12 + MAX_OFFER + MAX_REPORT + MAX_VCEK_DER <= MAX_FRAME);
+const _: () = assert!(HEAD_LEN + 12 + MAX_TRANSFER_SEAL + MAX_REPORT + MAX_VCEK_DER <= MAX_FRAME);
+const _: () = assert!(HEAD_LEN + GENESIS_HASH_LEN + 8 + MAX_LINK <= MAX_FRAME);
+
 // The largest answer of each kind fits one frame.
 const _: () = assert!(HEAD_LEN + 12 + MAX_LEAF + MAX_CA + MAX_BINDING <= MAX_FRAME);
 const _: () = assert!(HEAD_LEN + 8 + MAX_REPORT + MAX_VCEK_PEM <= MAX_FRAME);
@@ -69,12 +87,18 @@ pub mod kind {
     pub const DOCUMENTS: u8 = 0x03;
     pub const HANDOFF_NONCE: u8 = 0x04;
     pub const GRANT: u8 = 0x05;
+    pub const OFFER: u8 = 0x06;
+    pub const ACCEPT: u8 = 0x07;
+    pub const CHAIN_LINK: u8 = 0x08;
 
     pub const LEAF: u8 = 0x81;
     pub const EVIDENCE_REPLY: u8 = 0x82;
     pub const DOCUMENTS_REPLY: u8 = 0x83;
     pub const HANDOFF_NONCE_REPLY: u8 = 0x84;
     pub const GRANT_REPLY: u8 = 0x85;
+    pub const OFFER_REPLY: u8 = 0x86;
+    pub const ACCEPT_REPLY: u8 = 0x87;
+    pub const CHAIN_LINK_REPLY: u8 = 0x88;
     pub const REFUSED: u8 = 0xff;
 }
 
@@ -129,6 +153,48 @@ pub enum Request {
     HandoffNonce,
     /// A receiver's offer and evidence, and for an upgrade the successor entry with its proofs.
     Grant(Box<Grant>),
+    /// A receiver's offer for this identity and this sender nonce, with a report over it.
+    Offer {
+        genesis_id: [u8; GENESIS_ID_LEN],
+        nonce: [u8; NONCE_LEN],
+    },
+    /// A sender's grant for the receiver to check and open.
+    Accept(Box<Accept>),
+    /// Record `index` of the handoff chain of this instance, counted from 0.
+    ChainLink { index: u32 },
+}
+
+/// A grant as the driver posts it to the receiver. The key holder checks every field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Accept {
+    /// The canonical record doc, the sender's raw report over it and the DER VCEK.
+    pub record: Vec<u8>,
+    pub report: Vec<u8>,
+    pub vcek: Vec<u8>,
+    /// The HPKE encapsulated key, then the ciphertext.
+    pub sealed: Vec<u8>,
+    /// The genesis record of the identity, as the sender serves it.
+    pub genesis: Vec<u8>,
+    /// The canonical successor entry, or empty for a handoff from the receiver's own build.
+    pub entry: Vec<u8>,
+}
+
+impl Accept {
+    fn fields(&self) -> [(&Vec<u8>, usize); 6] {
+        [
+            (&self.record, MAX_RECORD),
+            (&self.report, MAX_REPORT),
+            (&self.vcek, MAX_VCEK_DER),
+            (&self.sealed, MAX_SEALED),
+            (&self.genesis, MAX_GENESIS),
+            (&self.entry, MAX_ENTRY),
+        ]
+    }
+
+    /// Whether every field is within its bound. The decoder refuses a frame with one that is not.
+    pub fn fits(&self) -> bool {
+        self.fields().iter().all(|(field, max)| field.len() <= *max)
+    }
 }
 
 /// A handoff request as the driver posts it. The key holder checks every field. The five
@@ -246,6 +312,25 @@ pub enum Response {
         vcek: Vec<u8>,
         sealed: Vec<u8>,
     },
+    /// The canonical offer doc, the receiver's raw report over it and the DER VCEK.
+    Offer {
+        offer: Vec<u8>,
+        report: Vec<u8>,
+        vcek: Vec<u8>,
+    },
+    /// The transfer seal, and the receiver's raw acceptance report with the DER VCEK.
+    Accepted {
+        seal: Vec<u8>,
+        report: Vec<u8>,
+        vcek: Vec<u8>,
+    },
+    /// The genesis hash, the number of records in the chain, and record `index` as JSON, or
+    /// empty past the end.
+    ChainLink {
+        genesis: [u8; GENESIS_HASH_LEN],
+        count: u32,
+        link: Vec<u8>,
+    },
     Refused(Refusal),
 }
 
@@ -348,6 +433,24 @@ impl Request {
                 }
                 out
             }
+            Self::Offer { genesis_id, nonce } => {
+                let mut out = head(kind::OFFER, id, GENESIS_ID_LEN + NONCE_LEN);
+                out.extend_from_slice(genesis_id);
+                out.extend_from_slice(nonce);
+                out
+            }
+            Self::Accept(accept) => {
+                let mut out = head(kind::ACCEPT, id, 0);
+                for (field, _) in accept.fields() {
+                    put(&mut out, field);
+                }
+                out
+            }
+            Self::ChainLink { index } => {
+                let mut out = head(kind::CHAIN_LINK, id, 4);
+                out.extend_from_slice(&index.to_le_bytes());
+                out
+            }
         }
     }
 
@@ -384,6 +487,30 @@ impl Request {
                 fields.end()?;
                 Self::Grant(Box::new(grant))
             }
+            kind::OFFER => {
+                let both: [u8; GENESIS_ID_LEN + NONCE_LEN] = exact(body)?;
+                let (genesis_id, nonce) = both.split_at(GENESIS_ID_LEN);
+                Self::Offer {
+                    genesis_id: genesis_id.try_into().map_err(|_| DecodeError::Truncated)?,
+                    nonce: nonce.try_into().map_err(|_| DecodeError::Truncated)?,
+                }
+            }
+            kind::ACCEPT => {
+                let mut fields = Fields(body);
+                let accept = Accept {
+                    record: fields.bytes(MAX_RECORD)?,
+                    report: fields.bytes(MAX_REPORT)?,
+                    vcek: fields.bytes(MAX_VCEK_DER)?,
+                    sealed: fields.bytes(MAX_SEALED)?,
+                    genesis: fields.bytes(MAX_GENESIS)?,
+                    entry: fields.bytes(MAX_ENTRY)?,
+                };
+                fields.end()?;
+                Self::Accept(Box::new(accept))
+            }
+            kind::CHAIN_LINK => Self::ChainLink {
+                index: u32::from_le_bytes(exact(body)?),
+            },
             other => return Err(DecodeError::UnknownKind(other)),
         };
         Ok((id, request))
@@ -440,6 +567,42 @@ impl Response {
                 }
                 out
             }
+            Self::Offer {
+                offer,
+                report,
+                vcek,
+            } => {
+                fits(offer, MAX_OFFER)?;
+                fits(report, MAX_REPORT)?;
+                fits(vcek, MAX_VCEK_DER)?;
+                let mut out = head(kind::OFFER_REPLY, id, 12);
+                for field in [offer, report, vcek] {
+                    put(&mut out, field);
+                }
+                out
+            }
+            Self::Accepted { seal, report, vcek } => {
+                fits(seal, MAX_TRANSFER_SEAL)?;
+                fits(report, MAX_REPORT)?;
+                fits(vcek, MAX_VCEK_DER)?;
+                let mut out = head(kind::ACCEPT_REPLY, id, 12);
+                for field in [seal, report, vcek] {
+                    put(&mut out, field);
+                }
+                out
+            }
+            Self::ChainLink {
+                genesis,
+                count,
+                link,
+            } => {
+                fits(link, MAX_LINK)?;
+                let mut out = head(kind::CHAIN_LINK_REPLY, id, 72 + link.len());
+                out.extend_from_slice(genesis);
+                out.extend_from_slice(&count.to_le_bytes());
+                put(&mut out, link);
+                out
+            }
             Self::Refused(why) => {
                 let mut out = head(kind::REFUSED, id, 1);
                 out.push(*why as u8);
@@ -485,6 +648,40 @@ impl Response {
                     report,
                     vcek,
                     sealed,
+                }
+            }
+            kind::OFFER_REPLY => {
+                let offer = fields.bytes(MAX_OFFER)?;
+                let report = fields.bytes(MAX_REPORT)?;
+                let vcek = fields.bytes(MAX_VCEK_DER)?;
+                fields.end()?;
+                Self::Offer {
+                    offer,
+                    report,
+                    vcek,
+                }
+            }
+            kind::ACCEPT_REPLY => {
+                let seal = fields.bytes(MAX_TRANSFER_SEAL)?;
+                let report = fields.bytes(MAX_REPORT)?;
+                let vcek = fields.bytes(MAX_VCEK_DER)?;
+                fields.end()?;
+                Self::Accepted { seal, report, vcek }
+            }
+            kind::CHAIN_LINK_REPLY => {
+                let Some((genesis, rest)) = body.split_first_chunk::<GENESIS_HASH_LEN>() else {
+                    return Err(DecodeError::Truncated);
+                };
+                let Some((count, rest)) = rest.split_first_chunk::<4>() else {
+                    return Err(DecodeError::Truncated);
+                };
+                let mut fields = Fields(rest);
+                let link = fields.bytes(MAX_LINK)?;
+                fields.end()?;
+                Self::ChainLink {
+                    genesis: *genesis,
+                    count: u32::from_le_bytes(*count),
+                    link,
                 }
             }
             kind::REFUSED => Self::Refused(Refusal::from_code(exact::<1>(body)?[0])?),

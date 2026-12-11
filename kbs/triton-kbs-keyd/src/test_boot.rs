@@ -100,7 +100,11 @@ pub fn run(
     runtime: &tokio::runtime::Runtime,
     disk: Arc<crate::disk::Dm>,
     services: Vec<crate::supervise::Service>,
+    mode: boot::BootMode,
 ) -> Error {
+    if mode == boot::BootMode::Receive {
+        return receive(runtime, services);
+    }
     // As in the release boot, the VCEK and guest list checks run before genesis touches the disk.
     let probed = endorsed().and_then(|reports| {
         let raw = endorse::read_fw_cfg_bounded(
@@ -108,10 +112,27 @@ pub fn run(
             triton_attest::guestvceks::MAX_LEN,
         )?;
         let guests = trustee::guest_vceks(raw.as_deref(), &testing::roots())?;
-        let (state, record) = boot_once(disk.as_ref())?;
+        let adopt = crate::handoff::adopt::read()?;
+        // As in the release boot, the seal identity is the build that the reports name.
+        let me = boot::identity(reports.as_ref())?;
+        let (state, record) = boot_once(disk.as_ref(), &me, adopt.as_ref())?;
+        let chain_doc = crate::handoff::adopt::load_chain(
+            disk.state_dir(),
+            &record.hash()?,
+            &state,
+            adopt.as_ref().map(|a| &a.chain),
+            &testing::roots(),
+        )?;
+        eprintln!(
+            "triton-kbs-keyd: generation {} with {} grants",
+            state.generation, state.grants
+        );
         if services.is_empty() {
             return Ok(());
         }
+        // The two-VM handoff test keeps an instance up until the runner ends it.
+        let serve_only = endorse::read_fw_cfg_bounded(FW_CFG_TEST_MODE, 16)?
+            .is_some_and(|raw| raw.strip_suffix(b"\n").unwrap_or(&raw) == b"serve");
         let verifier = Arc::new(crate::handoff::relverify::Spawned::new(
             runtime.handle().clone(),
         )?);
@@ -123,7 +144,7 @@ pub fn run(
         let sealed = Arc::new(crate::handoff::OnDisk {
             disk: disk.clone(),
             psp: Arc::new(FixedPsp),
-            me: IDENTITY,
+            me: me.clone(),
             min_tcb: handoff::ZERO_TCB,
         });
         let (sender, chain) = crate::handoff::Sender::start(
@@ -141,6 +162,8 @@ pub fn run(
                 state_dir: disk.state_dir(),
                 state: &state,
                 record: &record,
+                chain: &chain_doc,
+                serve_only,
             },
             reports,
             &guests,
@@ -158,26 +181,64 @@ pub fn run(
     }
 }
 
-/// The identity that every test boot seals to.
-const IDENTITY: Identity = Identity {
-    policy: 0x30000,
-    measurement: [0; 48],
-    committed_tcb: [0; 8],
-    turin: false,
-};
+/// The test file that keeps an instance serving: `serve`.
+const FW_CFG_TEST_MODE: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/test-mode/raw";
 
-fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
+/// Receive mode with the test chain and the fake PSP: the release receiver and its routes.
+fn receive(runtime: &tokio::runtime::Runtime, services: Vec<crate::supervise::Service>) -> Error {
     eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
-    let me = IDENTITY;
+    let station = endorsed().and_then(|reports| {
+        let build = crate::handoff::Build {
+            floors: vec![(reports.product(), handoff::ZERO_TCB)],
+            ..crate::handoff::Build::compiled(RELEASE)?
+        };
+        let station = crate::handoff::receive::Station::start(
+            build,
+            Arc::new(FixedPsp),
+            reports,
+            testing::roots(),
+        )?;
+        let locked = crate::confine::lock_devices(std::path::Path::new("/dev"))?;
+        eprintln!(
+            "triton-kbs-keyd: locked {} device nodes for root alone",
+            locked.len()
+        );
+        Ok((station, crate::config::server_names()?))
+    });
+    match station {
+        Ok((station, names)) => crate::handoff::receive::serve(runtime, services, station, &names),
+        Err(e) => e,
+    }
+}
+
+fn boot_once(
+    disk: &dyn Storage,
+    me: &Identity,
+    adopt: Option<&crate::handoff::adopt::Adopt>,
+) -> Result<(State, GenesisRecord)> {
+    eprintln!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let min = handoff::ZERO_TCB;
     // The same header rules as the release boot: only a blank header runs genesis.
     let header = boot::read_header(disk)?;
-    let booted = boot::start(disk, &header, &FixedPsp, &me, RELEASE, &min)?;
+    let booted = match adopt {
+        None => boot::start(disk, &header, &FixedPsp, me, RELEASE, &min)?,
+        Some(adopt) => boot::start_adopting(
+            disk,
+            &header,
+            &FixedPsp,
+            me,
+            RELEASE,
+            &min,
+            adopt,
+            &testing::roots(),
+        )?,
+    };
     let state = match header {
         Header::Blank => {
             eprintln!("triton-kbs-keyd: test: genesis formatted the data disk");
             booted.state
         }
+        Header::Sealed(_) if booted.origin == Origin::Adopted => booted.state,
         Header::Sealed(_) => {
             eprintln!(
                 "triton-kbs-keyd: test: unsealed TMK and opened the data disk ({:?})",
@@ -187,7 +248,7 @@ fn boot_once(disk: &dyn Storage) -> Result<(State, GenesisRecord)> {
             let (slot, generation) = boot::commit(
                 disk,
                 &FixedPsp,
-                &me,
+                me,
                 &booted.state,
                 booted.slot,
                 booted.generation,

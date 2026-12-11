@@ -2,6 +2,7 @@
 //! them and every RA-TLS leaf that the connection presented, then checks the genesis pin.
 //! `triton machine` runs the same checks before it trusts the KBS. Crypto checks come from `triton-attest`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use triton_attest::genesis::{
     MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls, parse_pin,
 };
+use triton_attest::handoff::SuccessorEntry;
+use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
 use triton_attest::{
     BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Revocations, Roots, Tcb,
     Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
@@ -36,6 +39,8 @@ pub const DEFAULT_GENESIS: &str = "";
 pub const GENESIS_PATH: &str = "/.well-known/triton-kbs/genesis";
 /// The path where the KBS answers a nonce with a fresh report.
 pub const EVIDENCE_PATH: &str = "/.well-known/triton-kbs/evidence";
+/// The path where the KBS serves its handoff chain from genesis.
+pub const CHAIN_PATH: &str = "/.well-known/triton-kbs/chain";
 const MAX_EVIDENCE_LEN: usize = 64 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -205,6 +210,24 @@ impl Policy<'_> {
     }
 }
 
+impl Policy<'_> {
+    /// Checks one VM that held the identity before the live one: its release is not revoked
+    /// and its TCB at the handoff meets the product's minimum.
+    fn check_holder(&self, holder: &Holder<'_>) -> triton_attest::Result<()> {
+        if self.revocations.revoked.iter().any(|r| r == holder.release) {
+            return Err(triton_attest::Error::Revoked(holder.release.to_owned()));
+        }
+        let min = self.min_for(holder.product);
+        if !holder.tcb.meets(&min) {
+            return Err(triton_attest::Error::Handoff(format!(
+                "the {} TCB {} of {} is below the minimum {min}",
+                holder.product, holder.tcb, holder.release
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// What the TLS connections to the KBS returned.
 pub struct Session {
     pub genesis: Vec<u8>,
@@ -213,6 +236,9 @@ pub struct Session {
     /// Every leaf the server presented, and the other certificates it sent.
     pub leaves: Vec<Vec<u8>>,
     pub chain: Vec<Vec<u8>>,
+    /// The handoff chain JSON, and the signed files of each release that an entry in it names.
+    pub handoffs: Vec<u8>,
+    pub signed: BTreeMap<String, SignedRelease>,
 }
 
 /// The evidence endpoint's answer. `report` is standard base64 of the raw report.
@@ -222,6 +248,17 @@ struct EvidenceResponse {
     report: String,
     vcek_pem: String,
     binding: String,
+}
+
+/// One verified step of the handoff chain.
+#[derive(Debug, Serialize)]
+pub struct Handoff {
+    pub generation: u64,
+    pub release: String,
+    pub measurement: String,
+    pub chip_id: String,
+    /// Whether the step moved the identity to another build under an approved successor entry.
+    pub upgrade: bool,
 }
 
 /// One verified RA-TLS leaf of the live endpoint.
@@ -236,7 +273,7 @@ pub struct Live {
     pub grants: u64,
     /// The hash of the handoff authority descriptor of the build that serves.
     pub handoff_authority: String,
-    /// Whether that hash is the descriptor of this CLI build: the release workflow alone.
+    /// Whether that hash is the descriptor of this CLI build.
     pub handoff_authority_known: bool,
     /// Whether it differs from the genesis authority. Only a handoff changes it.
     pub handoff_authority_rotated: bool,
@@ -259,6 +296,8 @@ pub struct Checked {
     pub handoff_authority_known: bool,
     pub product: String,
     pub chip_id: String,
+    /// Every handoff from genesis to the live instance, each verified under its sender's authority.
+    pub handoffs: Vec<Handoff>,
     /// Where the VCEK came from: the record (the host's certificate table) or AMD KDS.
     pub vcek_source: String,
     pub live: Vec<Live>,
@@ -313,8 +352,18 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
         raise: args.min_tcb.unwrap_or_default(),
     };
 
-    let session = fetch(&url).await?;
+    let mut session = fetch(&url).await?;
     check_host(&url, &session.leaves)?;
+    // An upgrade in the chain counts only for a release whose workflow signed its files.
+    let root = triton_release::sigstore::trusted_root()?;
+    for tag in entry_releases(&session.handoffs)? {
+        if !release::complete(&dir.join(&tag)) {
+            eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
+            release::fetch(&dir, &tag).await?;
+        }
+        let signed = release::signed(&dir, &tag, &root)?;
+        session.signed.insert(tag, signed);
+    }
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
     let kds = match record.vcek {
         Some(_) => None,
@@ -396,7 +445,10 @@ pub fn check(
     policy
         .check(&genesis)
         .context("verify the genesis record")?;
-    let own_authority = hex::encode(triton_attest::authority::descriptor().hash()?);
+    let own = triton_attest::authority::descriptor();
+    let own_authority = hex::encode(own.hash()?);
+    let end = walk(session, &record.doc, &genesis, &own, policy, roots)
+        .context("verify the handoff chain from genesis")?;
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
     }
@@ -407,9 +459,10 @@ pub fn check(
         policy
             .check(&v)
             .context("verify the live RA-TLS certificate")?;
+        check_chain_end(&end, &v, &binding).context("the live RA-TLS certificate")?;
         live.push(live_leaf(v, binding, &record.doc, &own_authority));
     }
-    let evidence = check_evidence(session, &record.doc, policy, roots)
+    let evidence = check_evidence(session, &record.doc, policy, roots, &end)
         .context("verify the evidence answer to a fresh nonce")?;
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
@@ -422,7 +475,18 @@ pub fn check(
         handoff_authority_known: record.doc.handoff_authority == own_authority,
         handoff_authority: record.doc.handoff_authority.clone(),
         product: genesis.product.to_string(),
-        chip_id: hex::encode(genesis.chip_id),
+        chip_id: hex::encode(&genesis.chip_id),
+        handoffs: end
+            .steps
+            .iter()
+            .map(|s| Handoff {
+                generation: s.record.generation,
+                release: s.record.to.release.clone(),
+                measurement: s.record.to.measurement.clone(),
+                chip_id: s.record.to.chip_id.clone(),
+                upgrade: s.upgrade,
+            })
+            .collect(),
         vcek_source: vcek_source.into(),
         live,
         nonce: hex::encode(session.nonce),
@@ -440,6 +504,7 @@ fn check_evidence(
     doc: &GenesisDoc,
     policy: &Policy<'_>,
     roots: &Roots,
+    end: &End,
 ) -> anyhow::Result<Verified> {
     let answer: EvidenceResponse =
         serde_json::from_slice(&session.evidence).context("parse the evidence answer")?;
@@ -464,6 +529,7 @@ fn check_evidence(
             Ok((v, binding)) => {
                 check_binding_keys(&binding, doc)?;
                 policy.check(&v)?;
+                check_chain_end(end, &v, &binding)?;
                 return Ok(v);
             }
             Err(e) => last = Some(e),
@@ -473,6 +539,91 @@ fn check_evidence(
         || anyhow::anyhow!("the session has no leaf"),
         anyhow::Error::new,
     ))
+}
+
+/// The release tags of the successor entries in a chain.
+fn entry_releases(json: &[u8]) -> anyhow::Result<Vec<String>> {
+    let chain = Chain::from_json(json).context("parse the handoff chain")?;
+    let mut tags = Vec::new();
+    for link in &chain.records {
+        if !link.entry.is_empty() {
+            let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
+            tags.push(entry.release.as_str().to_owned());
+        }
+    }
+    tags.sort();
+    tags.dedup();
+    Ok(tags)
+}
+
+/// The fetched chain. A KBS without the chain route gets the empty chain of its genesis
+/// record, and the live binding must then name generation 0.
+fn chain_or_empty(fetched: Option<Vec<u8>>, genesis: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if let Some(chain) = fetched {
+        return Ok(chain);
+    }
+    let record = GenesisRecord::from_json(genesis).context("parse the genesis record")?;
+    let empty = Chain {
+        genesis: record.hash()?,
+        records: Vec::new(),
+    };
+    Ok(empty.to_json()?)
+}
+
+/// Walks the chain from the verified genesis. This build knows its own authority descriptor.
+fn walk(
+    session: &Session,
+    doc: &GenesisDoc,
+    genesis: &Verified,
+    own: &triton_attest::authority::Descriptor,
+    policy: &Policy<'_>,
+    roots: &Roots,
+) -> anyhow::Result<End> {
+    let chain = Chain::from_json(&session.handoffs).context("parse the handoff chain")?;
+    let genesis_chip: [u8; 64] = genesis
+        .chip_id
+        .as_slice()
+        .try_into()
+        .context("the genesis chip ID")?;
+    let release = |tag: &str| session.signed.get(tag).cloned();
+    let holder = |holder: &Holder<'_>| policy.check_holder(holder);
+    let end = Walk {
+        genesis: doc,
+        genesis_measurement: genesis.measurement,
+        genesis_chip,
+        roots,
+        authorities: std::slice::from_ref(own),
+        release: &release,
+        holder: &holder,
+    }
+    .verify(&chain)?;
+    Ok(end)
+}
+
+/// A live report and its binding doc must be the instance at the end of the chain.
+fn check_chain_end(end: &End, v: &Verified, binding: &BindingDoc) -> anyhow::Result<()> {
+    ensure!(
+        binding.generation == end.generation && binding.chain_head == hex::encode(end.head),
+        "it names generation {} and chain head {}, and the chain ends at generation {} with \
+         head {}",
+        binding.generation,
+        binding.chain_head,
+        end.generation,
+        hex::encode(end.head)
+    );
+    ensure!(
+        binding.handoff_authority == end.handoff_authority,
+        "it names handoff authority {}, and the chain gives {}",
+        binding.handoff_authority,
+        end.handoff_authority
+    );
+    ensure!(
+        v.release == end.release
+            && hex::encode(v.measurement) == end.measurement
+            && hex::encode(&v.chip_id) == end.chip_id,
+        "its release, MEASUREMENT or chip is not the receiver of the last handoff"
+    );
+    Ok(())
 }
 
 fn check_binding_keys(binding: &BindingDoc, doc: &GenesisDoc) -> anyhow::Result<()> {
@@ -633,6 +784,20 @@ pub fn render(c: &Checked) -> String {
         c.chip_id,
         c.vcek_source
     );
+    for h in &c.handoffs {
+        out.push_str(&format!(
+            "handoff      generation {} to {} measurement {} chip {}: {}\n",
+            h.generation,
+            h.release,
+            h.measurement,
+            h.chip_id,
+            if h.upgrade {
+                "an approved successor release"
+            } else {
+                "the same build"
+            }
+        ));
+    }
     for l in &c.live {
         out.push_str(&format!(
             "live         {} measurement {} tcb {} generation {} chain head {} grants {}: signed by the genesis CA\n",
@@ -643,9 +808,9 @@ pub fn render(c: &Checked) -> String {
             l.handoff_authority,
             authority_label(l.handoff_authority_known),
             if l.handoff_authority_rotated {
-                "rotated since genesis by a handoff"
+                "rotated since genesis, verified through the handoff chain"
             } else {
-                "the genesis authority"
+                "the genesis authority, verified through the handoff chain"
             }
         ));
     }
@@ -708,6 +873,11 @@ async fn fetch(url: &str) -> anyhow::Result<Session> {
     let evidence = http::get_bounded(&client, &target, MAX_EVIDENCE_LEN)
         .await
         .context("fetch the evidence")?;
+    let target = format!("{url}{CHAIN_PATH}");
+    let handoffs = http::get_bounded_if_found(&client, &target, MAX_CHAIN_LEN)
+        .await
+        .context("fetch the handoff chain")?;
+    let handoffs = chain_or_empty(handoffs, &genesis)?;
     let (leaves, chain) = capture.take();
     Ok(Session {
         genesis,
@@ -715,6 +885,8 @@ async fn fetch(url: &str) -> anyhow::Result<Session> {
         nonce,
         leaves,
         chain,
+        handoffs,
+        signed: BTreeMap::new(),
     })
 }
 
@@ -875,7 +1047,35 @@ pub(crate) mod tests {
             nonce: NONCE,
             leaves: leaves.iter().map(|l| l.to_vec()).collect(),
             chain: vec![CA.to_vec()],
+            handoffs: empty_chain(record),
+            signed: BTreeMap::new(),
         }
+    }
+
+    /// The chain of an instance at generation 0: no record.
+    fn empty_chain(record: &[u8]) -> Vec<u8> {
+        let genesis = GenesisRecord::from_json(record)
+            .and_then(|r| r.hash())
+            .unwrap_or([0; 64]);
+        Chain {
+            genesis,
+            records: Vec::new(),
+        }
+        .to_json()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_kbs_without_the_chain_route_has_the_empty_chain() {
+        // A fetched chain stays as it came.
+        assert_eq!(chain_or_empty(Some(b"x".to_vec()), GENESIS).unwrap(), b"x");
+        // A missing route gives the chain that a generation 0 binding must name.
+        let chain = chain_or_empty(None, GENESIS).unwrap();
+        assert_eq!(chain, empty_chain(GENESIS));
+        let mut s = session(GENESIS, &[LEAF]);
+        s.handoffs = chain;
+        run_with(&s, &good_releases(), test_floor).unwrap();
+        assert!(chain_or_empty(None, b"{}").is_err());
     }
 
     fn test_floor(_: Product) -> Tcb {
@@ -933,7 +1133,7 @@ pub(crate) mod tests {
         assert!(c.live[0].handoff_authority_known);
         assert!(!c.live[0].handoff_authority_rotated);
         assert!(text.contains(&format!(
-            "authority    {} live (the release workflow): the genesis authority\n",
+            "authority    {} live (the release workflow): the genesis authority, verified through the handoff chain\n",
             c.handoff_authority
         )));
         assert!(text.contains(&format!(
@@ -988,7 +1188,7 @@ pub(crate) mod tests {
             "authority    {own} at genesis (the release workflow)\n"
         )));
         assert!(text.contains(&format!(
-            "authority    {other} live (unknown to this triton build): rotated since genesis by a handoff\n"
+            "authority    {other} live (unknown to this triton build): rotated since genesis, verified through the handoff chain\n"
         )));
         // A later generation with the genesis authority is not a rotation.
         let same = BindingDoc {
@@ -1040,13 +1240,17 @@ pub(crate) mod tests {
         s.evidence = evidence_with(LEAF, NONCE, |b| b.chain_head = "ef".repeat(64));
         let err = run_with(&s, &good_releases(), test_floor).unwrap_err();
         assert!(format!("{err:#}").contains("chain_head"), "{err:#}");
-        // After a handoff the evidence may name a successor's authority.
+        // A later generation must be the end of the chain that the KBS served.
         s.evidence = evidence_with(LEAF, NONCE, |b| {
             b.generation = 1;
             b.chain_head = "ef".repeat(64);
             b.handoff_authority = "b8".repeat(64);
         });
-        run_with(&s, &good_releases(), test_floor).unwrap();
+        let err = run_with(&s, &good_releases(), test_floor).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the chain ends at generation 0"),
+            "{err:#}"
+        );
     }
 
     #[test]
@@ -1079,6 +1283,36 @@ pub(crate) mod tests {
         for p in Product::ALL {
             assert_eq!(policy.min_for(p), triton_attest::tcb::floor(p), "{p}");
         }
+    }
+
+    #[test]
+    fn a_holder_in_the_chain_meets_the_revocations_and_the_tcb_minimum() {
+        let r = good_releases();
+        let none = Revocations::default();
+        let measurement = hex::encode(testing::ReportFields::default().measurement);
+        let holder = Holder {
+            release: "kbs-v0.1.0",
+            measurement: &measurement,
+            product: Product::Milan,
+            tcb: testing::TCB,
+        };
+        let mut policy = Policy {
+            releases: &r,
+            revocations: &none,
+            floor: test_floor,
+            raise: TcbRaise::default(),
+        };
+        policy.check_holder(&holder).unwrap();
+        // A release that was revoked after it held the identity.
+        let revoked = Revocations::from_json(br#"{"version":1,"revoked":["kbs-v0.1.0"]}"#).unwrap();
+        policy.revocations = &revoked;
+        let err = policy.check_holder(&holder).unwrap_err();
+        assert!(err.to_string().contains("kbs-v0.1.0 is revoked"), "{err}");
+        // A holder below the product's minimum.
+        policy.revocations = &none;
+        policy.floor = triton_attest::tcb::floor;
+        let err = policy.check_holder(&holder).unwrap_err();
+        assert!(err.to_string().contains("below the minimum"), "{err}");
     }
 
     #[test]

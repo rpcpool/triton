@@ -1,5 +1,6 @@
 //! `triton kbs`: check the confidential KBS before you trust it with secrets.
 
+pub mod entry;
 mod http;
 pub mod release;
 pub mod verify;
@@ -27,6 +28,9 @@ pub enum Command {
     /// SHA256SUMS, and save it for `verify` and `machine`.
     #[command(after_help = EXAMPLES)]
     FetchRelease(FetchArgs),
+    /// Write and check a successor entry: the approval of an upgrade handoff.
+    #[command(subcommand)]
+    Entry(entry::Command),
 }
 
 #[derive(clap::Args)]
@@ -41,6 +45,7 @@ pub struct FetchArgs {
 pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Verify(args) => verify::run(args).await,
+        Command::Entry(command) => entry::run(command).await,
         Command::FetchRelease(args) => {
             let dir = match args.measurements {
                 Some(d) => d,

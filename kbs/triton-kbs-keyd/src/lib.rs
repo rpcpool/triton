@@ -63,6 +63,11 @@ pub enum Error {
         "no data disk header slot holds a usable sealed TMK; a handoff or recovery is required"
     )]
     NoUsableSlot,
+    #[error(
+        "rollback refused: {0}; the newest header slot is lost, and the identity returns to \
+         this disk by handoff from an instance that holds it"
+    )]
+    Rollback(String),
     #[error("data disk header: {0}")]
     Header(String),
     #[error("data disk: {0}")]

@@ -752,7 +752,10 @@ jobs:
 
       - name: Boot the release and test initrds
         run: |
-          set -euo pipefail
+          set -eEuo pipefail
+          # A failed command names its line. A failed check names itself with `bad`.
+          trap 'echo "::error::boot smoke: line $LINENO failed: $BASH_COMMAND" >&2' ERR
+          bad() { echo "::error::boot smoke: $*" >&2; exit 1; }
           forbidden='Kernel panic|Attempted to kill init|panicked at|triton-kbs-keyd: fatal: panic at'
           # The launcher's user-mode network: outbound blocked, the guest listener forwarded to a local port.
           fwd=18443
@@ -774,6 +777,7 @@ jobs:
             local url="https://kbs.ontriton.io:$fwd/.well-known/triton-kbs"
             for _ in $(seq 900); do
               if curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-genesis.json "$url/genesis"; then
+                curl -sfk --max-time 5 --resolve "kbs.ontriton.io:$fwd:127.0.0.1" -o fwd-chain.json "$url/chain" || true
                 openssl s_client -connect "127.0.0.1:$fwd" -servername kbs.ontriton.io < /dev/null 2> /dev/null |
                   openssl x509 -noout -ext subjectAltName > fwd-san.txt
                 # The test key holder waits for this nonce. The front that serves it is the released one.
@@ -791,7 +795,7 @@ jobs:
           boot() {
             local initrd=$1 status=0 cpid
             shift
-            rm -f fwd-genesis.json fwd-san.txt fwd-evidence.json
+            rm -f fwd-genesis.json fwd-san.txt fwd-evidence.json fwd-chain.json
             client & cpid=$!
             local net=("${nic[@]}")
             if [ "${NONIC:-0}" = 1 ]; then net=(); fi
@@ -1032,7 +1036,7 @@ jobs:
           fatal 'shutdown requested by the test boot'
           test "$(head -c 8 data.img)" = TKBSDISK
           # The grant of the handoff probe sealed its count into slot B.
-          test "$(tail -c +4097 data.img | head -c 8)" = TKBSDISK
+          test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
           first=$(uuid)
           test -n "$first"
           echo '::endgroup::'
@@ -1053,7 +1057,7 @@ jobs:
           # The resource that the genesis boot wrote is still on the encrypted disk.
           grep -Fx 'triton-kbs-keyd: test: writer resource from an earlier boot survived the restart' console.log
           if grep -E 'genesis formatted|header is blank|wrote the genesis record|ignored|unusable' console.log; then exit 1; fi
-          test "$(tail -c +4097 data.img | head -c 8)" = TKBSDISK
+          test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
           test "$(uuid)" = "$first"
           echo '::endgroup::'
 
@@ -1075,18 +1079,19 @@ jobs:
             test "$(sha256sum < "$1")" != "$before"
           }
 
-          echo '::group::Test initrd, newest slot corrupted'
+          echo '::group::Test initrd, newest slot corrupted after a grant'
+          # Slot B holds the count of the last grant. Slot A is older, so the boot refuses it.
           cp data.img fallback.img
           corrupt fallback.img 4096
+          head -c 8192 fallback.img > fallback.header
           # shellcheck disable=SC2046
           boot $test $(disk fallback.img)
           grep -Fx 'triton-kbs-keyd: data disk slot B ignored: the seal does not open on this chip and firmware' console.log
           grep -Fx 'triton-kbs-keyd: data disk slot A generation 3' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 4' console.log
-          grep -Fx 'triton-kbs-keyd: test: boot count 3' console.log
-          grep -Fx 'triton-kbs-keyd: test: kbs probes passed' console.log
-          test "$(uuid)" = "$first"
-          test "$(genesis)" = "$first_genesis"
+          fatal 'rollback refused: the sealed state holds generation 0 with 1 grants, and this build sealed generation 0 with 2 grants on this disk before; the newest header slot is lost, and the identity returns to this disk by handoff from an instance that holds it'
+          if grep -E 'test: (resealed|boot count)' console.log; then bad "a slot below the floor booted"; fi
+          no_trustee
+          cmp fallback.header <(head -c 8192 fallback.img)
           echo '::endgroup::'
 
           echo '::group::Test initrd, reopen from slot B'
@@ -1096,6 +1101,161 @@ jobs:
           grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 5' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 3' console.log
           if grep -E 'ignored|unusable' console.log; then exit 1; fi
+          echo '::endgroup::'
+
+          # Keeps a test VM serving until the runner sends the forwarded nonce. It runs no probe.
+          printf serve > test-mode.txt
+          testmode() { echo "-fw_cfg name=opt/one.triton/test-mode,file=test-mode.txt"; }
+          binding() { jq -r ".binding | fromjson | .$1" fwd-evidence.json; }
+
+          echo '::group::Test initrd, older slot at the same count'
+          cp data.img same.img
+          # shellcheck disable=SC2046
+          boot $test $(disk same.img) $(testmode)
+          grep -Fx 'triton-kbs-keyd: data disk slot B generation 6' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 7' console.log
+          grep -Fx 'triton-kbs-keyd: generation 0 with 3 grants' console.log
+          grep -Fx 'triton-kbs-keyd: test: the runner stopped this boot' console.log
+          if grep -F 'kbs probes passed' console.log; then bad "a serve-only boot ran the probes"; fi
+          # Slot A is newer and holds the same count, so the boot falls back to slot B.
+          corrupt same.img 0
+          # shellcheck disable=SC2046
+          boot $test $(disk same.img) $(testmode)
+          grep -Fx 'triton-kbs-keyd: data disk slot A ignored: the seal does not open on this chip and firmware' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot B generation 6' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 7' console.log
+          grep -Fx 'triton-kbs-keyd: generation 0 with 3 grants' console.log
+          test "$(binding generation)" = 0
+          test "$(binding grants)" = 3
+          echo '::endgroup::'
+
+          echo '::group::Two test VMs, a same-build handoff'
+          # The sender serves the disk on one port. The receiver boots in receive mode on another.
+          cp data.img sender.img
+          printf receive > boot-mode.txt
+          vm() {
+            local name=$1 port=$2
+            shift 2
+            nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 900 qemu-system-x86_64 \
+              -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
+              -nodefaults -display none -monitor none -no-reboot \
+              -kernel image/bzImage -initrd "$test" -append "$(cat image/cmdline)" \
+              -netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:443" \
+              -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile= \
+              "$@" -serial "file:$name.raw"
+          }
+          at() { local port=$1 path=$2; shift 2; curl -sfk --max-time 30 --resolve "kbs.ontriton.io:$port:127.0.0.1" "$@" "https://kbs.ontriton.io:$port/.well-known/triton-kbs/$path"; }
+          # Waits until the VM behind the port answers HTTPS with any status.
+          up() {
+            for _ in $(seq 600); do
+              if [ "$(curl -sk --max-time 5 --resolve "kbs.ontriton.io:$1:127.0.0.1" -o /dev/null -w '%{http_code}' "https://kbs.ontriton.io:$1/" || true)" != 000 ]; then return 0; fi
+              sleep 1
+            done
+            return 1
+          }
+          evidence() { at "$1" "evidence?nonce=$2" -o "$3"; jq -r ".binding | fromjson | \"\\(.generation) \\(.grants)\"" "$3"; }
+          # shellcheck disable=SC2046
+          vm sender 18445 $(disk sender.img) $(testmode) & sender_pid=$!
+          vm receiver 18446 -fw_cfg name=opt/one.triton/boot-mode,file=boot-mode.txt & receiver_pid=$!
+          up 18445
+          up 18446
+          at 18445 genesis -o sender-genesis.json
+          at 18445 chain -o sender-chain.json
+          before=$(evidence 18445 "$(printf 'e1%.0s' $(seq 32))" before.json)
+          test "$before" = '0 3' || bad "the sender names generation and grants $before, not 0 3"
+          at 18445 handoff/nonce -o nonce.json
+          genesis_id=$(jq -r '.doc | fromjson | .genesis_id' sender-genesis.json)
+          at 18446 "handoff/offer?genesis_id=$genesis_id&nonce=$(jq -r .nonce nonce.json)" -o offer.json
+          at 18445 handoff/grant -H 'content-type: application/json' --data-binary @offer.json -o grant.json
+          python3 - <<'PY'
+          import base64, json
+          b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+          grant = json.load(open("grant.json"))
+          accept = {k: grant[k] for k in ("record", "report", "vcek", "sealed")}
+          accept["genesis"] = b64(open("sender-genesis.json", "rb").read())
+          json.dump(accept, open("accept.json", "w"))
+          record = base64.urlsafe_b64decode(accept["record"] + "=" * (-len(accept["record"]) % 4))
+          changed = record.replace(b'"generation":1', b'"generation":2')
+          assert changed != record
+          json.dump(dict(accept, record=b64(changed)), open("accept-bad.json", "w"))
+          PY
+          # A changed record gets 403, and the receiver stays open for the true grant.
+          code=$(at 18446 handoff/accept -H 'content-type: application/json' --data-binary @accept-bad.json -o /dev/null -w '%{http_code}' || true)
+          test "$code" = 403 || bad "a changed record got $code, not 403"
+          at 18446 handoff/accept -H 'content-type: application/json' --data-binary @accept.json -o accepted.json
+          wait "$receiver_pid"
+          tr -d '\r' < receiver.raw | sed 's/^\[[^]]*\] //' > receiver.log
+          cat receiver.log
+          grep -Fx 'triton-kbs-keyd: boot mode receive: the data disk stays closed' receiver.log
+          grep -Fx 'triton-kbs-keyd: receive mode: no identity and no data disk; waiting for a grant' receiver.log
+          grep -Fx 'triton-kbs-keyd: fatal: shutdown requested by the accepted handoff; powering off' receiver.log
+          grep -F 'reboot: Power down' receiver.log
+          # The kernel's own device-mapper init line is fine. A receiver opens no dm target.
+          if grep -E "$forbidden|EXT4-fs|device-mapper: (integrity|crypt)" receiver.log; then bad "the receiver opened a disk or failed"; fi
+          # The sender keeps the identity at generation 0 with one more grant, on a new leaf.
+          for _ in $(seq 120); do
+            if after=$(evidence 18445 "$(printf 'e2%.0s' $(seq 32))" after.json) && test "$after" = '0 4'; then break; fi
+            sleep 1
+          done
+          test "$after" = '0 4' || bad "after the grant the sender names $after, not 0 4"
+          at 18445 "evidence?nonce=$forwarded_nonce" -o /dev/null
+          wait "$sender_pid"
+          tr -d '\r' < sender.raw | sed 's/^\[[^]]*\] //' > sender.log
+          cat sender.log
+          grep -Fx 'triton-kbs-keyd: test: the runner stopped this boot' sender.log
+          if grep -E "$forbidden" sender.log; then bad "the sender failed"; fi
+          # The driver adds the link to the sender's chain and passes it with the seal.
+          python3 - <<'PY'
+          import base64, hashlib, json, struct
+          d = lambda text: base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+          grant, accepted = json.load(open("grant.json")), json.load(open("accepted.json"))
+          chain = json.load(open("sender-chain.json"))
+          assert chain["records"] == []
+          chain["records"].append({
+              "accept_report": accepted["report"], "accept_vcek": accepted["vcek"],
+              "approval": "", "entry": "",
+              "record": grant["record"], "report": grant["report"], "vcek": grant["vcek"],
+          })
+          seal = d(accepted["seal"])
+          head = struct.pack("<I", len(seal))
+          open("adopt.bin", "wb").write(b"TKBSADPT" + head + seal + json.dumps(chain).encode())
+          json.dump(chain, open("adopt-chain.json", "w"))
+          open("head.txt", "w").write(hashlib.sha512(b"triton-kbs/v1 handoff-record" + d(grant["record"])).hexdigest())
+          record = d(grant["record"]).replace(b'"generation":1', b'"generation":2')
+          assert record != d(grant["record"])
+          chain["records"][0]["record"] = base64.urlsafe_b64encode(record).rstrip(b"=").decode()
+          open("adopt-bad.bin", "wb").write(b"TKBSADPT" + head + seal + json.dumps(chain).encode())
+          PY
+          echo '::endgroup::'
+
+          adopt() { echo "-fw_cfg name=opt/one.triton/adopt-seal,file=$1"; }
+
+          echo '::group::Test initrd, a changed record in the adopted chain'
+          cp sender.img changed.img
+          head -c 8192 changed.img > changed.header
+          # shellcheck disable=SC2046
+          boot $test $(disk changed.img) $(adopt adopt-bad.bin) $(testmode)
+          grep -E 'triton-kbs-keyd: fatal: .*(handoff|chain|record)' console.log
+          if grep -E 'generation 1 with|test: (resealed|boot count)' console.log; then bad "a changed record in the chain was adopted"; fi
+          cmp changed.header <(head -c 8192 changed.img)
+          echo '::endgroup::'
+
+          echo '::group::Test initrd, the receiver adopts the identity at generation 1'
+          cp sender.img receiver.img
+          # shellcheck disable=SC2046
+          boot $test $(disk receiver.img) $(adopt adopt.bin) $(testmode)
+          grep -xE 'triton-kbs-keyd: adopted generation 1 into data disk slot [AB] generation [0-9]+' console.log
+          grep -xE 'triton-kbs-keyd: generation 1 with [0-9]+ grants' console.log
+          test "$(genesis)" = "$first_genesis"
+          test "$(binding generation)" = 1
+          test "$(binding chain_head)" = "$(cat head.txt)"
+          jq -e --slurpfile a adopt-chain.json '. == $a[0]' fwd-chain.json
+          # A second boot reads the chain from the data area without the seal.
+          # shellcheck disable=SC2046
+          boot $test $(disk receiver.img) $(testmode)
+          grep -xE 'triton-kbs-keyd: generation 1 with [0-9]+ grants' console.log
+          test "$(binding chain_head)" = "$(cat head.txt)"
+          test "$(jq '.records | length' fwd-chain.json)" = 1
           echo '::endgroup::'
 
           echo '::group::Test initrd, a malformed guest VCEK list'
