@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls};
 use triton_attest::handoff::SuccessorEntry;
 use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
+use triton_attest::series::{HOST_TEMPLATE, check_host as check_series_host};
 use triton_attest::{
     BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Revocations, Roots, Tcb,
     Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
@@ -330,15 +331,68 @@ pub struct Checked {
 /// Resolves the series once, runs every check against its KBS and handles the pin of that
 /// series. The result holds the genesis CA that `triton machine` hands to the guest.
 pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
-    establish_for(args, |_| Ok(())).await
+    establish_at(args, &Target::Resolved).await
 }
 
-/// `establish` with a last check of the caller. A KBS that `accept` refuses leaves no pin and
-/// no generation floor.
-pub async fn establish_for(
-    args: &TrustArgs,
-    accept: impl FnOnce(&Checked) -> anyhow::Result<()>,
-) -> anyhow::Result<Checked> {
+/// Which KBS a command talks to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The KBS of the series that the flags, the config file or the pointer name.
+    Resolved,
+    /// The one KBS that a machine reads: its URL and its genesis CA certificate, PEM.
+    Recorded { url: String, ca: String },
+}
+
+impl Target {
+    /// The trust flags that reach this target. A URL or series flag that names another KBS
+    /// than the recorded one is refused, so a write never lands where the machine does not read.
+    fn flags(&self, flags: &TrustArgs) -> anyhow::Result<TrustArgs> {
+        let mut out = flags.clone();
+        let Self::Recorded { url: recorded, .. } = self else {
+            return Ok(out);
+        };
+        if let Some(url) = flags.url.as_deref().filter(|u| !u.is_empty()) {
+            ensure!(
+                check_url(url)? == *recorded,
+                "the KBS URL {url} is not {recorded}, the KBS that the machine reads"
+            );
+        }
+        out.url = Some(check_url(recorded)?);
+        if let Some(label) = flags.series.as_deref().filter(|s| !s.is_empty()) {
+            let host = reqwest::Url::parse(recorded)?;
+            check_series_host(HOST_TEMPLATE, label, host.host_str().unwrap_or_default())
+                .with_context(|| {
+                    format!(
+                        "KBS series {label} is not the series of {recorded}, the KBS that the \
+                         machine reads"
+                    )
+                })?;
+        }
+        Ok(out)
+    }
+
+    /// Requires that the verified KBS is this target: for a record, the same URL and genesis CA.
+    fn check(&self, checked: &Checked) -> anyhow::Result<()> {
+        let Self::Recorded { url, ca } = self else {
+            return Ok(());
+        };
+        ensure!(
+            checked.url == *url,
+            "the verified KBS is {}, and the machine reads {url}",
+            checked.url
+        );
+        ensure!(
+            checked.ca_certificate.trim() == ca.trim(),
+            "the KBS at {url} has another genesis CA than the one in the machine's init-data: \
+             the machine does not trust this KBS identity"
+        );
+        Ok(())
+    }
+}
+
+/// `establish` for the KBS in `wanted`. A KBS that is not the target leaves no pin and no generation floor.
+pub async fn establish_at(args: &TrustArgs, wanted: &Target) -> anyhow::Result<Checked> {
+    let args = &wanted.flags(args)?;
     if let Some(url) = &args.url {
         check_url(url)?;
     }
@@ -417,19 +471,19 @@ pub async fn establish_for(
         args.tofu,
         &path,
     )?;
-    commit(&mut checked, action, &path, &floor::root()?, accept)?;
+    commit(&mut checked, action, &path, &floor::root()?, wanted)?;
     Ok(checked)
 }
 
-/// Asks `accept`, then stores what this run trusts: a first-use pin and the generation floor.
+/// Checks the target, then stores what this run trusts: a first-use pin and the generation floor.
 fn commit(
     checked: &mut Checked,
     action: PinAction,
     config: &Path,
     floor_root: &Path,
-    accept: impl FnOnce(&Checked) -> anyhow::Result<()>,
+    target: &Target,
 ) -> anyhow::Result<()> {
-    accept(checked)?;
+    target.check(checked)?;
     checked.pin = match action {
         PinAction::Matched => "matched".into(),
         PinAction::Trust => {
@@ -1585,25 +1639,103 @@ pub(crate) mod tests {
         assert_eq!(groups, [rustls::NamedGroup::secp384r1]);
     }
 
+    /// The trust flags of `args`, without what the environment of the test run selects.
+    fn trust(args: &[&str]) -> TrustArgs {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            trust: TrustArgs,
+        }
+        let mut argv = vec!["t"];
+        argv.extend(args);
+        let mut trust = Cli::try_parse_from(argv).unwrap().trust;
+        if !args.contains(&"--series") {
+            trust.series = None;
+        }
+        if !args.contains(&"--kbs-url") {
+            trust.url = None;
+        }
+        trust
+    }
+
+    const KBS_A: &str = "https://kbs-a.ontriton.io";
+
+    fn recorded(ca: &str) -> Target {
+        Target::Recorded {
+            url: KBS_A.into(),
+            ca: ca.into(),
+        }
+    }
+
     #[test]
-    fn a_refused_kbs_leaves_no_pin_and_no_floor() {
+    fn a_recorded_target_takes_only_flags_that_name_it() {
+        let target = recorded("ca");
+        // No flag: the recorded URL, so the config series and the pointer are never asked.
+        let t = target.flags(&trust(&[])).unwrap();
+        assert_eq!((t.url.as_deref(), t.series), (Some(KBS_A), None));
+        // Flags that name the same KBS pass. The series flag stays for the record check.
+        let same = trust(&["--kbs-url", "https://kbs-a.ontriton.io/", "--series", "a"]);
+        let t = target.flags(&same).unwrap();
+        assert_eq!(
+            (t.url.as_deref(), t.series.as_deref()),
+            (Some(KBS_A), Some("a"))
+        );
+        // Another series or URL is refused before any request.
+        let err = target.flags(&trust(&["--series", "b"])).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("KBS series b is not"),
+            "{err:#}"
+        );
+        let other = trust(&["--kbs-url", "https://kbs-b.ontriton.io"]);
+        let err = target.flags(&other).unwrap_err().to_string();
+        assert!(err.contains("the KBS that the machine reads"), "{err}");
+        let http = trust(&["--kbs-url", "http://kbs-a.ontriton.io"]);
+        assert!(target.flags(&http).is_err());
+        // A resolved target keeps every flag.
+        let b = trust(&["--series", "b"]);
+        let t = Target::Resolved.flags(&b).unwrap();
+        assert_eq!((t.url, t.series.as_deref()), (None, Some("b")));
+    }
+
+    #[test]
+    fn a_kbs_that_is_not_the_target_leaves_no_pin_and_no_floor() {
         let dir = tempfile::tempdir().unwrap();
         let (config, floors) = (dir.path().join("config.toml"), dir.path().join("floors"));
         let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
-        let refuse = |_: &Checked| bail!("another genesis CA");
-        let err = commit(&mut c, PinAction::Trust, &config, &floors, refuse).unwrap_err();
-        assert!(err.to_string().contains("another genesis CA"), "{err}");
-        assert!(!config.exists() && !floors.exists());
-        // A matched pin is no reason to raise the floor for a refused KBS either.
-        let refuse = |_: &Checked| bail!("another genesis CA");
-        assert!(commit(&mut c, PinAction::Matched, &config, &floors, refuse).is_err());
-        assert!(!floors.exists());
-        // An accepted KBS gets both.
-        commit(&mut c, PinAction::Trust, &config, &floors, |_| Ok(())).unwrap();
+        c.url = KBS_A.into();
+        let ca = c.ca_certificate.clone();
+        // The same URL under another genesis CA is another identity. So is another URL.
+        let other_ca = recorded(&ca.replacen("MII", "MIJ", 1));
+        let other_url = Target::Recorded {
+            url: "https://kbs-b.ontriton.io".into(),
+            ca: ca.clone(),
+        };
+        for (target, want) in [
+            (&other_ca, "another genesis CA"),
+            (&other_url, "the machine reads"),
+        ] {
+            for action in [PinAction::Trust, PinAction::Matched] {
+                let err = commit(&mut c, action, &config, &floors, target).unwrap_err();
+                assert!(err.to_string().contains(want), "{err}");
+                assert!(!config.exists() && !floors.exists());
+            }
+        }
+        // The recorded KBS gets both, and so does a resolved one.
+        let own = recorded(&format!("{ca}\n"));
+        commit(&mut c, PinAction::Trust, &config, &floors, &own).unwrap();
         let saved = std::fs::read_to_string(&config).unwrap();
         assert!(saved.contains(&c.genesis), "{saved}");
         assert!(floors.join(&c.genesis).exists());
         assert!(c.pin.starts_with("trusted on first use"), "{}", c.pin);
+        commit(
+            &mut c,
+            PinAction::Matched,
+            &config,
+            &floors,
+            &Target::Resolved,
+        )
+        .unwrap();
     }
 
     #[tokio::test]

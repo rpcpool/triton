@@ -7,15 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context as _, bail};
-use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE,
-};
+use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use triton_machine_image::{Digest, Verifier};
 
 use super::api::Client;
-use super::registry::{Creds, MAX_MANIFEST, Reference, Resolver, read_capped};
+use super::apicred::ApiCredential;
+use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, read_capped};
 
 /// The Triton Machines registry. The scheduler's `--owner-registry` names the same host.
 pub const DEFAULT_REGISTRY: &str = "registry.ontriton.io";
@@ -59,16 +58,20 @@ pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
     } else {
         registry_creds(client, &args.registry).await
     };
-    push(&Resolver::new()?, &args, &owner, fallback).await
+    push(&Resolver::new()?, &args, &owner, fallback.as_ref()).await
 }
 
 /// A scheduler-minted push token for `registry`. Docker credentials still win when they exist.
-async fn registry_creds(client: &Client, registry: &str) -> Option<Creds> {
+async fn registry_creds(client: &Client, registry: &str) -> Option<ApiCredential> {
     match client.registry_push_token().await {
-        Ok(t) if t.registry == registry.trim_end_matches('/') => Some(Creds {
-            username: t.username,
-            secret: t.token,
-        }),
+        Ok(t) if t.registry == registry.trim_end_matches('/') => {
+            let bound = ApiCredential::new(&t.registry, &t.username, &t.token);
+            bound
+                .inspect_err(|e| {
+                    eprintln!("note: the scheduler's registry token is unusable: {e:#}")
+                })
+                .ok()
+        }
         Ok(t) => {
             eprintln!(
                 "note: the scheduler issues tokens for {}, not {registry}",
@@ -125,7 +128,7 @@ async fn push(
     resolver: &Resolver,
     args: &Args,
     owner: &str,
-    fallback: Option<Creds>,
+    fallback: Option<&ApiCredential>,
 ) -> anyhow::Result<Pushed> {
     let (layout, mut hint) = match parse_source(&args.source) {
         Source::Docker(r) => {
@@ -483,7 +486,7 @@ struct Session<'a> {
     resolver: &'a Resolver,
     base: reqwest::Url,
     repo: String,
-    auth: Option<String>,
+    access: Access<'a>,
 }
 
 impl<'a> Session<'a> {
@@ -491,7 +494,7 @@ impl<'a> Session<'a> {
         resolver: &'a Resolver,
         dest: &Reference,
         plain_http: bool,
-        fallback: Option<Creds>,
+        fallback: Option<&'a ApiCredential>,
     ) -> anyhow::Result<Self> {
         let base = reqwest::Url::parse(&dest.url(plain_http))?;
         let ping = base.join("/v2/")?;
@@ -501,26 +504,15 @@ impl<'a> Session<'a> {
             .send()
             .await
             .with_context(|| format!("GET {ping}"))?;
-        let auth = match resp.status() {
-            s if s.is_success() => None,
+        let access = match resp.status() {
+            s if s.is_success() => Access::Shared(None),
             StatusCode::UNAUTHORIZED => {
-                let challenge = resp
-                    .headers()
-                    .get(WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_owned();
-                // The API's push token stays within the origin of this registry.
-                let (creds, api) = match (resolver.creds)(&dest.registry).await? {
-                    Some(c) => (Some(c), None),
-                    None => (fallback, Some(&base)),
-                };
+                let challenge = challenge_of(&resp);
                 let scope = format!("repository:{}:pull,push", dest.repository);
-                Some(
-                    resolver
-                        .authorize(dest, &challenge, creds.as_ref(), api, Some(&scope))
-                        .await?,
-                )
+                // The API's push token answers only on its own client, inside the registry.
+                resolver
+                    .access(dest, &base, &challenge, fallback, Some(&scope))
+                    .await?
             }
             s => bail!("{}: registry answered {s} for /v2/", dest.registry),
         };
@@ -528,16 +520,12 @@ impl<'a> Session<'a> {
             resolver,
             base,
             repo: dest.repository.clone(),
-            auth,
+            access,
         })
     }
 
-    fn req(&self, method: Method, url: reqwest::Url) -> reqwest::RequestBuilder {
-        let r = self.resolver.http.request(method, url);
-        match &self.auth {
-            Some(a) => r.header(AUTHORIZATION, a),
-            None => r,
-        }
+    fn req(&self, method: Method, url: reqwest::Url) -> anyhow::Result<reqwest::RequestBuilder> {
+        self.resolver.request(&self.access, method, url)
     }
 
     fn url(&self, path: &str) -> anyhow::Result<reqwest::Url> {
@@ -546,7 +534,7 @@ impl<'a> Session<'a> {
 
     async fn has_blob(&self, d: &Digest) -> anyhow::Result<bool> {
         let resp = self
-            .req(Method::HEAD, self.url(&format!("blobs/{d}"))?)
+            .req(Method::HEAD, self.url(&format!("blobs/{d}"))?)?
             .send()
             .await?;
         match resp.status() {
@@ -559,7 +547,7 @@ impl<'a> Session<'a> {
     /// A monolithic upload: POST opens the session, one PUT sends the blob and its digest.
     async fn upload_blob(&self, path: &Path, d: &Descriptor) -> anyhow::Result<()> {
         let resp = self
-            .req(Method::POST, self.url("blobs/uploads/")?)
+            .req(Method::POST, self.url("blobs/uploads/")?)?
             .send()
             .await?;
         if resp.status() != StatusCode::ACCEPTED {
@@ -581,7 +569,7 @@ impl<'a> Session<'a> {
             .append_pair("digest", &d.digest.to_string());
         let file = tokio::fs::File::open(path).await?;
         let resp = self
-            .req(Method::PUT, url)
+            .req(Method::PUT, url)?
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CONTENT_LENGTH, d.size)
             .body(reqwest::Body::from(file))
@@ -608,7 +596,7 @@ impl<'a> Session<'a> {
         media_type: &str,
     ) -> anyhow::Result<Option<Digest>> {
         let resp = self
-            .req(Method::PUT, self.url(&format!("manifests/{tag}"))?)
+            .req(Method::PUT, self.url(&format!("manifests/{tag}"))?)?
             .header(CONTENT_TYPE, media_type)
             .body(bytes.to_vec())
             .send()
@@ -622,7 +610,7 @@ impl<'a> Session<'a> {
     /// Fetches the manifest back by digest and hashes what the registry serves.
     async fn manifest_digest(&self, d: &Digest) -> anyhow::Result<Digest> {
         let resp = self
-            .req(Method::GET, self.url(&format!("manifests/{d}"))?)
+            .req(Method::GET, self.url(&format!("manifests/{d}"))?)?
             .header(ACCEPT, format!("{OCI_MANIFEST}, {DOCKER_MANIFEST}"))
             .send()
             .await?;
@@ -837,11 +825,9 @@ mod tests {
         }
     }
 
-    fn creds() -> Option<Creds> {
-        Some(Creds {
-            username: "acct".into(),
-            secret: "tok".into(),
-        })
+    /// The API credential for the test registry at `host`.
+    fn creds(host: &str) -> ApiCredential {
+        ApiCredential::at(&format!("http://{host}"), "acct", "tok")
     }
 
     #[tokio::test]
@@ -851,9 +837,14 @@ mod tests {
             let host = registry(store.clone()).await;
             let dir = tempfile::tempdir().unwrap();
             let (md, _) = layout(dir.path(), as_index);
-            let p = push(&resolver(), &args(dir.path(), &host), "acct", creds())
-                .await
-                .unwrap();
+            let p = push(
+                &resolver(),
+                &args(dir.path(), &host),
+                "acct",
+                Some(&creds(&host)),
+            )
+            .await
+            .unwrap();
             assert_eq!(p.image, format!("{host}/acct/app@{md}"));
             assert_eq!(p.tag, "v1");
             let s = store.lock().unwrap();
@@ -870,8 +861,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         layout(dir.path(), false);
         let a = args(dir.path(), &host);
-        push(&resolver(), &a, "acct", creds()).await.unwrap();
-        push(&resolver(), &a, "acct", creds()).await.unwrap();
+        push(&resolver(), &a, "acct", Some(&creds(&host)))
+            .await
+            .unwrap();
+        push(&resolver(), &a, "acct", Some(&creds(&host)))
+            .await
+            .unwrap();
         assert_eq!(store.lock().unwrap().uploads, 2);
     }
 
@@ -888,9 +883,14 @@ mod tests {
             b"changed",
         )
         .unwrap();
-        let err = push(&resolver(), &args(dir.path(), &host), "acct", creds())
-            .await
-            .unwrap_err();
+        let err = push(
+            &resolver(),
+            &args(dir.path(), &host),
+            "acct",
+            Some(&creds(&host)),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string()
                 .contains(&format!("blob {ld} in the layout does not match")),
@@ -906,9 +906,14 @@ mod tests {
         let host = registry(store).await;
         let dir = tempfile::tempdir().unwrap();
         layout(dir.path(), false);
-        let err = push(&resolver(), &args(dir.path(), &host), "acct", creds())
-            .await
-            .unwrap_err();
+        let err = push(
+            &resolver(),
+            &args(dir.path(), &host),
+            "acct",
+            Some(&creds(&host)),
+        )
+        .await
+        .unwrap_err();
         assert!(
             err.to_string().contains("the registry serves manifest"),
             "{err}"
@@ -948,7 +953,9 @@ mod tests {
         let mut a = args(&tar_path, &host);
         a.name = None;
         a.tag = Some("prod".into());
-        let p = push(&resolver(), &a, "acct", creds()).await.unwrap();
+        let p = push(&resolver(), &a, "acct", Some(&creds(&host)))
+            .await
+            .unwrap();
         assert_eq!(p.image, format!("{host}/acct/app@{md}"));
         assert!(store.lock().unwrap().manifests.contains_key("prod"));
     }
@@ -998,9 +1005,10 @@ mod tests {
         let tok = super::super::config::Token::new("tok").unwrap();
         let c = Client::new(&format!("http://{addr}"), tok).unwrap();
         let creds = registry_creds(&c, "registry.ontriton.io/").await.unwrap();
+        let shown = format!("{creds:?}");
         assert_eq!(
-            (creds.username.as_str(), creds.secret.as_str()),
-            ("acct", "jwt-1")
+            shown,
+            "ApiCredential(registry.ontriton.io, acct, <redacted>)"
         );
         assert!(registry_creds(&c, "other.example").await.is_none());
         let down = Client::new(

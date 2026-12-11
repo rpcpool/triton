@@ -62,14 +62,13 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         ),
         None => None,
     };
-    let fallback = pull.as_ref().map(kbs::resolver_fallback);
     let resolver = Resolver::new()?;
     let (image, _) = resolver
-        .resolve(&args.image, fallback.as_ref())
+        .resolve(&args.image, pull.as_ref())
         .await
         .context("resolve the image digest")?;
     // genpolicy pulls the image too, so it gets the same credential when Docker has none.
-    let auth = resolver.api_creds(&image, fallback.as_ref()).await?;
+    let auth = resolver.for_genpolicy(&image, pull.as_ref()).await?;
     let tools = args.tools.tools().await?;
     let render::Rendered { init, pod_yaml } = render::init_data(
         &tools,
@@ -82,7 +81,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
             memory_mb: args.memory_mb,
         },
         &base,
-        auth.as_ref(),
+        auth,
     )
     .await?;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;

@@ -99,10 +99,9 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
             .await
             .ok(),
         false => None,
-    }
-    .map(|token| kbs::resolver_fallback(&token));
+    };
     let auth = Resolver::new()?
-        .api_creds(&m.spec.image, fallback.as_ref())
+        .for_genpolicy(&m.spec.image, fallback.as_ref())
         .await?;
     let local = render::init_data(
         &tools,
@@ -115,7 +114,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
             memory_mb: m.spec.memory_mb,
         },
         &base,
-        auth.as_ref(),
+        auth,
     )
     .await?
     .init;

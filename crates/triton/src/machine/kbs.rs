@@ -3,15 +3,12 @@
 //! `create` also stores the registry pull credentials in the KBS.
 
 use anyhow::{Context as _, bail, ensure};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use toml::{Table, Value};
-use triton_attest::series::{HOST_TEMPLATE, check_host};
 
-use super::api::{Client, MAX_PULL_TTL_SECONDS, RegistryToken};
+use super::api::{Client, MAX_PULL_TTL_SECONDS};
+use super::apicred::ApiCredential;
 use super::push::DEFAULT_REGISTRY;
-use super::registry::{Creds, Fallback};
-use crate::kbs::verify::{self, Checked, TrustArgs};
+use crate::kbs::verify::{self, Checked, Target, TrustArgs};
 use crate::kbs::write::{Kind, Writer};
 
 /// The `[data]` key that names the owner. The KBS resource policy reads it.
@@ -89,21 +86,13 @@ impl Kbs {
     }
 }
 
-/// CDH `auth.json` with one Basic credential for `registry`.
-pub fn registry_auth_json(registry: &str, owner: &str, token: &str) -> Vec<u8> {
-    let auth = STANDARD.encode(format!("{owner}:{token}"));
-    serde_json::json!({ "auths": { registry: { "auth": auth } } })
-        .to_string()
-        .into_bytes()
-}
-
-/// Mints a 30-day pull token for the machine registry. The API sets the longest lifetime.
-pub async fn mint_registry_auth(client: &Client) -> anyhow::Result<RegistryToken> {
+/// Mints a 30-day pull credential for the machine registry. The API sets the longest lifetime.
+pub async fn mint_registry_auth(client: &Client) -> anyhow::Result<ApiCredential> {
     mint_pull_token(client, MAX_PULL_TTL_SECONDS).await
 }
 
-/// Mints a pull token for the machine registry that lasts `ttl_seconds`.
-pub async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Result<RegistryToken> {
+/// Mints a pull credential for the machine registry that lasts `ttl_seconds`.
+pub async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Result<ApiCredential> {
     let token = client
         .registry_pull_token(ttl_seconds)
         .await
@@ -114,40 +103,28 @@ pub async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Resul
             token.registry
         );
     }
-    Ok(token)
+    ApiCredential::new(DEFAULT_REGISTRY, &token.username, &token.token)
 }
 
-/// `token` as the credential that resolves an image tag in the token's own registry.
-pub fn resolver_fallback(token: &RegistryToken) -> Fallback {
-    Fallback {
-        registry: token.registry.trim_end_matches('/').to_owned(),
-        creds: Creds {
-            username: token.username.clone(),
-            secret: token.token.clone(),
-        },
-    }
-}
-
-/// Stores `token` in the KBS at `<owner>/registry/auth`, where the machine's CDH reads it to
-/// pull your images. The registry user is the one that the API names.
+/// Stores `credential` in the KBS at `<owner>/registry/auth`, where the machine's CDH reads
+/// it to pull your images.
 pub async fn store_registry_auth(
     client: &Client,
     writer: &Writer,
     owner: &str,
-    token: &RegistryToken,
+    credential: &ApiCredential,
 ) -> anyhow::Result<()> {
     let ticket = client
         .kbs_ticket(writer.series())
         .await
         .context("get a KBS write ticket")?;
-    let value = registry_auth_json(DEFAULT_REGISTRY, &token.username, &token.token);
     writer
         .put(
             &ticket.ticket,
             owner,
             Kind::Registry,
             REGISTRY_AUTH_TAG,
-            value,
+            credential.docker_auth(),
         )
         .await
 }
@@ -214,6 +191,16 @@ pub fn recorded_registry_kbs(init_data: &str) -> anyhow::Result<Option<Recorded>
     }))
 }
 
+impl Recorded {
+    /// The KBS that the machine reads, as the target of a write.
+    pub fn target(&self) -> Target {
+        Target::Recorded {
+            url: self.url.clone(),
+            ca: self.cert.clone(),
+        }
+    }
+}
+
 /// Requires that the machine reads `<owner>/registry/auth` and pulls with it from the Triton
 /// registry alone: a refresh stores exactly that credential there.
 pub fn check_refreshable(recorded: &Recorded, owner: &str) -> anyhow::Result<()> {
@@ -232,47 +219,6 @@ pub fn check_refreshable(recorded: &Recorded, owner: &str) -> anyhow::Result<()>
     Ok(())
 }
 
-/// The trust flags that reach the KBS in `recorded`. A URL or series flag that names another
-/// KBS is refused, so a refresh never lands in a KBS that the machine does not read.
-pub fn trust_for(trust: &TrustArgs, recorded: &Recorded) -> anyhow::Result<TrustArgs> {
-    let mut target = trust.clone();
-    if let Some(url) = trust.url.as_deref().filter(|u| !u.is_empty()) {
-        ensure!(
-            verify::check_url(url)? == recorded.url,
-            "the KBS URL {url} is not {}, the KBS that the machine reads",
-            recorded.url
-        );
-    }
-    target.url = Some(recorded.url.clone());
-    if let Some(label) = trust.series.as_deref().filter(|s| !s.is_empty()) {
-        let host = reqwest::Url::parse(&recorded.url)?;
-        check_host(HOST_TEMPLATE, label, host.host_str().unwrap_or_default()).with_context(
-            || {
-                format!(
-                    "KBS series {label} is not the series of {}, the KBS that the machine reads",
-                    recorded.url
-                )
-            },
-        )?;
-    }
-    Ok(target)
-}
-
-/// Requires that the verified KBS is the one in `recorded`: the same URL and genesis CA.
-pub fn check_recorded(url: &str, ca_certificate: &str, recorded: &Recorded) -> anyhow::Result<()> {
-    ensure!(
-        url == recorded.url,
-        "the verified KBS is {url}, and the machine reads {}",
-        recorded.url
-    );
-    ensure!(
-        ca_certificate.trim() == recorded.cert.trim(),
-        "the KBS at {url} has another genesis CA than the one in the machine's init-data: the \
-         machine does not trust this KBS identity"
-    );
-    Ok(())
-}
-
 /// Verifies the KBS and stores a new 30-day pull token in it. With `recorded` the KBS is the
 /// one that a machine reads; without it, the KBS of the resolved series.
 pub async fn refresh_registry_auth(
@@ -281,19 +227,15 @@ pub async fn refresh_registry_auth(
     recorded: Option<&Recorded>,
 ) -> anyhow::Result<Refreshed> {
     let owner = client.account().await.context("look up your account")?;
-    let trust = match recorded {
+    // The record is checked before the KBS is asked, and the KBS before anything is saved.
+    let target = match recorded {
         Some(r) => {
             check_refreshable(r, &owner)?;
-            trust_for(trust, r)?
+            r.target()
         }
-        None => trust.clone(),
+        None => Target::Resolved,
     };
-    // The record is checked before the run saves a first-use pin or the generation floor.
-    let accept = |c: &Checked| match recorded {
-        Some(r) => check_recorded(&c.url, &c.ca_certificate, r),
-        None => Ok(()),
-    };
-    let checked = verify::establish_for(&trust, accept).await?;
+    let checked = verify::establish_at(trust, &target).await?;
     let writer = Writer::connect(&checked)?;
     let token = mint_registry_auth(client).await?;
     store_registry_auth(client, &writer, &owner, &token).await?;
@@ -478,20 +420,12 @@ mod tests {
         assert!(err.to_string().contains("--no-revocations"), "{err}");
     }
 
-    #[test]
-    fn registry_auth_json_is_a_basic_credential() {
-        let v: serde_json::Value =
-            serde_json::from_slice(&registry_auth_json("registry.ontriton.io", "acct-1", "jwt"))
-                .unwrap();
-        let auth = v["auths"]["registry.ontriton.io"]["auth"].as_str().unwrap();
-        assert_eq!(STANDARD.decode(auth).unwrap(), b"acct-1:jwt");
-        assert_eq!(v.as_object().unwrap().len(), 1);
-    }
-
     #[tokio::test]
     async fn create_stores_a_pull_token_in_the_kbs() {
         use crate::kbs::write::double;
         use crate::machine::api::mock;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
         let (api, seen) = mock::serve("registry.ontriton.io").await;
         let (writer, store) = double::writer().await;
         let token = mint_registry_auth(&api).await.unwrap();
@@ -501,10 +435,10 @@ mod tests {
         let store = store.lock().unwrap();
         // The credential names the registry user from the API, under the owner's KBS path.
         let value = &store[&(mock::OWNER.into(), "registry".into(), "auth".into())];
-        assert_eq!(
-            value,
-            &registry_auth_json("registry.ontriton.io", mock::REGISTRY_USER, "pull-jwt")
-        );
+        let value: serde_json::Value = serde_json::from_slice(value).unwrap();
+        let auth = STANDARD.encode(format!("{}:pull-jwt", mock::REGISTRY_USER));
+        let want = serde_json::json!({"auths": {"registry.ontriton.io": {"auth": auth}}});
+        assert_eq!(value, want);
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].0, "registry-token");
         assert_eq!(
@@ -523,18 +457,6 @@ mod tests {
         let err = mint_registry_auth(&api).await.err().unwrap();
         assert!(err.to_string().contains("other.example"), "{err}");
         assert_eq!(seen.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn the_pull_token_resolves_images_of_its_registry() {
-        use crate::machine::api::mock;
-        let (api, _) = mock::serve("registry.ontriton.io").await;
-        let f = resolver_fallback(&mint_registry_auth(&api).await.unwrap());
-        assert_eq!(f.registry, "registry.ontriton.io");
-        assert_eq!(
-            (f.creds.username.as_str(), f.creds.secret.as_str()),
-            (mock::REGISTRY_USER, "pull-jwt")
-        );
     }
 
     #[test]
@@ -606,68 +528,5 @@ mod tests {
             cert: cert.into(),
             ..recorded()
         }
-    }
-
-    fn trust(args: &[&str]) -> TrustArgs {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            trust: TrustArgs,
-        }
-        let mut argv = vec!["t"];
-        argv.extend(args);
-        let mut trust = Cli::try_parse_from(argv).unwrap().trust;
-        // The environment of the test run selects nothing.
-        if !args.contains(&"--series") {
-            trust.series = None;
-        }
-        if !args.contains(&"--kbs-url") {
-            trust.url = None;
-        }
-        trust
-    }
-
-    #[test]
-    fn a_refresh_targets_the_kbs_that_the_machine_reads() {
-        let recorded = recorded();
-        // No flag: the recorded URL, so the config series and the pointer are never asked.
-        let t = trust_for(&trust(&[]), &recorded).unwrap();
-        assert_eq!((t.url.as_deref(), t.series), (Some(URL), None));
-        // Flags that name the same KBS pass. The series flag stays for the record check.
-        let same = trust(&["--kbs-url", "https://kbs-a.ontriton.io/", "--series", "a"]);
-        let t = trust_for(&same, &recorded).unwrap();
-        assert_eq!(
-            (t.url.as_deref(), t.series.as_deref()),
-            (Some(URL), Some("a"))
-        );
-        // Another series or URL is refused before any request.
-        let err = trust_for(&trust(&["--series", "b"]), &recorded).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("KBS series b is not"),
-            "{err:#}"
-        );
-        let other = trust(&["--kbs-url", "https://kbs-b.ontriton.io"]);
-        let err = trust_for(&other, &recorded).unwrap_err().to_string();
-        assert!(err.contains("the KBS that the machine reads"), "{err}");
-        assert!(
-            trust_for(
-                &trust(&["--kbs-url", "http://kbs-a.ontriton.io"]),
-                &recorded
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn the_verified_kbs_must_be_the_recorded_identity() {
-        let recorded = recorded();
-        check_recorded(URL, CERT, &recorded).unwrap();
-        let err = check_recorded("https://kbs-b.ontriton.io", CERT, &recorded).unwrap_err();
-        assert!(err.to_string().contains("the machine reads"), "{err}");
-        // The same URL under another genesis is another identity.
-        let other = CERT.replace("MIIB", "MIIC");
-        let err = check_recorded(URL, &other, &recorded).unwrap_err();
-        assert!(err.to_string().contains("another genesis CA"), "{err}");
     }
 }

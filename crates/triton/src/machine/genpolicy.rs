@@ -6,12 +6,10 @@ use std::io::{BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest as _, Sha256};
 
+use super::apicred::ApiCredential;
 use super::initdata::{self, InitData};
-use super::registry::Fallback;
 
 pub const KATA_VERSION: &str = "4.2.0";
 const TARBALL: &str = "kata-tools-static-4.2.0-amd64.tar.zst";
@@ -86,7 +84,7 @@ impl Tools {
         &self,
         work: &Path,
         initdata: &str,
-        auth: Option<&Fallback>,
+        auth: Option<&ApiCredential>,
     ) -> anyhow::Result<InitData> {
         check_platform()?;
         let settings = work.join("settings");
@@ -122,14 +120,12 @@ impl Tools {
     }
 }
 
-/// Writes a Docker config with the one credential of `auth` into a private folder under
-/// `work` and returns the folder. It goes away with `work`.
-fn docker_config(work: &Path, auth: &Fallback) -> anyhow::Result<PathBuf> {
+/// Writes the Docker config of `auth` into a private folder under `work` and returns the
+/// folder. It goes away with `work`.
+fn docker_config(work: &Path, auth: &ApiCredential) -> anyhow::Result<PathBuf> {
     use std::io::Write as _;
     let dir = work.join("docker");
     super::store::create_private_dir(&dir)?;
-    let basic = STANDARD.encode(format!("{}:{}", auth.creds.username, auth.creds.secret));
-    let config = serde_json::json!({ "auths": { auth.registry.as_str(): { "auth": basic } } });
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -137,7 +133,7 @@ fn docker_config(work: &Path, auth: &Fallback) -> anyhow::Result<PathBuf> {
     let path = dir.join("config.json");
     options
         .open(&path)
-        .and_then(|mut file| file.write_all(config.to_string().as_bytes()))
+        .and_then(|mut file| file.write_all(&auth.docker_auth()))
         .with_context(|| format!("write {}", path.display()))?;
     Ok(dir)
 }
@@ -276,14 +272,8 @@ mod tests {
         assert!(err.to_string().contains(TARBALL_SHA256), "{err}");
     }
 
-    fn fallback() -> Fallback {
-        Fallback {
-            registry: "registry.ontriton.io".into(),
-            creds: crate::machine::registry::Creds {
-                username: "api".into(),
-                secret: "s".into(),
-            },
-        }
+    fn fallback() -> ApiCredential {
+        ApiCredential::new("registry.ontriton.io", "api", "s").unwrap()
     }
 
     #[cfg(unix)]
@@ -320,7 +310,7 @@ mod tests {
             rules: other.clone(),
             settings: other,
         };
-        let run = async |auth: Option<&Fallback>| {
+        let run = async |auth: Option<&ApiCredential>| {
             let work = tempfile::tempdir().unwrap();
             // The stand-in exits 1, so the run fails after it recorded its environment.
             assert!(tools.run(work.path(), "", auth).await.is_err());
