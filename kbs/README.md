@@ -21,6 +21,7 @@ Each build keeps a floor file on the encrypted data area: `seal-floor-<measureme
 
 - A boot whose newest openable slot is below the floor stops with `rollback refused`. The disk stays as it is.
 - A torn slot write before the floor moved boots from the older slot, because that slot meets the floor.
+- A grant count whose slot write landed and reported a failure is written to its slot again. The floor follows, and only then the sender names the count.
 - To recover a refused disk, hand the identity back to it from an instance that holds the identity.
 - The floor protects against the loss of one header slot. A host that rolls back the whole disk is out of scope.
 

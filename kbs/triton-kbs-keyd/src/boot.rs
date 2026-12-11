@@ -428,7 +428,27 @@ pub fn count_grant(
     Ok(state)
 }
 
-/// The state in the newest header slot that opens, as a running instance reads it back.
+/// Makes a count that landed with a failure durable. The newest slot that opens must hold
+/// `landed`. It is written again as it reads, and the floor rises to it after that write.
+pub fn hold_landed(
+    disk: &dyn Storage,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+    landed: &crate::handoff::Held,
+) -> Result<()> {
+    let Header::Sealed(slots) = read_header(disk)? else {
+        return Err(Error::NoUsableSlot);
+    };
+    let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb)?;
+    landed.check(&unsealed.state)?;
+    // The first write may be in memory alone. The floor must never pass the durable slot.
+    disk.write_slot(slot, &disk.read_slot(slot)?)?;
+    hold_floor(disk.state_dir(), me, &unsealed.state)
+}
+
+/// The state in the newest header slot that opens, with no write.
+#[cfg(test)]
 pub fn sealed_state(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
