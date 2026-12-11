@@ -173,6 +173,17 @@ fn read_layer(layer: impl Read, files: &mut BTreeMap<String, Entry>) -> Result<(
             tar::EntryType::Link => Kind::Link(absolute(Path::new(&link()?))?),
             _ => Kind::Other,
         };
+        // A hard link takes the file that its target names at this point of the layer.
+        if let Kind::Link(target) = &kind
+            && let Some(earlier) = files.get(target)
+        {
+            if !matches!(earlier.kind, Kind::File | Kind::Link(_)) {
+                return Err(format!("the hard link {path} names no file"));
+            }
+            let earlier = earlier.clone();
+            files.insert(path, earlier);
+            continue;
+        }
         let (size, sha256, needles) = if kind == Kind::File {
             scan(&mut entry).map_err(err)?
         } else {
@@ -188,27 +199,6 @@ fn read_layer(layer: impl Read, files: &mut BTreeMap<String, Entry>) -> Result<(
         files.insert(path, entry);
     }
     Ok(())
-}
-
-/// The file that the hard link at `path` names when its layer is applied over `below`. The link
-/// keeps these bytes when a later layer replaces the target.
-fn linked(
-    path: &str,
-    layer: &BTreeMap<String, Entry>,
-    below: &BTreeMap<String, Entry>,
-) -> Result<Entry> {
-    let mut at = path;
-    for _ in 0..40 {
-        match layer.get(at).or_else(|| below.get(at)) {
-            Some(Entry {
-                kind: Kind::Link(target),
-                ..
-            }) => at = target,
-            Some(entry) if entry.kind == Kind::File => return Ok(entry.clone()),
-            _ => break,
-        }
-    }
-    Err(format!("the hard link {path} names no file"))
 }
 
 /// Reads the image config and every layer of a `docker save` style tarball.
@@ -269,14 +259,15 @@ fn unpack(tarball: &Path) -> Result<Image> {
     }
     let mut files = BTreeMap::new();
     for mut layer in layers.into_values() {
-        let links: Vec<String> = layer
-            .iter()
-            .filter(|(_, e)| matches!(e.kind, Kind::Link(_)))
-            .map(|(path, _)| path.clone())
-            .collect();
-        for path in links {
-            let linked = linked(&path, &layer, &files)?;
-            layer.insert(path, linked);
+        // A hard link that is left names a file of the layers below.
+        for (path, entry) in &mut layer {
+            if let Kind::Link(target) = &entry.kind {
+                *entry = files
+                    .get(target)
+                    .filter(|e: &&Entry| e.kind == Kind::File)
+                    .ok_or(format!("the hard link {path} names no file"))?
+                    .clone();
+            }
         }
         files.extend(layer);
     }
@@ -379,8 +370,10 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
         ));
     }
     let qemu = &argv[5];
-    if !img.file(qemu).is_some_and(|e| e.mode & 0o111 != 0) {
-        return Err(format!("the image holds no executable {qemu}"));
+    for program in [entry, qemu] {
+        if !img.file(program).is_some_and(|e| e.mode & 0o111 != 0) {
+            return Err(format!("the image holds no executable {program}"));
+        }
     }
     let version = run(Path::new(qemu), &["--version"])?;
     lines.extend(version.lines().map(str::to_owned));
