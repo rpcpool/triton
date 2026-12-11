@@ -496,6 +496,61 @@ fn a_transfer_seal_below_the_floor_writes_nothing() {
 }
 
 #[test]
+fn a_transfer_seal_below_the_count_of_the_open_slot_writes_nothing() {
+    let f = fixture(Setup::default());
+    let (_, _, adopt) = moved(&f);
+    let me = f.disk.me.clone();
+    // A second grant reaches its slot, and the crash comes before the floor write.
+    let floor = f.dir.join(format!(
+        "seal-floor-{}.json",
+        hex::encode(&me.measurement[..16])
+    ));
+    let before = std::fs::read(&floor).unwrap();
+    f.sender.live.lock().unwrap().last_grant = None;
+    f.grant(&request(&f, &station(&f))).unwrap();
+    std::fs::write(&floor, before).unwrap();
+    let held = boot::read_floor(&f.dir, &me).unwrap().unwrap();
+    assert_eq!((held.generation, held.grants), (0, 1));
+    let writes = f.disk.writes();
+    // The first transfer seal holds one grant, and the slot that opens holds two.
+    let err = adopt_on(&f, &me, RELEASE, &adopt).unwrap_err();
+    assert!(matches!(err, Error::Rollback(_)), "{err}");
+    assert!(err.to_string().contains("holds 1 grants"), "{err}");
+    assert_eq!(f.disk.writes(), writes);
+    assert!(!f.dir.join(adopt::CHAIN_FILE).exists());
+    assert!(!f.dir.join(adopt::STAGED_CHAIN_FILE).exists());
+}
+
+#[test]
+fn the_stored_chain_stays_until_the_adopted_slot_is_durable() {
+    let f = fixture(Setup::default());
+    let (_, _, adopt) = moved(&f);
+    let me = f.disk.me.clone();
+    let stored = f.dir.join(adopt::CHAIN_FILE);
+    let staged = f.dir.join(adopt::STAGED_CHAIN_FILE);
+    // The slot write of the adoption tears. The chain that was stored before is untouched.
+    std::fs::write(&stored, b"the chain of the slot that survives").unwrap();
+    f.disk.inner.lock().unwrap().0.torn.set(true);
+    assert!(adopt_on(&f, &me, RELEASE, &adopt).is_err());
+    assert_eq!(
+        std::fs::read(&stored).unwrap(),
+        b"the chain of the slot that survives"
+    );
+    // The next adopting boot lands, stores the chain and leaves nothing staged.
+    adopt_on(&f, &me, RELEASE, &adopt).unwrap();
+    assert!(!staged.exists());
+    let state = f.disk.state();
+    let genesis_hash = f.genesis.hash().unwrap();
+    let roots = testing::roots();
+    let load = || adopt::load_chain(&f.dir, &genesis_hash, &state, None, &roots);
+    assert_eq!(load().unwrap().records.len(), 1);
+    // A crash after the slot write leaves the chain staged. The next boot takes it.
+    std::fs::rename(&stored, &staged).unwrap();
+    assert_eq!(load().unwrap().records.len(), 1);
+    assert!(stored.exists() && !staged.exists());
+}
+
+#[test]
 fn the_floor_holds_the_generation_and_the_grant_count_apart() {
     let f = fixture(Setup::default());
     let me = f.disk.me.clone();

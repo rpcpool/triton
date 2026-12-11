@@ -506,11 +506,21 @@ pub fn start_adopting(
     disk.open(&disk_key(&state.tmk), false)?;
     let dir = disk.state_dir();
     check_format(dir, release)?;
-    // A transfer seal below the floor writes no chain and no slot.
+    // A transfer seal below the floor or below the count of the slot that opens writes no
+    // chain and no slot.
     check_floor(dir, me, &state)?;
+    if let Some((_, held, _)) = &opened
+        && state.grants < held.grants
+    {
+        return Err(Error::Rollback(format!(
+            "the transfer seal holds {} grants, and the newest header slot that opens holds {}",
+            state.grants, held.grants
+        )));
+    }
     let record = load_genesis_record(dir, &state.tmk)?;
     let chain = crate::handoff::adopt::check_chain(&adopt.chain, &record.hash()?, &state, roots)?;
-    crate::handoff::adopt::store_chain(dir, &chain)?;
+    // The stored chain stays until the slot is durable.
+    crate::handoff::adopt::stage_chain(dir, &chain)?;
     // The slot that opens stays. Otherwise the slot with the older generation goes.
     let generations: Vec<(Slot, u64)> = slots
         .0
@@ -539,6 +549,7 @@ pub fn start_adopting(
             .unwrap_or(0),
     };
     let (slot, generation) = commit(disk, psp, me, &state, target.other(), top)?;
+    crate::handoff::adopt::promote_chain(dir, &chain)?;
     hold_floor(dir, me, &state)?;
     eprintln!(
         "triton-kbs-keyd: adopted generation {} into data disk slot {slot} generation {generation}",

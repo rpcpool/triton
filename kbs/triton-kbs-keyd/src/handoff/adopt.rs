@@ -15,6 +15,8 @@ use crate::{Error, Result};
 pub const FW_CFG_ADOPT: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/adopt-seal/raw";
 /// The chain of this instance on the data area. The chain route serves it.
 pub const CHAIN_FILE: &str = "chain.json";
+/// The chain of an adoption whose slot write is not yet durable.
+pub const STAGED_CHAIN_FILE: &str = "chain.next.json";
 const MAGIC: &[u8; 8] = b"TKBSADPT";
 /// The largest transfer seal: one that a header slot holds.
 const MAX_SEAL: usize = crate::header::MAX_BLOB;
@@ -110,8 +112,20 @@ pub fn store_chain(dir: &Path, chain: &Chain) -> Result<()> {
     crate::boot::write_atomic(&dir.join(CHAIN_FILE), &chain.to_json()?, true)
 }
 
-fn read_chain(dir: &Path) -> Result<Chain> {
-    let path = dir.join(CHAIN_FILE);
+/// Writes the checked chain of an adoption beside the stored chain, before the slot write.
+pub fn stage_chain(dir: &Path, chain: &Chain) -> Result<()> {
+    crate::boot::write_atomic(&dir.join(STAGED_CHAIN_FILE), &chain.to_json()?, true)
+}
+
+/// Makes the staged chain the stored chain, after the slot is durable.
+pub fn promote_chain(dir: &Path, chain: &Chain) -> Result<()> {
+    store_chain(dir, chain)?;
+    let _ = std::fs::remove_file(dir.join(STAGED_CHAIN_FILE));
+    Ok(())
+}
+
+fn read_chain(dir: &Path, file: &str) -> Result<Chain> {
+    let path = dir.join(file);
     let mut raw = Vec::new();
     std::fs::File::open(&path)
         .and_then(|f| f.take(MAX_CHAIN_LEN as u64 + 1).read_to_end(&mut raw))
@@ -134,11 +148,18 @@ pub fn load_chain(
             records: Vec::new(),
         });
     }
-    let stored = read_chain(dir).and_then(|c| check_chain(&c, genesis_hash, state, roots));
-    let why = match stored {
+    let fits =
+        |file| read_chain(dir, file).and_then(|c| check_chain(&c, genesis_hash, state, roots));
+    let why = match fits(CHAIN_FILE) {
         Ok(chain) => return Ok(chain),
         Err(why) => why,
     };
+    // An adoption that stopped after its slot write left the chain of that slot staged.
+    if let Ok(chain) = fits(STAGED_CHAIN_FILE) {
+        promote_chain(dir, &chain)?;
+        eprintln!("triton-kbs-keyd: took the staged chain of the adoption ({why})");
+        return Ok(chain);
+    }
     let Some(offered) = offered else {
         return bad(format!(
             "generation {} has no usable chain on the data area ({why}); start with the \
