@@ -146,11 +146,14 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
         .context("read the registry's usage answer")
 }
 
-/// The HTTPS origin of `registry`, which must be exactly `host` or `host:port`.
+/// The HTTPS origin of `registry`, which must be `host` or `host:port`, in any case.
 fn registry_origin(registry: &str) -> anyhow::Result<Url> {
+    let same = |a: String| {
+        a.eq_ignore_ascii_case(registry) || registry.eq_ignore_ascii_case(&format!("{a}:443"))
+    };
     Url::parse(&format!("https://{registry}"))
         .ok()
-        .filter(|u| authority(u).as_deref() == Some(registry) && u.path() == "/")
+        .filter(|u| authority(u).is_some_and(same) && u.path() == "/")
         .with_context(|| format!("{registry:?} is not a registry host (host or host:port)"))
 }
 
@@ -475,6 +478,9 @@ fn edit_config(
     let mut cfg = before.clone();
     f(&mut cfg)?;
     if cfg == before {
+        if let (true, Some((_, perm))) = (secret, old) {
+            std::fs::set_permissions(&path, private(perm))?;
+        }
         return Ok(());
     }
     let dir = path
@@ -1203,6 +1209,12 @@ mod tests {
         for ok in ["registry.example", "127.0.0.1:5000", "[::1]:5000"] {
             assert!(registry_origin(ok).is_ok(), "{ok}");
         }
+        for ok in ["registry.example:443", "REGISTRY.Example"] {
+            let origin = registry_origin(ok).unwrap();
+            assert_eq!(origin.as_str(), "https://registry.example/", "{ok}");
+            assert_eq!(parse_registry(ok).unwrap(), ok);
+        }
+        assert!(registry_origin("u@registry.example:443").is_err());
     }
 
     #[cfg(unix)]
@@ -1221,6 +1233,27 @@ mod tests {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(logout(&cfg, DEFAULT_REGISTRY).unwrap());
         assert_eq!(mode(&cfg), 0o644);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn static_login_with_the_same_token_still_makes_the_config_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let auth = STANDARD.encode(format!("{OWNER}:jwt-1"));
+        let text = json!({"auths": {DEFAULT_REGISTRY: {"auth": auth}}}).to_string();
+        std::fs::write(&cfg, &text).unwrap();
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (c, _) = ok().await;
+        login_static(&c, &cfg).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            text,
+            "content unchanged"
+        );
+        let mode = std::fs::metadata(&cfg).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]
