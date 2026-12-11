@@ -2,10 +2,11 @@
 //! and genesis CA for the guest's attestation agent and CDH. genpolicy adds `policy.rego`.
 //! `create` also stores the registry pull credentials in the KBS.
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use toml::{Table, Value};
+use triton_attest::series::{HOST_TEMPLATE, check_host};
 
 use super::api::{Client, MAX_PULL_TTL_SECONDS, RegistryToken};
 use super::push::DEFAULT_REGISTRY;
@@ -98,8 +99,13 @@ pub fn registry_auth_json(registry: &str, owner: &str, token: &str) -> Vec<u8> {
 
 /// Mints a 30-day pull token for the machine registry. The API sets the longest lifetime.
 pub async fn mint_registry_auth(client: &Client) -> anyhow::Result<RegistryToken> {
+    mint_pull_token(client, MAX_PULL_TTL_SECONDS).await
+}
+
+/// Mints a pull token for the machine registry that lasts `ttl_seconds`.
+pub async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Result<RegistryToken> {
     let token = client
-        .registry_pull_token(MAX_PULL_TTL_SECONDS)
+        .registry_pull_token(ttl_seconds)
         .await
         .context("get a registry pull token")?;
     if token.registry.trim_end_matches('/') != DEFAULT_REGISTRY {
@@ -158,35 +164,107 @@ pub struct Refreshed {
     pub series: String,
 }
 
-/// Verifies the KBS of the resolved series and stores a new 30-day pull token in it.
+/// The KBS that a machine's init-data names for its registry credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub url: String,
+    /// The genesis CA certificate, PEM, that the guest trusts.
+    pub cert: String,
+}
+
+/// The KBS in the init-data TOML of a machine that pulls with registry credentials from it.
+/// None for a machine without such credentials.
+pub fn recorded_registry_kbs(init_data: &str) -> anyhow::Result<Option<Recorded>> {
+    let doc: Table = init_data.parse().context("the init-data is not TOML")?;
+    let Some(cdh) = doc.get("data").and_then(|d| d.get("cdh.toml")) else {
+        return Ok(None);
+    };
+    let cdh: Table = cdh
+        .as_str()
+        .and_then(|text| text.parse().ok())
+        .context("cdh.toml in the init-data is not TOML")?;
+    let uses = cdh
+        .get("image")
+        .and_then(|image| image.get("authenticated_registry_credentials_uri"))
+        .is_some();
+    if !uses {
+        return Ok(None);
+    }
+    let field = |name: &str| {
+        let value = cdh.get("kbc").and_then(|kbc| kbc.get(name));
+        value
+            .and_then(Value::as_str)
+            .with_context(|| format!("the init-data names registry credentials and no KBS {name}"))
+    };
+    Ok(Some(Recorded {
+        url: verify::check_url(field("url")?)?,
+        cert: field("kbs_cert")?.to_owned(),
+    }))
+}
+
+/// The trust flags that reach the KBS in `recorded`. A URL or series flag that names another
+/// KBS is refused, so a refresh never lands in a KBS that the machine does not read.
+pub fn trust_for(trust: &TrustArgs, recorded: &Recorded) -> anyhow::Result<TrustArgs> {
+    let mut target = trust.clone();
+    if let Some(url) = trust.url.as_deref().filter(|u| !u.is_empty()) {
+        ensure!(
+            verify::check_url(url)? == recorded.url,
+            "the KBS URL {url} is not {}, the KBS that the machine reads",
+            recorded.url
+        );
+    }
+    target.url = Some(recorded.url.clone());
+    if let Some(label) = trust.series.as_deref().filter(|s| !s.is_empty()) {
+        let host = reqwest::Url::parse(&recorded.url)?;
+        check_host(HOST_TEMPLATE, label, host.host_str().unwrap_or_default()).with_context(
+            || {
+                format!(
+                    "KBS series {label} is not the series of {}, the KBS that the machine reads",
+                    recorded.url
+                )
+            },
+        )?;
+    }
+    Ok(target)
+}
+
+/// Requires that the verified KBS is the one in `recorded`: the same URL and genesis CA.
+pub fn check_recorded(url: &str, ca_certificate: &str, recorded: &Recorded) -> anyhow::Result<()> {
+    ensure!(
+        url == recorded.url,
+        "the verified KBS is {url}, and the machine reads {}",
+        recorded.url
+    );
+    ensure!(
+        ca_certificate.trim() == recorded.cert.trim(),
+        "the KBS at {url} has another genesis CA than the one in the machine's init-data: the \
+         machine does not trust this KBS identity"
+    );
+    Ok(())
+}
+
+/// Verifies the KBS and stores a new 30-day pull token in it. With `recorded` the KBS is the
+/// one that a machine reads; without it, the KBS of the resolved series.
 pub async fn refresh_registry_auth(
     client: &Client,
     trust: &TrustArgs,
+    recorded: Option<&Recorded>,
 ) -> anyhow::Result<Refreshed> {
     let owner = client.account().await.context("look up your account")?;
-    let checked = verify::establish(trust).await?;
+    let trust = match recorded {
+        Some(r) => trust_for(trust, r)?,
+        None => trust.clone(),
+    };
+    let checked = verify::establish(&trust).await?;
+    if let Some(r) = recorded {
+        check_recorded(&checked.url, &checked.ca_certificate, r)?;
+    }
     let writer = Writer::connect(&checked)?;
     let token = mint_registry_auth(client).await?;
     store_registry_auth(client, &writer, &owner, &token).await?;
     Ok(Refreshed {
         uri: registry_auth_uri(&owner),
         series: checked.series,
-    })
-}
-
-/// Whether the init-data TOML points CDH at registry credentials in the KBS.
-pub fn uses_registry_auth(init_data: &str) -> bool {
-    let cdh = init_data.parse::<Table>().ok().and_then(|doc| {
-        doc.get("data")?
-            .get("cdh.toml")?
-            .as_str()?
-            .parse::<Table>()
-            .ok()
-    });
-    cdh.is_some_and(|cdh| {
-        cdh.get("image")
-            .and_then(|image| image.get("authenticated_registry_credentials_uri"))
-            .is_some_and(Value::is_str)
     })
 }
 
@@ -425,19 +503,94 @@ mod tests {
     }
 
     #[test]
-    fn init_data_shows_whether_the_machine_uses_registry_credentials() {
+    fn init_data_names_the_kbs_of_a_machine_with_registry_credentials() {
         let with = Kbs::new(URL, CERT.into(), true).unwrap();
         let without = Kbs::new(URL, CERT.into(), false).unwrap();
         let owner = Some("acct-1");
-        assert!(uses_registry_auth(
-            &initdata_toml(ID, owner, Some(&with)).unwrap()
-        ));
-        assert!(!uses_registry_auth(
-            &initdata_toml(ID, owner, Some(&without)).unwrap()
-        ));
-        assert!(!uses_registry_auth(
-            &initdata_toml(ID, owner, None).unwrap()
-        ));
-        assert!(!uses_registry_auth("not toml ["));
+        let toml = initdata_toml(ID, owner, Some(&with)).unwrap();
+        let recorded = recorded_registry_kbs(&toml).unwrap().unwrap();
+        assert_eq!(
+            (recorded.url.as_str(), recorded.cert.trim()),
+            (URL, CERT.trim())
+        );
+        let toml = initdata_toml(ID, owner, Some(&without)).unwrap();
+        assert_eq!(recorded_registry_kbs(&toml).unwrap(), None);
+        let toml = initdata_toml(ID, owner, None).unwrap();
+        assert_eq!(recorded_registry_kbs(&toml).unwrap(), None);
+        // Damaged init-data is an error, never "no credentials".
+        assert!(recorded_registry_kbs("not toml [").is_err());
+        let no_kbs = "[data]\n\"cdh.toml\" = \"[image]\\nauthenticated_registry_credentials_uri = 'kbs:///a/registry/auth'\"\n";
+        let err = recorded_registry_kbs(no_kbs).unwrap_err().to_string();
+        assert!(err.contains("no KBS url"), "{err}");
+        assert!(recorded_registry_kbs("[data]\n\"cdh.toml\" = \"[\"\n").is_err());
+    }
+
+    fn trust(args: &[&str]) -> TrustArgs {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            trust: TrustArgs,
+        }
+        let mut argv = vec!["t"];
+        argv.extend(args);
+        let mut trust = Cli::try_parse_from(argv).unwrap().trust;
+        // The environment of the test run selects nothing.
+        if !args.contains(&"--series") {
+            trust.series = None;
+        }
+        if !args.contains(&"--kbs-url") {
+            trust.url = None;
+        }
+        trust
+    }
+
+    #[test]
+    fn a_refresh_targets_the_kbs_that_the_machine_reads() {
+        let recorded = Recorded {
+            url: URL.into(),
+            cert: format!("{CERT}\n"),
+        };
+        // No flag: the recorded URL, so the config series and the pointer are never asked.
+        let t = trust_for(&trust(&[]), &recorded).unwrap();
+        assert_eq!((t.url.as_deref(), t.series), (Some(URL), None));
+        // Flags that name the same KBS pass. The series flag stays for the record check.
+        let same = trust(&["--kbs-url", "https://kbs-a.ontriton.io/", "--series", "a"]);
+        let t = trust_for(&same, &recorded).unwrap();
+        assert_eq!(
+            (t.url.as_deref(), t.series.as_deref()),
+            (Some(URL), Some("a"))
+        );
+        // Another series or URL is refused before any request.
+        let err = trust_for(&trust(&["--series", "b"]), &recorded).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("KBS series b is not"),
+            "{err:#}"
+        );
+        let other = trust(&["--kbs-url", "https://kbs-b.ontriton.io"]);
+        let err = trust_for(&other, &recorded).unwrap_err().to_string();
+        assert!(err.contains("the KBS that the machine reads"), "{err}");
+        assert!(
+            trust_for(
+                &trust(&["--kbs-url", "http://kbs-a.ontriton.io"]),
+                &recorded
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_verified_kbs_must_be_the_recorded_identity() {
+        let recorded = Recorded {
+            url: URL.into(),
+            cert: format!("{CERT}\n"),
+        };
+        check_recorded(URL, CERT, &recorded).unwrap();
+        let err = check_recorded("https://kbs-b.ontriton.io", CERT, &recorded).unwrap_err();
+        assert!(err.to_string().contains("the machine reads"), "{err}");
+        // The same URL under another genesis is another identity.
+        let other = CERT.replace("MIIB", "MIIC");
+        let err = check_recorded(URL, &other, &recorded).unwrap_err();
+        assert!(err.to_string().contains("another genesis CA"), "{err}");
     }
 }

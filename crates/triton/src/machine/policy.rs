@@ -7,7 +7,8 @@ use toml::{Table, Value};
 
 use super::api::Client;
 use super::initdata::{self, InitData};
-use super::{kbs, render, store, template};
+use super::registry::Resolver;
+use super::{kbs, push, render, store, template};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -59,6 +60,9 @@ impl Report {
     }
 }
 
+/// The lifetime of the pull token that lets genpolicy read a private image.
+const POLICY_PULL_TTL_SECONDS: u64 = 600;
+
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
@@ -85,6 +89,21 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .await
         .context("get the pod template")?;
     let tools = args.tools.tools().await?;
+    // genpolicy pulls the image. A short pull token serves when Docker has no credential.
+    let own = m
+        .spec
+        .image
+        .starts_with(&format!("{}/", push::DEFAULT_REGISTRY));
+    let fallback = match own {
+        true => kbs::mint_pull_token(client, POLICY_PULL_TTL_SECONDS)
+            .await
+            .ok(),
+        false => None,
+    }
+    .map(|token| kbs::resolver_fallback(&token));
+    let auth = Resolver::new()?
+        .api_creds(&m.spec.image, fallback.as_ref())
+        .await?;
     let local = render::init_data(
         &tools,
         &tpl.template,
@@ -96,6 +115,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
             memory_mb: m.spec.memory_mb,
         },
         &base,
+        auth.as_ref(),
     )
     .await?
     .init;

@@ -230,6 +230,12 @@ pub async fn put(
     s.writer
         .put(&s.ticket, &s.owner, Kind::Secret, name, value)
         .await?;
+    // The KBS holds the value now, so a local names error is a warning and never the result.
+    Ok(noted(record_put(s, root, name).await))
+}
+
+/// Records the names after a put and returns the names to put again.
+async fn record_put(s: &Session, root: &Path, name: &str) -> anyhow::Result<BTreeSet<String>> {
     // Only the names in the KBS now show what is missing; names from other computers count.
     match remote_names(s).await {
         Ok(names) => {
@@ -243,6 +249,17 @@ pub async fn put(
             Ok(BTreeSet::new())
         }
     }
+}
+
+/// The value of a local names update. An error becomes a warning and the default value.
+fn noted<T: Default>(updated: anyhow::Result<T>) -> T {
+    updated.unwrap_or_else(|e| {
+        eprintln!(
+            "triton: WARNING: the KBS holds the change, and the local list of secret names \
+             was not updated: {e:#}. Run `triton secret ls` to refresh it."
+        );
+        T::default()
+    })
 }
 
 /// The secret names that the KBS holds for the account now.
@@ -280,7 +297,7 @@ pub async fn rm(s: &Session, root: &Path, name: &str) -> anyhow::Result<bool> {
         .writer
         .delete(&s.ticket, &s.owner, Kind::Secret, name)
         .await?;
-    Names::forget(root, s, name)?;
+    noted(Names::forget(root, s, name));
     Ok(existed)
 }
 
@@ -633,6 +650,26 @@ mod tests {
         assert_eq!(names(&store), ["new"]);
         let local = Names::load(dir.path(), G1, &s).unwrap().secrets;
         assert_eq!(local, BTreeSet::from(["new".into()]));
+    }
+
+    #[tokio::test]
+    async fn a_local_names_error_does_not_change_the_result_of_a_kbs_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, store) = session(G1).await;
+        put(&s, dir.path(), "old", b"v".to_vec()).await.unwrap();
+        // The names folder of this identity becomes a file, so no names file can be written.
+        std::fs::remove_dir_all(dir.path().join(G1)).unwrap();
+        std::fs::write(dir.path().join(G1), b"").unwrap();
+        let missing = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        assert!(missing.is_empty());
+        let key = |name: &str| (s.owner.clone(), "secret".to_owned(), name.to_owned());
+        assert_eq!(store.lock().unwrap()[&key("db")], b"pw");
+        assert!(rm(&s, dir.path(), "old").await.unwrap());
+        assert!(!store.lock().unwrap().contains_key(&key("old")));
+        assert!(!rm(&s, dir.path(), "old").await.unwrap());
+        // A KBS error is still the result.
+        let big = vec![0u8; MAX_VALUE + 1];
+        assert!(put(&s, dir.path(), "db", big).await.is_err());
     }
 
     #[test]

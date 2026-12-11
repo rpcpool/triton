@@ -76,6 +76,8 @@ pub enum ImageCommand {
 
 #[derive(clap::Args)]
 pub struct RegistryAuthArgs {
+    /// Machine ID. The credentials then go to the KBS that this machine reads.
+    id: Option<String>,
     #[command(flatten)]
     trust: crate::kbs::verify::TrustArgs,
 }
@@ -134,7 +136,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Command::Get(Id { id }) => show(json, &client.get(&id).await?)?,
         Command::Start(a) => show(json, &start::run(&client, a).await?)?,
         Command::RegistryAuth(a) => {
-            let r = kbs::refresh_registry_auth(&client, &a.trust).await?;
+            let r = start::refresh(&client, &a.trust, a.id.as_deref()).await?;
             if json {
                 print_json(&r)?;
             } else {

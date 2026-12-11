@@ -32,6 +32,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
       publish: ${{ steps.tag.outputs.publish }}
+      tag_object: ${{ steps.tag.outputs.tag_object }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -67,6 +68,7 @@ jobs:
             fi
             # A release tag is an annotated tag with a signature that GitHub verifies, on a commit in main.
             ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
+            echo "tag_object=$(jq -r .object.sha <<<"$ref")" >> "$GITHUB_OUTPUT"
             if [ "$(jq -r .object.type <<<"$ref")" != tag ]; then
               echo "::error::$tag is a lightweight tag; push a signed annotated tag"
               exit 1
@@ -219,6 +221,7 @@ jobs:
     env:
       TAG: ${{ needs.validate.outputs.tag }}
       PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      TAG_OBJECT: ${{ needs.validate.outputs.tag_object }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -230,6 +233,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The tag must still be the signed tag object that the first job checked.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")
+          now=$(jq -r .object.sha <<<"$ref")
+          if [ -z "$TAG_OBJECT" ] || [ "$now" != "$TAG_OBJECT" ]; then
+            echo "::error::$TAG moved during the release: it was $TAG_OBJECT and is $now"
+            exit 1
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$now" --jq .object.sha)
+          test "$commit" = "$GITHUB_SHA"
           notes="Verify the binaries with triton-checksums.txt, its cosign bundle and the provenance attestation."
           flags=(--verify-tag --title "$TAG" --generate-notes --notes "$notes")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi

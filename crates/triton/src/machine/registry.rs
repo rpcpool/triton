@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::StatusCode;
@@ -116,13 +116,34 @@ pub struct Fallback {
     pub creds: Creds,
 }
 
+/// The credential that answers a challenge, and where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Picked {
+    Docker(Creds),
+    Api(Creds),
+}
+
+impl Picked {
+    pub(super) fn creds(&self) -> &Creds {
+        match self {
+            Self::Docker(c) | Self::Api(c) => c,
+        }
+    }
+}
+
 /// Docker's credential wins. The fallback goes only to its own registry, and only over HTTPS.
-fn pick_creds(r: &Reference, docker: Option<Creds>, fallback: Option<&Fallback>) -> Option<Creds> {
-    docker.or_else(|| {
+fn pick_creds(r: &Reference, docker: Option<Creds>, fallback: Option<&Fallback>) -> Option<Picked> {
+    docker.map(Picked::Docker).or_else(|| {
         fallback
             .filter(|f| f.registry == r.registry && r.base_url().starts_with("https://"))
-            .map(|f| f.creds.clone())
+            .map(|f| Picked::Api(f.creds.clone()))
     })
+}
+
+/// Whether two URLs have the same scheme, host and port.
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    (a.scheme(), a.host_str(), a.port_or_known_default())
+        == (b.scheme(), b.host_str(), b.port_or_known_default())
 }
 
 type CredsFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Creds>>> + Send>>;
@@ -172,8 +193,11 @@ impl Resolver {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default()
                 .to_owned();
-            let creds = pick_creds(&r, (self.creds)(&r.registry).await?, fallback);
-            let auth = self.authorize(&r, &challenge, creds.as_ref(), None).await?;
+            let picked = pick_creds(&r, (self.creds)(&r.registry).await?, fallback);
+            let base = reqwest::Url::parse(&r.base_url())?;
+            let api = matches!(picked, Some(Picked::Api(_))).then_some(&base);
+            let creds = picked.as_ref().map(Picked::creds);
+            let auth = self.authorize(&r, &challenge, creds, api, None).await?;
             resp = self.get(&url, Some(&auth)).await?;
         }
         let status = resp.status();
@@ -204,13 +228,27 @@ impl Resolver {
         req.send().await.with_context(|| format!("GET {url}"))
     }
 
-    /// Answers a 401 challenge and returns the Authorization header value.
-    /// `scope` replaces the challenge's token scope, for example to ask for push access.
+    /// The fallback when it is the credential that pulls `image`: Docker has none for it.
+    pub async fn api_creds(
+        &self,
+        image: &str,
+        fallback: Option<&Fallback>,
+    ) -> anyhow::Result<Option<Fallback>> {
+        let r = Reference::parse(image)?;
+        let picked = pick_creds(&r, (self.creds)(&r.registry).await?, fallback);
+        Ok(fallback
+            .filter(|_| matches!(picked, Some(Picked::Api(_))))
+            .cloned())
+    }
+
+    /// Answers a 401 challenge and returns the Authorization header value. `scope` replaces the
+    /// challenge's scope. `api_origin` is the registry URL when `creds` came from the Triton API.
     pub(super) async fn authorize(
         &self,
         r: &Reference,
         challenge: &str,
         creds: Option<&Creds>,
+        api_origin: Option<&reqwest::Url>,
         scope: Option<&str>,
     ) -> anyhow::Result<String> {
         let basic = creds.map(|c| STANDARD.encode(format!("{}:{}", c.username, c.secret)));
@@ -226,6 +264,17 @@ impl Resolver {
         let realm = params
             .get("realm")
             .context("bearer challenge has no realm")?;
+        // A Triton API credential never leaves the origin of its registry.
+        if let (Some(origin), Some(_)) = (api_origin, &basic) {
+            let inside = reqwest::Url::parse(realm).is_ok_and(|u| same_origin(&u, origin));
+            ensure!(
+                inside,
+                "{} asks for a token at {realm}, outside the registry: the Triton credential \
+                 is not sent there. Run docker login for {}",
+                r.registry,
+                r.registry
+            );
+        }
         let scope = match scope {
             Some(s) => s.to_owned(),
             None => params
@@ -469,10 +518,11 @@ mod tests {
             creds: creds("api"),
         };
         let own = Reference::parse("registry.ontriton.io/acct/app:1").unwrap();
-        assert_eq!(pick_creds(&own, None, Some(&fallback)), Some(creds("api")));
+        let api = Some(Picked::Api(creds("api")));
+        assert_eq!(pick_creds(&own, None, Some(&fallback)), api);
         // Docker's credential wins, and no fallback means no credential.
         let docker = pick_creds(&own, Some(creds("docker")), Some(&fallback));
-        assert_eq!(docker, Some(creds("docker")));
+        assert_eq!(docker, Some(Picked::Docker(creds("docker"))));
         assert_eq!(pick_creds(&own, None, None), None);
         // Another registry, a look-alike host and a plain HTTP registry never get it.
         for other in [
@@ -489,6 +539,88 @@ mod tests {
         };
         let r = Reference::parse("localhost:5000/acct/app:1").unwrap();
         assert_eq!(pick_creds(&r, None, Some(&local)), None);
+    }
+
+    #[tokio::test]
+    async fn an_api_credential_stays_within_the_origin_of_its_registry() {
+        // The token endpoint records the Authorization header of each request.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let record = seen.clone();
+        let app = axum::Router::new().route(
+            "/token",
+            get(move |h: HeaderMap| async move {
+                let auth = h.get("authorization").and_then(|v| v.to_str().ok());
+                record.lock().unwrap().push(auth.map(str::to_owned));
+                axum::Json(serde_json::json!({"token": "t"}))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let resolver = Resolver::with_creds(Box::new(|_| Box::pin(async { Ok(None) }))).unwrap();
+        let r = Reference::parse("registry.ontriton.io/acct/app:1").unwrap();
+        let creds = Creds {
+            username: "api".into(),
+            secret: "s".into(),
+        };
+        let challenge = format!(r#"Bearer realm="http://{addr}/token",service="reg""#);
+        let own = reqwest::Url::parse(&format!("http://{addr}")).unwrap();
+        // A realm of the registry's own origin gets the credential.
+        let auth = resolver.authorize(&r, &challenge, Some(&creds), Some(&own), None);
+        assert_eq!(auth.await.unwrap(), "Bearer t");
+        // Another host, another port and another scheme get no request at all.
+        for origin in [
+            "https://registry.ontriton.io",
+            &format!("http://127.0.0.1:{}", addr.port().wrapping_add(1)),
+            &format!("https://{addr}"),
+        ] {
+            let origin = reqwest::Url::parse(origin).unwrap();
+            let err = resolver
+                .authorize(&r, &challenge, Some(&creds), Some(&origin), None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("outside the registry"), "{err}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // A Docker credential follows the challenge, as before.
+        let auth = resolver.authorize(&r, &challenge, Some(&creds), None, None);
+        assert_eq!(auth.await.unwrap(), "Bearer t");
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().all(|a| a.as_deref() == Some("Basic YXBpOnM=")));
+    }
+
+    #[tokio::test]
+    async fn the_api_credential_is_named_only_when_docker_has_none() {
+        let fallback = Fallback {
+            registry: "registry.ontriton.io".into(),
+            creds: Creds {
+                username: "api".into(),
+                secret: "s".into(),
+            },
+        };
+        let image = "registry.ontriton.io/acct/app:1";
+        let none = Resolver::with_creds(Box::new(|_| Box::pin(async { Ok(None) }))).unwrap();
+        let got = none.api_creds(image, Some(&fallback)).await.unwrap();
+        assert_eq!(got.unwrap().creds, fallback.creds);
+        assert!(none.api_creds(image, None).await.unwrap().is_none());
+        let other = none.api_creds("ghcr.io/acct/app:1", Some(&fallback)).await;
+        assert!(other.unwrap().is_none());
+        let docker = Resolver::with_creds(Box::new(|_| {
+            Box::pin(async {
+                Ok(Some(Creds {
+                    username: "docker".into(),
+                    secret: "d".into(),
+                }))
+            })
+        }))
+        .unwrap();
+        assert!(
+            docker
+                .api_creds(image, Some(&fallback))
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

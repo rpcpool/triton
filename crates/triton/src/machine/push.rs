@@ -510,14 +510,15 @@ impl<'a> Session<'a> {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default()
                     .to_owned();
-                let creds = match (resolver.creds)(&dest.registry).await? {
-                    Some(c) => Some(c),
-                    None => fallback,
+                // The API's push token stays within the origin of this registry.
+                let (creds, api) = match (resolver.creds)(&dest.registry).await? {
+                    Some(c) => (Some(c), None),
+                    None => (fallback, Some(&base)),
                 };
                 let scope = format!("repository:{}:pull,push", dest.repository);
                 Some(
                     resolver
-                        .authorize(dest, &challenge, creds.as_ref(), Some(&scope))
+                        .authorize(dest, &challenge, creds.as_ref(), api, Some(&scope))
                         .await?,
                 )
             }

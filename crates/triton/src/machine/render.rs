@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use super::config::xdg_dir;
 use super::genpolicy::Tools;
 use super::initdata::InitData;
+use super::registry::Fallback;
 use super::{store, template};
 
 #[derive(clap::Args, Debug, Clone)]
@@ -39,12 +40,13 @@ pub async fn init_data(
     tpl: &str,
     v: &template::Values<'_>,
     base: &str,
+    auth: Option<&Fallback>,
 ) -> anyhow::Result<Rendered> {
     let pod = template::fill(tpl, v)?;
     let work = tempfile::tempdir()?;
     std::fs::write(work.path().join(store::POD), &pod)?;
     eprintln!("running genpolicy for {}", v.image);
-    let init = tools.run(work.path(), base).await?;
+    let init = tools.run(work.path(), base, auth).await?;
     let pod_yaml = std::fs::read_to_string(work.path().join(store::POD))
         .context("read the Pod genpolicy wrote")?;
     Ok(Rendered { init, pod_yaml })

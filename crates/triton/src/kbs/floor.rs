@@ -30,7 +30,12 @@ fn open(root: &Path, genesis: &str) -> anyhow::Result<(PathBuf, std::fs::File)> 
         "the genesis hash {genesis:?} is not hex"
     );
     let dir = root.join(genesis);
+    // Every folder that this run creates is durable in its parent before the floor counts.
+    let created: Vec<&Path> = dir.ancestors().take_while(|p| !p.exists()).collect();
     store::create_private_dir(&dir)?;
+    for parent in created.iter().filter_map(|p| p.parent()) {
+        sync_dir(parent)?;
+    }
     let lock = std::fs::File::create(dir.join(LOCK))
         .with_context(|| format!("create {}", dir.join(LOCK).display()))?;
     Ok((dir, lock))
@@ -98,9 +103,8 @@ pub fn advance(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<()
             tmp.as_file().sync_all()?;
             tmp.persist(&path)
                 .with_context(|| format!("write {}", path.display()))?;
-            // The rename and a new folder are durable before this run trusts the floor.
-            sync_dir(&dir)?;
-            sync_dir(root)
+            // The rename is durable before this run trusts the floor.
+            sync_dir(&dir)
         }
     }
 }
@@ -186,6 +190,21 @@ mod tests {
         std::fs::write(dir.path().join(G1).join(FILE), b"{").unwrap();
         let err = advance(dir.path(), G1, 9).unwrap_err().to_string();
         assert!(err.contains("parse"), "{err}");
+        // A request that needs the floor is refused too, and the lock is free afterwards.
+        let err = hold(dir.path(), G1, 9).err().unwrap().to_string();
+        assert!(err.contains("parse"), "{err}");
+        std::fs::remove_file(dir.path().join(G1).join(FILE)).unwrap();
+        advance(dir.path(), G1, 9).unwrap();
+    }
+
+    #[test]
+    fn the_floor_works_in_a_root_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("share").join("triton").join("kbs");
+        advance(&root, G1, 4).unwrap();
+        assert_eq!(stored(&root, G1), 4);
+        drop(hold(&root, G2, 0).unwrap());
+        assert!(root.join(G2).is_dir());
     }
 
     #[test]
