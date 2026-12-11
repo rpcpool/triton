@@ -15,8 +15,8 @@ use crate::machine::config;
 
 /// The network reads of a verification.
 pub(super) trait Net {
-    /// The series that the pointer page selects.
-    async fn pointer(&self) -> anyhow::Result<series::Target>;
+    /// The series that the hint of the trust document selects.
+    async fn hint(&self) -> anyhow::Result<series::Target>;
     /// The genesis record, the evidence, the chain and the leaves of the KBS at `url`.
     async fn session(&self, url: &str) -> anyhow::Result<Session>;
     /// The signed files of the release `tag`, verified.
@@ -41,8 +41,8 @@ impl Live {
 }
 
 impl Net for Live {
-    async fn pointer(&self) -> anyhow::Result<series::Target> {
-        series::from_pointer().await
+    async fn hint(&self) -> anyhow::Result<series::Target> {
+        series::from_trust_document().await
     }
 
     async fn session(&self, url: &str) -> anyhow::Result<Session> {
@@ -181,7 +181,7 @@ pub(super) async fn run(
     )?;
     let target = match local {
         Some(target) => target,
-        None => net.pointer().await?,
+        None => net.hint().await?,
     };
     let url = target.url.clone();
     let mut session = net.session(&url).await?;
@@ -290,11 +290,11 @@ mod tests {
     }
 
     impl Net for Fake {
-        async fn pointer(&self) -> anyhow::Result<series::Target> {
-            self.calls.borrow_mut().push("pointer".into());
+        async fn hint(&self) -> anyhow::Result<series::Target> {
+            self.calls.borrow_mut().push("trust document".into());
             Ok(series::Target {
                 url: KBS_A.into(),
-                series: Some(("a".into(), series::Source::Pointer)),
+                series: Some(("a".into(), series::Source::TrustDocument)),
             })
         }
 
@@ -381,12 +381,12 @@ mod tests {
             [format!("session {KBS_A}"), format!("release {V1}")]
         );
         assert!(ground.floors.join(&checked.genesis).exists());
-        // Without a series flag the pointer is the first read.
+        // Without a series flag the trust document is the first read.
         let net = Fake::fixture();
         let mut args = series_a();
         args.series = None;
         run_fixture(&args, &net, &ground).await.unwrap();
-        assert_eq!(net.calls()[0], "pointer");
+        assert_eq!(net.calls()[0], "trust document");
     }
 
     #[tokio::test]

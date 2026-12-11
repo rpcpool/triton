@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 pub const EXAMPLES: &str = "\
 Examples:
-  # Verify the KBS that kbs.ontriton.io points to
+  # Verify the current production KBS, which the trust document names
   triton kbs verify
 
   # Verify KBS series a against a genesis hash that you pin yourself

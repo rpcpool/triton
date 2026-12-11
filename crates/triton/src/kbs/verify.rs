@@ -42,8 +42,9 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(clap::Args, Debug, Clone)]
 pub struct TrustArgs {
     /// KBS series label, such as a. The KBS of a series is at https://kbs-<series>.ontriton.io.
-    /// Without it: `kbs_series` in the config file, then the label that https://kbs.ontriton.io
-    /// points to. The label only selects a host. The genesis pin decides the trust.
+    /// Without it: `kbs_series` in the config file, then the label that the trust document at
+    /// https://trust.ontriton.io/v1.json names. The label only selects a host. The genesis pin
+    /// decides the trust.
     #[arg(
         long = "kbs-series",
         visible_alias = "series",
@@ -336,7 +337,7 @@ pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
 /// Which KBS a command talks to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// The KBS of the series that the flags, the config file or the pointer name.
+    /// The KBS of the series that the flags, the config file or the trust document name.
     Resolved,
     /// The one KBS that a machine reads: its URL and its genesis CA certificate, PEM.
     Recorded { url: String, ca: String },
@@ -1582,7 +1583,7 @@ pub(crate) mod tests {
     #[test]
     fn a_recorded_target_takes_only_flags_that_name_it() {
         let target = recorded("ca");
-        // No flag: the recorded URL, so the config series and the pointer are never asked.
+        // No flag: the recorded URL, so the config series and the trust document are never read.
         let t = target.flags(&trust(&[])).unwrap();
         assert_eq!((t.url.as_deref(), t.series), (Some(KBS_A), None));
         // Flags that name the same KBS pass. The series flag stays for the record check.

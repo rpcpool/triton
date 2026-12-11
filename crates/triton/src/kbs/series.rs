@@ -1,5 +1,5 @@
 //! Which KBS series a command talks to. The label comes from `--series`, then `kbs_series` in
-//! the config file, then the pointer page. It only selects a host name of the compiled template:
+//! the config file, then the trust document. It only selects a host name of the compiled template:
 //! the label is bound in the genesis record, and the trust is the pin on the genesis hash.
 
 use std::collections::BTreeMap;
@@ -11,10 +11,12 @@ use serde::Deserialize;
 use triton_attest::genesis::parse_pin;
 use triton_attest::series::{HOST_TEMPLATE, check_host, check_label, host_name};
 
-/// The pointer page: plain WebPKI HTTPS, no KBS. It answers `{"series":"<label>"}`.
-pub const POINTER_URL: &str = "https://kbs.ontriton.io/.well-known/triton-kbs/series";
-const MAX_POINTER_LEN: usize = 1024;
-const POINTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// The trust document: plain WebPKI HTTPS, no KBS. Its `series` field names the current
+/// production series. The field is a hint that only selects a label.
+pub const TRUST_URL: &str = "https://trust.ontriton.io/v1.json";
+/// The largest trust document that the CLI reads.
+const MAX_TRUST_LEN: usize = 64 * 1024;
+const TRUST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The series that a single `kbs_genesis = "<hash>"` line in the config file pins.
 const SINGLE_PIN_SERIES: &str = "a";
 /// The compiled-in pins, as (series, genesis hash). Empty until a production genesis runs.
@@ -25,7 +27,7 @@ pub const DEFAULT_PINS: &[(&str, &str)] = &[];
 pub enum Source {
     Flag,
     Config,
-    Pointer,
+    TrustDocument,
 }
 
 /// The KBS that a command talks to: the URL, and the series label if one was selected.
@@ -41,8 +43,8 @@ pub fn url_of(label: &str) -> anyhow::Result<String> {
     Ok(format!("https://{}", host_name(HOST_TEMPLATE, label)?))
 }
 
-/// The target without the pointer: `Some` when the flags or the config file settle it.
-/// An explicit URL wins over `kbs_series` of the config file and skips the pointer.
+/// The target without the trust document: `Some` when the flags or the config file settle it.
+/// An explicit URL wins over `kbs_series` of the config file and skips the trust document.
 pub fn local(
     series: Option<&str>,
     url: Option<&str>,
@@ -71,32 +73,32 @@ pub fn local(
     }))
 }
 
-/// The target that the pointer page selects. The page gives a label and nothing else.
-pub async fn from_pointer() -> anyhow::Result<Target> {
+/// The target that the trust document selects. Its hint gives a label and nothing else.
+pub async fn from_trust_document() -> anyhow::Result<Target> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
-        .timeout(POINTER_TIMEOUT)
+        .timeout(TRUST_TIMEOUT)
         .build()?;
-    let label = pointer(&client, POINTER_URL).await.with_context(|| {
-        format!("no KBS series: pass --series, or set kbs_series in the config file. The pointer {POINTER_URL} gave none")
+    let label = hint(&client, TRUST_URL).await.with_context(|| {
+        format!("no KBS series: pass --series, or set kbs_series in the config file. The trust document {TRUST_URL} gave none")
     })?;
-    eprintln!("triton: the pointer {POINTER_URL} selects KBS series {label}");
+    eprintln!("triton: the trust document {TRUST_URL} selects KBS series {label}");
     Ok(Target {
         url: url_of(&label)?,
-        series: Some((label, Source::Pointer)),
+        series: Some((label, Source::TrustDocument)),
     })
 }
 
-/// The pointer answer. Other fields are ignored, so a URL in it has no effect.
+/// The hint of the trust document. Other fields are ignored, so a URL in it has no effect.
 #[derive(Deserialize)]
-struct Pointer {
+struct Hint {
     series: String,
 }
 
-/// GETs the pointer page once and returns its label. It follows no redirect and reads at
-/// most [`MAX_POINTER_LEN`] bytes of an `application/json` answer.
-async fn pointer(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
+/// GETs the trust document once and returns the label of its hint. It follows no redirect and
+/// reads at most [`MAX_TRUST_LEN`] bytes of an `application/json` answer.
+async fn hint(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
     let response = client
         .get(url)
         .send()
@@ -114,10 +116,10 @@ async fn pointer(client: &reqwest::Client, url: &str) -> anyhow::Result<String> 
         kind.as_deref() == Some("application/json"),
         "GET {url}: the answer is not application/json"
     );
-    let body = super::http::read_bounded(response, MAX_POINTER_LEN)
+    let body = super::http::read_bounded(response, MAX_TRUST_LEN)
         .await
         .with_context(|| format!("GET {url}"))?;
-    let answer: Pointer =
+    let answer: Hint =
         serde_json::from_slice(&body).with_context(|| format!("GET {url}: parse the answer"))?;
     check_label(&answer.series).with_context(|| format!("GET {url}"))?;
     Ok(answer.series)
@@ -230,7 +232,7 @@ mod tests {
     fn client() -> reqwest::Client {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(POINTER_TIMEOUT)
+            .timeout(TRUST_TIMEOUT)
             .build()
             .unwrap()
     }
@@ -243,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn the_series_comes_from_the_flag_then_the_config_then_the_pointer() {
+    fn the_series_comes_from_the_flag_then_the_config_then_the_trust_document() {
         assert_eq!(
             local(Some("b"), None, Some("a")).unwrap(),
             target("b", Source::Flag)
@@ -256,7 +258,7 @@ mod tests {
             local(Some(""), None, Some("c3")).unwrap(),
             target("c3", Source::Config)
         );
-        // Neither names a series: the caller asks the pointer. No label is compiled in.
+        // Neither names a series: the caller reads the trust document. No label is compiled in.
         assert_eq!(local(None, None, None).unwrap(), None);
         assert_eq!(local(Some(""), Some(""), None).unwrap(), None);
         for bad in ["A", "kbs-a", "a.example.org", "a23456789", "a/b"] {
@@ -266,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_url_skips_the_config_series_and_the_pointer() {
+    fn an_explicit_url_skips_the_config_series_and_the_trust_document() {
         let got = local(None, Some("https://kbs-b.ontriton.io:8443/"), Some("a")).unwrap();
         let want = Target {
             url: "https://kbs-b.ontriton.io:8443".into(),
@@ -279,7 +281,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_pointer_gives_a_label_and_nothing_else() {
+    async fn the_trust_document_hint_gives_a_label_and_nothing_else() {
         let router = axum::Router::new()
             .route("/a", get(|| async { (JSON, r#"{"series":"a"}"#) }))
             .route(
@@ -295,19 +297,33 @@ mod tests {
             );
         let base = serve(router).await;
         let c = client();
-        assert_eq!(pointer(&c, &format!("{base}/a")).await.unwrap(), "a");
+        assert_eq!(hint(&c, &format!("{base}/a")).await.unwrap(), "a");
         // Extra fields are ignored. The URL is always the compiled template with the label.
-        let label = pointer(&c, &format!("{base}/url")).await.unwrap();
+        let label = hint(&c, &format!("{base}/url")).await.unwrap();
         assert_eq!(label, "b2");
         assert_eq!(url_of(&label).unwrap(), "https://kbs-b2.ontriton.io");
+        // The document is not a KBS: its host is no host of the series template.
+        let host = reqwest::Url::parse(TRUST_URL).unwrap();
+        assert_eq!(host.scheme(), "https");
+        assert!(check_host(HOST_TEMPLATE, "a", host.host_str().unwrap()).is_err());
     }
 
     #[tokio::test]
-    async fn a_bad_pointer_answer_is_refused() {
-        let big = format!(
-            r#"{{"series":"a","pad":"{}"}}"#,
-            "x".repeat(MAX_POINTER_LEN)
+    async fn the_trust_document_may_hold_more_than_the_hint() {
+        // Fields beside the hint, of any JSON type, and a document near the size limit.
+        let pad = "x".repeat(MAX_TRUST_LEN - 200);
+        let body = format!(
+            r#"{{"signed":{{"seq":7,"pins":{{"a":"00"}}}},"signature":["{pad}"],"series":"c3","v":null}}"#
         );
+        assert!(body.len() > 60 * 1024 && body.len() <= MAX_TRUST_LEN);
+        let router = axum::Router::new().route("/doc", get(move || async move { (JSON, body) }));
+        let base = serve(router).await;
+        assert_eq!(hint(&client(), &format!("{base}/doc")).await.unwrap(), "c3");
+    }
+
+    #[tokio::test]
+    async fn a_bad_trust_document_is_refused() {
+        let big = format!(r#"{{"series":"a","pad":"{}"}}"#, "x".repeat(MAX_TRUST_LEN));
         let router = axum::Router::new()
             .route("/html", get(|| async { (JSON, "<html>a</html>") }))
             .route("/type", get(|| async { r#"{"series":"a"}"# }))
@@ -335,7 +351,7 @@ mod tests {
             );
         let base = serve(router).await;
         let c = client();
-        pointer(&c, &format!("{base}/good")).await.unwrap();
+        hint(&c, &format!("{base}/good")).await.unwrap();
         for path in [
             "/html",
             "/type",
@@ -350,13 +366,13 @@ mod tests {
             "/redirect",
             "/missing",
         ] {
-            let got = pointer(&c, &format!("{base}{path}")).await;
+            let got = hint(&c, &format!("{base}{path}")).await;
             assert!(got.is_err(), "{path}: {got:?}");
         }
-        let err = pointer(&c, &format!("{base}/redirect")).await.unwrap_err();
+        let err = hint(&c, &format!("{base}/redirect")).await.unwrap_err();
         assert!(format!("{err:#}").contains("302"), "{err:#}");
-        let err = pointer(&c, &format!("{base}/big")).await.unwrap_err();
-        assert!(format!("{err:#}").contains("more than 1024"), "{err:#}");
+        let err = hint(&c, &format!("{base}/big")).await.unwrap_err();
+        assert!(format!("{err:#}").contains("more than 65536"), "{err:#}");
     }
 
     #[test]
