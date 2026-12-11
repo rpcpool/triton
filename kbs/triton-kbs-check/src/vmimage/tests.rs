@@ -480,6 +480,16 @@ fn the_launcher_must_be_static_without_store_references_or_test_options() {
     let own = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-triton-kbs-launch-0.0.0 /nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-openssl";
     script(&binary, &format!("#!/bin/sh\n# {own}\necho run\n"));
     f.check().0.unwrap();
+    // A symlink to another store path is a reference, whatever its target holds.
+    let other = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-glibc-2.42/lib";
+    for name in ["lib", "bin/libc.so"] {
+        let link = f.launcher.join(name);
+        std::os::unix::fs::symlink(other, &link).unwrap();
+        assert!(f.refusal().contains("names other store paths"), "{name}");
+        std::fs::remove_file(&link).unwrap();
+    }
+    std::os::unix::fs::symlink("triton-kbs-launch", f.launcher.join("bin/alias")).unwrap();
+    f.check().0.unwrap();
     for option in ["      --certs <FILE>", "      --tcg"] {
         script(&binary, &format!("#!/bin/sh\necho '{option}'\n"));
         let (result, lines) = f.check();
