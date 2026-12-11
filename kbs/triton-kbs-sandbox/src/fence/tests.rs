@@ -109,7 +109,12 @@ fn a_fence_binds_and_connects_only_its_ports() {
         TcpStream::connect((Ipv4Addr::LOCALHOST, open)).unwrap();
         assert!(denied(TcpStream::connect((Ipv4Addr::LOCALHOST, closed))));
         assert!(denied(TcpStream::connect((Ipv4Addr::LOCALHOST, mine))));
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, mine)).unwrap();
+        // The fence passes this bind. Another process may hold the free port by now.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, mine)).map_err(|e| e.kind());
+        assert!(
+            matches!(listener, Ok(_) | Err(ErrorKind::AddrInUse)),
+            "{listener:?}"
+        );
         // A port that another socket holds, and a free one: neither is in the bind set.
         assert!(denied(TcpListener::bind((Ipv4Addr::LOCALHOST, open))));
         assert!(denied(TcpListener::bind(any)));
