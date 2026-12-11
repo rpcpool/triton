@@ -471,12 +471,22 @@ fn store_references(dir: &Path, own: &str, out: &mut BTreeSet<String>) -> Result
     const STORE: &[u8] = b"/nix/store/";
     let err = |e: std::io::Error| format!("{}: {e}", dir.display());
     for entry in std::fs::read_dir(dir).map_err(err)? {
-        let path = entry.map_err(err)?.path();
-        if path.is_dir() {
+        let entry = entry.map_err(err)?;
+        let (path, kind) = (entry.path(), entry.file_type().map_err(err)?);
+        if kind.is_dir() {
             store_references(&path, own, out)?;
             continue;
         }
-        let bytes = std::fs::read(&path).map_err(err)?;
+        // A symlink names its target, as a file names the paths in its bytes. No link is followed.
+        let bytes = if kind.is_symlink() {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::fs::read_link(&path)
+                .map_err(err)?
+                .into_os_string()
+                .into_vec()
+        } else {
+            std::fs::read(&path).map_err(err)?
+        };
         for at in memmem::find_iter(&bytes, STORE) {
             let hash = bytes[at + STORE.len()..].iter().take(32);
             let hash: String = hash.map(|b| *b as char).collect();
