@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::machine::api::{Client, RegistryScope};
+use crate::machine::store::create_private_dir;
 use crate::machine::{self, registry::docker_config_path};
 
 /// The registry host before the API names one.
@@ -148,13 +149,16 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
 
 /// The HTTPS origin of `registry`, which must be `host` or `host:port`, in any case.
 fn registry_origin(registry: &str) -> anyhow::Result<Url> {
-    let same = |a: String| {
-        a.eq_ignore_ascii_case(registry) || registry.eq_ignore_ascii_case(&format!("{a}:443"))
-    };
     Url::parse(&format!("https://{registry}"))
         .ok()
-        .filter(|u| authority(u).is_some_and(same) && u.path() == "/")
+        .filter(|u| authority(u).is_some_and(|a| same_host(&a, registry)) && u.path() == "/")
         .with_context(|| format!("{registry:?} is not a registry host (host or host:port)"))
+}
+
+/// Whether two registry hosts name the same HTTPS origin: ASCII case and `:443` do not count.
+fn same_host(a: &str, b: &str) -> bool {
+    let bare = |s: &str| s.strip_suffix(":443").unwrap_or(s).to_owned();
+    bare(a).eq_ignore_ascii_case(&bare(b))
 }
 
 fn parse_registry(s: &str) -> Result<String, String> {
@@ -357,6 +361,7 @@ async fn login_helper(
     path_env: Option<OsString>,
     exe: &Path,
 ) -> anyhow::Result<Value> {
+    let lock = ConfigLock::take(path).await?;
     let t = client
         .registry_push_token()
         .await
@@ -371,7 +376,7 @@ async fn login_helper(
         );
         bail!("{HELPER_BIN} is not on PATH; the Docker config is unchanged");
     }
-    edit_config(path, false, |c| {
+    edit_config(path, &lock, false, |c| {
         remove_host(c, "auths", &t.registry)?;
         object(c, "credHelpers")?.insert(t.registry.clone(), HELPER.into());
         Ok(())
@@ -379,7 +384,9 @@ async fn login_helper(
     Ok(json!({ "registry": t.registry, "docker_config": path, "credential_helper": HELPER }))
 }
 
+/// Holds the config lock from the `credsStore` check through the mint to the write.
 async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
+    let lock = ConfigLock::take(path).await?;
     if let (_, Some((c, _))) = load_config(path)? {
         refuse_creds_store(&c, path)?;
     }
@@ -389,7 +396,7 @@ async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
         .context("mint a registry token")?;
     registry_origin(&t.registry)?;
     let auth = STANDARD.encode(format!("{}:{}", t.username, t.token));
-    edit_config(path, true, |c| {
+    edit_config(path, &lock, true, |c| {
         refuse_creds_store(c, path)?;
         remove_host(c, "credHelpers", &t.registry)?;
         remove_host(c, "auths", &t.registry)?;
@@ -424,7 +431,8 @@ fn refuse_creds_store(c: &Map<String, Value>, path: &Path) -> anyhow::Result<()>
 /// Removes the registry's `credHelpers` and `auths` entries, and every helper entry for triton.
 fn logout(path: &Path, host: &str) -> anyhow::Result<bool> {
     let mut removed = false;
-    edit_config(path, false, |c| {
+    let lock = ConfigLock::take_blocking(path)?;
+    edit_config(path, &lock, false, |c| {
         removed |= remove_host(c, "credHelpers", host)?;
         removed |= remove_host(c, "auths", host)?;
         if let Some(Value::Object(h)) = c.get_mut("credHelpers") {
@@ -435,6 +443,48 @@ fn logout(path: &Path, host: &str) -> anyhow::Result<bool> {
         Ok(())
     })?;
     Ok(removed)
+}
+
+/// An exclusive lock on `<config>.lock` next to the real Docker config. Every edit holds it
+/// from load to write. The lock file stays empty and owner-only.
+struct ConfigLock {
+    _file: std::fs::File,
+}
+
+impl ConfigLock {
+    async fn take(path: &Path) -> anyhow::Result<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::take_blocking(&path)).await?
+    }
+
+    fn take_blocking(path: &Path) -> anyhow::Result<Self> {
+        let name = path
+            .file_name()
+            .context("the Docker config path has no file name")?;
+        let real = match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(_) => {
+                let dir = path
+                    .parent()
+                    .context("the Docker config path has no folder")?;
+                create_private_dir(dir)?;
+                std::fs::canonicalize(dir)?.join(name)
+            }
+        };
+        let mut lock = real.into_os_string();
+        lock.push(".lock");
+        let lock = PathBuf::from(lock);
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        let file = o
+            .open(&lock)
+            .with_context(|| format!("create {}", lock.display()))?;
+        file.lock()
+            .with_context(|| format!("lock {}", lock.display()))?;
+        Ok(Self { _file: file })
+    }
 }
 
 type Loaded = (PathBuf, Option<(Map<String, Value>, std::fs::Permissions)>);
@@ -470,6 +520,7 @@ fn load_config(path: &Path) -> anyhow::Result<Loaded> {
 /// gets mode 0600. An existing file keeps its mode, without group and other access if `secret`.
 fn edit_config(
     path: &Path,
+    _lock: &ConfigLock,
     secret: bool,
     f: impl FnOnce(&mut Map<String, Value>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -514,20 +565,6 @@ fn private(p: std::fs::Permissions) -> std::fs::Permissions {
     p
 }
 
-#[cfg(unix)]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
-}
-
 /// The object at `key`, created when it is missing or null.
 fn object<'a>(
     c: &'a mut Map<String, Value>,
@@ -541,7 +578,7 @@ fn object<'a>(
         .with_context(|| format!("the Docker config key {key:?} is not an object"))
 }
 
-/// Removes every entry under `key` that names `host` in any case, with or without a scheme or path.
+/// Removes every entry under `key` that names `host` as [`same_host`] does, with any scheme or path.
 fn remove_host(c: &mut Map<String, Value>, key: &str, host: &str) -> anyhow::Result<bool> {
     let Some(v) = c.get_mut(key).filter(|v| !v.is_null()) else {
         return Ok(false);
@@ -550,7 +587,7 @@ fn remove_host(c: &mut Map<String, Value>, key: &str, host: &str) -> anyhow::Res
         .as_object_mut()
         .with_context(|| format!("the Docker config key {key:?} is not an object"))?;
     let n = m.len();
-    m.retain(|k, _| !key_host(k).eq_ignore_ascii_case(host));
+    m.retain(|k, _| !same_host(key_host(k), host));
     Ok(m.len() != n)
 }
 
@@ -646,7 +683,7 @@ async fn helper(
                 Err(_) if host != DEFAULT_REGISTRY => return Err(NOT_FOUND.into()),
                 Err(e) => return Err(format!("triton: {e:#}")),
             };
-            if t.registry != host {
+            if !same_host(&t.registry, host) {
                 return Err(NOT_FOUND.into());
             }
             Ok(
@@ -929,10 +966,19 @@ mod tests {
             let mode = std::fs::metadata(&cfg).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o640);
         }
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
         assert_eq!(
-            std::fs::read_dir(dir.path()).unwrap().count(),
-            2,
+            names,
+            ["bin", "config.json", "config.json.lock"],
             "no temp files left"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("config.json.lock")).unwrap(),
+            b""
         );
     }
 
@@ -1333,6 +1379,86 @@ mod tests {
         let other = host(&["t", "logout", "--registry", "registry.example"]);
         assert_eq!(other.unwrap(), "registry.example");
         assert!(host(&["t", "logout", "--registry", "a/b"]).is_err());
+    }
+
+    #[test]
+    fn concurrent_edits_both_take_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        std::fs::write(
+            &cfg,
+            r#"{"auths":{"registry.ontriton.io":{"auth":"eA=="}}}"#,
+        )
+        .unwrap();
+        let (loaded, wait) = std::sync::mpsc::channel();
+        let login = std::thread::spawn({
+            let cfg = cfg.clone();
+            move || {
+                let lock = ConfigLock::take_blocking(&cfg).unwrap();
+                edit_config(&cfg, &lock, false, |c| {
+                    loaded.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    object(c, "auths")?.insert("registry.example".into(), json!({"auth": "eQ=="}));
+                    Ok(())
+                })
+                .unwrap();
+            }
+        });
+        wait.recv().unwrap();
+        // This logout starts while the login holds its snapshot, and lands after it.
+        assert!(logout(&cfg, DEFAULT_REGISTRY).unwrap());
+        login.join().unwrap();
+        assert_eq!(
+            read(&cfg),
+            json!({"auths": {"registry.example": {"auth": "eQ=="}}})
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_linked_config_is_locked_at_its_target() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let managed = dir.path().join("managed");
+        let link = dir.path().join("docker").join("config.json");
+        create_private_dir(&managed).unwrap();
+        create_private_dir(link.parent().unwrap()).unwrap();
+        std::fs::write(managed.join("config.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(managed.join("config.json"), &link).unwrap();
+        let held = ConfigLock::take(&link).await.unwrap();
+        let lock = managed.join("config.json.lock");
+        let mode = std::fs::metadata(&lock).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let other = std::fs::File::open(&lock).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        other.try_lock().unwrap();
+        // A config folder that does not exist yet is created owner-only.
+        let fresh = dir.path().join("new").join("config.json");
+        ConfigLock::take(&fresh).await.unwrap();
+        assert!(dir.path().join("new").join("config.json.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn helper_get_matches_the_host_in_any_case_and_with_port_443() {
+        for (api, server) in [
+            ("Registry.OnTriton.io", "registry.ontriton.io"),
+            ("registry.ontriton.io", "https://REGISTRY.ontriton.io/"),
+            ("registry.ontriton.io", "registry.ontriton.io:443"),
+        ] {
+            let (c, _) = serve(StatusCode::OK, api).await;
+            let out = helper("get", server, || Ok(c)).await.unwrap();
+            assert!(out.contains("jwt-1"), "{api} {server}");
+        }
+        let (c, _) = serve(StatusCode::OK, "Registry.OnTriton.io").await;
+        let err = helper("get", "http://registry.ontriton.io", || Ok(c)).await;
+        assert_eq!(err.unwrap_err(), NOT_FOUND);
+        let (c, _) = serve(StatusCode::OK, "registry.ontriton.io").await;
+        let err = helper("get", "registry.ontriton.io:444", || Ok(c)).await;
+        assert_eq!(err.unwrap_err(), NOT_FOUND);
     }
 
     #[test]

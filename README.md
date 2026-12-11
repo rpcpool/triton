@@ -23,7 +23,7 @@ triton registry login
 docker push registry.ontriton.io/<account>/app:v1
 ```
 
-- `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key and removes a stored `auths` entry for the registry.
+- `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key and removes a stored `auths` entry for the registry. Each edit holds a lock on `config.json.lock` next to the real config file.
 - `docker-credential-triton` is the `triton` binary under another name. Docker runs it for each push and pull. It mints a short-lived push token and never writes it to disk.
 - `login` first checks that the API issues a token and that `docker-credential-triton` is on `PATH`. If the helper is missing, it prints the `ln -s` command and leaves the Docker config as it is.
 - Docker starts `docker-credential-triton` without flags. Set a non-default API with `TRITON_API` or `api` in the config file. `login` refuses an `--api` flag that the helper cannot see.
