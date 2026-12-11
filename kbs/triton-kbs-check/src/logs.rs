@@ -34,7 +34,7 @@ pub fn classify(log: &str, dbg: &Path, serial: &Path) -> Reached {
     } else if has_line(&|l| {
         l.contains("Run /sbin/tini as init process")
             || l.starts_with("triton-kbs-diag:")
-            || l.starts_with("triton-kbs-init:")
+            || l.starts_with("triton-kbs-keyd:")
     }) {
         Reached::Init
     } else if [
@@ -132,7 +132,7 @@ triton-kbs-diag: key vlek error firmware error 0x16
             Reached::Init
         );
         assert_eq!(
-            classify("triton-kbs-init: fatal: x\n", none, none),
+            classify("triton-kbs-keyd: fatal: x\n", none, none),
             Reached::Init
         );
         assert_eq!(

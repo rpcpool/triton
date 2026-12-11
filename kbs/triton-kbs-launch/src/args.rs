@@ -5,11 +5,14 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use triton_attest::Product;
+use triton_attest::{Product, Tcb};
 
-use crate::platform::parse_product;
+use crate::cache::Want;
+use crate::platform::{parse_product, tcb_prefix};
 
 pub const DEFAULT_CACHE: &str = "/var/cache/triton-kbs-launch";
+/// Guest chips when no `--guest-chip` is given, separated by commas or white space.
+pub const GUEST_CHIPS_ENV: &str = "TRITON_KBS_GUEST_CHIPS";
 
 pub const USAGE: &str = "\
 usage: triton-kbs-launch run --image DIR [--disk FILE] [options]
@@ -19,6 +22,9 @@ usage: triton-kbs-launch run --image DIR [--disk FILE] [options]
 run options:
   --image DIR          the kbs-image folder; every file must match its SHA256SUMS
   --disk FILE          the raw data disk; default $TRITON_KBS_DISK
+  --series LABEL       the series label, such as a; default $TRITON_KBS_SERIES. A blank disk
+                       needs it: genesis binds it for good. On a later boot it is only
+                       compared with the series of the disk.
   --memory MIB         guest memory; default 2048
   --host-port PORT     the host port forwarded to the guest listener; default 443
   --bind ADDR          the IPv4 address for the forwarded port; default all
@@ -28,6 +34,10 @@ run options:
   --cache DIR          the certificate cache; default $TRITON_KBS_CACHE or /var/cache/triton-kbs-launch
   --device PATH        default /dev/sev
   --product NAME       Milan, Genoa or Turin; default from CPUID
+  --guest-chip P:HWID:TCB
+                       a chip that guests attest from, for example
+                       Genoa:<128 hex digits>:bl10_tee00_snp30_ucode88; repeat for more chips;
+                       default $TRITON_KBS_GUEST_CHIPS. Turin uses 16 hex digits and _fmcNN.
 
 certs prints the path of the verified certificate table for this chip and TCB.
 blob writes a certificate table from DER or PEM files.
@@ -55,12 +65,14 @@ pub struct Run {
     pub common: Common,
     pub image: PathBuf,
     pub disk: Option<PathBuf>,
+    pub series: Option<String>,
     pub memory: u32,
     pub host_port: u16,
     pub bind: Option<Ipv4Addr>,
     pub qemu: String,
     pub tcb_interval: Duration,
     pub dry_run: bool,
+    pub guest_chips: Vec<Want>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,9 +166,10 @@ impl Flags {
 }
 
 const COMMON: [(&str, bool); 3] = [("cache", true), ("device", true), ("product", true)];
-const RUN: [(&str, bool); 8] = [
+const RUN: [(&str, bool); 9] = [
     ("image", true),
     ("disk", true),
+    ("series", true),
     ("memory", true),
     ("host-port", true),
     ("bind", true),
@@ -189,6 +202,125 @@ pub fn disk(f: &Flags) -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+/// The series label: `--series`, else `$TRITON_KBS_SERIES`. A malformed label is a usage error.
+pub fn series(f: &Flags) -> Result<Option<String>, Usage> {
+    series_from(f.get("series"), std::env::var("TRITON_KBS_SERIES").ok())
+}
+
+fn series_from(flag: Option<&str>, env: Option<String>) -> Result<Option<String>, Usage> {
+    let Some(label) = flag.map(str::to_owned).or(env.filter(|l| !l.is_empty())) else {
+        return Ok(None);
+    };
+    triton_attest::series::check_label(&label).map_err(|e| Usage::Bad(format!("--series: {e}")))?;
+    Ok(Some(label))
+}
+
+/// Parses a TCB folder name such as `bl10_tee00_snp30_ucode88`, with `_fmcNN` on Turin only.
+pub fn parse_tcb_name(name: &str, product: Product) -> Result<Tcb, Usage> {
+    let bad = || {
+        Usage::Bad(format!(
+            "TCB {name:?}: expected blNN_teeNN_snpNN_ucodeNN for {product}"
+        ))
+    };
+    let mut parts = name.split('_');
+    let mut field = |prefix: &str| -> Result<u8, Usage> {
+        parts
+            .next()
+            .and_then(|p| p.strip_prefix(prefix))
+            .filter(|v| v.len() >= 2 && v.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(bad)
+    };
+    let mut tcb = Tcb {
+        bootloader: field("bl")?,
+        tee: field("tee")?,
+        snp: field("snp")?,
+        microcode: field("ucode")?,
+        fmc: None,
+    };
+    if product.has_fmc() {
+        tcb.fmc = Some(field("fmc")?);
+    }
+    // Only the canonical name that Trustee's offline store uses.
+    if tcb_prefix(&tcb) != name {
+        return Err(bad());
+    }
+    Ok(tcb)
+}
+
+/// Parses `<product>:<hwid-hex>:<tcb>`.
+pub fn parse_guest_chip(spec: &str) -> Result<Want, Usage> {
+    let bad = |why: &str| Usage::Bad(format!("--guest-chip {spec}: {why}"));
+    let [product, hw_id, tcb] = spec.split(':').collect::<Vec<_>>()[..] else {
+        return Err(bad("expected PRODUCT:HWID:TCB"));
+    };
+    let product = parse_product(product).map_err(|e| bad(&e.0))?;
+    let hw_len = if product == Product::Turin { 8 } else { 64 };
+    let hw_id = hex::decode(hw_id)
+        .ok()
+        .filter(|h| h.len() == hw_len && h.iter().any(|&b| b != 0))
+        .filter(|_| hw_id.bytes().all(|b| !b.is_ascii_uppercase()))
+        .ok_or_else(|| {
+            bad(&format!(
+                "the {product} hwID is {} lowercase hex digits, not all zero",
+                2 * hw_len
+            ))
+        })?;
+    Ok(Want {
+        product,
+        hw_id,
+        tcb: parse_tcb_name(tcb, product)?,
+    })
+}
+
+/// The guest chips from the `--guest-chip` values, else from the environment value.
+pub fn guest_chips(flags: &[String], env: Option<&str>) -> Result<Vec<Want>, Usage> {
+    let specs: Vec<&str> = if flags.is_empty() {
+        env.unwrap_or_default()
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        flags.iter().map(String::as_str).collect()
+    };
+    if specs.len() > triton_attest::guestvceks::MAX_ENTRIES {
+        return Err(Usage::Bad(format!(
+            "{} guest chips; at most {}",
+            specs.len(),
+            triton_attest::guestvceks::MAX_ENTRIES
+        )));
+    }
+    let mut out: Vec<Want> = Vec::new();
+    for spec in specs {
+        let want = parse_guest_chip(spec)?;
+        if out.contains(&want) {
+            return Err(Usage::Bad(format!("--guest-chip {spec} given twice")));
+        }
+        out.push(want);
+    }
+    Ok(out)
+}
+
+/// Splits the repeatable `--guest-chip` values from the other arguments.
+fn take_guest_chips(args: &[String]) -> Result<(Vec<String>, Vec<String>), Usage> {
+    let (mut chips, mut rest) = (Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--guest-chip" {
+            chips.push(
+                it.next()
+                    .cloned()
+                    .ok_or_else(|| Usage::Bad("--guest-chip needs a value".into()))?,
+            );
+        } else if let Some(v) = arg.strip_prefix("--guest-chip=") {
+            chips.push(v.to_owned());
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    Ok((chips, rest))
+}
+
 pub fn parse(args: &[String]) -> Result<Command, Usage> {
     let (cmd, rest) = args.split_first().ok_or(Usage::Help)?;
     match cmd.as_str() {
@@ -213,7 +345,9 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
         "certs" => Ok(Command::Certs(common(&flags(rest, &COMMON)?)?)),
         "run" => {
             let spec: Vec<_> = RUN.iter().chain(COMMON.iter()).copied().collect();
-            let f = flags(rest, &spec)?;
+            let (chips, rest) = take_guest_chips(rest)?;
+            let f = flags(&rest, &spec)?;
+            let env = std::env::var(GUEST_CHIPS_ENV).ok();
             let secs: f64 = f.number("tcb-interval", 300.0)?;
             if !(secs.is_finite() && secs > 0.0 && secs < 1e7) {
                 return Err(Usage::Bad("--tcb-interval must be positive".into()));
@@ -222,12 +356,14 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
                 common: common(&f)?,
                 image: f.required("image")?.into(),
                 disk: disk(&f),
+                series: series(&f)?,
                 memory: f.number("memory", 2048)?,
                 host_port: f.number("host-port", 443)?,
                 bind: f.bind()?,
                 qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
                 tcb_interval: Duration::from_secs_f64(secs),
                 dry_run: f.has("dry-run"),
+                guest_chips: guest_chips(&chips, env.as_deref())?,
             }))
         }
         other => Err(Usage::Bad(format!("unknown command {other}"))),
@@ -268,9 +404,39 @@ mod tests {
     }
 
     #[test]
+    fn the_series_label_comes_from_the_flag_then_the_environment() {
+        let Command::Run(r) = parse(&args("run --image /i --series b2")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.series.as_deref(), Some("b2"));
+        let env = |v: &str| Some(v.to_owned());
+        assert_eq!(series_from(None, None).unwrap(), None);
+        assert_eq!(series_from(None, env("")).unwrap(), None);
+        assert_eq!(series_from(None, env("a")).unwrap().as_deref(), Some("a"));
+        let both = series_from(Some("b"), env("a")).unwrap();
+        assert_eq!(both.as_deref(), Some("b"));
+        for bad in ["A", "a b", "a,file=/etc/passwd", "kbs-a"] {
+            assert!(
+                matches!(series_from(None, env(bad)), Err(Usage::Bad(_))),
+                "{bad}"
+            );
+            assert!(
+                matches!(series_from(Some(bad), None), Err(Usage::Bad(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn bad_usage_fails() {
         for bad in [
             "run --image /i --certs /x",
+            "run --image /i --series A",
+            "run --image /i --series a-b",
+            "run --image /i --series a,string=b",
+            "run --image /i --series a23456789",
+            "run --image /i --series",
+            "run --image /i --series=",
             "run --disk /d",
             "run --image /i --image /j",
             "run --image /i --memory lots",
@@ -285,6 +451,84 @@ mod tests {
         }
         assert_eq!(parse(&args("run --help")), Err(Usage::Help));
         assert_eq!(parse(&[]), Err(Usage::Help));
+    }
+
+    fn genoa() -> String {
+        format!("Genoa:{}:bl10_tee00_snp30_ucode88", "ab".repeat(64))
+    }
+
+    #[test]
+    fn guest_chips_parse_and_repeat() {
+        let turin = format!(
+            "Turin:{}:bl02_tee02_snp08_ucode123_fmc01",
+            "1e550a8ee5cf9f4d"
+        );
+        let Command::Run(r) = parse(&args(&format!(
+            "run --image /i --guest-chip {} --guest-chip={turin}",
+            genoa()
+        )))
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(r.guest_chips.len(), 2);
+        assert_eq!(r.guest_chips[0].product, Product::Genoa);
+        assert_eq!(r.guest_chips[0].hw_id, vec![0xab; 64]);
+        assert_eq!(
+            r.guest_chips[0].tcb,
+            Tcb {
+                bootloader: 10,
+                tee: 0,
+                snp: 30,
+                microcode: 88,
+                fmc: None
+            }
+        );
+        assert_eq!(r.guest_chips[1].hw_id.len(), 8);
+        assert_eq!(r.guest_chips[1].tcb.fmc, Some(1));
+        assert_eq!(r.guest_chips[1].tcb.microcode, 123);
+    }
+
+    #[test]
+    fn guest_chips_come_from_the_environment_unless_flags_give_them() {
+        let env = format!(" {},\n{} ", genoa(), genoa().replace("snp30", "snp31"));
+        assert_eq!(guest_chips(&[], Some(&env)).unwrap().len(), 2);
+        assert!(guest_chips(&[], Some(" , ")).unwrap().is_empty());
+        assert!(guest_chips(&[], None).unwrap().is_empty());
+        let flags = vec![genoa()];
+        assert_eq!(guest_chips(&flags, Some("junk")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bad_guest_chips_fail() {
+        let hw = "ab".repeat(64);
+        for bad in [
+            format!("Genoa:{hw}"),
+            format!("Genoa:{hw}:bl10_tee00_snp30_ucode88:x"),
+            format!("Rome:{hw}:bl10_tee00_snp30_ucode88"),
+            format!("Genoa:{}:bl10_tee00_snp30_ucode88", "ab".repeat(8)),
+            format!("Genoa:{}:bl10_tee00_snp30_ucode88", "00".repeat(64)),
+            format!("Genoa:{}:bl10_tee00_snp30_ucode88", "AB".repeat(64)),
+            format!("Genoa:{hw}:bl10_tee00_snp30_ucode88_fmc01"),
+            format!("Genoa:{hw}:bl10_tee00_snp30"),
+            format!("Genoa:{hw}:bl1_tee00_snp30_ucode88"),
+            format!("Genoa:{hw}:bl10_tee00_snp300_ucode88"),
+            format!("Genoa:{hw}:tee00_bl10_snp30_ucode88"),
+            format!("Turin:{}:bl02_tee02_snp08_ucode123", "ab".repeat(8)),
+            format!("Turin:{hw}:bl02_tee02_snp08_ucode123_fmc01"),
+        ] {
+            assert!(parse_guest_chip(&bad).is_err(), "{bad}");
+        }
+        let twice = vec![genoa(), genoa()];
+        assert!(guest_chips(&twice, None).is_err());
+        let many: Vec<_> = (0..17)
+            .map(|i| genoa().replace("ucode88", &format!("ucode{:02}", i + 10)))
+            .collect();
+        assert!(matches!(guest_chips(&many, None), Err(Usage::Bad(_))));
+        assert!(guest_chips(&many[..16], None).is_ok());
+        assert!(matches!(
+            parse(&args("run --image /i --guest-chip")),
+            Err(Usage::Bad(_))
+        ));
     }
 
     #[test]

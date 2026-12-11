@@ -1,5 +1,5 @@
 {
-  "cmdline": "console=ttyS0 panic=-1 lockdown=confidentiality rdinit=/sbin/tini -- -g /sbin/triton-kbs-init",
+  "cmdline": "console=ttyS0 panic=-1 lockdown=confidentiality rdinit=/sbin/tini -- -g /sbin/triton-kbs-keyd",
   "guest_features": "0x1",
   "host_data": "0000000000000000000000000000000000000000000000000000000000000000",
   "mode": "snp",

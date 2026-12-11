@@ -276,12 +276,9 @@ mod tests {
                 let work = tempfile::tempdir().unwrap();
                 std::fs::write(work.path().join("pod.yaml"), pod).unwrap();
                 let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
-                let kbs = crate::machine::kbs::Kbs::new(
-                    crate::kbs::verify::DEFAULT_URL,
-                    cert.into(),
-                    true,
-                )
-                .unwrap();
+                let kbs =
+                    crate::machine::kbs::Kbs::new("https://kbs-a.ontriton.io", cert.into(), true)
+                        .unwrap();
                 let base =
                     crate::machine::kbs::initdata_toml(&id, Some("acct-1"), Some(&kbs)).unwrap();
                 let init = tools.run(work.path(), &base).await.unwrap();

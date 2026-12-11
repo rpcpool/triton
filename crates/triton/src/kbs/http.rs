@@ -45,6 +45,23 @@ pub async fn get_bounded(
         .with_context(|| format!("GET {url}"))
 }
 
+/// [`get_bounded`], with `None` for HTTP 404: the server has no such route.
+pub async fn get_bounded_if_found(
+    client: &reqwest::Client,
+    url: &str,
+    max: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let response = send_retry(client, url).await?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        bail!("GET {url}: {}", response.status());
+    }
+    let body = read_bounded(response, max).await;
+    body.map(Some).with_context(|| format!("GET {url}"))
+}
+
 /// Reads a body of at most `max` bytes. It checks Content-Length first, then counts.
 pub async fn read_bounded(mut response: reqwest::Response, max: usize) -> anyhow::Result<Vec<u8>> {
     if let Some(len) = response.content_length() {
@@ -136,5 +153,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{e:#}").contains("404"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn only_a_404_is_a_missing_route() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        let router = axum::Router::new()
+            .route("/small", get(|| async { vec![1u8; 10] }))
+            .route("/refused", get(|| async { StatusCode::FORBIDDEN }));
+        let base = serve(router).await;
+        let c = reqwest::Client::new();
+        let get = |path: &'static str| {
+            let (c, url) = (c.clone(), format!("{base}{path}"));
+            async move { get_bounded_if_found(&c, &url, 50).await }
+        };
+        assert_eq!(get("/small").await.unwrap(), Some(vec![1u8; 10]));
+        assert_eq!(get("/missing").await.unwrap(), None);
+        let e = get("/refused").await.unwrap_err();
+        assert!(format!("{e:#}").contains("403"), "{e:#}");
     }
 }

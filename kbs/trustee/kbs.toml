@@ -1,5 +1,5 @@
 # Trustee KBS config, baked into the measured initrd as /etc/trustee/kbs.toml.
-# Trustee listens on loopback only. triton-kbs-init terminates TLS on port 443 and forwards to it.
+# Trustee listens on loopback only. triton-kbs-front terminates TLS on port 443 and forwards to it.
 session_storage_type = "Memory"
 
 [http_server]
@@ -8,13 +8,23 @@ insecure_http = true
 payload_request_size = 1
 worker_count = 2
 
+# Admin on loopback only: the init makes the key pair at each boot, and only triton-kbs-writer
+# holds the private key. The role may write, delete and list resources, nothing else.
 [admin]
-authorization_mode = "DenyAll"
+authorization_mode = "AuthenticatedAuthorization"
 
-# The only trusted token signer is a certificate whose key was destroyed, so no token verifies.
+[admin.authentication.bearer_jwt]
+identity_providers = [
+  { issuer = "triton-kbs-writer", audience = "triton-kbs-admin", public_key_uri = "/run/triton-kbs/admin/admin.pub" },
+]
+
+[admin.authorization.regex_acl]
+acls = [{ role = "resource-writer", allowed_endpoints = "^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+)?$" }]
+
+# The only trusted token signer is the self-signed certificate of the TMK-derived token key.
 [attestation_token]
 insecure_header_jwk = false
-trusted_certs_paths = ["/etc/trustee/no-token-signer.pem"]
+trusted_certs_paths = ["/run/triton-kbs/token/token.crt"]
 
 [attestation_service]
 type = "coco_as_grpc"

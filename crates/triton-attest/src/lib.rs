@@ -4,13 +4,18 @@
 //! It has no I/O, so the CLI and the KBS run the same checks on the same bytes.
 
 pub mod allowlist;
+pub mod authority;
 pub mod binding;
 pub mod certtable;
 pub mod genesis;
+pub mod guestvceks;
+pub mod handoff;
 pub mod policy;
 pub mod ratls;
+pub mod release;
 pub mod report;
 pub mod roots;
+pub mod series;
 pub mod tcb;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -66,8 +71,18 @@ pub enum Error {
     Binding(String),
     #[error("genesis record: {0}")]
     Genesis(String),
+    #[error("series: {0}")]
+    Series(String),
+    #[error("handoff authority: {0}")]
+    Authority(String),
+    #[error("handoff: {0}")]
+    Handoff(String),
+    #[error("release assets: {0}")]
+    Release(String),
     #[error("host certificate table: {0}")]
     CertTable(String),
+    #[error("guest VCEK list: {0}")]
+    GuestVceks(String),
     #[error("the RA-TLS certificate does not name {0}")]
     ServerName(String),
     #[error("RA-TLS CMW: {0}")]
@@ -77,3 +92,7 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// The expected launch MEASUREMENT from the image files, for build and check tools.
+#[cfg(feature = "measure")]
+pub mod measure;

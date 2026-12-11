@@ -1,6 +1,6 @@
 [package]
 name = "triton-kbs-check"
-description = "The verdict of the KBS SNP hardware check; never released"
+description = "The KBS build and hardware checks: launch measurements, the VM image check and the SNP hardware check; never part of the measured image"
 edition = "2024"
 license = "LicenseRef-Triton-KBS-Verify-1.0"
 publish = false
@@ -8,13 +8,20 @@ version = "0.1.0"
 
 [dependencies]
 base64 = "0.22"
+flate2 = "1"
 hex = "0.4"
+libc = "0.2"
+memchr = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-triton-attest = { path = "../../crates/triton-attest" }
-triton-kbs-init = { path = "../triton-kbs-init" }
+tar = { version = "0.4", default-features = false }
+triton-attest = { path = "../../crates/triton-attest", features = ["measure"] }
+triton-kbs-front = { path = "../triton-kbs-front" }
+triton-kbs-keyd = { path = "../triton-kbs-keyd" }
 x509-cert = { version = "0.3", features = ["pem"] }
 
 [dev-dependencies]
-triton-attest = { path = "../../crates/triton-attest", features = ["testing"] }
+p384 = "0.14"
+triton-attest = { path = "../../crates/triton-attest", features = ["measure", "testing"] }

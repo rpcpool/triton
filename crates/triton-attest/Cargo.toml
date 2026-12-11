@@ -9,12 +9,13 @@ version = "0.1.0"
 [features]
 # A fake AMD chain and report signer for tests. Never enable it in a release build.
 testing = []
+# The launch MEASUREMENT from the image files. It reads files; build and check tools enable it.
+measure = []
 
 [dependencies]
 base64 = "0.22"
 hex = "0.4"
-p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
-p384 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sev = { version = "9", default-features = false, features = ["snp", "crypto_nossl"] }
@@ -23,4 +24,6 @@ thiserror = "2"
 x509-cert = { version = "0.3", default-features = false }
 
 [dev-dependencies]
+# Only the tests that a P-256 key or signature is refused.
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
 triton-attest = { path = ".", features = ["testing"] }
