@@ -15,7 +15,7 @@ use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
 use triton_machine_image::Digest;
 
-use super::apicred::ApiCredential;
+use super::apicred::{ApiCredential, same_host};
 use super::push::DEFAULT_REGISTRY;
 
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
@@ -277,17 +277,17 @@ impl Resolver {
         scope: Option<&str>,
     ) -> anyhow::Result<Access<'a>> {
         let docker = (self.creds)(&r.registry).await?;
-        let api = api.filter(|a| a.serves(r, base));
+        let api = api.filter(|a| a.covers(r, base));
         match (docker, api) {
             (None, Some(api)) => {
                 let bearer = api.answer(r, challenge, scope).await?;
                 Ok(Access::Api(api, bearer))
             }
             // A Docker credential for a Triton registry stays inside that registry's origin.
-            (Some(c), api) if api.is_some() || r.registry == DEFAULT_REGISTRY => {
+            (Some(c), api) if api.is_some() || same_host(&r.registry, DEFAULT_REGISTRY) => {
                 let cred = match api {
                     Some(api) => api.with(&c.username, &c.secret)?,
-                    None => ApiCredential::new(&r.registry, &c.username, &c.secret)?,
+                    None => ApiCredential::new(DEFAULT_REGISTRY, &c.username, &c.secret)?,
                 };
                 let bearer = cred.answer(r, challenge, scope).await?;
                 Ok(Access::Bound(cred, bearer))
@@ -891,6 +891,41 @@ mod tests {
             .access(&r, &base, &challenge, None, None)
             .await;
         assert!(format!("{:#}", got.err().unwrap()).contains("outside the registry"));
+        // Every spelling of the Triton registry is bound, with and without the API credential.
+        let triton = ApiCredential::new(DEFAULT_REGISTRY, "u", "p").unwrap();
+        for image in [
+            "Registry.OnTriton.io/acct/app:1",
+            "registry.ontriton.io:443/acct/app:1",
+        ] {
+            let r = Reference::parse(image).unwrap();
+            let base = reqwest::Url::parse(&r.base_url()).unwrap();
+            for api in [None, Some(&triton)] {
+                let got = resolver(up())
+                    .access(&r, &base, &challenge, api, None)
+                    .await;
+                let err = format!("{:#}", got.err().unwrap());
+                assert!(err.contains("outside the registry"), "{image}: {err}");
+            }
+        }
+        // A registry the API names is bound in every spelling too.
+        let named = ApiCredential::new("registry.example", "u", "p").unwrap();
+        for image in [
+            "REGISTRY.example/acct/app:1",
+            "registry.example:443/acct/app:1",
+        ] {
+            let r = Reference::parse(image).unwrap();
+            let base = reqwest::Url::parse(&r.base_url()).unwrap();
+            let docker = resolver(up());
+            let got = docker
+                .access(&r, &base, &challenge, Some(&named), None)
+                .await;
+            let err = format!("{:#}", got.err().unwrap());
+            assert!(err.contains("outside the registry"), "{image}: {err}");
+        }
+        // Another port is another registry.
+        let r = Reference::parse("registry.ontriton.io:444/acct/app:1").unwrap();
+        let base = reqwest::Url::parse(&r.base_url()).unwrap();
+        assert!(!triton.covers(&r, &base));
         assert!(seen_elsewhere.lock().unwrap().is_empty());
         assert!(seen.lock().unwrap().is_empty());
     }

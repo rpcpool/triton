@@ -16,7 +16,7 @@ use crate::machine::api::{
     Client, MAX_PULL_TTL_SECONDS as MAX_PULL_TTL, MAX_PUSH_TTL_SECONDS as MAX_PUSH_TTL,
     RegistryScope, RegistryToken,
 };
-use crate::machine::apicred::{ApiCredential, authority};
+use crate::machine::apicred::{ApiCredential, authority, same_host};
 use crate::machine::store::create_private_dir;
 use crate::machine::{self, registry::docker_config_path};
 
@@ -167,12 +167,6 @@ fn bind(t: &RegistryToken, scheme: &str) -> anyhow::Result<ApiCredential> {
         )),
         _ => bail!("the registry scheme {scheme} is not supported"),
     }
-}
-
-/// Whether two registry hosts name the same HTTPS origin: ASCII case and `:443` do not count.
-fn same_host(a: &str, b: &str) -> bool {
-    let bare = |s: &str| s.strip_suffix(":443").unwrap_or(s).to_owned();
-    bare(a).eq_ignore_ascii_case(&bare(b))
 }
 
 fn parse_registry(s: &str) -> Result<String, String> {

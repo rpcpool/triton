@@ -80,6 +80,11 @@ impl ApiCredential {
         Self::bound(self.origin.clone(), &self.registry, username, secret)
     }
 
+    /// Whether `r` names this registry in any spelling [`same_host`] accepts, at its origin.
+    pub(super) fn covers(&self, r: &Reference, base: &Url) -> bool {
+        same_host(&r.registry, &self.registry) && same_origin(base, &self.origin)
+    }
+
     /// Whether `r` is in this registry and `base`, its API URL, is the origin of the credential.
     pub(super) fn serves(&self, r: &Reference, base: &Url) -> bool {
         r.registry == self.registry && same_origin(base, &self.origin)
@@ -303,6 +308,12 @@ fn param_value(text: &str) -> anyhow::Result<(String, &str)> {
         out.push(c);
     }
     bail!("the quoted string does not end")
+}
+
+/// Whether two registry hosts name the same HTTPS origin: ASCII case and `:443` do not count.
+pub(crate) fn same_host(a: &str, b: &str) -> bool {
+    let bare = |s: &str| s.strip_suffix(":443").unwrap_or(s).to_owned();
+    bare(a).eq_ignore_ascii_case(&bare(b))
 }
 
 /// `host` or `host:port` of `url`, as a registry reference writes it.
