@@ -556,6 +556,20 @@ fn entry_releases(json: &[u8]) -> anyhow::Result<Vec<String>> {
     Ok(tags)
 }
 
+/// The fetched chain. A KBS without the chain route gets the empty chain of its genesis
+/// record, and the live binding must then name generation 0.
+fn chain_or_empty(fetched: Option<Vec<u8>>, genesis: &[u8]) -> anyhow::Result<Vec<u8>> {
+    if let Some(chain) = fetched {
+        return Ok(chain);
+    }
+    let record = GenesisRecord::from_json(genesis).context("parse the genesis record")?;
+    let empty = Chain {
+        genesis: record.hash()?,
+        records: Vec::new(),
+    };
+    Ok(empty.to_json()?)
+}
+
 /// Walks the chain from the verified genesis. This build knows its own authority descriptor.
 fn walk(
     session: &Session,
@@ -859,9 +873,11 @@ async fn fetch(url: &str) -> anyhow::Result<Session> {
     let evidence = http::get_bounded(&client, &target, MAX_EVIDENCE_LEN)
         .await
         .context("fetch the evidence")?;
-    let handoffs = http::get_bounded(&client, &format!("{url}{CHAIN_PATH}"), MAX_CHAIN_LEN)
+    let target = format!("{url}{CHAIN_PATH}");
+    let handoffs = http::get_bounded_if_found(&client, &target, MAX_CHAIN_LEN)
         .await
         .context("fetch the handoff chain")?;
+    let handoffs = chain_or_empty(handoffs, &genesis)?;
     let (leaves, chain) = capture.take();
     Ok(Session {
         genesis,
@@ -1047,6 +1063,19 @@ pub(crate) mod tests {
         }
         .to_json()
         .unwrap()
+    }
+
+    #[test]
+    fn a_kbs_without_the_chain_route_has_the_empty_chain() {
+        // A fetched chain stays as it came.
+        assert_eq!(chain_or_empty(Some(b"x".to_vec()), GENESIS).unwrap(), b"x");
+        // A missing route gives the chain that a generation 0 binding must name.
+        let chain = chain_or_empty(None, GENESIS).unwrap();
+        assert_eq!(chain, empty_chain(GENESIS));
+        let mut s = session(GENESIS, &[LEAF]);
+        s.handoffs = chain;
+        run_with(&s, &good_releases(), test_floor).unwrap();
+        assert!(chain_or_empty(None, b"{}").is_err());
     }
 
     fn test_floor(_: Product) -> Tcb {
