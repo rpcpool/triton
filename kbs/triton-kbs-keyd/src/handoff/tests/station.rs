@@ -995,4 +995,107 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
         .canonical_json()
         .unwrap();
     assert!(err(&swapped, std::slice::from_ref(&descriptor), good()).contains("another entry"));
+
+    // A chain whose record names `other`, approved and signed like the real one.
+    let base = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    let resigned = |other: &super::Successor| {
+        let mut record = base.clone();
+        record.entry = hex::encode(other.entry.hash().unwrap());
+        record.to.release = other.entry.release.as_str().to_owned();
+        let report = |data: [u8; 64], measurement| {
+            testing::signed_report(&ReportFields {
+                report_data: data,
+                measurement,
+                ..ReportFields::default()
+            })
+        };
+        let link = Link {
+            accept_report: report(record.accept_report_data().unwrap(), NEXT_MEASUREMENT),
+            approval: sign(&f.approval, &other.entry),
+            entry: other.entry.canonical_json().unwrap(),
+            record: record.canonical_json().unwrap(),
+            report: report(record.grant_report_data().unwrap(), old),
+            ..adopt.chain.records[0].clone()
+        };
+        let chain = Records {
+            records: vec![link],
+            ..adopt.chain.clone()
+        };
+        let signed = triton_attest::handoff::chain::SignedRelease {
+            sums_sha256: Sha256::digest(&other.sums).into(),
+            measurements: triton_attest::release::listed_measurements(
+                &other.sums,
+                &other.measurements,
+            )
+            .unwrap(),
+        };
+        (chain, signed)
+    };
+    let walked = |other: &super::Successor, tag: &'static str| {
+        let (chain, signed) = resigned(other);
+        walk_end(
+            &f,
+            &chain,
+            std::slice::from_ref(&descriptor),
+            Some((tag, signed)),
+        )
+    };
+    // The helper makes a chain that verifies.
+    walked(&successor, NEXT).unwrap();
+    // The sender's order rule: no older release, and no pre-release after a stable one.
+    let older = super::successor(&f, "kbs-v1.2.2", NEXT_MEASUREMENT);
+    let why = walked(&older, "kbs-v1.2.2").unwrap_err().to_string();
+    assert!(why.contains("below the lowest release"), "{why}");
+    let candidate = super::successor(&f, "kbs-v1.4.0-rc.1", NEXT_MEASUREMENT);
+    let why = walked(&candidate, "kbs-v1.4.0-rc.1")
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("never succeeds the stable"), "{why}");
+    // A receiver below the TCB floor that the entry sets for its product.
+    let mut strict = f.next();
+    strict.entry.products[0].min_tcb = Some(Tcb {
+        snp: 200,
+        ..testing::TCB
+    });
+    let why = walked(&strict, NEXT).unwrap_err().to_string();
+    assert!(why.contains("below the floor of the entry"), "{why}");
+}
+
+#[test]
+fn the_receiver_refuses_a_record_past_the_last_generation() {
+    let f = fixture(Setup::default());
+    let station = station(&f);
+    let granted = f.grant(&request(&f, &station)).unwrap();
+    // The sender's report binds a record one past the limit of a chain.
+    let mut record = Record::from_canonical_json(&granted.record).unwrap();
+    record.generation = triton_attest::handoff::chain::MAX_RECORDS as u64 + 1;
+    let past = Granted {
+        record: record.canonical_json().unwrap(),
+        report: testing::signed_report(&ReportFields {
+            report_data: record.grant_report_data().unwrap(),
+            ..ReportFields::default()
+        }),
+        ..granted.clone()
+    };
+    not_accepted(&station, &accept_of(&f, &past), "past the last generation");
+    assert!(!station.accepted());
+    station.accept(&accept_of(&f, &granted)).unwrap();
+}
+
+#[test]
+fn a_slot_that_does_not_open_sets_no_generation() {
+    let f = fixture(Setup::default());
+    let (_, _, adopt) = moved(&f);
+    let me = f.disk.me.clone();
+    // Slot A is the older slot. Its header now names the highest generation and does not open.
+    {
+        let inner = f.disk.inner.lock().unwrap();
+        let sector = inner.0.slots.borrow()[0];
+        let blob = crate::header::decode(&sector).unwrap().unwrap().blob;
+        inner.0.slots.borrow_mut()[0] = crate::header::encode(u64::MAX, blob).unwrap();
+    }
+    // The transfer seal lands one generation after slot B, the slot that opens.
+    let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
+    assert_eq!(booted.origin, boot::Origin::Adopted);
+    assert_eq!((booted.slot, booted.generation), (Slot::A, 3));
 }
