@@ -85,6 +85,8 @@
         front = "${kbs}/bin/triton-kbs-front";
         # The release verifier is one binary for every initrd too.
         relverify = "${kbs-relverify}/bin/triton-kbs-relverify";
+        # The build tool that writes measurements.json. No initrd holds it.
+        check = "${kbs-check}/bin/triton-kbs-check";
         dmsetup = "${dmsetup}/libexec/dmsetup";
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
@@ -244,7 +246,7 @@
         pname = "triton-kbs-diag";
         features = [ "triton-kbs-keyd/snp-diag" ];
       };
-      # The SNP hardware check verdict, triton-kbs-check. It is never released.
+      # triton-kbs-check: the launch measurements, the VM image check and the SNP hardware check. It is never measured.
       kbs-check = mkKbs {
         pname = "triton-kbs-check";
         packages = "-p triton-kbs-check";
@@ -293,6 +295,7 @@
         inherit kbs-launcher kbs-launcher-test;
         kbs-vm = vm.release;
         kbs-vm-test = vm.test;
+        kbs-measurements-check = image.measurementsCheck;
         inherit (image) sev-snp-measure;
         default = kbs;
       };
@@ -309,6 +312,8 @@
       checks.${system} = {
         inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
         kbs-image = image.image;
+        # The Python reference tool gives every MEASUREMENT that triton-kbs-check wrote.
+        kbs-measurements-check = image.measurementsCheck;
       };
     };
 }

@@ -89,3 +89,7 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// The expected launch MEASUREMENT from the image files, for build and check tools.
+#[cfg(feature = "measure")]
+pub mod measure;
