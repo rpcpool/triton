@@ -112,32 +112,62 @@ fn conditions_on_one_call_are_alternatives_and_a_bare_entry_covers_all() {
     });
 }
 
-/// Forks, runs `body` in the child and returns how the child ended.
-fn in_child(body: impl FnOnce()) -> std::process::ExitStatus {
-    use std::os::unix::process::ExitStatusExt as _;
-    // SAFETY: the child runs `body` and leaves through _exit; the test thread waits for it.
-    unsafe {
-        let pid = libc::fork();
-        assert!(pid >= 0);
-        if pid == 0 {
-            body();
-            libc::_exit(0);
+/// The variable that gives the child process of a test its case.
+const CASE: &str = "TRITON_KBS_SANDBOX_TEST_CASE";
+
+/// The exit status of a child that ran its case to the end.
+const DONE: i32 = 17;
+
+/// The case of this process, when it is the child of a test.
+fn case() -> Option<String> {
+    std::env::var(CASE).ok()
+}
+
+/// Ends a child process with one system call.
+fn leave(status: i32) -> ! {
+    // SAFETY: _exit takes a status and does not return.
+    unsafe { libc::_exit(status) }
+}
+
+/// Runs the test `name` in a new process with `case` set and returns how that process ended.
+/// A new process holds no lock of this one. The child gets 60 seconds.
+fn in_child(name: &str, case: &str) -> std::process::ExitStatus {
+    use std::time::{Duration, Instant};
+    let test = format!("{}::{name}", module_path!().split_once("::").unwrap().1);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(CASE, case)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
         }
-        let mut status = 0;
-        assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
-        std::process::ExitStatus::from_raw(status)
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child of {name} did not end");
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
 #[test]
 fn an_allow_filter_kills_the_process_at_any_other_call() {
     use std::os::unix::process::ExitStatusExt as _;
+    const NAME: &str = "an_allow_filter_kills_the_process_at_any_other_call";
     let filter = Filter::allow(&runtime()).unwrap();
-    // The listed calls pass: a write, memory, the time, and the exit.
-    let status = in_child(|| {
+    if let Some(case) = case() {
+        // Four numbers are one call and its arguments. Any other case makes the listed calls.
+        let call: Vec<u64> = case.split(' ').map(|n| n.parse().unwrap()).collect();
         if filter.enter().is_err() {
-            // SAFETY: _exit takes a status and does not return.
-            unsafe { libc::_exit(3) };
+            leave(3);
+        }
+        if let [nr, a, b, c] = call[..] {
+            raw(nr as libc::c_long, a, b, c);
+            leave(DONE);
         }
         let now = std::time::Instant::now();
         let data = vec![1u8; 1 << 20];
@@ -145,21 +175,20 @@ fn an_allow_filter_kills_the_process_at_any_other_call() {
         std::hint::black_box((now.elapsed(), data));
         // A new thread, with either C library: `clone3` answers ENOSYS and `clone` passes.
         if std::thread::spawn(|| 7).join().ok() != Some(7) {
-            // SAFETY: _exit takes a status and does not return.
-            unsafe { libc::_exit(4) };
+            leave(4);
         }
-    });
-    assert_eq!(status.code(), Some(0), "{status:?}");
+        leave(DONE);
+    }
+    // The listed calls pass: a write, memory, the time, and the exit.
+    let status = in_child(NAME, "0");
+    assert_eq!(status.code(), Some(DONE), "{status:?}");
     for nr in [
         libc::SYS_getppid,
         libc::SYS_execve,
         libc::SYS_openat,
         libc::SYS_fork,
     ] {
-        let status = in_child(|| {
-            let _ = filter.enter();
-            raw(nr, 0, 0, 0);
-        });
+        let status = in_child(NAME, &format!("{nr} 0 0 0"));
         assert_eq!(status.signal(), Some(libc::SIGSYS), "{nr}: {status:?}");
     }
     // Executable memory, another process, and a socket that is not TCP over IPv4.
@@ -183,10 +212,7 @@ fn an_allow_filter_kills_the_process_at_any_other_call() {
         (libc::SYS_prctl, libc::PR_SET_DUMPABLE as u64, 1, 0),
         (libc::SYS_ioctl, 0, u64::from(libc::TIOCSTI as u32), 0),
     ] {
-        let status = in_child(|| {
-            let _ = filter.enter();
-            raw(nr, a, b, c);
-        });
+        let status = in_child(NAME, &format!("{nr} {a} {b} {c}"));
         assert_eq!(status.signal(), Some(libc::SIGSYS), "{nr}: {status:?}");
     }
 }
@@ -194,8 +220,9 @@ fn an_allow_filter_kills_the_process_at_any_other_call() {
 #[test]
 fn an_allow_filter_reaches_every_thread_of_the_process() {
     use std::os::unix::process::ExitStatusExt as _;
+    const NAME: &str = "an_allow_filter_reaches_every_thread_of_the_process";
     let filter = Filter::allow(&runtime()).unwrap();
-    let status = in_child(|| {
+    if case().is_some() {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let other = std::thread::spawn(move || {
             let _ = rx.recv();
@@ -204,7 +231,9 @@ fn an_allow_filter_reaches_every_thread_of_the_process() {
         let _ = filter.enter_all_threads();
         let _ = tx.send(());
         let _ = other.join();
-    });
+        leave(DONE);
+    }
+    let status = in_child(NAME, "0");
     assert_eq!(status.signal(), Some(libc::SIGSYS), "{status:?}");
 }
 
