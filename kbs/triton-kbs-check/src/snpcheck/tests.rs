@@ -495,6 +495,29 @@ fn settings_come_from_the_environment() {
     .iter()
     .map(|k| ((*k).to_owned(), format!("/{k}")))
     .collect();
+    // A relative path counts from the folder that the check starts in.
+    let here = std::env::current_dir().unwrap();
+    let relative: BTreeMap<String, String> = paths
+        .keys()
+        .map(|k| (k.clone(), format!("in/{k}")))
+        .collect();
+    let cfg = Config::new(&relative, |n| {
+        matches!(n, "KBS_CHECK_WORK" | "KBS_CHECK_CERT_CACHE").then(|| format!("in/{n}"))
+    })
+    .unwrap();
+    for (got, name) in [
+        (&cfg.release, "release"),
+        (&cfg.diag, "diag"),
+        (&cfg.matrix, "matrix"),
+        (&cfg.kata, "kata"),
+        (&cfg.launcher, "launcher"),
+        (&cfg.qemu, "qemu"),
+        (&cfg.kata_qemu, "kata-qemu"),
+        (&cfg.work, "KBS_CHECK_WORK"),
+        (&cfg.cert_cache, "KBS_CHECK_CERT_CACHE"),
+    ] {
+        assert_eq!(*got, here.join("in").join(name));
+    }
     let cfg = Config::new(&paths, |_| None).unwrap();
     assert_eq!(cfg.work, Path::new("/work"));
     assert_eq!(cfg.cert_cache, Path::new("/work/kds-cache"));

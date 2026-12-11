@@ -79,27 +79,28 @@ impl Config {
                 None => Ok(default),
             }
         }
-        let path = |k: &str| PathBuf::from(&paths[k]);
-        let work = PathBuf::from(
-            env("KBS_CHECK_WORK")
-                .filter(|v| !v.is_empty())
-                .unwrap_or("/work".into()),
-        );
+        // Every path is absolute: a run's image folder links to these files, and QEMU gets them as arguments.
+        let absolute = |p: &str| std::path::absolute(p).map_err(|e| format!("{p}: {e}"));
+        let path = |k: &str| absolute(&paths[k]);
+        let work = env("KBS_CHECK_WORK").filter(|v| !v.is_empty());
+        let work = absolute(work.as_deref().unwrap_or("/work"))?;
+        let cert_cache = match env("KBS_CHECK_CERT_CACHE").filter(|v| !v.is_empty()) {
+            Some(dir) => absolute(&dir)?,
+            None => work.join("kds-cache"),
+        };
         Ok(Self {
-            release: path("release"),
-            diag: path("diag"),
-            matrix: path("matrix"),
-            kata: path("kata"),
-            launcher: path("launcher"),
-            qemu: path("qemu"),
-            kata_qemu: path("kata-qemu"),
+            release: path("release")?,
+            diag: path("diag")?,
+            matrix: path("matrix")?,
+            kata: path("kata")?,
+            launcher: path("launcher")?,
+            qemu: path("qemu")?,
+            kata_qemu: path("kata-qemu")?,
             host: paths["host"].clone(),
             run_timeout: Duration::from_secs(number(&env, "KBS_CHECK_RUN_TIMEOUT", 120)?),
             release_timeout: Duration::from_secs(number(&env, "KBS_CHECK_RELEASE_TIMEOUT", 300)?),
             debug_lines: number(&env, "KBS_CHECK_DEBUGCON_LINES", 200)?,
-            cert_cache: env("KBS_CHECK_CERT_CACHE")
-                .filter(|v| !v.is_empty())
-                .map_or_else(|| work.join("kds-cache"), PathBuf::from),
+            cert_cache,
             port: number(&env, "KBS_CHECK_PORT", 18443)?,
             work,
         })

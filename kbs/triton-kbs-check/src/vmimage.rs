@@ -303,6 +303,10 @@ impl Image {
         let mut at = String::new();
         let mut hops = 0;
         while let Some(part) = todo.pop() {
+            // Nothing is below a file, not even `.` or `..`.
+            if self.files.get(&at).is_some_and(|e| e.kind == Kind::File) {
+                return None;
+            }
             match part.as_str() {
                 "" | "." => continue,
                 ".." => {

@@ -714,6 +714,21 @@ fn links_stay_inside_the_image() {
                 .contains("holds no CA bundle")
         );
     }
+    // No path goes through a file, directly or by a symlink to it.
+    for path in [
+        "/etc/ssl/ca-bundle.crt/../ca-bundle.crt",
+        "/etc/ssl/ca-bundle.crt/.",
+        "/etc/ssl/ca-bundle.crt/",
+        "/opt/a/../a",
+        "/opt/a/",
+    ] {
+        let f = with_bundle_at(path, vec![symlink("/opt/a", bundle)]);
+        assert!(f.refusal().contains("holds no CA bundle"), "{path}");
+    }
+    with_bundle_at("/etc/ssl/../ssl/./ca-bundle.crt", vec![])
+        .check()
+        .0
+        .unwrap();
     // A hard link names a file by its own path.
     with_bundle_at("/opt/a", vec![hard_link("/opt/a", "etc/ssl/ca-bundle.crt")])
         .check()
