@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, bail};
 
 use super::api::{Client, CreateRequest, Machine, Spec};
+use super::apicred::ApiCredential;
 use super::registry::Resolver;
 use super::{kbs, push, render, store, template};
 use crate::kbs::write::Writer;
@@ -38,6 +39,19 @@ pub struct Created {
 const NO_AUTH_HINT: &str = "store the registry pull credentials in the KBS (--no-registry-auth \
                             creates a machine that pulls public images only)";
 
+/// How long the credential lasts that resolves the image and goes to genpolicy.
+const LOCAL_PULL_TTL_SECONDS: u64 = 3600;
+
+/// The pull credential for this computer and genpolicy, for a machine that pulls with
+/// credentials. It is short-lived: genpolicy sends it with its own registry client.
+async fn local_pull(client: &Client, wanted: bool) -> anyhow::Result<Option<ApiCredential>> {
+    if !wanted {
+        return Ok(None);
+    }
+    let minted = kbs::mint_pull_token(client, LOCAL_PULL_TTL_SECONDS).await;
+    Ok(Some(minted.context(NO_AUTH_HINT)?))
+}
+
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
@@ -53,21 +67,14 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         .pod_template()
         .await
         .context("get the pod template")?;
-    // One pull token resolves a private image here and goes to the KBS for the machine.
-    let pull = match kbs.as_ref().filter(|r| r.kbs.registry_auth) {
-        Some(_) => Some(
-            kbs::mint_registry_auth(client)
-                .await
-                .context(NO_AUTH_HINT)?,
-        ),
-        None => None,
-    };
+    let stores = kbs.as_ref().filter(|r| r.kbs.registry_auth);
+    let pull = local_pull(client, stores.is_some()).await?;
     let resolver = Resolver::new()?;
     let (image, _) = resolver
         .resolve(&args.image, pull.as_ref())
         .await
         .context("resolve the image digest")?;
-    // genpolicy pulls the image too, so it gets the same credential when Docker has none.
+    // genpolicy pulls the image too, so it gets the short credential when Docker has none.
     let auth = resolver.for_genpolicy(&image, pull.as_ref()).await?;
     let tools = args.tools.tools().await?;
     let render::Rendered { init, pod_yaml } = render::init_data(
@@ -86,9 +93,11 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     .await?;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
 
-    if let (Some(r), Some(token)) = (&kbs, &pull) {
+    // The 30-day credential goes to the KBS and nowhere else.
+    if let Some(r) = stores {
         let writer = Writer::connect(&r.checked)?;
-        kbs::store_registry_auth(client, &writer, &owner, token)
+        let credential = kbs::mint_registry_auth(client).await;
+        kbs::store_registry_auth(client, &writer, &owner, &credential.context(NO_AUTH_HINT)?)
             .await
             .context(NO_AUTH_HINT)?;
     }
@@ -131,4 +140,21 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         host_data,
         dir,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::api::mock;
+
+    #[tokio::test]
+    async fn genpolicy_gets_a_short_credential_and_never_the_one_for_the_kbs() {
+        let (api, seen) = mock::serve("registry.ontriton.io").await;
+        assert!(local_pull(&api, false).await.unwrap().is_none());
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(local_pull(&api, true).await.unwrap().is_some());
+        let seen = seen.lock().unwrap();
+        let want = serde_json::json!({"scope": "pull", "ttl_seconds": 3600});
+        assert_eq!(*seen, [("registry-token".to_owned(), want)]);
+    }
 }
