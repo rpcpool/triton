@@ -2,6 +2,7 @@
 //! it. Clients verify every record. The key holder checked the chain at boot.
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::IntoResponse as _;
 use axum::routing::get;
@@ -30,9 +31,9 @@ pub fn body(parts: &ChainParts) -> Vec<u8> {
     out
 }
 
-/// The router that serves the chain of this instance.
+/// The router that serves the chain of this instance. Every response shares one body.
 pub fn router(parts: &ChainParts) -> Router {
-    let body = body(parts);
+    let body = Bytes::from(body(parts));
     Router::new().route(
         PATH,
         get(move || {
@@ -45,6 +46,32 @@ pub fn router(parts: &ChainParts) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_responses_share_one_body() {
+        use tower::ServiceExt as _;
+
+        let parts = ChainParts {
+            genesis: [0xab; 64],
+            links: vec![vec![b' '; 4096]],
+        };
+        let router = router(&parts);
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let request = axum::http::Request::get(PATH)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            bodies.push(
+                axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(bodies[0], body(&parts));
+        // A second request holds the same allocation and no copy of the chain.
+        assert_eq!(bodies[0].as_ptr(), bodies[1].as_ptr());
+    }
 
     #[test]
     fn the_body_joins_the_records_as_they_came() {
