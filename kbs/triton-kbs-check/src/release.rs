@@ -11,8 +11,8 @@ use triton_attest::{
     Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Revocations, Roots,
     check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
-use triton_kbs_init::config::{RELEASE, min_seal_tcb, resource_policy_min_tcb};
-use triton_kbs_init::evidence::EvidenceResponse;
+use triton_kbs_front::evidence::EvidenceResponse;
+use triton_kbs_keyd::config::{RELEASE, lowest_seal_tcb, min_seal_tcb, server_names};
 use x509_cert::der::{DecodePem as _, Encode as _};
 
 /// A release `measurements.json`: one MEASUREMENT per vCPU type and the launch policy.
@@ -95,7 +95,7 @@ fn steps(i: &Inputs<'_>, out: &mut Outcome) -> Result<(), String> {
     let allow = allowlist(&read(i.measurements)?)?;
     let none = Revocations::default();
     let expect = Expectations {
-        min_tcb: resource_policy_min_tcb(),
+        min_tcb: lowest_seal_tcb(),
         allowlist: &allow,
         revocations: &none,
         report_data: [0; 64],
@@ -128,6 +128,8 @@ fn steps(i: &Inputs<'_>, out: &mut Outcome) -> Result<(), String> {
 
     let leaf = read(i.leaf)?;
     check_server_name(&leaf, i.host).map_err(|e| format!("leaf: {e}"))?;
+    // The host is the one that this build names for the series in the verified record.
+    check_series_host(&record.doc.series, i.host)?;
     verify_leaf_for_genesis(&leaf, &record.doc, &expect, &roots)
         .map_err(|e| format!("leaf: {e}"))?;
     out.lines.push(format!(
@@ -168,9 +170,33 @@ fn steps(i: &Inputs<'_>, out: &mut Outcome) -> Result<(), String> {
     Ok(())
 }
 
+/// Requires that `host` is a leaf name of the series `label` under this build's templates.
+fn check_series_host(label: &str, host: &str) -> Result<(), String> {
+    let names = server_names(label).map_err(|e| e.to_string())?;
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if names.dns.iter().any(|n| n.eq_ignore_ascii_case(host)) {
+        return Ok(());
+    }
+    Err(format!("leaf: {host} is not the host of series {label}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_must_be_the_host_of_the_series_in_the_record() {
+        if option_env!("TRITON_KBS_SERVER_NAME_TEMPLATES").is_some() {
+            return;
+        }
+        check_series_host("a", "kbs-a.ontriton.io").unwrap();
+        check_series_host("a", "KBS-A.ontriton.io.").unwrap();
+        for other in ["kbs-b.ontriton.io", "kbs.ontriton.io", "kbs.example"] {
+            let err = check_series_host("a", other).unwrap_err();
+            assert!(err.contains("is not the host of series a"), "{err}");
+        }
+        assert!(check_series_host("A", "kbs-a.ontriton.io").is_err());
+    }
 
     #[test]
     fn missing_inputs_verify_nothing() {

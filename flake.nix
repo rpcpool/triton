@@ -1,6 +1,6 @@
 {
   # The confidential KBS build. Its source holds kbs/ and the shared crates only, so a
-  # CLI-only commit leaves every KBS store path unchanged. See kbs/README.md.
+  # CLI-only commit leaves every KBS store path unchanged.
   description = "Triton confidential KBS";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/0dc498bfe49baeb18b0f9891e800b53bb2603193"; # nixos-26.05
@@ -12,26 +12,35 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
-      # Keep in sync with the members in kbs/workspace.toml.
-      members = [ ./crates/triton-attest ];
+      # The members of the KBS workspace: the shared crates and every crate folder under kbs/.
+      members = [
+        "crates/triton-attest"
+        "crates/triton-release"
+      ]
+      ++ map (n: "kbs/${n}") (
+        lib.attrNames (lib.filterAttrs (n: t: t == "directory" && lib.hasPrefix "triton-kbs-" n) (builtins.readDir ./kbs))
+      );
 
       filtered = lib.fileset.toSource {
         root = ./.;
-        fileset = lib.fileset.unions (
-          [
-            ./kbs
-            (lib.fileset.maybeMissing ./flake.lock)
-          ]
-          ++ members
-        );
+        fileset = lib.fileset.unions [
+          ./kbs
+          ./crates/triton-attest
+          ./crates/triton-release
+          ./Cargo.lock
+          (lib.fileset.maybeMissing ./flake.lock)
+        ];
       };
 
-      # The KBS workspace root: kbs/workspace.toml and kbs/Cargo.lock become the root manifest and lock.
+      # The KBS workspace root: a manifest with the KBS members, and the lock file of the repository.
       src = pkgs.runCommand "triton-kbs-src" { } ''
         cp -r ${filtered} $out
         chmod -R u+w $out
-        cp $out/kbs/workspace.toml $out/Cargo.toml
-        cp $out/kbs/Cargo.lock $out/Cargo.lock
+        cp ${pkgs.writeText "Cargo.toml" ''
+          [workspace]
+          resolver = "3"
+          members = ${builtins.toJSON members}
+        ''} $out/Cargo.toml
       '';
 
       # PID 1. The initrd holds these exact bytes as /sbin/tini.
@@ -61,7 +70,7 @@
         buildInputs = lib.filter (p: (p.pname or "") != "libarchive") old.buildInputs;
       });
 
-      # Vanilla Trustee v0.23.0. The initrd holds its `kbs` and `grpc-as` binaries.
+      # Trustee v0.23.0 with one source patch. The initrd holds its `kbs` and `grpc-as` binaries.
       trustee = import ./kbs/trustee { inherit pkgs; };
 
       # Kata Containers reference parts for the SNP hardware check. The release never uses them.
@@ -72,10 +81,18 @@
         inherit pkgs tini trustee kata;
         trusteeConfig = ./kbs/trustee/kbs.toml;
         trusteeAsConfig = ./kbs/trustee/as.json;
-        trusteeSigner = ./kbs/trustee/no-token-signer.pem;
-        init = "${kbs}/bin/triton-kbs-init";
-        testInit = "${kbs-test}/bin/triton-kbs-init";
-        diagInit = "${kbs-diag}/bin/triton-kbs-init";
+        init = "${kbs}/bin/triton-kbs-keyd";
+        testInit = "${kbs-test}/bin/triton-kbs-keyd";
+        diagInit = "${kbs-diag}/bin/triton-kbs-keyd";
+        writer = "${kbs}/bin/triton-kbs-writer";
+        # kbs-test builds the writer with the test ticket key; only the test initrd holds it.
+        testWriter = "${kbs-test}/bin/triton-kbs-writer";
+        # The front has no test build: the test initrd boots the released bytes.
+        front = "${kbs}/bin/triton-kbs-front";
+        # The release verifier is one binary for every initrd too.
+        relverify = "${kbs-relverify}/bin/triton-kbs-relverify";
+        # The build tool that writes measurements.json. No initrd holds it.
+        check = "${kbs-check}/bin/triton-kbs-check";
         dmsetup = "${dmsetup}/libexec/dmsetup";
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
@@ -88,7 +105,10 @@
         inherit pkgs kata qemu;
         launcher = kbs-launcher;
         check = kbs-check;
-        kbsHost = builtins.head (lib.splitString " " serverNames);
+        kbsSeries = snpCheckSeries;
+        kbsHost = builtins.replaceStrings [ "{series}" ] [ snpCheckSeries ] (
+          builtins.head (lib.splitString " " serverNameTemplates)
+        );
         inherit (image) image diagImage diagMatrix;
       };
 
@@ -100,25 +120,49 @@
         inherit (image) image;
       };
 
-      # The DNS names and IP addresses in the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
-      # Clients in the cluster connect by name too, so the leaf names no IP address.
-      serverNames = "kbs.ontriton.io";
+      # The DNS name templates of the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
+      # The series label of the genesis record replaces {series}, so one build serves every series.
+      serverNameTemplates = "kbs-{series}.ontriton.io";
+      # The series label of the scratch genesis in the SNP hardware check.
+      snpCheckSeries = "a";
 
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
-      target = "x86_64-unknown-linux-musl";
 
-      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
+      # The static bpf-linker release that aya-build needs for the optional `shreds` feature.
+      # Keep the version and the sha256 in sync with .github/workflows/test.yml.
+      bpfLinker =
+        pkgs.runCommand "bpf-linker-0.11.1"
+          {
+            src = pkgs.fetchurl {
+              url = "https://github.com/aya-rs/bpf-linker/releases/download/v0.11.1/bpf-linker-x86_64-unknown-linux-musl.tar.zst";
+              sha256 = "e058a6aecc9e65fa4c977b298a8e4b738424d7629769fd352eed409fb57e16e8";
+            };
+            nativeBuildInputs = [ pkgs.zstd ];
+          }
+          ''
+            tar --zstd -xf $src
+            install -Dm555 "$(find . -name bpf-linker -type f | head -1)" $out/bin/bpf-linker
+          '';
+      musl = "x86_64-unknown-linux-musl";
+      # The Sigstore crates compile hosted C code, which the freestanding musl build cannot link.
+      noSigstore = "--exclude triton-kbs-relverify --exclude triton-release";
+
+      # Every crate of the lock file. Cargo builds only the ones that the KBS members need.
+      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
-      # `features` is only for test and diagnostic builds; the release `kbs` output never sets it.
+      # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
       # `packages` selects the crates; `only` installs one binary; `noRefs` forbids store references.
       mkKbs =
         {
           pname,
           features ? [ ],
-          packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check",
+          test ? false,
+          packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check ${noSigstore}",
           only ? null,
           noRefs ? false,
+          # The Rust target. The gnu target links glibc statically, for a crate with hosted C code.
+          target ? musl,
         }:
         pkgs.stdenv.mkDerivation (
         lib.optionalAttrs noRefs { allowedReferences = [ ]; }
@@ -140,8 +184,8 @@
           TRITON_KBS_DATA_DEVICE = "/dev/vda";
           TRITON_KBS_DATA_FSTYPE = "ext4";
           # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
-          TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml";
-          TRITON_KBS_SERVER_NAMES = serverNames;
+          TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer; /sbin/triton-kbs-front";
+          TRITON_KBS_SERVER_NAME_TEMPLATES = serverNameTemplates;
         };
         configurePhase = ''
           runHook preConfigure
@@ -153,29 +197,28 @@
           [source.vendored-sources]
           directory = "${vendor}"
           EOF
-          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo${
-            lib.optionalString noRefs " --remap-path-prefix=${vendor}=/cargo/vendor"
+          # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.
+          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor${
+            # Only the target link sees the static libc. Build scripts link the shared one.
+            lib.optionalString (target != musl) " -C target-feature=+crt-static -L native=${pkgs.glibc.static}/lib"
           }"
           runHook postConfigure
         '';
         buildPhase = ''
           runHook preBuild
-          cargo build --release --locked --offline ${packages} ${
+          # --locked refuses a lock file with crates that no member needs. The vendor folder holds only locked crates.
+          cargo ${if test then "test" else "build"} --release --offline ${packages} ${
             lib.optionalString (features != [ ]) "--features ${lib.concatStringsSep "," features}"
           }
           runHook postBuild
-        '';
-        doCheck = features == [ ];
-        checkPhase = ''
-          runHook preCheck
-          cargo test --release --locked --offline ${packages}
-          runHook postCheck
         '';
         installPhase = ''
           runHook preInstall
           mkdir -p $out/bin
           ${
-            if only == null then
+            if test then
+              "touch $out/tests-passed"
+            else if only == null then
               "find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +"
             else
               "install -m555 -t $out/bin target/${target}/release/${only}"
@@ -186,17 +229,37 @@
       );
 
       kbs = mkKbs { pname = "triton-kbs"; };
+      # The KBS workspace tests. Dev-dependency features such as triton-attest/testing build only here.
+      kbs-tests = mkKbs {
+        pname = "triton-kbs-tests";
+        test = true;
+        packages = "--workspace ${noSigstore}";
+      };
+      # The release verifier: a static glibc binary, the one crate of the image with Sigstore.
+      kbs-relverify = mkKbs {
+        pname = "triton-kbs-relverify";
+        packages = "-p triton-kbs-relverify";
+        only = "triton-kbs-relverify";
+        target = "x86_64-unknown-linux-gnu";
+      };
+      # Its tests and those of the Sigstore check, with the same static link.
+      kbs-relverify-tests = mkKbs {
+        pname = "triton-kbs-relverify-tests";
+        test = true;
+        packages = "-p triton-kbs-relverify -p triton-release";
+        target = "x86_64-unknown-linux-gnu";
+      };
       # The INSECURE test init for the boot smoke only. It is never released or measured.
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
-        features = [ "triton-kbs-init/insecure-test-boot" ];
+        features = [ "triton-kbs-keyd/insecure-test-boot" ];
       };
       # The SNP diagnostic init for the SNP hardware check only. It is never released or part of kbs-image.
       kbs-diag = mkKbs {
         pname = "triton-kbs-diag";
-        features = [ "triton-kbs-init/snp-diag" ];
+        features = [ "triton-kbs-keyd/snp-diag" ];
       };
-      # The SNP hardware check verdict, triton-kbs-check. It is never released.
+      # triton-kbs-check: the launch measurements, the VM image check and the SNP hardware check. It is never measured.
       kbs-check = mkKbs {
         pname = "triton-kbs-check";
         packages = "-p triton-kbs-check";
@@ -220,7 +283,7 @@
     in
     {
       packages.${system} = {
-        inherit kbs;
+        inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
         kbs-src = src;
         kbs-tini = tini;
         kbs-image = image.image;
@@ -245,6 +308,7 @@
         inherit kbs-launcher kbs-launcher-test;
         kbs-vm = vm.release;
         kbs-vm-test = vm.test;
+        kbs-measurements-check = image.measurementsCheck;
         inherit (image) sev-snp-measure;
         default = kbs;
       };
@@ -252,14 +316,17 @@
         packages = [
           toolchain
           pkgs.goreleaser
+          bpfLinker
         ];
         hardeningDisable = [ "all" ];
-        CARGO_BUILD_TARGET = target;
+        CARGO_BUILD_TARGET = musl;
         SOURCE_DATE_EPOCH = "1";
       };
       checks.${system} = {
-        inherit kbs;
+        inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
         kbs-image = image.image;
+        # The Python reference tool gives every MEASUREMENT that triton-kbs-check wrote.
+        kbs-measurements-check = image.measurementsCheck;
       };
     };
 }

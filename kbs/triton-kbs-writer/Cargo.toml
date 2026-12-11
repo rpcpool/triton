@@ -1,0 +1,36 @@
+[package]
+name = "triton-kbs-writer"
+description = "Stores customer resources in the Triton confidential KBS through Trustee's loopback admin API, authorised by scheduler tickets"
+edition = "2024"
+license = "LicenseRef-Triton-KBS-Verify-1.0"
+publish = false
+version = "0.1.0"
+
+[features]
+# Test images only: also trusts the fixed test ticket key. The release image never enables it.
+insecure-test-keys = []
+
+[[bin]]
+name = "triton-kbs-writer"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem", "pkcs8"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+triton-kbs-sandbox = { path = "../triton-kbs-sandbox" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# Only the tests that an ES256 ticket and a P-256 key are refused.
+p256 = { version = "0.14", features = ["ecdsa"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

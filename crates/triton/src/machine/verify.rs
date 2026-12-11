@@ -1,5 +1,6 @@
 //! `triton machine verify`: checks the Trustee attestation token of a machine against the
-//! broker key, the local init-data and the Kata 4.2.0 reference values. See the README.
+//! broker key, the local init-data and the Kata 4.2.0 reference values.
+//! See https://docs.triton.one/triton-machines/verify-a-machine.
 
 use std::io::Read as _;
 use std::path::PathBuf;

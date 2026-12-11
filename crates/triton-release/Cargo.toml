@@ -1,0 +1,18 @@
+[package]
+name = "triton-release"
+description = "Offline Sigstore check of a release file signed by a GitHub Actions release workflow"
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[dependencies]
+anyhow = "1"
+# Offline cosign bundle checks against an embedded trusted root; no TUF or HTTP client.
+sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+base64 = "0.22"
+hex = "0.4"
+serde_json = "1"
