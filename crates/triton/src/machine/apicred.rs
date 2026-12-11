@@ -12,7 +12,6 @@ use super::registry::{Creds, Reference, parse_challenge, read_token, same_origin
 
 /// A credential for one registry, bound to the HTTPS origin of that registry. Its client
 /// follows no redirect out of the origin.
-#[derive(Clone)]
 pub struct ApiCredential {
     registry: String,
     origin: Url,
@@ -44,8 +43,12 @@ impl ApiCredential {
         Self::bound(origin, &host, username, secret)
     }
 
-    /// A credential for the registry at `origin`, HTTPS outside tests.
+    /// A credential for the HTTPS registry at `origin`.
     pub(super) fn for_origin(origin: &Url, username: &str, secret: &str) -> anyhow::Result<Self> {
+        ensure!(
+            origin.scheme() == "https",
+            "the registry {origin} is not HTTPS"
+        );
         let host = authority(origin).context("the registry has no host")?;
         Self::bound(origin.clone(), &host, username, secret)
     }
@@ -98,12 +101,6 @@ impl ApiCredential {
     /// The registry host, in lower case without `:443`.
     pub(super) fn registry(&self) -> &str {
         &self.registry
-    }
-
-    /// The user name and secret, for a Docker auth file.
-    pub(super) fn creds(&self) -> Creds {
-        let (username, secret) = (self.username.clone(), self.secret.clone());
-        Creds { username, secret }
     }
 
     fn basic(&self) -> String {
@@ -215,23 +212,30 @@ impl ApiCredential {
     /// The Docker auth file that names this credential for its registry and nothing else.
     /// The guest reads it from the KBS.
     pub(super) fn docker_auth(&self) -> Vec<u8> {
-        self.docker_auth_with(&[])
+        auth_file(Some((self, &[])), &[])
     }
+}
 
-    /// The Docker auth file for genpolicy: `others`, each a config key and its credential,
-    /// and this credential for its registry. genpolicy reads it from a private folder.
-    pub(super) fn docker_auth_with(&self, others: &[(String, Creds)]) -> Vec<u8> {
-        let entry = |pair: String| serde_json::json!({ "auth": STANDARD.encode(pair) });
-        let mut auths = serde_json::Map::new();
-        for (key, c) in others {
-            auths.insert(key.clone(), entry(format!("{}:{}", c.username, c.secret)));
-        }
-        let own = entry(format!("{}:{}", self.username, self.secret));
-        auths.insert(self.registry.clone(), own);
-        serde_json::json!({ "auths": auths })
-            .to_string()
-            .into_bytes()
+/// A Docker auth file for genpolicy: `others`, each a config key and its credential, and `own`
+/// under its registry and each alias. The secret of `own` never leaves this module otherwise.
+pub(super) fn auth_file(
+    own: Option<(&ApiCredential, &[String])>,
+    others: &[(String, Creds)],
+) -> Vec<u8> {
+    let entry = |pair: String| serde_json::json!({ "auth": STANDARD.encode(pair) });
+    let mut auths = serde_json::Map::new();
+    for (key, c) in others {
+        auths.insert(key.clone(), entry(format!("{}:{}", c.username, c.secret)));
     }
+    if let Some((api, aliases)) = own {
+        let pair = || format!("{}:{}", api.username, api.secret);
+        for key in aliases.iter().chain([&api.registry]) {
+            auths.insert(key.clone(), entry(pair()));
+        }
+    }
+    serde_json::json!({ "auths": auths })
+        .to_string()
+        .into_bytes()
 }
 
 /// The auth schemes that the probe accepts.
@@ -418,6 +422,21 @@ mod tests {
             assert!(ApiCredential::new(bad, "api", "s").is_err(), "{bad:?}");
         }
         assert!(!format!("{api:?}").contains("\"s\""));
+    }
+
+    #[test]
+    fn a_bound_origin_must_be_https_and_aliases_get_the_same_secret() {
+        let http = Url::parse("http://registry.ontriton.io").unwrap();
+        assert!(ApiCredential::for_origin(&http, "api", "s").is_err());
+        let https = Url::parse("https://registry.ontriton.io").unwrap();
+        let api = ApiCredential::for_origin(&https, "api", "s").unwrap();
+        let aliases = ["Registry.OnTriton.io".to_owned()];
+        let file: serde_json::Value =
+            serde_json::from_slice(&auth_file(Some((&api, &aliases)), &[])).unwrap();
+        let entry = serde_json::json!({"auth": "YXBpOnM="});
+        let want = serde_json::json!({"auths": {"registry.ontriton.io": entry, "Registry.OnTriton.io": entry}});
+        assert_eq!(file, want);
+        assert_eq!(auth_file(None, &[]), br#"{"auths":{}}"#);
     }
 
     #[test]

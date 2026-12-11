@@ -124,7 +124,13 @@ impl Tools {
             let err = String::from_utf8_lossy(&out.stderr);
             let tail: Vec<_> = err.lines().rev().take(20).collect();
             let tail: Vec<_> = tail.into_iter().rev().collect();
-            bail!("genpolicy failed ({}):\n{}", out.status, tail.join("\n"));
+            let hint = auth.and_then(GenpolicyAuth::hint);
+            let hint = hint.map(|h| format!("\n{h}")).unwrap_or_default();
+            bail!(
+                "genpolicy failed ({}):\n{}{hint}",
+                out.status,
+                tail.join("\n")
+            );
         }
         let pod = std::fs::read_to_string(work.join("pod.yaml"))?;
         initdata::check(&annotation(&pod)?).context("genpolicy wrote bad init-data")

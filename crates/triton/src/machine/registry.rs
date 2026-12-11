@@ -112,25 +112,61 @@ impl std::fmt::Debug for Creds {
     }
 }
 
-/// What genpolicy pulls a Triton registry image with: a credential bound to that registry, and
-/// the caller's Docker credentials for the other images, each under its Docker config key.
+/// What genpolicy pulls a Triton registry image with: a credential bound to that registry, if
+/// any, and the caller's Docker credentials for the other images, each under its config key.
 #[derive(Debug)]
 pub struct GenpolicyAuth<'a> {
-    api: std::borrow::Cow<'a, ApiCredential>,
+    api: Option<Cred<'a>>,
+    /// The image's spellings of the registry, when they differ from the credential's.
+    aliases: Vec<String>,
     others: Vec<(String, Creds)>,
+    /// The Triton registry of the image, when no credential for it was found.
+    missing: Option<String>,
+}
+
+/// A credential that the caller passed, or one bound here from the Docker config.
+#[derive(Debug)]
+enum Cred<'a> {
+    Borrowed(&'a ApiCredential),
+    Owned(ApiCredential),
+}
+
+impl std::ops::Deref for Cred<'_> {
+    type Target = ApiCredential;
+    fn deref(&self) -> &ApiCredential {
+        match self {
+            Cred::Borrowed(c) => c,
+            Cred::Owned(c) => c,
+        }
+    }
 }
 
 impl<'a> GenpolicyAuth<'a> {
     /// `api` alone, with no other credential.
     #[cfg(test)]
     pub(super) fn only(api: &'a ApiCredential) -> Self {
-        let (api, others) = (std::borrow::Cow::Borrowed(api), Vec::new());
-        Self { api, others }
+        let (api, others) = (Some(Cred::Borrowed(api)), Vec::new());
+        Self {
+            api,
+            aliases: Vec::new(),
+            others,
+            missing: None,
+        }
     }
 
     /// The Docker config that genpolicy reads from a private folder.
     pub(super) fn docker_config(&self) -> Vec<u8> {
-        self.api.docker_auth_with(&self.others)
+        let own = self.api.as_deref().map(|a| (a, self.aliases.as_slice()));
+        super::apicred::auth_file(own, &self.others)
+    }
+
+    /// What to tell the user when genpolicy fails without a credential for the image.
+    pub(super) fn hint(&self) -> Option<String> {
+        let r = self.missing.as_deref()?;
+        Some(format!(
+            "no credential for {r} was found, so genpolicy pulled anonymously; \
+             run triton registry login"
+        ))
     }
 }
 
@@ -178,7 +214,7 @@ pub struct Resolver {
     pub(super) http: reqwest::Client,
     pub(super) creds: CredsLookup,
     /// The origin of the Triton registry, whose Docker credentials stay inside it.
-    pub(super) triton: reqwest::Url,
+    triton: reqwest::Url,
 }
 
 impl Resolver {
@@ -201,6 +237,25 @@ impl Resolver {
             creds,
             triton,
         })
+    }
+
+    /// Points the Triton registry at a test server.
+    #[cfg(test)]
+    pub(super) fn set_triton(&mut self, origin: &str) {
+        self.triton = reqwest::Url::parse(origin).unwrap();
+    }
+
+    /// A Docker credential bound to the Triton registry. Only tests use a plain HTTP origin.
+    fn bind_triton(&self, c: &Creds) -> anyhow::Result<ApiCredential> {
+        #[cfg(test)]
+        if self.triton.scheme() == "http" {
+            return Ok(ApiCredential::at(
+                self.triton.as_str(),
+                &c.username,
+                &c.secret,
+            ));
+        }
+        ApiCredential::for_origin(&self.triton, &c.username, &c.secret)
     }
 
     /// Whether `r` names the Triton registry, in any spelling [`same_host`] accepts.
@@ -299,7 +354,7 @@ impl Resolver {
             (Some(c), api) if api.is_some() || self.is_triton(r) => {
                 let cred = match api {
                     Some(api) => api.with(&c.username, &c.secret)?,
-                    None => ApiCredential::for_origin(&self.triton, &c.username, &c.secret)?,
+                    None => self.bind_triton(&c)?,
                 };
                 let bearer = cred.answer(r, challenge, scope).await?;
                 Ok(Access::Bound(cred, bearer))
@@ -322,27 +377,28 @@ impl Resolver {
         let r = Reference::parse(image)?;
         let base = reqwest::Url::parse(&r.base_url())?;
         let api = match api.filter(|a| a.serves(&r, &base)) {
-            Some(api) => std::borrow::Cow::Borrowed(api),
+            Some(api) => Some(Cred::Borrowed(api)),
             // Other registries keep the caller's Docker config, so Docker is not asked here.
             None if !self.is_triton(&r) => return Ok(None),
             None => match (self.creds)(&r.registry).await? {
-                Some(c) => std::borrow::Cow::Owned(ApiCredential::for_origin(
-                    &self.triton,
-                    &c.username,
-                    &c.secret,
-                )?),
-                None => return Ok(None),
+                Some(c) => Some(Cred::Owned(self.bind_triton(&c)?)),
+                None => None,
             },
         };
-        api.check_realm().await?;
+        if let Some(api) = &api {
+            api.check_realm().await?;
+        }
+        let aliases = match &api {
+            Some(a) if r.registry != a.registry() => vec![r.registry.clone()],
+            _ => Vec::new(),
+        };
+        let missing = api.is_none().then(|| r.registry.clone());
         // The private config replaces the caller's, so it carries the caller's credentials too.
         let mut others = Vec::new();
-        if r.registry != api.registry() {
-            others.push((r.registry.clone(), api.creds()));
-        }
         for other in also {
             let other = Reference::parse(other)?;
-            if api.serves(&other, &reqwest::Url::parse(&other.base_url())?) {
+            let other_base = reqwest::Url::parse(&other.base_url())?;
+            if api.as_ref().is_some_and(|a| a.serves(&other, &other_base)) {
                 continue;
             }
             match (self.creds)(&other.registry).await {
@@ -361,7 +417,12 @@ impl Resolver {
                 ),
             }
         }
-        Ok(Some(GenpolicyAuth { api, others }))
+        Ok(Some(GenpolicyAuth {
+            api,
+            aliases,
+            others,
+            missing,
+        }))
     }
 
     /// Answers a 401 challenge with a Docker credential, or with none, and returns the
@@ -792,22 +853,48 @@ mod tests {
         // (b) No API credential: the Docker credential goes in only after the realm probe.
         let (host, _) = challenger(None).await;
         let mut docker = resolver(up());
-        docker.triton = reqwest::Url::parse(&format!("http://{host}")).unwrap();
+        docker.set_triton(&format!("http://{host}"));
         let auth = docker.for_genpolicy(&pinned(&host), None, &[]).await;
         let want = serde_json::json!({ host.as_str(): basic("u", "p") });
         assert_eq!(auths(&auth.unwrap().unwrap()), want);
         // A hostile realm: refused, nothing written, and no request to the other server.
         let (elsewhere, seen) = challenger(None).await;
         let (hostile, _) = challenger(Some(&format!("http://{elsewhere}/token"))).await;
-        docker.triton = reqwest::Url::parse(&format!("http://{hostile}")).unwrap();
+        docker.set_triton(&format!("http://{hostile}"));
         let got = docker.for_genpolicy(&pinned(&hostile), None, &[]).await;
         assert!(format!("{:#}", got.unwrap_err()).contains("outside the registry"));
         assert!(seen.lock().unwrap().is_empty());
-        // Without a Docker credential there is nothing to bind.
+        // Without a Docker credential genpolicy still gets a private config, with no entry for
+        // the Triton registry, so it never reads the caller's config for a Triton image.
         let mut none = resolver(None);
-        none.triton = docker.triton.clone();
-        let got = none.for_genpolicy(&pinned(&hostile), None, &[]).await;
-        assert!(got.unwrap().is_none());
+        none.set_triton(&format!("http://{host}"));
+        let hub = Resolver::with_creds(Box::new(|registry| {
+            let c = (registry == "docker.io").then(|| Creds {
+                username: "hub".into(),
+                secret: "h".into(),
+            });
+            Box::pin(async move { Ok(c) })
+        }));
+        let mut hub = hub.unwrap();
+        hub.set_triton(&format!("http://{host}"));
+        for (resolver, want) in [
+            (&none, serde_json::json!({})),
+            (
+                &hub,
+                serde_json::json!({
+                    "https://index.docker.io/v1/": basic("hub", "h"),
+                    "index.docker.io": basic("hub", "h"),
+                    "docker.io": basic("hub", "h"),
+                }),
+            ),
+        ] {
+            let got = resolver
+                .for_genpolicy(&pinned(&host), None, &["busybox:1.37"])
+                .await;
+            let got = got.unwrap().unwrap();
+            assert_eq!(auths(&got), want);
+            assert!(got.hint().unwrap().contains("triton registry login"));
+        }
     }
 
     #[tokio::test]

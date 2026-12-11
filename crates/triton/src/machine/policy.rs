@@ -7,7 +7,7 @@ use toml::{Table, Value};
 
 use super::api::Client;
 use super::initdata::{self, InitData};
-use super::registry::Resolver;
+use super::registry::{Reference, Resolver};
 use super::{genpolicy, kbs, push, render, store, template};
 
 #[derive(clap::Args)]
@@ -87,10 +87,8 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .context("get the pod template")?;
     let tools = args.tools.tools().await?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
-    let own = m
-        .spec
-        .image
-        .starts_with(&format!("{}/", push::DEFAULT_REGISTRY));
+    let own = Reference::parse(&m.spec.image)
+        .is_ok_and(|r| push::in_registry(&r, push::DEFAULT_REGISTRY));
     let fallback = match own {
         true => kbs::mint_local_pull(client).await.ok(),
         false => None,
