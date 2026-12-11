@@ -19,7 +19,7 @@ use triton_attest::genesis::{
     MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls, parse_pin,
 };
 use triton_attest::handoff::SuccessorEntry;
-use triton_attest::handoff::chain::{Chain, End, MAX_CHAIN_LEN, SignedRelease, Walk};
+use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
 use triton_attest::{
     BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Revocations, Roots, Tcb,
     Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
@@ -206,6 +206,24 @@ impl Policy<'_> {
             v.product,
             v.tcb
         );
+        Ok(())
+    }
+}
+
+impl Policy<'_> {
+    /// Checks one VM that held the identity before the live one: its release is not revoked
+    /// and its TCB at the handoff meets the product's minimum.
+    fn check_holder(&self, holder: &Holder<'_>) -> triton_attest::Result<()> {
+        if self.revocations.revoked.iter().any(|r| r == holder.release) {
+            return Err(triton_attest::Error::Revoked(holder.release.to_owned()));
+        }
+        let min = self.min_for(holder.product);
+        if !holder.tcb.meets(&min) {
+            return Err(triton_attest::Error::Handoff(format!(
+                "the {} TCB {} of {} is below the minimum {min}",
+                holder.product, holder.tcb, holder.release
+            )));
+        }
         Ok(())
     }
 }
@@ -429,7 +447,7 @@ pub fn check(
         .context("verify the genesis record")?;
     let own = triton_attest::authority::descriptor();
     let own_authority = hex::encode(own.hash()?);
-    let end = walk(session, &record.doc, &genesis, &own, roots)
+    let end = walk(session, &record.doc, &genesis, &own, policy, roots)
         .context("verify the handoff chain from genesis")?;
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
@@ -544,6 +562,7 @@ fn walk(
     doc: &GenesisDoc,
     genesis: &Verified,
     own: &triton_attest::authority::Descriptor,
+    policy: &Policy<'_>,
     roots: &Roots,
 ) -> anyhow::Result<End> {
     let chain = Chain::from_json(&session.handoffs).context("parse the handoff chain")?;
@@ -553,6 +572,7 @@ fn walk(
         .try_into()
         .context("the genesis chip ID")?;
     let release = |tag: &str| session.signed.get(tag).cloned();
+    let holder = |holder: &Holder<'_>| policy.check_holder(holder);
     let end = Walk {
         genesis: doc,
         genesis_measurement: genesis.measurement,
@@ -560,6 +580,7 @@ fn walk(
         roots,
         authorities: std::slice::from_ref(own),
         release: &release,
+        holder: &holder,
     }
     .verify(&chain)?;
     Ok(end)
@@ -1233,6 +1254,36 @@ pub(crate) mod tests {
         for p in Product::ALL {
             assert_eq!(policy.min_for(p), triton_attest::tcb::floor(p), "{p}");
         }
+    }
+
+    #[test]
+    fn a_holder_in_the_chain_meets_the_revocations_and_the_tcb_minimum() {
+        let r = good_releases();
+        let none = Revocations::default();
+        let measurement = hex::encode(testing::ReportFields::default().measurement);
+        let holder = Holder {
+            release: "kbs-v0.1.0",
+            measurement: &measurement,
+            product: Product::Milan,
+            tcb: testing::TCB,
+        };
+        let mut policy = Policy {
+            releases: &r,
+            revocations: &none,
+            floor: test_floor,
+            raise: TcbRaise::default(),
+        };
+        policy.check_holder(&holder).unwrap();
+        // A release that was revoked after it held the identity.
+        let revoked = Revocations::from_json(br#"{"version":1,"revoked":["kbs-v0.1.0"]}"#).unwrap();
+        policy.revocations = &revoked;
+        let err = policy.check_holder(&holder).unwrap_err();
+        assert!(err.to_string().contains("kbs-v0.1.0 is revoked"), "{err}");
+        // A holder below the product's minimum.
+        policy.revocations = &none;
+        policy.floor = triton_attest::tcb::floor;
+        let err = policy.check_holder(&holder).unwrap_err();
+        assert!(err.to_string().contains("below the minimum"), "{err}");
     }
 
     #[test]

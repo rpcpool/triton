@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{Record, SuccessorEntry, VERSION, bad};
 use crate::authority::Descriptor;
 use crate::release::Measurements;
-use crate::{Error, GenesisDoc, Product, Report, Result, Roots, Vcek};
+use crate::{Error, GenesisDoc, Product, Report, Result, Roots, Tcb, Vcek};
 
 /// The most records in one chain.
 pub const MAX_RECORDS: usize = 256;
@@ -31,6 +31,9 @@ mod b64 {
             .map_err(serde::de::Error::custom)
     }
 }
+
+/// The product of a VM's chip and the TCB that its report names.
+pub type Platform = (Product, Tcb);
 
 /// One handoff: the record doc, the sender's report over it, the receiver's acceptance report,
 /// and for an upgrade the successor entry with its approval signature.
@@ -94,14 +97,15 @@ impl Link {
     /// Checks both reports: each chains to `roots`, is signed by its VCEK, binds this record
     /// and comes from the VM that the record names. Returns the record.
     pub fn verify_reports(&self, roots: &Roots) -> Result<Record> {
-        Ok(self.verify_reports_with_products(roots)?.0)
+        Ok(self.verify_reports_with_platforms(roots)?.0)
     }
 
-    /// [`Link::verify_reports`], with the products of the sender and the receiver.
-    pub fn verify_reports_with_products(
+    /// [`Link::verify_reports`], with the product and the reported TCB of the sender and of
+    /// the receiver.
+    pub fn verify_reports_with_platforms(
         &self,
         roots: &Roots,
-    ) -> Result<(Record, Product, Product)> {
+    ) -> Result<(Record, Platform, Platform)> {
         let record = self.record()?;
         let (from, from_product) = attested(&self.report, &self.vcek, roots)?;
         if from.report_data() != &record.grant_report_data()?
@@ -117,7 +121,11 @@ impl Link {
         {
             return bad("the receiver's report does not bind the record");
         }
-        Ok((record, from_product, to_product))
+        let platforms = (
+            (from_product, from.reported_tcb()?),
+            (to_product, to.reported_tcb()?),
+        );
+        Ok((record, platforms.0, platforms.1))
     }
 }
 
@@ -143,6 +151,17 @@ pub struct SignedRelease {
     pub measurements: Measurements,
 }
 
+/// One VM that held the identity, as a report in the chain shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder<'a> {
+    pub release: &'a str,
+    /// 96 lowercase hex characters.
+    pub measurement: &'a str,
+    pub product: Product,
+    /// The reported TCB at the handoff.
+    pub tcb: Tcb,
+}
+
 /// What a client knows when it walks a chain.
 pub struct Walk<'a> {
     /// The verified genesis doc, and the MEASUREMENT and chip of the genesis report.
@@ -154,6 +173,9 @@ pub struct Walk<'a> {
     pub authorities: &'a [Descriptor],
     /// The signed release files of a tag, if the client has them.
     pub release: &'a dyn Fn(&str) -> Option<SignedRelease>,
+    /// The client's policy for the sender and the receiver of each record: revocations and
+    /// the TCB minimum.
+    pub holder: &'a dyn Fn(&Holder<'_>) -> Result<()>,
 }
 
 /// One verified step of a chain.
@@ -198,8 +220,8 @@ impl Walk<'_> {
             steps: Vec::new(),
         };
         for (i, link) in chain.records.iter().enumerate() {
-            let (record, from_product, to_product) = link
-                .verify_reports_with_products(self.roots)
+            let (record, (from_product, from_tcb), (to_product, to_tcb)) = link
+                .verify_reports_with_platforms(self.roots)
                 .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
             if record.from.release != end.release
                 || record.from.measurement != end.measurement
@@ -217,7 +239,7 @@ impl Walk<'_> {
                     &record,
                     &end.handoff_authority,
                     from_product,
-                    to_product,
+                    (to_product, to_tcb),
                 )?;
             } else if record.to.release != record.from.release
                 || record.to.measurement != record.from.measurement
@@ -226,6 +248,29 @@ impl Walk<'_> {
                 return bad(format!(
                     "record {i}: a step without an entry goes to another build"
                 ));
+            }
+            let parties = [
+                (
+                    &record.from.release,
+                    &record.from.measurement,
+                    from_product,
+                    from_tcb,
+                ),
+                (
+                    &record.to.release,
+                    &record.to.measurement,
+                    to_product,
+                    to_tcb,
+                ),
+            ];
+            for (release, measurement, product, tcb) in parties {
+                (self.holder)(&Holder {
+                    release,
+                    measurement,
+                    product,
+                    tcb,
+                })
+                .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
             }
             end = End {
                 generation: record.generation,
@@ -248,7 +293,7 @@ impl Walk<'_> {
         record: &Record,
         authority: &str,
         from_product: Product,
-        to_product: Product,
+        (to_product, to_tcb): Platform,
     ) -> Result<()> {
         let fail = |m: &str| bad(format!("record {i}: {m}"));
         let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
@@ -278,6 +323,9 @@ impl Walk<'_> {
             || !to.chips.iter().any(|c| hex::encode(c) == record.to.chip_id)
         {
             return fail("the entry does not name the receiver's build and chip");
+        }
+        if to.min_tcb.is_some_and(|min| !to_tcb.meets(&min)) {
+            return fail("the receiver's TCB is below the floor of the entry");
         }
         let from_named = entry.product(from_product).is_some_and(|p| {
             p.chips
@@ -321,6 +369,7 @@ impl Chain {
         if self.records.len() > MAX_RECORDS {
             return bad("the chain has too many records");
         }
+        self.check_links()?;
         let json = ChainJson {
             genesis: hex::encode(self.genesis),
             records: self.records.clone(),
@@ -351,10 +400,21 @@ impl Chain {
         {
             return bad("the chain genesis is not 128 lowercase hex characters");
         }
-        Ok(Self {
+        let chain = Self {
             genesis,
             records: parsed.records,
-        })
+        };
+        chain.check_links()?;
+        Ok(chain)
+    }
+
+    /// Each record with its proofs fits [`MAX_LINK_LEN`], the size that the key holder serves.
+    fn check_links(&self) -> Result<()> {
+        for (i, link) in self.records.iter().enumerate() {
+            link.to_json()
+                .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
+        }
+        Ok(())
     }
 
     /// Checks the links: record `i` has generation `i + 1`, names this genesis, and names the

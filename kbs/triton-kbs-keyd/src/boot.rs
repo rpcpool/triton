@@ -120,23 +120,31 @@ pub fn read_floor(dir: &Path, me: &Identity) -> Result<Option<Floor>> {
     Ok(Some(floor))
 }
 
-/// Refuses `state` when it is below the floor, and raises the floor to `state` when it is
-/// above. A header slot that fell back to an older count or generation stops here.
+/// Refuses `state` when its generation or its grant count is below the floor. It writes
+/// nothing. Returns whether `state` is the floor.
+pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<bool> {
+    let at = (state.generation, state.grants);
+    let Some(floor) = read_floor(dir, me)? else {
+        return Ok(false);
+    };
+    let held = (floor.generation, floor.grants);
+    // The grant count carries over each handoff, so neither value ever falls.
+    if at.0 < held.0 || at.1 < held.1 {
+        return Err(Error::Rollback(format!(
+            "the sealed state holds generation {} with {} grants, and this build sealed \
+             generation {} with {} grants on this disk before",
+            at.0, at.1, held.0, held.1
+        )));
+    }
+    Ok(at == held)
+}
+
+/// [`check_floor`], and then raises the floor to `state` when it is above. A header slot
+/// that fell back to an older count or generation stops here.
 pub fn hold_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
     let at = (state.generation, state.grants);
-    let floor = read_floor(dir, me)?;
-    if let Some(floor) = floor {
-        let held = (floor.generation, floor.grants);
-        if at < held {
-            return Err(Error::Rollback(format!(
-                "the header slot holds generation {} with {} grants, and this build sealed \
-                 generation {} with {} grants on this disk before",
-                at.0, at.1, held.0, held.1
-            )));
-        }
-        if at == held {
-            return Ok(());
-        }
+    if check_floor(dir, me, state)? {
+        return Ok(());
     }
     let floor = Floor {
         generation: at.0,
@@ -498,6 +506,8 @@ pub fn start_adopting(
     disk.open(&disk_key(&state.tmk), false)?;
     let dir = disk.state_dir();
     check_format(dir, release)?;
+    // A transfer seal below the floor writes no chain and no slot.
+    check_floor(dir, me, &state)?;
     let record = load_genesis_record(dir, &state.tmk)?;
     let chain = crate::handoff::adopt::check_chain(&adopt.chain, &record.hash()?, &state, roots)?;
     crate::handoff::adopt::store_chain(dir, &chain)?;

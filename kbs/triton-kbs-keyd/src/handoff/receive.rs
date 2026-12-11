@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p384::SecretKey;
 use p384::pkcs8::EncodePublicKey as _;
+use triton_attest::handoff::chain::MAX_RECORDS;
 use triton_attest::handoff::{Offer, Record, ReleaseTag, SEAL_INFO, SuccessorEntry};
 use triton_attest::{GenesisRecord, Product, Report, Roots, Tcb, Vcek};
 
@@ -295,6 +296,7 @@ impl Station {
         if self.accepted() {
             return denied("this boot accepted a grant");
         }
+        self.check_own_tcb()?;
         if !self.offers.lock().map_err(failed)?.take(now) {
             return Err(Refused::Busy);
         }
@@ -312,6 +314,19 @@ impl Station {
         })
     }
 
+    /// The next boot opens the transfer seal only at or above the seal floor of this build.
+    fn check_own_tcb(&self) -> std::result::Result<(), Refused> {
+        let floor = self.build.floor(self.product)?;
+        let own =
+            Tcb::from_raw(self.identity.committed_tcb, self.identity.turin).map_err(failed)?;
+        if !own.meets(&floor) {
+            return denied(format!(
+                "the committed TCB {own} of this VM is below the seal floor {floor} of this build"
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks a grant, opens it and seals the state to this chip and build.
     pub fn accept(
         &self,
@@ -323,6 +338,7 @@ impl Station {
         if self.accepted() {
             return denied("this boot accepted a grant");
         }
+        self.check_own_tcb()?;
         let genesis = GenesisRecord::from_json(&request.genesis).map_err(deny)?;
         let receiver = self
             .receiver(&genesis.doc.genesis_id, &[0; 32])
@@ -331,7 +347,13 @@ impl Station {
             .and_then(|vcek| vcek.chain_to(&self.roots))
             .map_err(deny)?;
         let mut senders = vec![self.identity.measurement];
-        senders.extend(self.build.predecessors.iter().map(|(_, m)| *m));
+        // A predecessor is listed per product, and the sender's VCEK names its product.
+        let listed = self.build.predecessors.iter();
+        senders.extend(
+            listed
+                .filter(|(p, _)| *p == sender_product)
+                .map(|(_, m)| *m),
+        );
         let expect = Expect {
             measurement: self.identity.measurement,
             chip_id: self.chip_id,
@@ -347,6 +369,9 @@ impl Station {
         let (record, report, _) = receiver
             .check_sender(&expect, &granted, &self.roots)
             .map_err(deny)?;
+        if record.generation > MAX_RECORDS as u64 {
+            return denied("the record is past the last generation of a chain");
+        }
         self.check_route(&record, &report, sender_product, &request.entry, &genesis)?;
         let state = receiver.open(&record, &granted, &genesis).map_err(deny)?;
         let own = ReleaseTag::parse(&self.build.release).map_err(failed)?;

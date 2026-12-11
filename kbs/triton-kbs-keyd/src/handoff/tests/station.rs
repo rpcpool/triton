@@ -197,6 +197,16 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
         ..accept_of(&f, &granted)
     };
     not_accepted(&stranger, &accept, "no predecessor");
+    // A predecessor that the list names for another product is no predecessor on this one.
+    let elsewhere = station_with(&f, NEXT, &fields, build(vec![(Product::Genoa, old)]));
+    f.sender.live.lock().unwrap().last_grant = None;
+    let request = upgrade(&elsewhere);
+    let granted = f.grant(&request).unwrap();
+    let accept = Accept {
+        entry: request.entry.clone(),
+        ..accept_of(&f, &granted)
+    };
+    not_accepted(&elsewhere, &accept, "no predecessor");
 
     let station = station_with(&f, NEXT, &fields, build(vec![(Product::Milan, old)]));
     f.sender.live.lock().unwrap().last_grant = None;
@@ -223,10 +233,10 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
     let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
     let booted = adopt_on(&f, &me, NEXT, &adopt).unwrap();
     assert_eq!(booted.origin, boot::Origin::Adopted);
-    assert_eq!((booted.state.generation, booted.state.grants), (1, 2));
+    assert_eq!((booted.state.generation, booted.state.grants), (1, 3));
     // The sender's slots do not open under the new build. Its older slot goes, its newer stays.
-    assert_eq!(booted.slot, Slot::B);
-    assert_eq!(f.disk.state().grants, 2);
+    assert_eq!(booted.slot, Slot::A);
+    assert_eq!(f.disk.state().grants, 3);
     assert_eq!(f.disk.state().generation, 0);
 }
 
@@ -297,9 +307,27 @@ fn the_receiver_checks_the_sender_build_floor_and_release() {
         )],
         ..plain()
     };
-    let strict = station_with(&f, RELEASE, &ReportFields::default(), high);
+    // The receiver's own committed TCB meets that floor, and the sender's does not.
+    let above = ReportFields {
+        committed_tcb: Tcb {
+            snp: 200,
+            ..testing::TCB
+        },
+        ..ReportFields::default()
+    };
+    let strict = station_with(&f, RELEASE, &above, high.clone());
     let granted = f.grant(&request(&f, &strict)).unwrap();
     not_accepted(&strict, &accept_of(&f, &granted), "TCB");
+
+    // A receiver below the seal floor of its own build gives no offer and accepts nothing.
+    let low = station_with(&f, RELEASE, &ReportFields::default(), high);
+    let nonce = f.sender.nonce(f.start + Duration::from_secs(600)).unwrap();
+    match low.offer(&genesis_id(&f), &nonce, Instant::now()) {
+        Err(Refused::Denied(why)) => assert!(why.contains("below the seal floor"), "{why}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    not_accepted(&low, &accept_of(&f, &granted), "below the seal floor");
+    assert!(!low.accepted());
 
     // Another release than the sender's, with no entry.
     f.sender.live.lock().unwrap().last_grant = None;
@@ -424,6 +452,142 @@ fn the_adopting_boot_checks_the_seal_and_the_chain() {
     assert!(err.to_string().contains("blank"), "{err}");
     assert!(blank.writes.borrow().is_empty() && blank.opens.borrow().is_empty());
     assert_eq!(accepted.seal, adopt.seal);
+}
+
+#[test]
+fn a_chain_with_an_oversized_record_is_refused_before_adoption() {
+    use triton_attest::handoff::chain::MAX_LINK_LEN;
+
+    let f = fixture(Setup::default());
+    let (_, _, adopt) = moved(&f);
+    let good = adopt.chain.to_json().unwrap();
+    // The approval bytes are outside the sealed chain head and outside both reports.
+    let padding = URL_SAFE_NO_PAD.encode(vec![0u8; MAX_LINK_LEN]);
+    let json = String::from_utf8(good).unwrap().replacen(
+        r#""approval":"""#,
+        &format!(r#""approval":"{padding}""#),
+        1,
+    );
+    let err = Records::from_json(json.as_bytes()).unwrap_err();
+    assert!(err.to_string().contains("record 0"), "{err}");
+    assert!(err.to_string().contains("too long"), "{err}");
+    // The adoption file with that chain does not parse, so no boot stores it.
+    let mut file = Adopt::encode(&adopt.seal, &adopt.chain).unwrap();
+    file.truncate(file.len() - adopt.chain.to_json().unwrap().len());
+    file.extend_from_slice(json.as_bytes());
+    assert!(Adopt::parse(&file).is_err());
+}
+
+#[test]
+fn a_transfer_seal_below_the_floor_writes_nothing() {
+    let f = fixture(Setup::default());
+    let (_, _, adopt) = moved(&f);
+    let me = f.disk.me.clone();
+    // This build sealed generation 1 with three grants here, and the newer slots are lost.
+    let mut later = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
+    (later.generation, later.grants) = (1, 3);
+    boot::hold_floor(&f.dir, &me, &later).unwrap();
+    let writes = f.disk.writes();
+    // The transfer seal holds generation 1 with one grant: above the slot, below the floor.
+    let err = adopt_on(&f, &me, RELEASE, &adopt).unwrap_err();
+    assert!(matches!(err, Error::Rollback(_)), "{err}");
+    assert_eq!(f.disk.writes(), writes);
+    assert!(!f.dir.join(adopt::CHAIN_FILE).exists());
+}
+
+#[test]
+fn the_floor_holds_the_generation_and_the_grant_count_apart() {
+    let f = fixture(Setup::default());
+    let me = f.disk.me.clone();
+    let at = |generation, grants| {
+        let mut state = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
+        (state.generation, state.grants) = (generation, grants);
+        state
+    };
+    boot::hold_floor(&f.dir, &me, &at(0, 5)).unwrap();
+    // A later generation with a lower grant count is an older branch of this disk.
+    let err = boot::hold_floor(&f.dir, &me, &at(1, 1)).unwrap_err();
+    assert!(matches!(err, Error::Rollback(_)), "{err}");
+    let floor = boot::read_floor(&f.dir, &me).unwrap().unwrap();
+    assert_eq!((floor.generation, floor.grants), (0, 5));
+    boot::hold_floor(&f.dir, &me, &at(1, 5)).unwrap();
+    assert!(boot::hold_floor(&f.dir, &me, &at(0, 9)).is_err());
+    boot::hold_floor(&f.dir, &me, &at(1, 6)).unwrap();
+}
+
+#[test]
+fn a_sender_at_the_last_generation_gives_no_grant() {
+    use triton_attest::handoff::chain::MAX_RECORDS;
+
+    let f = fixture(Setup::default());
+    let at = |generation| {
+        let chain = Chain {
+            generation,
+            grants: 0.into(),
+            head: f.chain.head,
+        };
+        Sender::new(
+            f.sender.build.clone(),
+            f.sender.me.clone(),
+            f.disk.clone(),
+            f.sender.reports.clone(),
+            testing::roots(),
+            f.verifier.clone(),
+            Arc::new(chain),
+        )
+    };
+    let writes = f.disk.writes();
+    let last = at(MAX_RECORDS as u64);
+    let nonce = last.nonce(f.start).unwrap();
+    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
+    match last.grant(&peer.request, f.start) {
+        Err(Refused::Denied(why)) => assert!(why.contains("last generation"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(f.disk.writes(), writes);
+    // One generation earlier passes that check and reaches the sealed count.
+    let before = at(MAX_RECORDS as u64 - 1);
+    let nonce = before.nonce(f.start).unwrap();
+    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
+    assert!(matches!(
+        before.grant(&peer.request, f.start),
+        Err(Refused::Failed(_))
+    ));
+}
+
+#[test]
+fn a_client_applies_its_policy_to_every_holder_in_the_chain() {
+    use triton_attest::handoff::chain::{Holder, Walk};
+
+    let f = fixture(Setup::default());
+    let (_, _, adopt) = moved(&f);
+    let genesis = Report::from_bytes(&f.genesis.report).unwrap();
+    let walk = |holder: &dyn Fn(&Holder<'_>) -> triton_attest::Result<()>| {
+        Walk {
+            genesis: &f.genesis.doc,
+            genesis_measurement: *genesis.measurement(),
+            genesis_chip: *genesis.chip_id(),
+            roots: &testing::roots(),
+            authorities: &[],
+            release: &|_| None,
+            holder,
+        }
+        .verify(&adopt.chain)
+    };
+    // The walk shows the sender and the receiver of the record, with product and TCB.
+    let seen = std::cell::RefCell::new(Vec::new());
+    walk(&|h| {
+        seen.borrow_mut()
+            .push((h.release.to_owned(), h.product, h.tcb));
+        Ok(())
+    })
+    .unwrap();
+    let holder = (RELEASE.to_owned(), Product::Milan, testing::TCB);
+    assert_eq!(*seen.borrow(), vec![holder.clone(), holder]);
+    // A holder that the client's policy refuses fails the chain.
+    let err = walk(&|h| Err(triton_attest::Error::Revoked(h.release.to_owned()))).unwrap_err();
+    assert!(err.to_string().contains("record 0"), "{err}");
+    assert!(err.to_string().contains("is revoked"), "{err}");
 }
 
 #[test]
@@ -677,6 +841,7 @@ fn walk_end(
         roots: &testing::roots(),
         authorities,
         release: &release,
+        holder: &|_| Ok(()),
     }
     .verify(chain)
 }

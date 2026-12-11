@@ -452,6 +452,10 @@ impl Sender {
         let Ok(_one) = self.granting.try_lock() else {
             return Err(Refused::Busy);
         };
+        // A chain holds one record per generation, up to its limit.
+        if self.chain.generation >= triton_attest::handoff::chain::MAX_RECORDS as u64 {
+            return denied("this identity is at the last generation of a chain");
+        }
         // The offer names this identity and a nonce that this sender gave and nobody used.
         let offer = Offer::from_canonical_json(&request.offer).map_err(deny)?;
         if !self.take_nonce(&offer.nonce().map_err(deny)?) {
