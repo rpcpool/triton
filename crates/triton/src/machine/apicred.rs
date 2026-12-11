@@ -97,8 +97,13 @@ impl ApiCredential {
         Ok(())
     }
 
+    /// The URL of `path` in the registry.
+    pub(crate) fn url(&self, path: &str) -> anyhow::Result<Url> {
+        Ok(self.origin.join(path)?)
+    }
+
     /// A request to `url` in the registry. It carries `bearer`, or the credential as Basic.
-    pub(super) fn request(
+    pub(crate) fn request(
         &self,
         method: Method,
         url: Url,
@@ -296,7 +301,7 @@ fn param_value(text: &str) -> anyhow::Result<(String, &str)> {
 }
 
 /// `host` or `host:port` of `url`, as a registry reference writes it.
-fn authority(url: &Url) -> Option<String> {
+pub(crate) fn authority(url: &Url) -> Option<String> {
     let host = url.host_str()?;
     Some(match url.port() {
         Some(port) => format!("{host}:{port}"),

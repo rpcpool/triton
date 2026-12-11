@@ -8,11 +8,15 @@ use std::process::ExitCode;
 use anyhow::{Context as _, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use reqwest::Url;
+use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::machine::api::{Client, RegistryScope};
+use crate::machine::api::{
+    Client, MAX_PULL_TTL_SECONDS as MAX_PULL_TTL, MAX_PUSH_TTL_SECONDS as MAX_PUSH_TTL,
+    RegistryScope, RegistryToken,
+};
+use crate::machine::apicred::{ApiCredential, authority};
 use crate::machine::store::create_private_dir;
 use crate::machine::{self, registry::docker_config_path};
 
@@ -23,8 +27,6 @@ const HELPER: &str = "triton";
 const HELPER_BIN: &str = "docker-credential-triton";
 /// Docker treats this exact message as "no credentials".
 const NOT_FOUND: &str = "credentials not found in native keychain";
-const MAX_PUSH_TTL: u64 = 12 * 3600;
-const MAX_PULL_TTL: u64 = 30 * 24 * 3600;
 /// The pull token for a usage request lives five minutes.
 const USAGE_TOKEN_TTL: u64 = 300;
 
@@ -120,15 +122,9 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
         .registry_token(RegistryScope::Pull, Some(USAGE_TOKEN_TTL))
         .await
         .context("mint a registry token")?;
-    let mut origin = registry_origin(&t.registry)?;
-    if origin.scheme() != scheme {
-        origin
-            .set_scheme(scheme)
-            .map_err(|()| anyhow::anyhow!("bad scheme {scheme}"))?;
-    }
-    let resp = registry_client(&origin)?
-        .get(origin.join("/usage/v1/account")?)
-        .basic_auth(&t.username, Some(&t.token))
+    let cred = bind(&t, scheme)?;
+    let resp = cred
+        .request(Method::GET, cred.url("/usage/v1/account")?, None)?
         .send()
         .await
         .map_err(|e| anyhow::Error::new(e.without_url()))
@@ -147,12 +143,30 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
         .context("read the registry's usage answer")
 }
 
-/// The HTTPS origin of `registry`, which must be `host` or `host:port`, in any case.
-fn registry_origin(registry: &str) -> anyhow::Result<Url> {
+/// `registry` as its HTTPS origin writes it: lower case, without `:443`. It must be `host` or
+/// `host:port`, in any case, with nothing else.
+fn registry_host(registry: &str) -> anyhow::Result<String> {
     Url::parse(&format!("https://{registry}"))
         .ok()
-        .filter(|u| authority(u).is_some_and(|a| same_host(&a, registry)) && u.path() == "/")
+        .filter(|u| u.path() == "/")
+        .and_then(|u| authority(&u))
+        .filter(|a| same_host(a, registry))
         .with_context(|| format!("{registry:?} is not a registry host (host or host:port)"))
+}
+
+/// The token as a credential bound to the HTTPS origin of its registry. Tests may use `http`.
+fn bind(t: &RegistryToken, scheme: &str) -> anyhow::Result<ApiCredential> {
+    let host = registry_host(&t.registry)?;
+    match scheme {
+        "https" => ApiCredential::new(&host, &t.username, &t.token),
+        #[cfg(test)]
+        "http" => Ok(ApiCredential::at(
+            &format!("http://{host}"),
+            &t.username,
+            &t.token,
+        )),
+        _ => bail!("the registry scheme {scheme} is not supported"),
+    }
 }
 
 /// Whether two registry hosts name the same HTTPS origin: ASCII case and `:443` do not count.
@@ -162,39 +176,9 @@ fn same_host(a: &str, b: &str) -> bool {
 }
 
 fn parse_registry(s: &str) -> Result<String, String> {
-    registry_origin(s)
+    registry_host(s)
         .map(|_| s.to_owned())
         .map_err(|e| e.to_string())
-}
-
-/// `host` or `host:port` of `url`, without user info.
-fn authority(url: &Url) -> Option<String> {
-    let host = url.host_str()?;
-    Some(match url.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_owned(),
-    })
-}
-
-/// A client for the registry at `origin`. It refuses plain HTTP for an HTTPS origin and
-/// follows redirects only inside `origin`, so the registry token stays there.
-fn registry_client(origin: &Url) -> anyhow::Result<reqwest::Client> {
-    let own = origin.origin();
-    let inside = reqwest::redirect::Policy::custom(move |a| {
-        if a.url().origin() != own {
-            a.error("the registry redirects out of its origin")
-        } else if a.previous().len() > 10 {
-            a.error("too many redirects")
-        } else {
-            a.follow()
-        }
-    });
-    Ok(reqwest::Client::builder()
-        .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(30))
-        .https_only(origin.scheme() == "https")
-        .redirect(inside)
-        .build()?)
 }
 
 fn format_bytes(n: u64) -> String {
@@ -366,7 +350,7 @@ async fn login_helper(
         .registry_push_token()
         .await
         .context("mint a registry token")?;
-    registry_origin(&t.registry)?;
+    registry_host(&t.registry)?;
     if find_in_path(HELPER_BIN, path_env).is_none() {
         let dir = exe.parent().unwrap_or(Path::new("."));
         eprintln!(
@@ -396,7 +380,7 @@ async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
         .registry_token(RegistryScope::Push, Some(MAX_PUSH_TTL))
         .await
         .context("mint a registry token")?;
-    registry_origin(&t.registry)?;
+    registry_host(&t.registry)?;
     let auth = STANDARD.encode(format!("{}:{}", t.username, t.token));
     let mut hosts = Vec::new();
     edit_config(path, &lock, true, |c| {
@@ -1287,20 +1271,32 @@ mod tests {
     #[tokio::test]
     async fn an_https_registry_gets_no_plain_request() {
         let (other, elsewhere) = recorder(None).await;
-        let origin = registry_origin(DEFAULT_REGISTRY).unwrap();
-        assert_eq!(origin.as_str(), "https://registry.ontriton.io/");
-        let http = registry_client(&origin).unwrap();
-        assert!(http.get(format!("http://{other}/")).send().await.is_err());
+        let token = |registry: &str| RegistryToken {
+            registry: registry.into(),
+            username: OWNER.into(),
+            token: "jwt-1".into(),
+            expires_at: String::new(),
+            repository_prefix: String::new(),
+        };
+        let cred = bind(&token(DEFAULT_REGISTRY), "https").unwrap();
+        let url = cred.url("/usage/v1/account").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://registry.ontriton.io/usage/v1/account"
+        );
+        let plain = Url::parse(&format!("http://{other}/usage/v1/account")).unwrap();
+        assert!(cred.request(Method::GET, plain, None).is_err());
         assert!(elsewhere.lock().unwrap().is_empty());
         for ok in ["registry.example", "127.0.0.1:5000", "[::1]:5000"] {
-            assert!(registry_origin(ok).is_ok(), "{ok}");
+            assert_eq!(registry_host(ok).unwrap(), ok);
         }
         for ok in ["registry.example:443", "REGISTRY.Example"] {
-            let origin = registry_origin(ok).unwrap();
-            assert_eq!(origin.as_str(), "https://registry.example/", "{ok}");
+            let cred = bind(&token(ok), "https").unwrap();
+            let url = cred.url("/").unwrap();
+            assert_eq!(url.as_str(), "https://registry.example/", "{ok}");
             assert_eq!(parse_registry(ok).unwrap(), ok);
         }
-        assert!(registry_origin("u@registry.example:443").is_err());
+        assert!(registry_host("u@registry.example:443").is_err());
     }
 
     #[cfg(unix)]

@@ -87,6 +87,8 @@ impl std::fmt::Debug for KbsTicket {
 
 /// The longest pull token the API issues: 30 days.
 pub const MAX_PULL_TTL_SECONDS: u64 = 30 * 24 * 3600;
+/// The longest push token the API issues: 12 hours.
+pub const MAX_PUSH_TTL_SECONDS: u64 = 12 * 3600;
 
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
@@ -155,8 +157,7 @@ impl Client {
 
     /// A pull-only token for the caller's repositories, valid for `ttl_seconds`.
     pub async fn registry_pull_token(&self, ttl_seconds: u64) -> anyhow::Result<RegistryToken> {
-        let body = serde_json::json!({ "scope": "pull", "ttl_seconds": ttl_seconds });
-        self.must(Method::POST, "/v1/registry/token", Some(&body))
+        self.registry_token(RegistryScope::Pull, Some(ttl_seconds))
             .await
     }
 
