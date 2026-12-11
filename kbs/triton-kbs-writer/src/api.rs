@@ -630,14 +630,6 @@ async fn store(
     .await
 }
 
-/// The first index part of a delete: the name leaves the list. False when it has no marker.
-fn unlist(index: &Index, resource: &Resource) -> std::io::Result<bool> {
-    if !index.contains(resource)? {
-        return Ok(false);
-    }
-    index.suspend(resource).map(|()| true)
-}
-
 async fn remove(
     State(app): State<Arc<App>>,
     names: Result<Path<(String, String, String)>, PathRejection>,
@@ -661,10 +653,10 @@ async fn remove(
         let now = (app.clock)();
         let marked = resource.clone();
         let (status, error): (_, Option<Failure>) =
-            match app.index(move |index| unlist(index, &marked)).await {
+            match app.index(move |index| index.contains(&marked)).await {
                 Ok(false) => (StatusCode::NOT_FOUND, None),
-                // The name leaves the list, then the resource goes, then the marker. If a step
-                // fails or the VM stops, the name stays pending and a second delete removes it.
+                // The resource first, then the marker. Until Trustee confirms the delete the
+                // marker stays as it is, so a stored name stays listed. A second delete ends it.
                 Ok(true) => match app.trustee.delete(&resource, now).await {
                     Ok(()) => {
                         let marked = resource.clone();

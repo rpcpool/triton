@@ -140,10 +140,8 @@ fn names_that_are_no_resource_names_never_reach_the_disk() {
             let e = result.unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{r:?}");
         }
-        for result in [index.confirm(&r), index.suspend(&r)] {
-            let e = result.unwrap_err();
-            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{r:?}");
-        }
+        let e = index.confirm(&r).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{r:?}");
     }
     assert!(index.list("..").is_err() && index.list("").is_err());
     assert!(index.held("..").is_err() && index.held("").is_err());
@@ -193,7 +191,7 @@ fn links_and_foreign_entries_are_never_followed_or_listed() {
         let r = resource(OWNER, "secret", tag);
         let e = index.mark(&r).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{tag}");
-        assert!(index.confirm(&r).is_err() && index.suspend(&r).is_err());
+        assert!(index.confirm(&r).is_err());
     }
     assert_eq!(tags(&index, OWNER), ["secret/real"]);
     assert_eq!(std::fs::read(outside.join("secret/planted")).unwrap(), b"");
@@ -338,17 +336,17 @@ fn a_directory_removed_under_a_list_is_empty() {
 }
 
 /// A pending name has a marker and a place, and the list leaves it out. The listed marker
-/// comes with `confirm` and goes with `suspend`.
+/// comes with `confirm` and stays until the marker is removed.
 #[test]
 fn a_pending_name_is_held_and_not_listed() {
     let (dir, index) = Temp::new("pending");
     let r = resource(OWNER, "secret", "a");
     let missing = |result: io::Result<()>| result.unwrap_err().kind() == io::ErrorKind::NotFound;
     // A name with no marker gets none from a state change.
-    assert!(missing(index.confirm(&r)) && missing(index.suspend(&r)));
+    assert!(missing(index.confirm(&r)));
     assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
     store(&index, &resource(OWNER, "secret", "other"));
-    assert!(missing(index.confirm(&r)) && missing(index.suspend(&r)));
+    assert!(missing(index.confirm(&r)));
     assert!(!index.contains(&r).unwrap());
 
     assert!(index.mark(&r).unwrap());
@@ -364,18 +362,12 @@ fn a_pending_name_is_held_and_not_listed() {
     // A mark of a listed name leaves it listed, as a put over a stored value does.
     assert!(!index.mark(&r).unwrap());
     assert_eq!(tags(&index, OWNER), ["secret/a", "secret/other"]);
-    for _ in 0..2 {
-        index.suspend(&r).unwrap();
-        assert!(index.contains(&r).unwrap());
-        assert_eq!(tags(&index, OWNER), ["secret/other"]);
-        assert_eq!(held(&index, OWNER), ["secret/a", "secret/other"]);
-    }
     assert!(index.unmark(&r).unwrap());
     assert!(!index.contains(&r).unwrap());
     assert_eq!(held(&index, OWNER), ["secret/other"]);
 }
 
-/// A stop between the two steps of a state change leaves both markers. The name is one name:
+/// A stop between the two steps of `confirm` leaves both markers. The name is one name:
 /// listed once, held once, and gone with one delete.
 #[test]
 fn a_name_with_both_markers_is_one_listed_name() {
@@ -383,40 +375,31 @@ fn a_name_with_both_markers_is_one_listed_name() {
     let r = resource(OWNER, "secret", "a");
     store(&index, &r);
     let kind = dir.0.join(OWNER).join("secret");
-    for next in [Index::confirm, Index::suspend] {
-        std::fs::write(kind.join(".a"), "").unwrap();
-        std::fs::write(kind.join("a"), "").unwrap();
-        assert!(index.contains(&r).unwrap());
-        assert!(!index.mark(&r).unwrap());
-        assert_eq!(tags(&index, OWNER), ["secret/a"]);
-        assert_eq!(held(&index, OWNER), ["secret/a"]);
-        assert_eq!(index.all().unwrap().len(), 1);
-        next(&index, &r).unwrap();
-        assert!(kind.join(".a").exists() != kind.join("a").exists());
-    }
-    std::fs::write(kind.join("a"), "").unwrap();
+    std::fs::write(kind.join(".a"), "").unwrap();
+    assert!(index.contains(&r).unwrap());
+    assert!(!index.mark(&r).unwrap());
+    assert_eq!(tags(&index, OWNER), ["secret/a"]);
+    assert_eq!(held(&index, OWNER), ["secret/a"]);
+    assert_eq!(index.all().unwrap().len(), 1);
+    index.confirm(&r).unwrap();
+    assert!(kind.join("a").is_file() && !kind.join(".a").exists());
+    std::fs::write(kind.join(".a"), "").unwrap();
     assert!(index.unmark(&r).unwrap());
     assert!(!dir.0.join(OWNER).exists());
 }
 
-/// A state change whose sync fails reports the failure, and the name keeps a marker.
+/// A `confirm` whose sync fails reports the failure, and the name keeps a marker.
 #[test]
-fn a_state_change_whose_sync_fails_keeps_a_marker() {
-    let (dir, index) = Temp::new("relabel-sync");
+fn a_confirm_whose_sync_fails_keeps_a_marker() {
+    let (dir, index) = Temp::new("confirm-sync");
     let r = resource(OWNER, "secret", "a");
     let kind = dir.0.join(OWNER).join("secret");
     index.mark(&r).unwrap();
-    for (change, from) in [
-        (Index::confirm as fn(&Index, &Resource) -> _, ".a"),
-        (Index::suspend, "a"),
-    ] {
-        // The sync of the new marker fails: the old marker is still there.
-        index.fail_syncs(&kind, 1);
-        assert!(change(&index, &r).is_err());
-        assert!(kind.join(from).is_file());
-        assert!(index.contains(&r).unwrap());
-        change(&index, &r).unwrap();
-        assert!(!kind.join(from).exists());
-        assert!(index.contains(&r).unwrap());
-    }
+    // The sync of the listed marker fails: the pending marker is still there.
+    index.fail_syncs(&kind, 1);
+    assert!(index.confirm(&r).is_err());
+    assert!(kind.join(".a").is_file());
+    assert!(index.contains(&r).unwrap());
+    index.confirm(&r).unwrap();
+    assert!(kind.join("a").is_file() && !kind.join(".a").exists());
 }

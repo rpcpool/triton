@@ -1,6 +1,6 @@
 //! The writer's index of names: one empty marker file per resource under `<owner>/<type>/` on
-//! the data disk. A pending marker `.<tag>` is made before a write or a delete. The listed
-//! marker `<tag>` exists only after Trustee stored the value. See `kbs/README.md`.
+//! the data disk. A pending marker `.<tag>` is made before the write of a new name. The listed
+//! marker `<tag>` replaces it after Trustee stored the value. See `kbs/README.md`.
 //! A failed sync closes the index until a sync of the whole file system succeeds.
 
 use std::collections::BTreeSet;
@@ -334,37 +334,26 @@ impl Index {
         Ok(new)
     }
 
-    /// Lists `resource`: its pending marker becomes the listed one, on the disk before this
-    /// returns. The caller knows that Trustee stores the value. An error when it has no marker.
+    /// Lists `resource`: the listed marker replaces its pending one. The listed marker is on
+    /// the disk before the pending one goes. An error when the name has no marker.
     pub fn confirm(&self, resource: &Resource) -> io::Result<()> {
-        self.relabel(resource, &pending(&resource.tag), &resource.tag)
-    }
-
-    /// Takes `resource` off the list: its listed marker becomes the pending one, on the disk
-    /// before this returns. An error when it has no marker.
-    pub fn suspend(&self, resource: &Resource) -> io::Result<()> {
-        self.relabel(resource, &resource.tag, &pending(&resource.tag))
-    }
-
-    /// Replaces the marker `from` of `resource` by `to`. The new marker is on the disk before
-    /// the old one goes, so the name has a marker at every point.
-    fn relabel(&self, resource: &Resource, from: &str, to: &str) -> io::Result<()> {
         Self::checked(resource)?;
         let _changes = self.lock_owner(&resource.owner);
         self.usable()?;
         let kind = self
             .kind_dir(resource)?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        let old = marker_at(&kind, from)?;
-        if !marker_at(&kind, to)? {
+        let pending = pending(&resource.tag);
+        let old = marker_at(&kind, &pending)?;
+        if !marker_at(&kind, &resource.tag)? {
             if !old {
                 return Err(io::ErrorKind::NotFound.into());
             }
-            create(&kind, to)?;
+            create(&kind, &resource.tag)?;
             self.sync(&kind)?;
         }
         if old {
-            unlinkat(&kind, from, AtFlags::empty())?;
+            unlinkat(&kind, &*pending, AtFlags::empty())?;
             self.sync(&kind)?;
         }
         Ok(())
