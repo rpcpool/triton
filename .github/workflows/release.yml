@@ -78,6 +78,11 @@ jobs:
               echo "::error::GitHub does not verify the signature of $tag: $(jq -r .verification.reason <<<"$tag_object")"
               exit 1
             fi
+            # The signature covers the name in the object, so that name must be the ref name.
+            if [ "$(jq -r .tag <<<"$tag_object")" != "$tag" ]; then
+              echo "::error::the tag object of $tag is signed as $(jq -r .tag <<<"$tag_object")"
+              exit 1
+            fi
             test "$(jq -r .object.sha <<<"$tag_object")" = "$GITHUB_SHA"
             status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
             if [ "$status" != identical ] && [ "$status" != behind ]; then
