@@ -111,6 +111,28 @@ impl std::fmt::Debug for Creds {
     }
 }
 
+/// What genpolicy pulls with when the API credential serves the image: that credential, and
+/// the caller's Docker credentials for the other images, each under its Docker config key.
+#[derive(Debug)]
+pub struct GenpolicyAuth<'a> {
+    api: &'a ApiCredential,
+    others: Vec<(String, Creds)>,
+}
+
+impl<'a> GenpolicyAuth<'a> {
+    /// `api` alone, with no other credential.
+    #[cfg(test)]
+    pub(super) fn only(api: &'a ApiCredential) -> Self {
+        let others = Vec::new();
+        Self { api, others }
+    }
+
+    /// The Docker config that genpolicy reads from a private folder.
+    pub(super) fn docker_config(&self) -> Vec<u8> {
+        self.api.docker_auth_with(&self.others)
+    }
+}
+
 /// How one registry session sends its requests.
 pub(super) enum Access<'a> {
     /// The shared client, with the answer to a challenge when there was one.
@@ -265,11 +287,13 @@ impl Resolver {
 
     /// `api` when it is the credential that genpolicy pulls `image` with: the image is in its
     /// registry, Docker has no credential for it and the registry keeps its tokens inside.
+    /// `also` are the other images that genpolicy pulls; their Docker credentials go along.
     pub async fn for_genpolicy<'a>(
         &self,
         image: &str,
         api: Option<&'a ApiCredential>,
-    ) -> anyhow::Result<Option<&'a ApiCredential>> {
+        also: &[&str],
+    ) -> anyhow::Result<Option<GenpolicyAuth<'a>>> {
         let r = Reference::parse(image)?;
         let base = reqwest::Url::parse(&r.base_url())?;
         // Docker is asked only when the credential serves the image.
@@ -280,7 +304,30 @@ impl Resolver {
             return Ok(None);
         }
         api.check_realm().await?;
-        Ok(Some(api))
+        // The private config replaces the caller's, so it carries the caller's credentials too.
+        let mut others = Vec::new();
+        for other in also {
+            let other = Reference::parse(other)?;
+            if api.serves(&other, &reqwest::Url::parse(&other.base_url())?) {
+                continue;
+            }
+            match (self.creds)(&other.registry).await {
+                Ok(Some(c)) => {
+                    others.extend(
+                        config_keys(&other.registry)
+                            .into_iter()
+                            .map(|k| (k, c.clone())),
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!(
+                    "note: no Docker credential for {}, so genpolicy pulls from it \
+                     anonymously: {e:#}",
+                    other.registry
+                ),
+            }
+        }
+        Ok(Some(GenpolicyAuth { api, others }))
     }
 
     /// Answers a 401 challenge with a Docker credential, or with none, and returns the
@@ -639,20 +686,68 @@ mod tests {
     async fn genpolicy_gets_the_api_credential_only_when_docker_has_none() {
         let (host, _) = challenger(None).await;
         let (api, image) = (api(&host), pinned(&host));
-        let got = resolver(None).for_genpolicy(&image, Some(&api)).await;
+        let got = resolver(None).for_genpolicy(&image, Some(&api), &[]).await;
         assert!(got.unwrap().is_some());
-        let got = resolver(up()).for_genpolicy(&image, Some(&api)).await;
+        let got = resolver(up()).for_genpolicy(&image, Some(&api), &[]).await;
         assert!(got.unwrap().is_none());
         // Without a credential for the image, Docker is never asked: a broken config is no error.
         let broken = Resolver::with_creds(Box::new(|_| {
             Box::pin(async { Err(anyhow::anyhow!("the Docker config does not parse")) })
         }))
         .unwrap();
-        assert!(broken.for_genpolicy(&image, None).await.unwrap().is_none());
+        assert!(
+            broken
+                .for_genpolicy(&image, None, &[])
+                .await
+                .unwrap()
+                .is_none()
+        );
         let other = pinned("ghcr.io");
-        let got = broken.for_genpolicy(&other, Some(&api)).await;
+        let got = broken.for_genpolicy(&other, Some(&api), &[]).await;
         assert!(got.unwrap().is_none());
-        assert!(broken.for_genpolicy(&image, Some(&api)).await.is_err());
+        assert!(broken.for_genpolicy(&image, Some(&api), &[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn genpolicy_keeps_the_docker_credentials_of_its_other_images() {
+        let (host, _) = challenger(None).await;
+        let (api, image) = (api(&host), pinned(&host));
+        // Docker has a credential for Docker Hub alone, and its lookup fails for one registry.
+        let docker = Resolver::with_creds(Box::new(|registry| {
+            let found = match registry {
+                "docker.io" => Ok(Some(Creds {
+                    username: "hub".into(),
+                    secret: "h".into(),
+                })),
+                "broken.example" => Err(anyhow::anyhow!("the helper failed")),
+                _ => Ok(None),
+            };
+            Box::pin(async move { found })
+        }))
+        .unwrap();
+        let also = [
+            "docker.io/rancher/mirrored-pause:3.10.2",
+            "ghcr.io/a/b:1",
+            "broken.example/a/b:1",
+            image.as_str(),
+        ];
+        let auth = docker.for_genpolicy(&image, Some(&api), &also).await;
+        let config: serde_json::Value =
+            serde_json::from_slice(&auth.unwrap().unwrap().docker_config()).unwrap();
+        let hub = serde_json::json!({"auth": "aHViOmg="});
+        let want = serde_json::json!({"auths": {
+            "https://index.docker.io/v1/": hub, "index.docker.io": hub, "docker.io": hub,
+            host.as_str(): {"auth": "dTpw"},
+        }});
+        assert_eq!(config, want);
+        // No other image: the config names the registry of the credential alone.
+        let auth = docker.for_genpolicy(&image, Some(&api), &[]).await;
+        let config: serde_json::Value =
+            serde_json::from_slice(&auth.unwrap().unwrap().docker_config()).unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({"auths": {host.as_str(): {"auth": "dTpw"}}})
+        );
     }
 
     #[tokio::test]
@@ -666,7 +761,7 @@ mod tests {
             // The image is pinned by digest, so no manifest request checked the realm before.
             let api = api(&host);
             let got = resolver(None)
-                .for_genpolicy(&pinned(&host), Some(&api))
+                .for_genpolicy(&pinned(&host), Some(&api), &[])
                 .await;
             let err = got.unwrap_err().to_string();
             assert!(err.contains("outside the registry"), "{err}");

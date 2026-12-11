@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 
-use super::apicred::ApiCredential;
 use super::config::xdg_dir;
 use super::genpolicy::Tools;
 use super::initdata::InitData;
+use super::registry::GenpolicyAuth;
 use super::{store, template};
 
 #[derive(clap::Args, Debug, Clone)]
@@ -40,7 +40,7 @@ pub async fn init_data(
     tpl: &str,
     v: &template::Values<'_>,
     base: &str,
-    auth: Option<&ApiCredential>,
+    auth: Option<&GenpolicyAuth<'_>>,
 ) -> anyhow::Result<Rendered> {
     let pod = template::fill(tpl, v)?;
     let work = tempfile::tempdir()?;

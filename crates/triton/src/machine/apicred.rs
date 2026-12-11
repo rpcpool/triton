@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use reqwest::{Method, RequestBuilder, Url};
 
-use super::registry::{Reference, parse_challenge, read_token, same_origin, token_request};
+use super::registry::{Creds, Reference, parse_challenge, read_token, same_origin, token_request};
 
 /// A credential for one registry, bound to the HTTPS origin of that registry. Its client
 /// follows no redirect out of the origin.
@@ -179,10 +179,22 @@ impl ApiCredential {
     }
 
     /// The Docker auth file that names this credential for its registry and nothing else.
-    /// genpolicy reads it from a private folder, and the guest reads it from the KBS.
+    /// The guest reads it from the KBS.
     pub(super) fn docker_auth(&self) -> Vec<u8> {
-        let auth = STANDARD.encode(format!("{}:{}", self.username, self.secret));
-        serde_json::json!({ "auths": { self.registry.as_str(): { "auth": auth } } })
+        self.docker_auth_with(&[])
+    }
+
+    /// The Docker auth file for genpolicy: `others`, each a config key and its credential,
+    /// and this credential for its registry. genpolicy reads it from a private folder.
+    pub(super) fn docker_auth_with(&self, others: &[(String, Creds)]) -> Vec<u8> {
+        let entry = |pair: String| serde_json::json!({ "auth": STANDARD.encode(pair) });
+        let mut auths = serde_json::Map::new();
+        for (key, c) in others {
+            auths.insert(key.clone(), entry(format!("{}:{}", c.username, c.secret)));
+        }
+        let own = entry(format!("{}:{}", self.username, self.secret));
+        auths.insert(self.registry.clone(), own);
+        serde_json::json!({ "auths": auths })
             .to_string()
             .into_bytes()
     }

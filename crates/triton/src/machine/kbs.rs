@@ -91,8 +91,17 @@ pub async fn mint_registry_auth(client: &Client) -> anyhow::Result<ApiCredential
     mint_pull_token(client, MAX_PULL_TTL_SECONDS).await
 }
 
+/// How long the credential lasts that this computer and genpolicy pull an image with.
+const LOCAL_PULL_TTL_SECONDS: u64 = 3600;
+
+/// Mints the one-hour pull credential for this computer and genpolicy. genpolicy sends it
+/// with its own registry client, so it is short-lived and never the one in the KBS.
+pub async fn mint_local_pull(client: &Client) -> anyhow::Result<ApiCredential> {
+    mint_pull_token(client, LOCAL_PULL_TTL_SECONDS).await
+}
+
 /// Mints a pull credential for the machine registry that lasts `ttl_seconds`.
-pub async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Result<ApiCredential> {
+async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Result<ApiCredential> {
     let token = client
         .registry_pull_token(ttl_seconds)
         .await

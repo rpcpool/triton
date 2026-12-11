@@ -8,7 +8,7 @@ use toml::{Table, Value};
 use super::api::Client;
 use super::initdata::{self, InitData};
 use super::registry::Resolver;
-use super::{kbs, push, render, store, template};
+use super::{genpolicy, kbs, push, render, store, template};
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -60,9 +60,6 @@ impl Report {
     }
 }
 
-/// The lifetime of the pull token that lets genpolicy read a private image.
-const POLICY_PULL_TTL_SECONDS: u64 = 600;
-
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
@@ -95,13 +92,13 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .image
         .starts_with(&format!("{}/", push::DEFAULT_REGISTRY));
     let fallback = match own {
-        true => kbs::mint_pull_token(client, POLICY_PULL_TTL_SECONDS)
-            .await
-            .ok(),
+        true => kbs::mint_local_pull(client).await.ok(),
         false => None,
     };
+    let others = genpolicy::other_images()?;
+    let others: Vec<&str> = others.iter().map(String::as_str).collect();
     let auth = Resolver::new()?
-        .for_genpolicy(&m.spec.image, fallback.as_ref())
+        .for_genpolicy(&m.spec.image, fallback.as_ref(), &others)
         .await?;
     let local = render::init_data(
         &tools,
@@ -114,7 +111,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
             memory_mb: m.spec.memory_mb,
         },
         &base,
-        auth,
+        auth.as_ref(),
     )
     .await?
     .init;

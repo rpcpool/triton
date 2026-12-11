@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use sha2::{Digest as _, Sha256};
 
-use super::apicred::ApiCredential;
 use super::initdata::{self, InitData};
+use super::registry::GenpolicyAuth;
 
 pub const KATA_VERSION: &str = "4.2.0";
 const TARBALL: &str = "kata-tools-static-4.2.0-amd64.tar.zst";
@@ -18,6 +18,17 @@ const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
 const INITDATA_FILE: &str = "initdata.toml";
 /// The genpolicy settings drop-in for the scheduler's k3s cluster.
 const K3S_SETTINGS: &str = include_str!("k3s.json");
+
+/// The images that genpolicy pulls besides the machine's: the pause image of the settings.
+pub fn other_images() -> anyhow::Result<Vec<String>> {
+    let ops: Vec<serde_json::Value> = serde_json::from_str(K3S_SETTINGS)?;
+    let pause = ops
+        .iter()
+        .find(|op| op["path"] == "/cluster_config/pause_container_image")
+        .and_then(|op| op["value"].as_str())
+        .context("the genpolicy settings name no pause image")?;
+    Ok(vec![pause.to_owned()])
+}
 
 /// Files taken from the tarball, by their path under `opt/kata/`.
 const FILES: [(&str, &str); 3] = [
@@ -84,7 +95,7 @@ impl Tools {
         &self,
         work: &Path,
         initdata: &str,
-        auth: Option<&ApiCredential>,
+        auth: Option<&GenpolicyAuth<'_>>,
     ) -> anyhow::Result<InitData> {
         check_platform()?;
         let settings = work.join("settings");
@@ -122,7 +133,7 @@ impl Tools {
 
 /// Writes the Docker config of `auth` into a private folder under `work` and returns the
 /// folder. It goes away with `work`.
-fn docker_config(work: &Path, auth: &ApiCredential) -> anyhow::Result<PathBuf> {
+fn docker_config(work: &Path, auth: &GenpolicyAuth<'_>) -> anyhow::Result<PathBuf> {
     use std::io::Write as _;
     let dir = work.join("docker");
     super::store::create_private_dir(&dir)?;
@@ -133,7 +144,7 @@ fn docker_config(work: &Path, auth: &ApiCredential) -> anyhow::Result<PathBuf> {
     let path = dir.join("config.json");
     options
         .open(&path)
-        .and_then(|mut file| file.write_all(&auth.docker_auth()))
+        .and_then(|mut file| file.write_all(&auth.docker_config()))
         .with_context(|| format!("write {}", path.display()))?;
     Ok(dir)
 }
@@ -272,8 +283,8 @@ mod tests {
         assert!(err.to_string().contains(TARBALL_SHA256), "{err}");
     }
 
-    fn fallback() -> ApiCredential {
-        ApiCredential::new("registry.ontriton.io", "api", "s").unwrap()
+    fn fallback() -> crate::machine::apicred::ApiCredential {
+        crate::machine::apicred::ApiCredential::new("registry.ontriton.io", "api", "s").unwrap()
     }
 
     #[cfg(unix)]
@@ -281,7 +292,9 @@ mod tests {
     fn the_docker_config_for_genpolicy_is_private_and_holds_one_registry() {
         use std::os::unix::fs::PermissionsExt as _;
         let work = tempfile::tempdir().unwrap();
-        let dir = docker_config(work.path(), &fallback()).unwrap();
+        let api = fallback();
+        let auth = GenpolicyAuth::only(&api);
+        let dir = docker_config(work.path(), &auth).unwrap();
         assert!(dir.starts_with(work.path()));
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&dir), mode(&dir.join("config.json"))), (0o700, 0o600));
@@ -290,7 +303,7 @@ mod tests {
         let want = serde_json::json!({"auths": {"registry.ontriton.io": {"auth": "YXBpOnM="}}});
         assert_eq!(config, want);
         // A second config in the same work folder is refused, never merged.
-        assert!(docker_config(work.path(), &fallback()).is_err());
+        assert!(docker_config(work.path(), &auth).is_err());
     }
 
     /// Runs a stand-in genpolicy that records its DOCKER_CONFIG and the config in its work folder.
@@ -310,20 +323,29 @@ mod tests {
             rules: other.clone(),
             settings: other,
         };
-        let run = async |auth: Option<&ApiCredential>| {
+        let run = async |auth: Option<&GenpolicyAuth<'_>>| {
             let work = tempfile::tempdir().unwrap();
             // The stand-in exits 1, so the run fails after it recorded its environment.
             assert!(tools.run(work.path(), "", auth).await.is_err());
             let read = |name: &str| std::fs::read_to_string(work.path().join(name)).unwrap();
             (read("seen-dir"), read("seen-config"), work)
         };
-        let (dir, config, work) = run(Some(&fallback())).await;
+        let api = fallback();
+        let (dir, config, work) = run(Some(&GenpolicyAuth::only(&api))).await;
         assert_eq!(Path::new(&dir), work.path().join("docker"));
         assert!(config.contains("registry.ontriton.io") && config.contains("YXBpOnM="));
         // Without the credential genpolicy keeps the caller's Docker config.
         let (dir, config, _work) = run(None).await;
         let inherited = std::env::var("DOCKER_CONFIG").unwrap_or_else(|_| "unset".into());
         assert_eq!((dir, config), (inherited, String::new()));
+    }
+
+    #[test]
+    fn genpolicy_pulls_the_pause_image_too() {
+        assert_eq!(
+            other_images().unwrap(),
+            ["docker.io/rancher/mirrored-pause:3.10.2"]
+        );
     }
 
     #[test]

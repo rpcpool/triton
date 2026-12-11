@@ -9,7 +9,7 @@ use anyhow::{Context as _, bail};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::apicred::ApiCredential;
 use super::registry::Resolver;
-use super::{kbs, push, render, store, template};
+use super::{genpolicy, kbs, push, render, store, template};
 use crate::kbs::write::Writer;
 
 #[derive(clap::Args)]
@@ -39,16 +39,13 @@ pub struct Created {
 const NO_AUTH_HINT: &str = "store the registry pull credentials in the KBS (--no-registry-auth \
                             creates a machine that pulls public images only)";
 
-/// How long the credential lasts that resolves the image and goes to genpolicy.
-const LOCAL_PULL_TTL_SECONDS: u64 = 3600;
-
 /// The pull credential for this computer and genpolicy, for a machine that pulls with
 /// credentials. It is short-lived: genpolicy sends it with its own registry client.
 async fn local_pull(client: &Client, wanted: bool) -> anyhow::Result<Option<ApiCredential>> {
     if !wanted {
         return Ok(None);
     }
-    let minted = kbs::mint_pull_token(client, LOCAL_PULL_TTL_SECONDS).await;
+    let minted = kbs::mint_local_pull(client).await;
     Ok(Some(minted.context(NO_AUTH_HINT)?))
 }
 
@@ -75,7 +72,11 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         .await
         .context("resolve the image digest")?;
     // genpolicy pulls the image too, so it gets the short credential when Docker has none.
-    let auth = resolver.for_genpolicy(&image, pull.as_ref()).await?;
+    let others = genpolicy::other_images()?;
+    let others: Vec<&str> = others.iter().map(String::as_str).collect();
+    let auth = resolver
+        .for_genpolicy(&image, pull.as_ref(), &others)
+        .await?;
     let tools = args.tools.tools().await?;
     let render::Rendered { init, pod_yaml } = render::init_data(
         &tools,
@@ -88,7 +89,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
             memory_mb: args.memory_mb,
         },
         &base,
-        auth,
+        auth.as_ref(),
     )
     .await?;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
@@ -153,8 +154,12 @@ mod tests {
         assert!(local_pull(&api, false).await.unwrap().is_none());
         assert!(seen.lock().unwrap().is_empty());
         assert!(local_pull(&api, true).await.unwrap().is_some());
-        let seen = seen.lock().unwrap();
         let want = serde_json::json!({"scope": "pull", "ttl_seconds": 3600});
-        assert_eq!(*seen, [("registry-token".to_owned(), want)]);
+        let want = [("registry-token".to_owned(), want)];
+        assert_eq!(*seen.lock().unwrap(), want);
+        // `machine policy` mints the same one-hour credential.
+        let (api, seen) = mock::serve("registry.ontriton.io").await;
+        kbs::mint_local_pull(&api).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), want);
     }
 }
