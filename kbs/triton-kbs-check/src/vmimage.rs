@@ -360,7 +360,7 @@ fn run(program: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The files under `dir`, as `(path below dir, sha256)`.
+/// The files under `dir`, as `(path below dir, sha256)`. A symlink gives `-> ` and its target.
 fn local_files(dir: &Path, below: &str, out: &mut BTreeMap<String, String>) -> Result<()> {
     let err = |e: std::io::Error| format!("{}: {e}", dir.display());
     for entry in std::fs::read_dir(dir).map_err(err)? {
@@ -370,13 +370,49 @@ fn local_files(dir: &Path, below: &str, out: &mut BTreeMap<String, String>) -> R
             .into_string()
             .map_err(|_| "a name is not UTF-8")?;
         let path = format!("{below}/{name}");
-        if std::fs::metadata(entry.path()).map_err(err)?.is_dir() {
+        let kind = entry.file_type().map_err(err)?;
+        if kind.is_dir() {
             local_files(&entry.path(), &path, out)?;
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(entry.path()).map_err(err)?;
+            out.insert(path, format!("-> {}", target.display()));
         } else {
             out.insert(path, crate::measure::sha256_file(&entry.path())?);
         }
     }
     Ok(())
+}
+
+/// Checks that the image holds `dir` as the host does: every file with the same bytes, and no
+/// other file. Returns the sha256 of each file by its path below `dir`.
+fn same_folder(img: &Image, dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut built = BTreeMap::new();
+    local_files(dir, "", &mut built)?;
+    let prefix = format!("{}/", dir.display());
+    let mut shipped = BTreeMap::new();
+    for (path, entry) in &img.files {
+        if let Some(below) = path.strip_prefix(&prefix)
+            && entry.kind != Kind::Dir
+        {
+            let hash = match &entry.kind {
+                Kind::Symlink(target) => format!("-> {target}"),
+                _ => hex::encode(entry.sha256),
+            };
+            shipped.insert(format!("/{below}"), hash);
+        }
+    }
+    if built != shipped {
+        let names: BTreeSet<_> = built.keys().chain(shipped.keys()).collect();
+        let differ: Vec<_> = names
+            .into_iter()
+            .filter(|n| built.get(*n) != shipped.get(*n))
+            .collect();
+        return Err(format!(
+            "the image files differ from {}: {differ:?}",
+            dir.display()
+        ));
+    }
+    Ok(shipped)
 }
 
 /// The checks that the release image and the test image share: the entrypoint argv, the QEMU
@@ -397,6 +433,11 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
             return Err(format!("the image holds no executable {program}"));
         }
     }
+    // The check runs the host's QEMU, so the image must hold the same bytes.
+    let host = crate::measure::sha256_file(Path::new(qemu))?;
+    if img.file(qemu).map(|e| hex::encode(e.sha256)) != Some(host) {
+        return Err(format!("{qemu} in the image differs from the host file"));
+    }
     let version = run(Path::new(qemu), &["--version"])?;
     lines.extend(version.lines().map(str::to_owned));
     if !version.contains(QEMU_VERSION) {
@@ -413,31 +454,7 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
     }
 
     // Every file of the kbs-image build is in the image with the same bytes, and no other file.
-    let mut built = BTreeMap::new();
-    local_files(image, "", &mut built)?;
-    let prefix = format!("{image_dir}/");
-    let mut shipped = BTreeMap::new();
-    for (path, entry) in &img.files {
-        if let Some(below) = path.strip_prefix(&prefix)
-            && entry.kind != Kind::Dir
-        {
-            let hash = img
-                .file(path)
-                .map(|e| hex::encode(e.sha256))
-                .unwrap_or_default();
-            shipped.insert(format!("/{below}"), hash);
-        }
-    }
-    if built != shipped {
-        let names: BTreeSet<_> = built.keys().chain(shipped.keys()).collect();
-        let differ: Vec<_> = names
-            .into_iter()
-            .filter(|n| built.get(*n) != shipped.get(*n))
-            .collect();
-        return Err(format!(
-            "the image files differ from {image_dir}: {differ:?}"
-        ));
-    }
+    let shipped = same_folder(img, image)?;
     let sums = std::fs::read_to_string(image.join("SHA256SUMS"))
         .map_err(|e| format!("{image_dir}/SHA256SUMS: {e}"))?;
     let records = crate::snpcheck::text::sums(&sums).map_err(|e| format!("SHA256SUMS: {e}"))?;
@@ -566,6 +583,8 @@ pub fn check(
         ));
     }
 
+    // The next checks read the host's launcher, so the image must hold the same files.
+    same_folder(&img, launcher)?;
     // The launcher is one static binary with no store references.
     let own = launcher
         .file_name()

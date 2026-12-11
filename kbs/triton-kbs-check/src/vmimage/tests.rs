@@ -95,11 +95,11 @@ impl Fixture {
         let binary = text(&launcher.join("bin/triton-kbs-launch"));
         let layers = vec![
             vec![
-                file(text(&qemu), 0o555, "qemu"),
+                file(text(&qemu), 0o555, "host"),
                 file("/etc/ssl/ca-bundle.crt", 0o444, "certs"),
             ],
             vec![
-                file(binary.clone(), 0o555, "launcher"),
+                file(binary.clone(), 0o555, "host"),
                 file(text(&image.join("OVMF.fd")), 0o444, "ovmf"),
                 file(text(&image.join("initrd.cpio")), 0o444, INITRD),
                 file(text(&image.join("SHA256SUMS")), 0o444, sums),
@@ -144,19 +144,24 @@ impl Fixture {
         for (i, layer) in self.layers.iter().enumerate() {
             let mut inner = tar::Builder::new(Vec::new());
             for item in layer {
+                // The launcher and the QEMU of the image are the host files, unless a test changes them.
+                let host = std::fs::read(&item.path)
+                    .ok()
+                    .filter(|_| item.data == b"host");
+                let data = host.as_ref().unwrap_or(&item.data);
                 let mut header = tar::Header::new_gnu();
                 header.set_entry_type(item.kind);
                 header.set_mode(item.mode);
-                header.set_size(item.data.len() as u64);
+                header.set_size(data.len() as u64);
                 let path = format!(".{}", item.path);
                 if let Some(name) = item.path.strip_prefix("raw:") {
                     // A name that the builder refuses to write, as it is.
                     header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
                     header.set_cksum();
-                    inner.append(&header, item.data.as_slice()).unwrap();
+                    inner.append(&header, data.as_slice()).unwrap();
                 } else if item.link.is_empty() {
                     inner
-                        .append_data(&mut header, path, item.data.as_slice())
+                        .append_data(&mut header, path, data.as_slice())
                         .unwrap();
                 } else {
                     inner.append_link(&mut header, path, &item.link).unwrap();
@@ -203,7 +208,7 @@ impl Fixture {
         test.entrypoint[0] = TEST_ENTRY.into();
         test.layers = vec![
             vec![
-                file(&self.qemu, 0o555, "qemu"),
+                file(&self.qemu, 0o555, "host"),
                 file("/etc/ssl/ca-bundle.crt", 0o444, "certs"),
             ],
             vec![file(TEST_ENTRY, 0o555, launcher)],
@@ -252,6 +257,39 @@ fn the_entrypoint_must_be_the_launcher_with_this_image_and_a_qemu() {
         f.entrypoint[at] = value.into();
         assert!(f.refusal().contains("the entrypoint is"), "{at}");
     }
+    // The image holds the bytes of the host launcher and QEMU, which the check runs and reads.
+    let mut f = Fixture::new();
+    f.layers[1][0].data = b"#!/bin/sh\necho other\n".to_vec();
+    assert!(
+        f.refusal().contains("the image files differ from")
+            && f.refusal().contains("/bin/triton-kbs-launch")
+    );
+    let mut f = Fixture::new();
+    let extra = format!("{}/bin/extra", f.launcher.display());
+    f.layers[1].push(file(extra, 0o555, "x"));
+    assert!(f.refusal().contains("/bin/extra"));
+    let mut f = Fixture::new();
+    f.layers[0][0].data = b"#!/bin/sh\necho 'QEMU emulator version 10.2.4 (other)'\n".to_vec();
+    assert!(
+        f.refusal()
+            .ends_with("qemu-system-x86_64 in the image differs from the host file")
+    );
+    let f = Fixture::new();
+    let mut test = f.test_image("INSECURE TEST LAUNCHER");
+    test.layers[0][0].data = b"other qemu".to_vec();
+    let vm = f.tarball("vm.tar.gz");
+    let refusal = check(
+        &vm,
+        &f.image,
+        &f.launcher,
+        Some(&test.tarball("test.tar.gz")),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert!(
+        refusal.ends_with("in the image differs from the host file"),
+        "{refusal}"
+    );
     // The image holds the launcher, and it is executable.
     let mut f = Fixture::new();
     f.layers[1].remove(0);
@@ -501,13 +539,19 @@ fn the_launcher_must_be_static_without_store_references_or_test_options() {
     f.check().0.unwrap();
     // A symlink to another store path is a reference, whatever its target holds.
     let other = "/nix/store/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz-glibc-2.42/lib";
+    let mut f = f;
     for name in ["lib", "bin/libc.so"] {
         let link = f.launcher.join(name);
         std::os::unix::fs::symlink(other, &link).unwrap();
+        f.layers[1].push(symlink(link.to_str().unwrap(), other));
         assert!(f.refusal().contains("names other store paths"), "{name}");
         std::fs::remove_file(&link).unwrap();
+        f.layers[1].pop();
     }
-    std::os::unix::fs::symlink("triton-kbs-launch", f.launcher.join("bin/alias")).unwrap();
+    let alias = f.launcher.join("bin/alias");
+    std::os::unix::fs::symlink("triton-kbs-launch", &alias).unwrap();
+    assert!(f.refusal().contains("/bin/alias"));
+    f.layers[1].push(symlink(alias.to_str().unwrap(), "triton-kbs-launch"));
     f.check().0.unwrap();
     for option in ["      --certs <FILE>", "      --tcg"] {
         script(&binary, &format!("#!/bin/sh\necho '{option}'\n"));
