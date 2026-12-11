@@ -247,6 +247,13 @@ fn the_entrypoint_must_be_the_launcher_with_this_image_and_a_qemu() {
         f.entrypoint[at] = value.into();
         assert!(f.refusal().contains("the entrypoint is"), "{at}");
     }
+    // The image holds the launcher, and it is executable.
+    let mut f = Fixture::new();
+    f.layers[1].remove(0);
+    assert!(f.refusal().contains("the image holds no executable"));
+    let mut f = Fixture::new();
+    f.layers[1][0].mode = 0o444;
+    assert!(f.refusal().contains("the image holds no executable"));
     let mut f = Fixture::new();
     f.entrypoint.push("--certs".into());
     assert!(f.refusal().contains("the entrypoint is"));
@@ -317,6 +324,25 @@ fn the_image_files_must_equal_the_build() {
         file("/opt/first", 0o444, "new"),
     ]);
     f.check().0.unwrap();
+    // The same holds when the same layer replaces the target after the link.
+    for below in [false, true] {
+        let mut f = Fixture::new();
+        let ovmf = format!("{}/OVMF.fd", f.image.display());
+        let first = file("/opt/first", 0o444, "other ovmf");
+        let rest = vec![
+            hard_link("/opt/second", "opt/first"),
+            hard_link(ovmf, "opt/second"),
+            file("/opt/first", 0o444, "ovmf"),
+        ];
+        f.layers[1].remove(1);
+        if below {
+            f.layers[0].push(first);
+        } else {
+            f.layers[1].push(first);
+        }
+        f.layers[1].extend(rest);
+        assert!(f.refusal().contains("the image files differ"), "{below}");
+    }
     let mut f = Fixture::new();
     f.layers[1].push(hard_link("/opt/link", "opt/none"));
     assert!(
