@@ -51,9 +51,8 @@ enum Kind {
     File,
     Dir,
     Symlink(String),
-    /// A hard link to another path of the image.
+    /// A hard link to another path of the image. Only an entry that is not applied yet holds it.
     Link(String),
-    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -140,10 +139,11 @@ fn open(tarball: &Path) -> Result<tar::Archive<GzDecoder<std::fs::File>>> {
     Ok(tar::Archive::new(GzDecoder::new(file)))
 }
 
-/// Reads one layer into `files`. A later layer replaces the paths of an earlier one.
-fn read_layer(layer: impl Read, files: &mut BTreeMap<String, Entry>) -> Result<()> {
+/// Reads one layer: its entries in archive order.
+fn read_layer(layer: impl Read) -> Result<Vec<(String, Entry)>> {
     let err = |e: std::io::Error| format!("layer: {e}");
     let mut archive = tar::Archive::new(layer);
+    let mut entries = Vec::new();
     for entry in archive.entries().map_err(err)? {
         let mut entry = entry.map_err(err)?;
         let path = absolute(&entry.path().map_err(err)?)?;
@@ -171,19 +171,10 @@ fn read_layer(layer: impl Read, files: &mut BTreeMap<String, Entry>) -> Result<(
             tar::EntryType::Directory => Kind::Dir,
             tar::EntryType::Symlink => Kind::Symlink(link()?),
             tar::EntryType::Link => Kind::Link(absolute(Path::new(&link()?))?),
-            _ => Kind::Other,
+            // Metadata for the entries that follow. It names no path of the image.
+            tar::EntryType::XGlobalHeader => continue,
+            other => return Err(format!("{path} is a special file: {other:?}")),
         };
-        // A hard link takes the file that its target names at this point of the layer.
-        if let Kind::Link(target) = &kind
-            && let Some(earlier) = files.get(target)
-        {
-            if !matches!(earlier.kind, Kind::File | Kind::Link(_)) {
-                return Err(format!("the hard link {path} names no file"));
-            }
-            let earlier = earlier.clone();
-            files.insert(path, earlier);
-            continue;
-        }
         let (size, sha256, needles) = if kind == Kind::File {
             scan(&mut entry).map_err(err)?
         } else {
@@ -196,8 +187,45 @@ fn read_layer(layer: impl Read, files: &mut BTreeMap<String, Entry>) -> Result<(
             sha256,
             needles,
         };
-        files.insert(path, entry);
+        entries.push((path, entry));
     }
+    Ok(entries)
+}
+
+/// Applies one layer entry to `files` as an extraction does: a hard link takes the file that its
+/// target names now, and a path that stops being a folder loses the paths below it.
+fn apply(files: &mut BTreeMap<String, Entry>, path: String, mut entry: Entry) -> Result<()> {
+    if path == "/" && entry.kind != Kind::Dir {
+        return Err("the root of a layer is not a folder".into());
+    }
+    for (at, _) in path.match_indices('/').skip(1) {
+        if files.get(&path[..at]).is_some_and(|e| e.kind != Kind::Dir) {
+            return Err(format!(
+                "{path} is below {}, which is not a folder",
+                &path[..at]
+            ));
+        }
+    }
+    if let Kind::Link(target) = &entry.kind {
+        entry = files
+            .get(target)
+            .filter(|e| e.kind == Kind::File && *target != path)
+            .ok_or(format!("the hard link {path} names no file"))?
+            .clone();
+    }
+    if entry.kind != Kind::Dir {
+        let below = format!("{path}/");
+        let has = |files: &BTreeMap<String, Entry>| {
+            files
+                .range(below.clone()..)
+                .next()
+                .is_some_and(|(p, _)| p.starts_with(&below))
+        };
+        if has(files) {
+            files.retain(|p, _| !p.starts_with(&below));
+        }
+    }
+    files.insert(path, entry);
     Ok(())
 }
 
@@ -244,32 +272,22 @@ fn unpack(tarball: &Path) -> Result<Image> {
         .iter()
         .map(|l| absolute(Path::new(l)))
         .collect::<Result<_>>()?;
-    let mut layers: BTreeMap<usize, BTreeMap<String, Entry>> = BTreeMap::new();
+    let mut layers = BTreeMap::new();
     for entry in open(tarball)?.entries().map_err(err)? {
         let entry = entry.map_err(err)?;
         let path = absolute(&entry.path().map_err(err)?)?;
         if let Some(at) = order.iter().position(|l| *l == path) {
-            let mut files = BTreeMap::new();
-            read_layer(entry, &mut files).map_err(|e| format!("{path}: {e}"))?;
-            layers.insert(at, files);
+            layers.insert(at, read_layer(entry).map_err(|e| format!("{path}: {e}"))?);
         }
     }
     if layers.len() != order.len() {
-        return Err("the tarball lacks a layer that manifest.json names".into());
+        return Err(
+            "the tarball lacks a layer that manifest.json names, or names one twice".into(),
+        );
     }
     let mut files = BTreeMap::new();
-    for mut layer in layers.into_values() {
-        // A hard link that is left names a file of the layers below.
-        for (path, entry) in &mut layer {
-            if let Kind::Link(target) = &entry.kind {
-                *entry = files
-                    .get(target)
-                    .filter(|e: &&Entry| e.kind == Kind::File)
-                    .ok_or(format!("the hard link {path} names no file"))?
-                    .clone();
-            }
-        }
-        files.extend(layer);
+    for (path, entry) in layers.into_values().flatten() {
+        apply(&mut files, path, entry)?;
     }
     Ok(Image {
         config,
