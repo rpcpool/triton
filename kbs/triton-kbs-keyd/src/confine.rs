@@ -6,6 +6,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use triton_kbs_sandbox::console;
 
 use crate::{Error, Result};
 
@@ -247,7 +248,7 @@ pub fn lock_dev(data_device: &str) -> Result<()> {
     let locked = lock_devices(Path::new("/dev"))?;
     let keys = key_devices(data_device);
     require_locked(&keys.iter().map(PathBuf::as_path).collect::<Vec<_>>())?;
-    eprintln!(
+    console!(
         "triton-kbs-keyd: locked {} device nodes for root alone",
         locked.len()
     );

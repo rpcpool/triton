@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use triton_kbs_sandbox::console;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -302,16 +303,18 @@ pub async fn reconcile_until_done(app: Arc<App>) {
     loop {
         match reconcile(&app).await {
             Ok(r) => {
-                eprintln!(
+                console!(
                     "triton-kbs-writer: index: reconciled with Trustee: {} names, {} added, {} removed",
-                    r.stored, r.added, r.removed
+                    r.stored,
+                    r.added,
+                    r.removed
                 );
                 return;
             }
             Err(e) => {
                 // One line for the first failure and one for every tenth after it.
                 if failures.is_multiple_of(10) {
-                    eprintln!(
+                    console!(
                         "triton-kbs-writer: index: not reconciled yet: reason={}",
                         reason(&*e)
                     );
@@ -416,12 +419,10 @@ fn audit(
     error: Option<&dyn std::fmt::Display>,
     s: StatusCode,
 ) {
-    use std::io::Write as _;
     let rid = REQUEST_ID
         .try_with(Clone::clone)
         .unwrap_or_else(|_| "-".into());
-    let line = audit_line(op, owner, r, size, (jti, &rid), error, s) + "\n";
-    let _ = std::io::stderr().write_all(line.as_bytes());
+    console!("{}", audit_line(op, owner, r, size, (jti, &rid), error, s));
 }
 
 /// An error as one bounded log token: every byte outside `[A-Za-z0-9._:-]` becomes `_`.

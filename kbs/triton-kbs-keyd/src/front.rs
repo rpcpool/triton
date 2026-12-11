@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use triton_kbs_sandbox::console;
 
 use triton_attest::{Roots, evidence_report_data};
 use triton_kbs_ipc::{Channel, DecodeError, Refusal, Request, Response, frame_id};
@@ -201,7 +202,7 @@ impl Reception {
                         }
                     }
                     Err(e) => {
-                        eprintln!("triton-kbs-keyd: front: no leaf: {e}");
+                        console!("triton-kbs-keyd: front: no leaf: {e}");
                         Response::Refused(Refusal::Failed)
                     }
                 }
@@ -214,14 +215,14 @@ impl Reception {
                         vcek: offered.vcek,
                     },
                     Err(why) => {
-                        eprintln!("triton-kbs-keyd: handoff: no offer: {why}");
+                        console!("triton-kbs-keyd: handoff: no offer: {why}");
                         Response::Refused(refusal(&why))
                     }
                 }
             }
             Request::Accept(request) => match self.station.accept(&request) {
                 Ok(accepted) => {
-                    eprintln!(
+                    console!(
                         "triton-kbs-keyd: handoff: accepted {}",
                         String::from_utf8_lossy(&request.record)
                     );
@@ -232,7 +233,7 @@ impl Reception {
                     }
                 }
                 Err(why) => {
-                    eprintln!("triton-kbs-keyd: handoff: not accepted: {why}");
+                    console!("triton-kbs-keyd: handoff: not accepted: {why}");
                     Response::Refused(refusal(&why))
                 }
             },
@@ -306,7 +307,7 @@ impl Session {
                     Ok(issued) => {
                         self.binding_hash = Some(issued.binding_hash);
                         self.leaf_grants = Some(issued.binding.grants);
-                        eprintln!(
+                        console!(
                             "triton-kbs-keyd: binding {}",
                             String::from_utf8_lossy(&issued.binding_json)
                         );
@@ -317,7 +318,7 @@ impl Session {
                         }
                     }
                     Err(e) => {
-                        eprintln!("triton-kbs-keyd: front: no leaf: {e}");
+                        console!("triton-kbs-keyd: front: no leaf: {e}");
                         Response::Refused(Refusal::Failed)
                     }
                 }
@@ -389,7 +390,7 @@ impl Session {
                 match answer {
                     Ok(granted) => {
                         self.spent = true;
-                        eprintln!(
+                        console!(
                             "triton-kbs-keyd: handoff: granted {}",
                             String::from_utf8_lossy(&granted.record)
                         );
@@ -401,7 +402,7 @@ impl Session {
                         }
                     }
                     Err(why) => {
-                        eprintln!("triton-kbs-keyd: handoff: no grant: {why}");
+                        console!("triton-kbs-keyd: handoff: no grant: {why}");
                         if moved {
                             return Response::Refused(Refusal::Spent);
                         }
@@ -456,7 +457,7 @@ pub fn serve(channel: &Channel, served: impl Into<Served>) {
         };
         let sent = channel.send(&step.answer);
         if let Some(why) = step.close {
-            eprintln!("triton-kbs-keyd: front: {why}; channel closed");
+            console!("triton-kbs-keyd: front: {why}; channel closed");
             return;
         }
         if sent.is_err() {

@@ -182,3 +182,27 @@ fn it_starts_only_with_one_packet_socket() {
     let status = run(&[theirs.as_raw_fd().to_string()]);
     assert_eq!((status.code(), status.signal()), (Some(1), None));
 }
+
+/// A packet socket as the standard error receives each `write` call as one packet.
+#[test]
+fn a_log_line_is_one_write() {
+    let (ours, theirs) = pair();
+    let status = Command::new(env!("CARGO_BIN_EXE_triton-kbs-relverify"))
+        .arg("x")
+        .stderr(theirs)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let mut packet = [0u8; 256];
+    // SAFETY: recv writes at most the length of the live buffer.
+    let n = unsafe {
+        libc::recv(
+            ours.as_raw_fd(),
+            packet.as_mut_ptr().cast(),
+            packet.len(),
+            libc::MSG_DONTWAIT,
+        )
+    };
+    let line = "triton-kbs-relverify: stopped: usage: triton-kbs-relverify <socket fd>\n";
+    assert_eq!(std::str::from_utf8(&packet[..n.max(0) as usize]), Ok(line));
+}
