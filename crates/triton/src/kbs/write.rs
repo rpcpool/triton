@@ -1,6 +1,7 @@
 //! Writes owner resources to the KBS over TLS that ends inside the attested KBS VM. The
 //! connection accepts only a leaf that the same run verified against the release policy.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,8 +20,8 @@ use triton_attest::series::{HOST_TEMPLATE, host_name};
 use x509_cert::Certificate;
 use x509_cert::der::{DecodePem as _, Encode as _};
 
-use super::http;
 use super::verify::{Checked, check_url};
+use super::{floor, http};
 
 /// The largest value the KBS stores.
 pub const MAX_VALUE: usize = 64 * 1024;
@@ -163,7 +164,16 @@ pub struct Writer {
     /// this audience only.
     series: String,
     audience: String,
+    /// The generation floor that every request holds. None only in tests without a floor.
+    floor: Option<Verified>,
     http: reqwest::Client,
+}
+
+/// The floor folder, the genesis hash and the generation that the run verified.
+struct Verified {
+    root: PathBuf,
+    genesis: String,
+    generation: u64,
 }
 
 impl Writer {
@@ -201,6 +211,11 @@ impl Writer {
             base,
             series: checked.series.clone(),
             audience,
+            floor: Some(Verified {
+                root: floor::root()?,
+                genesis: checked.genesis.clone(),
+                generation: checked.generation,
+            }),
             http,
         })
     }
@@ -221,8 +236,20 @@ impl Writer {
             base: base.trim_end_matches('/').to_owned(),
             series: double::SERIES.to_owned(),
             audience: double::AUDIENCE.to_owned(),
+            floor: None,
             http,
         }
+    }
+
+    /// The same writer with the floor at `root` for a run that verified `generation`.
+    #[cfg(test)]
+    pub(crate) fn verified_at(mut self, root: &std::path::Path, generation: u64) -> Self {
+        self.floor = Some(Verified {
+            root: root.to_owned(),
+            genesis: "aa".into(),
+            generation,
+        });
+        self
     }
 
     /// Stores `value` at `<owner>/<kind>/<name>`. It replaces an existing value.
@@ -255,10 +282,19 @@ impl Writer {
     ) -> anyhow::Result<bool> {
         let path = resource_path(owner, Some((kind, name)))?;
         let resp = self.send(Method::DELETE, &path, ticket, None).await?;
-        if resp.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
+        if resp.status() != StatusCode::NOT_FOUND {
+            return check(resp, Method::DELETE, kind, name).await.map(|_| true);
         }
-        check(resp, Method::DELETE, kind, name).await.map(|_| true)
+        // A KBS without the writer also answers 404. Only its list proves the name is absent.
+        let listed = self.list(ticket, owner).await?;
+        ensure!(
+            !listed
+                .iter()
+                .any(|r| r.kind == kind.as_str() && r.tag == name),
+            "the KBS lists {} {name} and answered 404 for its delete",
+            kind.as_str()
+        );
+        Ok(false)
     }
 
     /// The names of every resource the owner stored.
@@ -278,6 +314,17 @@ impl Writer {
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<reqwest::Response> {
         check_ticket(ticket, &self.audience)?;
+        // The hold lasts until the answer, so no run records a later generation meanwhile.
+        let _hold = match &self.floor {
+            Some(v) => {
+                let (root, genesis, generation) = (v.root.clone(), v.genesis.clone(), v.generation);
+                Some(
+                    tokio::task::spawn_blocking(move || floor::hold(&root, &genesis, generation))
+                        .await??,
+                )
+            }
+            None => None,
+        };
         let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {ticket}"))
             .context("the write ticket is not a valid header value")?;
         auth.set_sensitive(true);
@@ -784,6 +831,58 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.to_string().contains("try again"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_superseded_generation_gets_no_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, store) = double::serve().await;
+        let at = |generation| {
+            Writer::with_client(&base, reqwest::Client::new()).verified_at(dir.path(), generation)
+        };
+        let t = double::ticket(A);
+        at(1)
+            .put(&t, A, Kind::Secret, "db", b"v1".to_vec())
+            .await
+            .unwrap();
+        // Another run verifies generation 2. The run that verified generation 1 sends nothing.
+        floor::advance(dir.path(), "aa", 2).unwrap();
+        let old = at(1);
+        let e = old
+            .put(&t, A, Kind::Secret, "db", b"old".to_vec())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("recorded generation 2"), "{e}");
+        assert!(old.list(&t, A).await.is_err());
+        assert!(old.delete(&t, A, Kind::Secret, "db").await.is_err());
+        let key = (A.to_owned(), "secret".to_owned(), "db".to_owned());
+        assert_eq!(store.lock().unwrap()[&key], b"v1");
+        at(2)
+            .put(&t, A, Kind::Secret, "db", b"v2".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(store.lock().unwrap()[&key], b"v2");
+    }
+
+    #[tokio::test]
+    async fn a_404_for_a_delete_needs_the_list_to_prove_absence() {
+        // A KBS release without the writer answers 404 for every writer path.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, axum::Router::new()).await.unwrap() });
+        let w = Writer::with_client(&format!("http://{addr}"), reqwest::Client::new());
+        let e = w
+            .delete(&double::ticket(A), A, Kind::Secret, "db")
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("may not accept writes"), "{e}");
+        // With the writer, a 404 and a list without the name mean the secret is absent.
+        let (w, _) = double::writer().await;
+        assert!(
+            !w.delete(&double::ticket(A), A, Kind::Secret, "db")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

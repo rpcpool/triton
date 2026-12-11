@@ -117,6 +117,8 @@ jobs:
       - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           install-only: true
+          # The same version as .github/workflows/goreleaser-check.yml.
+          version: v2.20.5
 
       - name: Build with GoReleaser
         env:

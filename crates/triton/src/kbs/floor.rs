@@ -23,9 +23,8 @@ struct Floor {
     generation: u64,
 }
 
-/// Fails when `generation` is below the stored one for `genesis`, and stores a higher one.
-/// It holds an exclusive lock, so concurrent runs never lower the stored value.
-pub fn advance(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<()> {
+/// The folder of `genesis` under `root` and its open lock file. It creates both.
+fn open(root: &Path, genesis: &str) -> anyhow::Result<(PathBuf, std::fs::File)> {
     ensure!(
         !genesis.is_empty() && genesis.bytes().all(|b| b.is_ascii_hexdigit()),
         "the genesis hash {genesis:?} is not hex"
@@ -34,18 +33,58 @@ pub fn advance(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<()
     store::create_private_dir(&dir)?;
     let lock = std::fs::File::create(dir.join(LOCK))
         .with_context(|| format!("create {}", dir.join(LOCK).display()))?;
-    lock.lock()
-        .with_context(|| format!("lock {}", dir.join(LOCK).display()))?;
-    let path = dir.join(FILE);
-    let seen = match std::fs::read(&path) {
+    Ok((dir, lock))
+}
+
+/// The stored generation, read under the lock of its folder. None before the first run.
+fn stored(path: &Path) -> anyhow::Result<Option<u64>> {
+    match std::fs::read(path) {
         Ok(b) => {
             let f: Floor =
                 serde_json::from_slice(&b).with_context(|| format!("parse {}", path.display()))?;
-            Some(f.generation)
+            Ok(Some(f.generation))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// Makes the entries of `dir` durable, so a rename in it survives a power loss.
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    std::fs::File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("sync {}", dir.display()))
+}
+
+/// A shared hold on the floor of one genesis. [`advance`] waits until every hold drops.
+pub struct Hold(#[allow(dead_code)] std::fs::File);
+
+/// Holds the floor of `genesis` for a request to the KBS that this run verified at
+/// `generation`. It fails when another run has recorded a higher generation since.
+pub fn hold(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<Hold> {
+    let (dir, lock) = open(root, genesis)?;
+    lock.lock_shared()
+        .with_context(|| format!("lock {}", dir.join(LOCK).display()))?;
+    let path = dir.join(FILE);
+    match stored(&path)? {
+        Some(seen) if seen > generation => bail!(
+            "this run verified the KBS at generation {generation}, and another run has recorded \
+             generation {seen} for the same genesis in {} since: the verified KBS is no longer \
+             the live one. Nothing was sent; run the command again",
+            path.display()
+        ),
+        _ => Ok(Hold(lock)),
+    }
+}
+
+/// Fails when `generation` is below the stored one for `genesis`, and stores a higher one.
+/// It holds an exclusive lock, so concurrent runs never lower the stored value.
+pub fn advance(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<()> {
+    let (dir, lock) = open(root, genesis)?;
+    lock.lock()
+        .with_context(|| format!("lock {}", dir.join(LOCK).display()))?;
+    let path = dir.join(FILE);
+    let seen = stored(&path)?;
     match seen {
         Some(seen) if generation < seen => bail!(
             "the KBS presents generation {generation}, below generation {seen} that this client \
@@ -59,7 +98,9 @@ pub fn advance(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<()
             tmp.as_file().sync_all()?;
             tmp.persist(&path)
                 .with_context(|| format!("write {}", path.display()))?;
-            Ok(())
+            // The rename and a new folder are durable before this run trusts the floor.
+            sync_dir(&dir)?;
+            sync_dir(root)
         }
     }
 }
@@ -70,6 +111,37 @@ mod tests {
 
     const G1: &str = "aa11";
     const G2: &str = "bb22";
+
+    #[test]
+    fn a_hold_refuses_a_superseded_generation_and_blocks_an_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // No floor yet, the same generation and a higher verified one all hold.
+        drop(hold(root, G1, 0).unwrap());
+        advance(root, G1, 2).unwrap();
+        drop(hold(root, G1, 2).unwrap());
+        drop(hold(root, G1, 3).unwrap());
+        let err = hold(root, G1, 1).err().unwrap().to_string();
+        assert!(err.contains("recorded generation 2"), "{err}");
+        assert!(hold(root, "../x", 0).is_err());
+        // Two holds share the floor. An advance waits for both.
+        let (first, second) = (hold(root, G1, 2).unwrap(), hold(root, G1, 2).unwrap());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                advance(root, G1, 3).unwrap();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+            drop(first);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+            drop(second);
+        });
+        assert_eq!(stored(root, G1), 3);
+        assert!(hold(root, G1, 2).is_err());
+    }
 
     fn stored(root: &Path, genesis: &str) -> u64 {
         let raw = std::fs::read(root.join(genesis).join(FILE)).unwrap();

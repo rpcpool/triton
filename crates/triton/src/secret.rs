@@ -187,9 +187,7 @@ fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
         }
         None => {
             let stdin = std::io::stdin();
-            if stdin.is_terminal() {
-                eprintln!("triton: reading the secret from stdin; end it with Ctrl-D");
-            }
+            refuse_terminal(stdin.is_terminal())?;
             stdin
                 .lock()
                 .take(limit)
@@ -199,6 +197,16 @@ fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     }
     check_value(&value)?;
     Ok(value)
+}
+
+/// A terminal shows what you type and keeps it in its scrollback, so it never gives the value.
+fn refuse_terminal(is_terminal: bool) -> anyhow::Result<()> {
+    ensure!(
+        !is_terminal,
+        "stdin is a terminal, which would show the secret as you type it: pass --from-file, \
+         or pipe the value into this command"
+    );
+    Ok(())
 }
 
 fn check_value(value: &[u8]) -> anyhow::Result<()> {
@@ -217,31 +225,49 @@ pub async fn put(
     name: &str,
     value: Vec<u8>,
 ) -> anyhow::Result<BTreeSet<String>> {
+    // The lock covers the write and the record of its name, so runs record in the KBS order.
+    let _lock = lock(root).await?;
     s.writer
         .put(&s.ticket, &s.owner, Kind::Secret, name, value)
         .await?;
-    let _lock = lock(root).await?;
-    let mut names = Names::load(root, &s.genesis, s)?;
-    names.secrets.insert(name.to_owned());
-    names.save(root, &s.genesis)?;
-    Names::missing(root, s, &names.secrets)
+    // Only the names in the KBS now show what is missing; names from other computers count.
+    match remote_names(s).await {
+        Ok(names) => {
+            record(root, s, names.clone())?;
+            Names::missing(root, s, &names)
+        }
+        Err(_) => {
+            let mut names = Names::load(root, &s.genesis, s)?;
+            names.secrets.insert(name.to_owned());
+            names.save(root, &s.genesis)?;
+            Ok(BTreeSet::new())
+        }
+    }
+}
+
+/// The secret names that the KBS holds for the account now.
+async fn remote_names(s: &Session) -> anyhow::Result<BTreeSet<String>> {
+    let listed = s.writer.list(&s.ticket, &s.owner).await?;
+    Ok(listed
+        .into_iter()
+        .filter(|r| r.kind == Kind::Secret.as_str())
+        .map(|r| r.tag)
+        .collect())
+}
+
+/// Saves `secrets` as the names under the session's identity.
+fn record(root: &Path, s: &Session, secrets: BTreeSet<String>) -> anyhow::Result<()> {
+    let mut local = Names::load(root, &s.genesis, s)?;
+    local.secrets = secrets;
+    local.save(root, &s.genesis)
 }
 
 /// The secret names in the KBS, and the names to put again after an identity change.
 pub async fn ls(s: &Session, root: &Path) -> anyhow::Result<(BTreeSet<String>, BTreeSet<String>)> {
     // The lock covers the remote list, so a concurrent `put` lands after this snapshot.
     let _lock = lock(root).await?;
-    let names: BTreeSet<String> = s
-        .writer
-        .list(&s.ticket, &s.owner)
-        .await?
-        .into_iter()
-        .filter(|r| r.kind == Kind::Secret.as_str())
-        .map(|r| r.tag)
-        .collect();
-    let mut local = Names::load(root, &s.genesis, s)?;
-    local.secrets = names.clone();
-    local.save(root, &s.genesis)?;
+    let names = remote_names(s).await?;
+    record(root, s, names.clone())?;
     let missing = Names::missing(root, s, &names)?;
     Ok((names, missing))
 }
@@ -249,11 +275,11 @@ pub async fn ls(s: &Session, root: &Path) -> anyhow::Result<(BTreeSet<String>, B
 /// Deletes the secret and forgets its name under every identity of this KBS URL and account.
 /// False when the KBS had no such secret.
 pub async fn rm(s: &Session, root: &Path, name: &str) -> anyhow::Result<bool> {
+    let _lock = lock(root).await?;
     let existed = s
         .writer
         .delete(&s.ticket, &s.owner, Kind::Secret, name)
         .await?;
-    let _lock = lock(root).await?;
     Names::forget(root, s, name)?;
     Ok(existed)
 }
@@ -560,6 +586,60 @@ mod tests {
             done.unwrap().unwrap();
         }
         assert_eq!(Names::load(dir.path(), G1, &s).unwrap().secrets, want);
+    }
+
+    #[tokio::test]
+    async fn a_name_that_another_computer_restored_is_not_listed_to_put_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, _) = session(G1).await;
+        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        put(&old, dir.path(), "api-key", b"k".to_vec())
+            .await
+            .unwrap();
+        // Under the new identity another computer already put `db`. This one never listed it.
+        let (new, store) = session(G2).await;
+        let key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
+        store.lock().unwrap().insert(key.clone(), b"live".to_vec());
+        let missing = put(&new, dir.path(), "cache", b"c".to_vec()).await.unwrap();
+        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+        assert_eq!(store.lock().unwrap()[&key], b"live");
+        // The local names are the names in the KBS after the put.
+        let local = Names::load(dir.path(), G2, &new).unwrap().secrets;
+        assert_eq!(local, BTreeSet::from(["cache".into(), "db".into()]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn put_and_rm_wait_for_the_names_lock_before_they_change_the_kbs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, store) = session(G1).await;
+        put(&s, dir.path(), "old", b"v".to_vec()).await.unwrap();
+        let s = std::sync::Arc::new(s);
+        let held = lock(dir.path()).await.unwrap();
+        let (s1, s2) = (s.clone(), s.clone());
+        let (r1, r2) = (dir.path().to_owned(), dir.path().to_owned());
+        let putting =
+            tokio::spawn(async move { put(&s1, &r1, "new", b"v".to_vec()).await.map(drop) });
+        let removing = tokio::spawn(async move { rm(&s2, &r2, "old").await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let names = |store: &double::Store| -> Vec<String> {
+            let store = store.lock().unwrap();
+            store.keys().map(|(_, _, tag)| tag.clone()).collect()
+        };
+        // Neither request left while another run held the lock.
+        assert_eq!(names(&store), ["old"]);
+        drop(held);
+        putting.await.unwrap().unwrap();
+        assert!(removing.await.unwrap().unwrap());
+        assert_eq!(names(&store), ["new"]);
+        let local = Names::load(dir.path(), G1, &s).unwrap().secrets;
+        assert_eq!(local, BTreeSet::from(["new".into()]));
+    }
+
+    #[test]
+    fn a_terminal_never_gives_the_value() {
+        let err = refuse_terminal(true).unwrap_err().to_string();
+        assert!(err.contains("--from-file") && err.contains("pipe"), "{err}");
+        refuse_terminal(false).unwrap();
     }
 
     #[tokio::test]

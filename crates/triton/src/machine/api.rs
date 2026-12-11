@@ -286,6 +286,9 @@ pub(crate) mod mock {
     use super::{Client, Token};
 
     pub(crate) const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    /// The registry user of every token. It differs from [`OWNER`] to show which one is used.
+    pub(crate) const REGISTRY_USER: &str = "registry-user-1";
+    pub(crate) const MACHINE: &str = "0123456789abcdef";
 
     /// Each call: its name and its JSON body.
     pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
@@ -296,9 +299,35 @@ pub(crate) mod mock {
 
     /// Serves the API for [`OWNER`]. Registry tokens name `registry`.
     pub(crate) async fn serve(registry: &'static str) -> (Client, Seen) {
+        serve_machine(registry, None).await
+    }
+
+    /// [`serve`] with the machine [`MACHINE`], whose record carries `init_data`.
+    pub(crate) async fn serve_machine(
+        registry: &'static str,
+        init_data: Option<String>,
+    ) -> (Client, Seen) {
         let seen = Seen::default();
-        let (s1, s2) = (seen.clone(), seen.clone());
+        let (s1, s2, s3) = (seen.clone(), seen.clone(), seen.clone());
+        let machine = move |status: &str| {
+            Json(json!({
+                "id": MACHINE, "owner": OWNER, "status": status, "init_data": init_data,
+                "spec": {"image": "registry.ontriton.io/a/b@sha256:00", "vcpus": 1, "memory_mb": 512},
+            }))
+        };
+        let started = machine.clone();
         let app = axum::Router::new()
+            .route(
+                &format!("/v1/machines/{MACHINE}"),
+                get(move || async move { machine("stopped") }),
+            )
+            .route(
+                &format!("/v1/machines/{MACHINE}/start"),
+                post(move || async move {
+                    s3.lock().unwrap().push(("start".into(), Value::Null));
+                    started("starting")
+                }),
+            )
             .route(
                 "/v1/account",
                 get(|h: HeaderMap| async move {
@@ -329,7 +358,7 @@ pub(crate) mod mock {
                     authed(&h)
                         .then(|| {
                             Json(json!({
-                                "registry": registry, "username": OWNER, "token": "pull-jwt",
+                                "registry": registry, "username": REGISTRY_USER, "token": "pull-jwt",
                                 "expires_at": "2027-01-08T12:00:00Z",
                             }))
                         })

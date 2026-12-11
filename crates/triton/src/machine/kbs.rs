@@ -7,8 +7,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use toml::{Table, Value};
 
-use super::api::{Client, MAX_PULL_TTL_SECONDS};
+use super::api::{Client, MAX_PULL_TTL_SECONDS, RegistryToken};
 use super::push::DEFAULT_REGISTRY;
+use super::registry::{Creds, Fallback};
 use crate::kbs::verify::{self, Checked, TrustArgs};
 use crate::kbs::write::{Kind, Writer};
 
@@ -27,8 +28,9 @@ pub struct KbsArgs {
     /// only public images.
     #[arg(long, verbatim_doc_comment)]
     no_kbs: bool,
-    /// Do not give the machine pull credentials for your images in the machine registry.
-    #[arg(long)]
+    /// Do not store pull credentials for your images or point the machine at them. This is no
+    /// access control: your machines can still read credentials that an earlier run stored.
+    #[arg(long, verbatim_doc_comment)]
     no_registry_auth: bool,
     #[command(flatten)]
     trust: TrustArgs,
@@ -94,13 +96,8 @@ pub fn registry_auth_json(registry: &str, owner: &str, token: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Mints a 30-day pull token and stores it in the KBS at `<owner>/registry/auth`, where the
-/// machine's CDH reads it to pull your images.
-pub async fn store_registry_auth(
-    client: &Client,
-    writer: &Writer,
-    owner: &str,
-) -> anyhow::Result<()> {
+/// Mints a 30-day pull token for the machine registry. The API sets the longest lifetime.
+pub async fn mint_registry_auth(client: &Client) -> anyhow::Result<RegistryToken> {
     let token = client
         .registry_pull_token(MAX_PULL_TTL_SECONDS)
         .await
@@ -111,11 +108,33 @@ pub async fn store_registry_auth(
             token.registry
         );
     }
+    Ok(token)
+}
+
+/// `token` as the credential that resolves an image tag in the token's own registry.
+pub fn resolver_fallback(token: &RegistryToken) -> Fallback {
+    Fallback {
+        registry: token.registry.trim_end_matches('/').to_owned(),
+        creds: Creds {
+            username: token.username.clone(),
+            secret: token.token.clone(),
+        },
+    }
+}
+
+/// Stores `token` in the KBS at `<owner>/registry/auth`, where the machine's CDH reads it to
+/// pull your images. The registry user is the one that the API names.
+pub async fn store_registry_auth(
+    client: &Client,
+    writer: &Writer,
+    owner: &str,
+    token: &RegistryToken,
+) -> anyhow::Result<()> {
     let ticket = client
         .kbs_ticket(writer.series())
         .await
         .context("get a KBS write ticket")?;
-    let value = registry_auth_json(DEFAULT_REGISTRY, owner, &token.token);
+    let value = registry_auth_json(DEFAULT_REGISTRY, &token.username, &token.token);
     writer
         .put(
             &ticket.ticket,
@@ -130,6 +149,45 @@ pub async fn store_registry_auth(
 /// `kbs:///<owner>/registry/auth`, the image pull credentials for CDH.
 pub fn registry_auth_uri(owner: &str) -> String {
     format!("kbs:///{owner}/registry/auth")
+}
+
+/// What a refresh stored: the resource and the series of the KBS that holds it.
+#[derive(Debug, serde::Serialize)]
+pub struct Refreshed {
+    pub uri: String,
+    pub series: String,
+}
+
+/// Verifies the KBS of the resolved series and stores a new 30-day pull token in it.
+pub async fn refresh_registry_auth(
+    client: &Client,
+    trust: &TrustArgs,
+) -> anyhow::Result<Refreshed> {
+    let owner = client.account().await.context("look up your account")?;
+    let checked = verify::establish(trust).await?;
+    let writer = Writer::connect(&checked)?;
+    let token = mint_registry_auth(client).await?;
+    store_registry_auth(client, &writer, &owner, &token).await?;
+    Ok(Refreshed {
+        uri: registry_auth_uri(&owner),
+        series: checked.series,
+    })
+}
+
+/// Whether the init-data TOML points CDH at registry credentials in the KBS.
+pub fn uses_registry_auth(init_data: &str) -> bool {
+    let cdh = init_data.parse::<Table>().ok().and_then(|doc| {
+        doc.get("data")?
+            .get("cdh.toml")?
+            .as_str()?
+            .parse::<Table>()
+            .ok()
+    });
+    cdh.is_some_and(|cdh| {
+        cdh.get("image")
+            .and_then(|image| image.get("authenticated_registry_credentials_uri"))
+            .is_some_and(Value::is_str)
+    })
 }
 
 fn table(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
@@ -323,14 +381,16 @@ mod tests {
         use crate::machine::api::mock;
         let (api, seen) = mock::serve("registry.ontriton.io").await;
         let (writer, store) = double::writer().await;
-        store_registry_auth(&api, &writer, mock::OWNER)
+        let token = mint_registry_auth(&api).await.unwrap();
+        store_registry_auth(&api, &writer, mock::OWNER, &token)
             .await
             .unwrap();
         let store = store.lock().unwrap();
+        // The credential names the registry user from the API, under the owner's KBS path.
         let value = &store[&(mock::OWNER.into(), "registry".into(), "auth".into())];
         assert_eq!(
             value,
-            &registry_auth_json("registry.ontriton.io", mock::OWNER, "pull-jwt")
+            &registry_auth_json("registry.ontriton.io", mock::REGISTRY_USER, "pull-jwt")
         );
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].0, "registry-token");
@@ -345,14 +405,39 @@ mod tests {
 
     #[tokio::test]
     async fn a_token_for_another_registry_is_not_stored() {
-        use crate::kbs::write::double;
         use crate::machine::api::mock;
-        let (api, _) = mock::serve("other.example").await;
-        let (writer, store) = double::writer().await;
-        let err = store_registry_auth(&api, &writer, mock::OWNER)
-            .await
-            .unwrap_err();
+        let (api, seen) = mock::serve("other.example").await;
+        let err = mint_registry_auth(&api).await.err().unwrap();
         assert!(err.to_string().contains("other.example"), "{err}");
-        assert!(store.lock().unwrap().is_empty());
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_pull_token_resolves_images_of_its_registry() {
+        use crate::machine::api::mock;
+        let (api, _) = mock::serve("registry.ontriton.io").await;
+        let f = resolver_fallback(&mint_registry_auth(&api).await.unwrap());
+        assert_eq!(f.registry, "registry.ontriton.io");
+        assert_eq!(
+            (f.creds.username.as_str(), f.creds.secret.as_str()),
+            (mock::REGISTRY_USER, "pull-jwt")
+        );
+    }
+
+    #[test]
+    fn init_data_shows_whether_the_machine_uses_registry_credentials() {
+        let with = Kbs::new(URL, CERT.into(), true).unwrap();
+        let without = Kbs::new(URL, CERT.into(), false).unwrap();
+        let owner = Some("acct-1");
+        assert!(uses_registry_auth(
+            &initdata_toml(ID, owner, Some(&with)).unwrap()
+        ));
+        assert!(!uses_registry_auth(
+            &initdata_toml(ID, owner, Some(&without)).unwrap()
+        ));
+        assert!(!uses_registry_auth(
+            &initdata_toml(ID, owner, None).unwrap()
+        ));
+        assert!(!uses_registry_auth("not toml ["));
     }
 }

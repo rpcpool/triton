@@ -263,7 +263,7 @@ mod tests {
         extract(Path::new(&tarball), cache.path()).unwrap();
         let tools = Tools::from_cache(&cache.path().join(KATA_VERSION)).unwrap();
         let resolver = crate::machine::registry::Resolver::new().unwrap();
-        let (image, _) = resolver.resolve("busybox:1.37").await.unwrap();
+        let (image, _) = resolver.resolve("busybox:1.37", None).await.unwrap();
         let v = template::Values {
             image: &image,
             ..template::tests::values()

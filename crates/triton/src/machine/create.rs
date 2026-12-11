@@ -35,6 +35,9 @@ pub struct Created {
     pub dir: PathBuf,
 }
 
+const NO_AUTH_HINT: &str = "store the registry pull credentials in the KBS (--no-registry-auth \
+                            creates a machine that pulls public images only)";
+
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
@@ -50,8 +53,18 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         .pod_template()
         .await
         .context("get the pod template")?;
+    // One pull token resolves a private image here and goes to the KBS for the machine.
+    let pull = match kbs.as_ref().filter(|r| r.kbs.registry_auth) {
+        Some(_) => Some(
+            kbs::mint_registry_auth(client)
+                .await
+                .context(NO_AUTH_HINT)?,
+        ),
+        None => None,
+    };
+    let fallback = pull.as_ref().map(kbs::resolver_fallback);
     let (image, _) = Resolver::new()?
-        .resolve(&args.image)
+        .resolve(&args.image, fallback.as_ref())
         .await
         .context("resolve the image digest")?;
     let tools = args.tools.tools().await?;
@@ -70,14 +83,11 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     .await?;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
 
-    if let Some(r) = kbs.as_ref().filter(|r| r.kbs.registry_auth) {
+    if let (Some(r), Some(token)) = (&kbs, &pull) {
         let writer = Writer::connect(&r.checked)?;
-        kbs::store_registry_auth(client, &writer, &owner)
+        kbs::store_registry_auth(client, &writer, &owner, token)
             .await
-            .context(
-                "store the registry pull credentials in the KBS (--no-registry-auth creates a \
-                 machine that pulls public images only)",
-            )?;
+            .context(NO_AUTH_HINT)?;
     }
 
     let spec = Spec {

@@ -109,6 +109,22 @@ impl std::fmt::Debug for Creds {
     }
 }
 
+/// A credential from the Triton API for one registry host. It applies when Docker has none.
+#[derive(Debug, Clone)]
+pub struct Fallback {
+    pub registry: String,
+    pub creds: Creds,
+}
+
+/// Docker's credential wins. The fallback goes only to its own registry, and only over HTTPS.
+fn pick_creds(r: &Reference, docker: Option<Creds>, fallback: Option<&Fallback>) -> Option<Creds> {
+    docker.or_else(|| {
+        fallback
+            .filter(|f| f.registry == r.registry && r.base_url().starts_with("https://"))
+            .map(|f| f.creds.clone())
+    })
+}
+
 type CredsFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Creds>>> + Send>>;
 
 /// Finds registry credentials. The default reads the Docker config and its credential helpers.
@@ -136,7 +152,12 @@ impl Resolver {
     }
 
     /// Returns the image pinned by digest. A reference that already has a digest is kept.
-    pub async fn resolve(&self, image: &str) -> anyhow::Result<(String, Digest)> {
+    /// `fallback` is a credential for its own registry, for when Docker has none.
+    pub async fn resolve(
+        &self,
+        image: &str,
+        fallback: Option<&Fallback>,
+    ) -> anyhow::Result<(String, Digest)> {
         let r = Reference::parse(image)?;
         if let Some(d) = r.digest {
             return Ok((r.pinned(&d), d));
@@ -151,7 +172,7 @@ impl Resolver {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default()
                 .to_owned();
-            let creds = (self.creds)(&r.registry).await?;
+            let creds = pick_creds(&r, (self.creds)(&r.registry).await?, fallback);
             let auth = self.authorize(&r, &challenge, creds.as_ref(), None).await?;
             resp = self.get(&url, Some(&auth)).await?;
         }
@@ -438,6 +459,39 @@ mod tests {
     }
 
     #[test]
+    fn the_api_credential_goes_only_to_its_registry_over_https() {
+        let creds = |name: &str| Creds {
+            username: name.into(),
+            secret: "s".into(),
+        };
+        let fallback = Fallback {
+            registry: "registry.ontriton.io".into(),
+            creds: creds("api"),
+        };
+        let own = Reference::parse("registry.ontriton.io/acct/app:1").unwrap();
+        assert_eq!(pick_creds(&own, None, Some(&fallback)), Some(creds("api")));
+        // Docker's credential wins, and no fallback means no credential.
+        let docker = pick_creds(&own, Some(creds("docker")), Some(&fallback));
+        assert_eq!(docker, Some(creds("docker")));
+        assert_eq!(pick_creds(&own, None, None), None);
+        // Another registry, a look-alike host and a plain HTTP registry never get it.
+        for other in [
+            "ghcr.io/acct/app:1",
+            "registry.ontriton.io.example.org/acct/app:1",
+            "acct/app:1",
+        ] {
+            let r = Reference::parse(other).unwrap();
+            assert_eq!(pick_creds(&r, None, Some(&fallback)), None, "{other}");
+        }
+        let local = Fallback {
+            registry: "localhost:5000".into(),
+            creds: creds("api"),
+        };
+        let r = Reference::parse("localhost:5000/acct/app:1").unwrap();
+        assert_eq!(pick_creds(&r, None, Some(&local)), None);
+    }
+
+    #[test]
     fn parses_challenges() {
         let (s, p) = parse_challenge(
             r#"Bearer realm="https://ghcr.io/token",service="ghcr.io",scope="repository:a/b:pull""#,
@@ -518,7 +572,7 @@ mod tests {
         let want = Digest::of(MANIFEST);
         let host = registry(Some(want.to_string())).await;
         let (pinned, d) = resolver(up())
-            .resolve(&format!("{host}/acct/app:v1"))
+            .resolve(&format!("{host}/acct/app:v1"), None)
             .await
             .unwrap();
         assert_eq!(d, want);
@@ -529,7 +583,7 @@ mod tests {
     async fn rejects_a_lying_digest_header() {
         let host = registry(Some(D.into())).await;
         let err = resolver(up())
-            .resolve(&format!("{host}/acct/app:v1"))
+            .resolve(&format!("{host}/acct/app:v1"), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
@@ -539,7 +593,7 @@ mod tests {
     async fn fails_without_credentials() {
         let host = registry(None).await;
         let err = resolver(None)
-            .resolve(&format!("{host}/acct/app"))
+            .resolve(&format!("{host}/acct/app"), None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("docker login"), "{err}");
@@ -548,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn pinned_reference_needs_no_registry() {
         let (pinned, _) = resolver(None)
-            .resolve(&format!("127.0.0.1:1/acct/app@{D}"))
+            .resolve(&format!("127.0.0.1:1/acct/app@{D}"), None)
             .await
             .unwrap();
         assert_eq!(pinned, format!("127.0.0.1:1/acct/app@{D}"));
