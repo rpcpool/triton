@@ -77,10 +77,8 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
             running.host_data_hex()
         );
     }
-    // The owner claim names the caller. Token callers learn it from the scheduler record.
-    let owner = client
-        .owner()
-        .or((kbs.is_some() && !m.owner.is_empty()).then_some(m.owner.as_str()));
+    // `create` names the owner from the scheduler, so the record's owner rebuilds the same claim.
+    let owner = (!m.owner.is_empty()).then_some(m.owner.as_str());
     let base = kbs::initdata_toml(&m.id, owner, kbs.as_ref())?;
     let tpl = client
         .pod_template()

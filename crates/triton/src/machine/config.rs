@@ -92,16 +92,10 @@ pub fn api(flag: Option<String>, file: &File) -> String {
         .to_owned()
 }
 
-/// Picks the token: `TRITON_TOKEN`, then the config file. With an internal owner it is optional.
-pub fn token(
-    env: Option<String>,
-    file: &File,
-    path: &Path,
-    owner_set: bool,
-) -> anyhow::Result<Option<Token>> {
+/// Picks the token: `TRITON_TOKEN`, then the config file. The scheduler finds the account from it.
+pub fn token(env: Option<String>, file: &File, path: &Path) -> anyhow::Result<Token> {
     match env.filter(|t| !t.is_empty()).or_else(|| file.token.clone()) {
-        Some(t) => Token::new(t).map(Some),
-        None if owner_set => Ok(None),
+        Some(t) => Token::new(t),
         None => bail!(
             "no API token: set TRITON_TOKEN or put token = \"...\" in {} (mode 0600)",
             path.display()
@@ -140,19 +134,12 @@ mod tests {
         };
         let p = Path::new("/x");
         assert_eq!(
-            token(Some("from-env".into()), &file, p, false)
-                .unwrap()
-                .unwrap()
-                .expose(),
+            token(Some("from-env".into()), &file, p).unwrap().expose(),
             "from-env"
         );
-        let t = token(None, &file, p, true).unwrap().unwrap();
-        assert_eq!(t.expose(), "from-file");
-        let err = token(None, &File::default(), p, false)
-            .unwrap_err()
-            .to_string();
+        assert_eq!(token(None, &file, p).unwrap().expose(), "from-file");
+        let err = token(None, &File::default(), p).unwrap_err().to_string();
         assert!(err.contains("TRITON_TOKEN"), "{err}");
-        assert!(token(None, &File::default(), p, true).unwrap().is_none());
     }
 
     #[test]

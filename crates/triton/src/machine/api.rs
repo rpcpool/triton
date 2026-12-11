@@ -45,29 +45,30 @@ pub struct PodTemplate {
     pub template: String,
 }
 
-/// The internal-caller header for direct tailnet calls. It applies only without a token.
-const OWNER_HEADER: &str = "x-triton-machine-owner";
+#[derive(Debug, Deserialize)]
+struct Account {
+    owner: String,
+}
 
-/// The header the API gateway authenticates. It also sets the owner from the token.
+/// A registry token from the scheduler. The registry reads `token` as the Basic auth password.
+#[derive(Deserialize)]
+pub struct RegistryToken {
+    pub registry: String,
+    pub username: String,
+    pub token: String,
+}
+
+/// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
 
 pub struct Client {
     base: String,
-    token: Option<Token>,
-    owner: Option<String>,
+    token: Token,
     http: reqwest::Client,
 }
 
 impl Client {
-    pub fn new(base: &str, token: Option<Token>, owner: Option<String>) -> anyhow::Result<Self> {
-        if let Some(o) = &owner
-            && !valid_owner(o)
-        {
-            bail!("owner {o:?} must be a label value: [a-z0-9]([-a-z0-9]*[a-z0-9])?, at most 63");
-        }
-        if token.is_none() && owner.is_none() {
-            bail!("no credentials: set a token, or --owner for direct tailnet calls");
-        }
+    pub fn new(base: &str, token: Token) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(60))
@@ -75,19 +76,24 @@ impl Client {
         Ok(Self {
             base: base.trim_end_matches('/').to_owned(),
             token,
-            owner,
             http,
         })
     }
 
-    /// The API token, if any. The registry push uses it as the Basic auth password.
-    pub fn token(&self) -> Option<&Token> {
-        self.token.as_ref()
+    /// The owner account ID that the scheduler resolves from the token.
+    pub async fn account(&self) -> anyhow::Result<String> {
+        let a: Account = self.must(Method::GET, "/v1/account", None::<&()>).await?;
+        if !valid_account(&a.owner) {
+            bail!("the scheduler answered an invalid account ID {:?}", a.owner);
+        }
+        Ok(a.owner)
     }
 
-    /// The owner named with `--owner`, if any.
-    pub fn owner(&self) -> Option<&str> {
-        self.owner.as_deref()
+    /// A push token for the caller's repositories in the machine registry.
+    pub async fn registry_push_token(&self) -> anyhow::Result<RegistryToken> {
+        let body = serde_json::json!({ "scope": "push" });
+        self.must(Method::POST, "/v1/registry/token", Some(&body))
+            .await
     }
 
     async fn call<T: DeserializeOwned>(
@@ -97,15 +103,13 @@ impl Client {
         body: Option<&impl Serialize>,
     ) -> anyhow::Result<Option<T>> {
         let url = format!("{}{path}", self.base);
-        let mut req = self.http.request(method.clone(), &url);
-        if let Some(t) = &self.token {
-            let mut v = reqwest::header::HeaderValue::from_str(t.expose())
-                .context("token is not a valid header value")?;
-            v.set_sensitive(true);
-            req = req.header(TOKEN_HEADER, v);
-        } else if let Some(o) = &self.owner {
-            req = req.header(OWNER_HEADER, o);
-        }
+        let mut v = reqwest::header::HeaderValue::from_str(self.token.expose())
+            .context("token is not a valid header value")?;
+        v.set_sensitive(true);
+        let mut req = self
+            .http
+            .request(method.clone(), &url)
+            .header(TOKEN_HEADER, v);
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -177,8 +181,8 @@ pub fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Owner IDs for the internal header: lowercase label values of at most 63 characters.
-pub fn valid_owner(o: &str) -> bool {
+/// Account IDs: lowercase label values of at most 63 characters, so each is one path component.
+pub fn valid_account(o: &str) -> bool {
     let b = o.as_bytes();
     let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     (1..=63).contains(&b.len())
@@ -330,6 +334,30 @@ mod tests {
             .route(
                 "/v1/pod-template",
                 get(|| async { Json(json!({"template": "{}", "placeholders": {"${ID}": "id"}})) }),
+            )
+            .route(
+                "/v1/account",
+                get({
+                    let r = rec(s.clone(), "account");
+                    move |h: HeaderMap| async move {
+                        r(h, None).await;
+                        Json(json!({"owner": OWNER}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/registry/token",
+                post({
+                    let r = rec(s.clone(), "registry-token");
+                    move |h: HeaderMap, b: Json<Value>| async move {
+                        r(h, Some(b)).await;
+                        Json(json!({
+                            "registry": "registry.ontriton.io", "username": OWNER, "token": "jwt-1",
+                            "expires_at": "2026-11-19T13:00:00Z",
+                            "repository_prefix": format!("registry.ontriton.io/{OWNER}/"),
+                        }))
+                    }
+                }),
             );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
@@ -337,8 +365,10 @@ mod tests {
         (format!("http://{addr}/"), seen)
     }
 
+    const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+
     fn client(base: &str) -> Client {
-        Client::new(base, Some(Token::new("tok-1").unwrap()), None).unwrap()
+        Client::new(base, Token::new("tok-1").unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -379,41 +409,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owner_header_only_without_token() {
+    async fn the_token_alone_names_the_account() {
         let (base, seen) = serve().await;
-        let c = Client::new(&base, None, Some("acct-7".into())).unwrap();
-        c.delete(ID).await.unwrap();
+        let c = client(&base);
+        assert_eq!(c.account().await.unwrap(), OWNER);
+        let t = c.registry_push_token().await.unwrap();
+        assert_eq!((t.username.as_str(), t.token.as_str()), (OWNER, "jwt-1"));
         let seen = seen.lock().unwrap();
-        assert_eq!((&seen[0].1, &seen[0].2), (&None, &None));
-        assert_eq!(seen[0].3.as_deref(), Some("acct-7"));
-    }
-
-    #[test]
-    fn needs_a_token_or_an_owner() {
-        let err = Client::new("http://127.0.0.1:1", None, None).err().unwrap();
-        assert!(err.to_string().contains("no credentials"), "{err}");
+        assert_eq!(seen[0].0, "account");
+        assert_eq!(seen[1].0, "registry-token");
+        assert_eq!(seen[1].4, json!({"scope": "push"}));
+        for (what, tok, auth, owner, _) in seen.iter() {
+            assert_eq!(tok.as_deref(), Some("tok-1"), "{what}");
+            assert_eq!((auth, owner), (&None, &None), "{what}");
+        }
     }
 
     #[tokio::test]
-    async fn owner_is_not_sent_with_a_token() {
-        let (base, seen) = serve().await;
-        let tok = Some(Token::new("tok-1").unwrap());
-        let c = Client::new(&base, tok, Some("acct-7".into())).unwrap();
-        c.delete(ID).await.unwrap();
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].1.as_deref(), Some("tok-1"));
-        assert_eq!((&seen[0].2, &seen[0].3), (&None, &None));
+    async fn an_invalid_account_answer_fails() {
+        let app = axum::Router::new().route(
+            "/v1/account",
+            get(|| async { Json(json!({"owner": "../other"})) }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let err = client(&format!("http://{addr}"))
+            .account()
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid account ID"), "{err}");
     }
 
     #[test]
-    fn owner_must_be_a_label_value() {
-        assert!(valid_owner("acct-1") && valid_owner(&"a".repeat(63)));
-        for bad in ["", "-a", "a-", "Acct", "a_b", "a.b", "a b", &"a".repeat(64)] {
-            assert!(!valid_owner(bad), "{bad}");
-            assert!(
-                Client::new("http://x", None, Some(bad.into())).is_err(),
-                "{bad}"
-            );
+    fn account_ids_are_label_values() {
+        assert!(valid_account(OWNER) && valid_account(&"a".repeat(63)));
+        for bad in [
+            "",
+            "-a",
+            "a-",
+            "Acct",
+            "a_b",
+            "a.b",
+            "a b",
+            "a/b",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_account(bad), "{bad}");
         }
     }
 

@@ -91,8 +91,8 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
     }
     let mut data = table([(MACHINE_KEY, id.into())]);
     if let Some(o) = owner {
-        if !super::api::valid_owner(o) {
-            bail!("owner {o:?} is not a valid label value");
+        if !super::api::valid_account(o) {
+            bail!("owner {o:?} is not a valid account ID");
         }
         data.insert(OWNER_KEY.into(), o.into());
     }
@@ -109,7 +109,7 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
         let mut cdh = table([("kbc", Value::Table(kbc))]);
         if k.registry_auth {
             let Some(o) = owner else {
-                bail!("--kbs-registry-auth needs the owner: pass --owner");
+                bail!("--kbs-registry-auth needs the owner account ID");
             };
             let registry = table([
                 ("prefix", CLUSTER_REGISTRY.into()),
