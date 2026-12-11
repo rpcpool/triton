@@ -13,16 +13,19 @@ use std::path::PathBuf;
 
 pub const EXAMPLES: &str = "\
 Examples:
-  # Download kbs-v0.1.0 and check its signed measurements.json
-  triton kbs fetch-release kbs-v0.1.0
+  # Verify the KBS that kbs.ontriton.io points to
+  triton kbs verify
 
-  # Verify KBS series a against that release and a pinned genesis hash
-  triton kbs verify --series a --release kbs-v0.1.0 --revocations revocations.json --genesis <128 hex>
+  # Verify KBS series a against a genesis hash that you pin yourself
+  triton kbs verify --series a --genesis <128 hex>
 
   # The same, with kbs_series = \"a\" and the pin in ~/.config/triton/config.toml:
   #   [kbs_genesis]
   #   a = \"<128 hex>\"
-  TRITON_KBS_RELEASES=kbs-v0.1.0 triton kbs verify --no-revocations";
+  triton kbs verify
+
+  # Download kbs-v0.1.0 and print its signed MEASUREMENTs
+  triton kbs fetch-release kbs-v0.1.0";
 
 #[derive(clap::Subcommand)]
 pub enum Command {

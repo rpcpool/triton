@@ -112,7 +112,7 @@ mod tests {
             #[command(flatten)]
             args: Args,
         }
-        let cli = Cli::try_parse_from(["t", mock::MACHINE, "--series", "b", "--no-revocations"]);
+        let cli = Cli::try_parse_from(["t", mock::MACHINE, "--series", "b"]);
         let args = cli.unwrap().args;
         assert_eq!(args.trust.series.as_deref(), Some("b"));
         assert!(!args.no_registry_auth);
@@ -128,9 +128,7 @@ mod tests {
             #[command(flatten)]
             trust: TrustArgs,
         }
-        let trust = Cli::try_parse_from(["t", "--no-revocations"])
-            .unwrap()
-            .trust;
+        let trust = Cli::try_parse_from(["t"]).unwrap().trust;
         for init in [Some(init_data(false)), None] {
             let (api, _) = mock::serve_machine("registry.ontriton.io", init).await;
             let err = refresh(&api, &trust, Some(mock::MACHINE))
@@ -157,9 +155,7 @@ mod tests {
             #[command(flatten)]
             trust: TrustArgs,
         }
-        let trust = Cli::try_parse_from(["t", "--no-revocations"])
-            .unwrap()
-            .trust;
+        let trust = Cli::try_parse_from(["t"]).unwrap().trust;
         let kbs = kbs::Kbs::new("https://kbs-a.ontriton.io", CERT.into(), true).unwrap();
         let toml = kbs::initdata_toml(mock::MACHINE, Some(mock::OWNER), Some(&kbs)).unwrap();
         let uri = kbs::registry_auth_uri(mock::OWNER);

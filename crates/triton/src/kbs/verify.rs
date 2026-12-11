@@ -57,6 +57,7 @@ pub struct TrustArgs {
         long = "kbs-url",
         visible_alias = "url",
         env = "TRITON_KBS_URL",
+        hide = true,
         verbatim_doc_comment
     )]
     pub url: Option<String>,
@@ -67,6 +68,7 @@ pub struct TrustArgs {
         long = "release",
         env = "TRITON_KBS_RELEASES",
         value_delimiter = ',',
+        hide = true,
         verbatim_doc_comment
     )]
     pub releases: Vec<String>,
@@ -78,32 +80,22 @@ pub struct TrustArgs {
         long,
         env = "TRITON_KBS_MEASUREMENTS",
         value_name = "DIR",
+        hide = true,
         verbatim_doc_comment
     )]
     pub measurements: Option<PathBuf>,
-    /// Revoked KBS releases, as revocations.json. Pass this or --no-revocations.
-    #[arg(
-        long,
-        env = "TRITON_KBS_REVOCATIONS",
-        conflicts_with = "no_revocations"
-    )]
+    /// More revoked KBS releases, as revocations.json. The file adds to the revocations that
+    /// this triton build holds. It never replaces them.
+    #[arg(long, env = "TRITON_KBS_REVOCATIONS", verbatim_doc_comment)]
     pub revocations: Option<PathBuf>,
-    /// Accept every listed release without a revocation list.
-    #[arg(long)]
-    pub no_revocations: bool,
     /// Raise the per-product TCB floor, such as `ucode=230` or `fmc=2`. Keys: bl, tee, snp, ucode,
     /// fmc. It never lowers a floor; `fmc` applies to products that report it (Turin).
     #[arg(long, value_parser = parse_tcb_raise, verbatim_doc_comment)]
     pub min_tcb: Option<TcbRaise>,
-    /// The pinned genesis hash of the series, 128 hex characters. It overrides the pin of the
-    /// series under `[kbs_genesis]` in the config file.
-    #[arg(long, env = "TRITON_KBS_GENESIS")]
+    /// The genesis hash of the series, 128 hex characters, for a series that this triton build
+    /// does not pin. For a series that it pins, the value must be the pin of the build.
+    #[arg(long, env = "TRITON_KBS_GENESIS", verbatim_doc_comment)]
     pub genesis: Option<String>,
-    /// DANGEROUS. With no pin for the series, trust this KBS genesis on first use and save its hash with mode 0600
-    /// to ~/.config/triton/config.toml. A network attacker can serve an honest public KBS image
-    /// under a genesis it controls. Compare the hash with the published value instead.
-    #[arg(long, verbatim_doc_comment)]
-    pub tofu: bool,
 }
 
 #[derive(clap::Args)]
@@ -407,28 +399,14 @@ pub async fn establish_at(args: &TrustArgs, wanted: &Target) -> anyhow::Result<C
     super::establish::run(args, wanted, &net, &super::establish::Ground::compiled()?).await
 }
 
-/// Checks the target, then stores what this run trusts: a first-use pin and the generation floor.
+/// Checks the target, then stores the generation floor of the pinned genesis.
 pub(super) fn commit(
     checked: &mut Checked,
-    action: PinAction,
-    config: &Path,
     floor_root: &Path,
     target: &Target,
 ) -> anyhow::Result<()> {
     target.check(checked)?;
-    checked.pin = match action {
-        PinAction::Matched => "matched".into(),
-        PinAction::Trust => {
-            eprintln!(
-                "triton: WARNING: --tofu trusts genesis {} of KBS series {} on first use. A \
-                 network attacker can serve an honest public KBS image under a genesis it \
-                 controls. Compare this hash with the published value.",
-                checked.genesis, checked.series
-            );
-            series::save_pin(config, &checked.series, &checked.genesis)?;
-            format!("trusted on first use and saved to {}", config.display())
-        }
-    };
+    checked.pin = "matched".into();
     floor::advance(floor_root, &checked.genesis, checked.generation)
 }
 
@@ -706,35 +684,27 @@ pub fn check_host(url: &str, leaves: &[Vec<u8>]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What to do with the pin after the record verified.
-#[derive(Debug, PartialEq, Eq)]
-pub enum PinAction {
-    Matched,
-    /// No pin, and the caller asked to trust on first use.
-    Trust,
-}
-
-/// Compares the verified genesis hash with the pin of `series`. With no pin it fails unless
-/// `tofu` is set.
+/// Compares the verified genesis hash with the pin of `series`. With no pin it fails and
+/// prints the hash and the config lines that pin it.
 pub fn check_pin(
     series: &str,
     genesis: &str,
     pin: Option<&[u8; 64]>,
-    tofu: bool,
     config: &Path,
-) -> anyhow::Result<PinAction> {
+) -> anyhow::Result<()> {
     match pin {
-        Some(p) if hex::encode(p) == genesis => Ok(PinAction::Matched),
+        Some(p) if hex::encode(p) == genesis => Ok(()),
         Some(p) => bail!(
             "the KBS genesis {genesis} is not the pinned genesis {} of series {series}: this KBS \
              is another series",
             hex::encode(p)
         ),
-        None if tofu => Ok(PinAction::Trust),
         None => bail!(
-            "no genesis pin for KBS series {series}. The verified KBS genesis is {genesis}. \
-             Compare it with the published value, then pass --genesis {genesis} or put these \
-             lines in {}:\n{}\n--tofu trusts it on first use, which a network attacker can exploit",
+            "no genesis pin for KBS series {series}: this triton build pins none for it, and \
+             {} holds none. The verified KBS genesis is {genesis}. Compare it with the published \
+             genesis hash of series {series} first. If the two are equal, put these lines in \
+             {}:\n{}",
+            config.display(),
             config.display(),
             series::pin_lines(series, genesis)
         ),
@@ -1511,27 +1481,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_pin_must_match_unless_tofu_is_explicit() {
+    fn the_pin_must_match_and_a_missing_pin_prints_the_lines_to_add() {
         let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
         let pin = parse_pin(&c.genesis).unwrap();
-        let path = Path::new("/nonexistent/config.toml");
-        assert_eq!(
-            check_pin("a", &c.genesis, Some(&pin), false, path).unwrap(),
-            PinAction::Matched
-        );
-        assert_eq!(
-            check_pin("a", &c.genesis, Some(&pin), true, path).unwrap(),
-            PinAction::Matched
-        );
-        let err = check_pin("a", &c.genesis, Some(&[7; 64]), true, path).unwrap_err();
+        let path = Path::new("/home/u/.config/triton/config.toml");
+        check_pin("a", &c.genesis, Some(&pin), path).unwrap();
+        let err = check_pin("a", &c.genesis, Some(&[7; 64]), path).unwrap_err();
         assert!(err.to_string().contains("another series"), "{err}");
-        let err = check_pin("a", &c.genesis, None, false, path).unwrap_err();
-        let lines = format!("[kbs_genesis]\na = \"{}\"", c.genesis);
-        assert!(err.to_string().contains(&lines), "{err}");
-        assert!(err.to_string().contains("for KBS series a"), "{err}");
+        let err = check_pin("a", &c.genesis, None, path).unwrap_err();
+        let g = &c.genesis;
         assert_eq!(
-            check_pin("a", &c.genesis, None, true, path).unwrap(),
-            PinAction::Trust
+            err.to_string(),
+            format!(
+                "no genesis pin for KBS series a: this triton build pins none for it, and \
+                 /home/u/.config/triton/config.toml holds none. The verified KBS genesis is {g}. \
+                 Compare it with the published genesis hash of series a first. If the two are \
+                 equal, put these lines in /home/u/.config/triton/config.toml:\n\
+                 [kbs_genesis]\na = \"{g}\""
+            )
         );
     }
 
@@ -1590,6 +1557,16 @@ pub(crate) mod tests {
         if !args.contains(&"--kbs-url") {
             trust.url = None;
         }
+        if !args.contains(&"--release") {
+            trust.releases.clear();
+        }
+        if !args.contains(&"--measurements") {
+            trust.measurements = None;
+        }
+        if !args.contains(&"--revocations") {
+            trust.revocations = None;
+        }
+        trust.genesis = None;
         trust
     }
 
@@ -1633,9 +1610,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_kbs_that_is_not_the_target_leaves_no_pin_and_no_floor() {
+    fn a_kbs_that_is_not_the_target_leaves_no_floor() {
         let dir = tempfile::tempdir().unwrap();
-        let (config, floors) = (dir.path().join("config.toml"), dir.path().join("floors"));
+        let floors = dir.path().join("floors");
         let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
         c.url = KBS_A.into();
         let ca = c.ca_certificate.clone();
@@ -1649,49 +1626,103 @@ pub(crate) mod tests {
             (&other_ca, "another genesis CA"),
             (&other_url, "the machine reads"),
         ] {
-            for action in [PinAction::Trust, PinAction::Matched] {
-                let err = commit(&mut c, action, &config, &floors, target).unwrap_err();
-                assert!(err.to_string().contains(want), "{err}");
-                assert!(!config.exists() && !floors.exists());
-            }
+            let err = commit(&mut c, &floors, target).unwrap_err();
+            assert!(err.to_string().contains(want), "{err}");
+            assert!(!floors.exists() && c.pin.is_empty());
         }
-        // The recorded KBS gets both, and so does a resolved one.
+        // The recorded KBS gets its floor, and so does a resolved one.
         let own = recorded(&format!("{ca}\n"));
-        commit(&mut c, PinAction::Trust, &config, &floors, &own).unwrap();
-        let saved = std::fs::read_to_string(&config).unwrap();
-        assert!(saved.contains(&c.genesis), "{saved}");
+        commit(&mut c, &floors, &own).unwrap();
         assert!(floors.join(&c.genesis).exists());
-        assert!(c.pin.starts_with("trusted on first use"), "{}", c.pin);
-        commit(
-            &mut c,
-            PinAction::Matched,
-            &config,
-            &floors,
-            &Target::Resolved,
-        )
-        .unwrap();
+        assert_eq!(c.pin, "matched");
+        commit(&mut c, &floors, &Target::Resolved).unwrap();
     }
 
-    #[tokio::test]
-    async fn revocations_are_required_or_waived_explicitly() {
-        let args = TrustArgs {
-            series: None,
-            url: Some("https://kbs-a.ontriton.io".into()),
-            releases: vec![RELEASE.into()],
-            measurements: None,
-            revocations: None,
-            no_revocations: false,
-            min_tcb: None,
-            genesis: None,
-            tofu: false,
-        };
-        let err = establish(&args).await.unwrap_err();
-        assert!(err.to_string().contains("--no-revocations"), "{err}");
-        let http = TrustArgs {
-            url: Some("http://kbs-a.ontriton.io".into()),
-            ..args
-        };
-        let err = establish(&http).await.unwrap_err();
-        assert!(err.to_string().contains("https://"), "{err}");
+    /// The long help of a command that takes the trust flags.
+    fn trust_help() -> String {
+        use clap::CommandFactory as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            trust: TrustArgs,
+        }
+        Cli::command().render_long_help().to_string()
+    }
+
+    #[test]
+    fn the_help_shows_the_flags_of_the_default_path_and_of_stricter_trust() {
+        let help = trust_help();
+        for shown in ["--kbs-series", "--revocations", "--min-tcb", "--genesis"] {
+            assert!(help.contains(shown), "{shown}: {help}");
+        }
+        for hidden in ["--release", "--kbs-url", "--url", "--measurements"] {
+            assert!(!help.contains(hidden), "{hidden}: {help}");
+        }
+        // The hidden flags still parse.
+        let t = trust(&["--release", "kbs-v0.1.0,kbs-v0.2.0", "--measurements", "/m"]);
+        assert_eq!(t.releases, ["kbs-v0.1.0", "kbs-v0.2.0"]);
+        assert_eq!(t.measurements.as_deref(), Some(Path::new("/m")));
+        trust(&["--kbs-url", "https://kbs-a.ontriton.io"]);
+        // `fetch-release` and `entry` keep their folder flag in the help.
+        use clap::CommandFactory as _;
+        #[derive(clap::Parser)]
+        struct Kbs {
+            #[command(subcommand)]
+            command: crate::kbs::Command,
+        }
+        let mut kbs = Kbs::command();
+        let fetch = kbs.find_subcommand_mut("fetch-release").unwrap();
+        let help = fetch.render_long_help().to_string();
+        assert!(help.contains("--measurements"), "{help}");
+        let entry = kbs.find_subcommand_mut("entry").unwrap();
+        for name in ["approve", "verify"] {
+            let help = entry.find_subcommand_mut(name).unwrap().render_long_help();
+            assert!(help.to_string().contains("--measurements"), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_removed_flags_are_rejected() {
+        use clap::Parser as _;
+        #[derive(clap::Parser, Debug)]
+        struct Cli {
+            #[command(flatten)]
+            trust: TrustArgs,
+        }
+        for removed in ["--no-revocations", "--tofu"] {
+            let err = Cli::try_parse_from(["t", removed]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{removed}"
+            );
+        }
+        // A revocations file needs no second flag beside it.
+        let t = trust(&["--revocations", "r.json"]);
+        assert_eq!(t.revocations.as_deref(), Some(Path::new("r.json")));
+    }
+
+    #[test]
+    fn the_environment_pin_is_the_genesis_flag() {
+        use clap::CommandFactory as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            trust: TrustArgs,
+        }
+        // One argument takes both, so the pin rules of the flag hold for the variable.
+        let command = Cli::command();
+        let genesis = command
+            .get_arguments()
+            .find(|a| a.get_long() == Some("genesis"))
+            .unwrap();
+        assert_eq!(genesis.get_env().unwrap(), "TRITON_KBS_GENESIS");
+        assert_eq!(
+            command
+                .get_arguments()
+                .filter(|a| a.get_env().is_some_and(|e| e == "TRITON_KBS_GENESIS"))
+                .count(),
+            1
+        );
     }
 }

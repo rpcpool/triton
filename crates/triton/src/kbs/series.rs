@@ -164,81 +164,51 @@ impl Pins {
     }
 }
 
-/// The pin of `series`: the flag or `TRITON_KBS_GENESIS`, then the config file, then the
-/// compiled-in pin. The flag pins the series of this command.
+/// The pin of `series`. A pin in `compiled` is the pin, and a flag or config pin for the same
+/// series must agree with it. Without one: the flag or `TRITON_KBS_GENESIS`, then the config file.
 pub fn resolve_pin(
     flag: Option<&str>,
     file: Option<&Pins>,
     path: &Path,
     series: &str,
+    compiled: &[(&str, &str)],
 ) -> anyhow::Result<Option<[u8; 64]>> {
-    if let Some(p) = flag.filter(|g| !g.is_empty()) {
-        return Ok(Some(parse_pin(p).context("--genesis")?));
+    let flag = match flag.filter(|g| !g.is_empty()) {
+        Some(p) => Some(parse_pin(p).context("--genesis")?),
+        None => None,
+    };
+    let config = match file.and_then(|f| f.get(series)) {
+        Some(p) => Some(
+            parse_pin(p)
+                .with_context(|| format!("kbs_genesis of series {series} in {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let Some((_, own)) = compiled.iter().find(|(label, _)| *label == series) else {
+        return Ok(flag.or(config));
+    };
+    let own = parse_pin(own)?;
+    let named = [
+        ("--genesis or TRITON_KBS_GENESIS".to_owned(), flag),
+        (format!("kbs_genesis in {}", path.display()), config),
+    ];
+    for (name, pin) in named {
+        if let Some(pin) = pin.filter(|pin| *pin != own) {
+            bail!(
+                "{name} pins the genesis {} for KBS series {series}, and this triton build \
+                 pins {} for it. Remove that pin: a series has one genesis, and a KBS with \
+                 another genesis is another KBS",
+                hex::encode(pin),
+                hex::encode(own)
+            );
+        }
     }
-    if let Some(p) = file.and_then(|f| f.get(series)) {
-        return Ok(Some(parse_pin(p).with_context(|| {
-            format!("kbs_genesis of series {series} in {}", path.display())
-        })?));
-    }
-    match DEFAULT_PINS.iter().find(|(label, _)| *label == series) {
-        Some((_, pin)) => Ok(Some(parse_pin(pin)?)),
-        None => Ok(None),
-    }
+    Ok(Some(own))
 }
 
 /// The lines that pin `genesis` for `series` in the config file.
 pub fn pin_lines(series: &str, genesis: &str) -> String {
     format!("[kbs_genesis]\n{series} = \"{genesis}\"")
-}
-
-/// Adds the pin of `series` to the config file and creates the file with mode 0600 if needed.
-/// It holds an exclusive lock and re-reads the pins first, so concurrent first runs never write
-/// two pins of one series. Another pinned genesis is an error; the same one is left as it is.
-pub fn save_pin(path: &Path, series: &str, genesis: &str) -> anyhow::Result<()> {
-    use std::io::Write as _;
-    check_label(series)?;
-    parse_pin(genesis)?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.append(true).create(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock {}", path.display()))?;
-    let pins = crate::machine::config::load(path)?.kbs_genesis;
-    match pins.as_ref().and_then(|p| p.get(series)) {
-        Some(p) if p == genesis => return Ok(()),
-        Some(p) => bail!(
-            "{} already pins the genesis {p} for KBS series {series}, not {genesis}: this KBS \
-             is another series",
-            path.display()
-        ),
-        None => {}
-    }
-    // The pins table is the only table of the file, so a line at the end joins it.
-    let addition = match pins {
-        None => format!("\n{}\n", pin_lines(series, genesis)),
-        Some(_) => format!("\n{series} = \"{genesis}\"\n"),
-    };
-    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let saved = toml::from_str::<crate::machine::config::File>(&format!("{text}{addition}"))
-        .ok()
-        .and_then(|f| f.kbs_genesis)
-        .is_some_and(|p| p.get(series) == Some(genesis));
-    ensure!(
-        saved,
-        "cannot add the pin to kbs_genesis in {} as it is written. Add these lines by hand:\n{}",
-        path.display(),
-        pin_lines(series, genesis)
-    );
-    file.write_all(addition.as_bytes())
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -396,23 +366,29 @@ mod tests {
         let file: config::File =
             toml::from_str(&format!("[kbs_genesis]\na = \"{a}\"\nb = \"{b}\"\n")).unwrap();
         let pins = file.kbs_genesis.as_ref();
-        assert_eq!(resolve_pin(None, pins, p, "a").unwrap(), Some([0xaa; 64]));
-        assert_eq!(resolve_pin(None, pins, p, "b").unwrap(), Some([0xbb; 64]));
+        assert_eq!(
+            resolve_pin(None, pins, p, "a", &[]).unwrap(),
+            Some([0xaa; 64])
+        );
+        assert_eq!(
+            resolve_pin(None, pins, p, "b", &[]).unwrap(),
+            Some([0xbb; 64])
+        );
         // A series without a pin has none: the pin of another series never stands in.
-        assert_eq!(resolve_pin(None, pins, p, "c").unwrap(), None);
-        assert_eq!(resolve_pin(None, None, p, "a").unwrap(), None);
+        assert_eq!(resolve_pin(None, pins, p, "c", &[]).unwrap(), None);
+        assert_eq!(resolve_pin(None, None, p, "a", &[]).unwrap(), None);
         // The flag pins the series of the command.
         assert_eq!(
-            resolve_pin(Some(&b), pins, p, "a").unwrap(),
+            resolve_pin(Some(&b), pins, p, "a", &[]).unwrap(),
             Some([0xbb; 64])
         );
         assert_eq!(
-            resolve_pin(Some(""), pins, p, "a").unwrap(),
+            resolve_pin(Some(""), pins, p, "a", &[]).unwrap(),
             Some([0xaa; 64])
         );
-        assert!(resolve_pin(Some("short"), None, p, "a").is_err());
+        assert!(resolve_pin(Some("short"), None, p, "a", &[]).is_err());
         let bad: config::File = toml::from_str("[kbs_genesis]\na = \"short\"\n").unwrap();
-        assert!(resolve_pin(None, bad.kbs_genesis.as_ref(), p, "a").is_err());
+        assert!(resolve_pin(None, bad.kbs_genesis.as_ref(), p, "a", &[]).is_err());
     }
 
     #[test]
@@ -421,81 +397,61 @@ mod tests {
         let file: config::File = toml::from_str(&format!("kbs_genesis = \"{a}\"\n")).unwrap();
         let pins = file.kbs_genesis.as_ref();
         let p = Path::new("/x");
-        assert_eq!(resolve_pin(None, pins, p, "a").unwrap(), Some([0xaa; 64]));
-        assert_eq!(resolve_pin(None, pins, p, "b").unwrap(), None);
-    }
-
-    #[test]
-    fn a_saved_pin_loads_for_its_series_only() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("triton").join("config.toml");
-        let (a, b) = (hex::encode([0xab; 64]), hex::encode([0xcd; 64]));
-        save_pin(&path, "a", &a).unwrap();
-        let pins = config::load(&path).unwrap().kbs_genesis.unwrap();
-        assert_eq!((pins.get("a"), pins.get("b")), (Some(a.as_str()), None));
-        assert!(save_pin(&path, "a", "short").is_err());
-        assert!(save_pin(&path, "A", &a).is_err());
-        // The same pin again writes nothing; another pin of the series fails.
-        let before = std::fs::read(&path).unwrap();
-        save_pin(&path, "a", &a).unwrap();
-        let err = save_pin(&path, "a", &b).unwrap_err();
-        assert!(err.to_string().contains("another series"), "{err}");
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        // Another series gets its own pin beside the first.
-        save_pin(&path, "b", &b).unwrap();
-        let pins = config::load(&path).unwrap().kbs_genesis.unwrap();
         assert_eq!(
-            (pins.get("a"), pins.get("b")),
-            (Some(a.as_str()), Some(b.as_str()))
+            resolve_pin(None, pins, p, "a", &[]).unwrap(),
+            Some([0xaa; 64])
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o077, 0);
-        }
+        assert_eq!(resolve_pin(None, pins, p, "b", &[]).unwrap(), None);
     }
 
     #[test]
-    fn a_single_pin_line_takes_no_second_series() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        let (a, b) = (hex::encode([0xab; 64]), hex::encode([0xcd; 64]));
-        let text = format!("token = \"t\"\nkbs_genesis = \"{a}\"\n");
-        std::fs::write(&path, &text).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        save_pin(&path, "a", &a).unwrap();
-        assert!(save_pin(&path, "a", &b).is_err());
-        let err = save_pin(&path, "b", &b).unwrap_err();
-        assert!(err.to_string().contains("by hand"), "{err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-    }
-
-    #[test]
-    fn concurrent_first_runs_write_one_pin() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("triton").join("config.toml");
-        let pins: Vec<String> = (0..8u8)
-            .map(|i| hex::encode([if i % 2 == 0 { 0xab } else { 0xcd }; 64]))
-            .collect();
-        let results: Vec<bool> = std::thread::scope(|scope| {
-            let handles: Vec<_> = pins
-                .iter()
-                .map(|pin| scope.spawn(|| save_pin(&path, "a", pin).is_ok()))
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        let saved = config::load(&path).unwrap().kbs_genesis.unwrap();
-        let saved = saved.get("a").unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches("kbs_genesis").count(), 1, "{text}");
-        // Only the runs with the saved pin succeed.
-        for (pin, ok) in pins.iter().zip(results) {
-            assert_eq!(ok, pin == saved, "{pin}");
-        }
+    fn a_user_pin_must_agree_with_the_compiled_pin_of_its_series() {
+        let p = Path::new("/x");
+        let (a, b) = (hex::encode([0xaa; 64]), hex::encode([0xbb; 64]));
+        let compiled = [("a", a.as_str())];
+        let config = |pin: &str| -> config::File {
+            toml::from_str(&format!("[kbs_genesis]\na = \"{pin}\"\n")).unwrap()
+        };
+        // The compiled pin alone, and with a flag and a config pin that both name it.
+        assert_eq!(
+            resolve_pin(None, None, p, "a", &compiled).unwrap(),
+            Some([0xaa; 64])
+        );
+        let same = config(&a);
+        let pins = same.kbs_genesis.as_ref();
+        assert_eq!(
+            resolve_pin(Some(&a), pins, p, "a", &compiled).unwrap(),
+            Some([0xaa; 64])
+        );
+        // Another pin for the series stops the command, from the flag and from the file.
+        let err = resolve_pin(Some(&b), None, p, "a", &compiled).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "--genesis or TRITON_KBS_GENESIS pins the genesis {b} for KBS series a, and \
+                 this triton build pins {a} for it. Remove that pin: a series has one genesis, \
+                 and a KBS with another genesis is another KBS"
+            )
+        );
+        let other = config(&b);
+        let pins = other.kbs_genesis.as_ref();
+        let err = resolve_pin(None, pins, p, "a", &compiled).unwrap_err();
+        assert!(
+            err.to_string().starts_with("kbs_genesis in /x pins"),
+            "{err}"
+        );
+        // A flag that agrees does not excuse a file that differs.
+        assert!(resolve_pin(Some(&a), pins, p, "a", &compiled).is_err());
+        // A series that the build does not pin still takes the pin of the user.
+        assert_eq!(
+            resolve_pin(Some(&b), None, p, "b", &compiled).unwrap(),
+            Some([0xbb; 64])
+        );
+        let file: config::File = toml::from_str(&format!("[kbs_genesis]\nb = \"{b}\"\n")).unwrap();
+        assert_eq!(
+            resolve_pin(None, file.kbs_genesis.as_ref(), p, "b", &compiled).unwrap(),
+            Some([0xbb; 64])
+        );
+        assert!(resolve_pin(None, None, p, "a", &[("a", "short")]).is_err());
     }
 }

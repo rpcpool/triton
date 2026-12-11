@@ -18,12 +18,12 @@ use crate::machine::api::Client;
 pub const EXAMPLES: &str = "\
 Examples:
   # Store a secret in KBS series a from a file, then from stdin
-  triton secret put db-password --series a --from-file ./db-password.txt --no-revocations
-  printf '%s' \"$API_KEY\" | triton secret put api-key --no-revocations
+  triton secret put db-password --series a --from-file ./db-password.txt
+  printf '%s' \"$API_KEY\" | triton secret put api-key
 
   # List and delete secrets
-  triton secret ls --no-revocations
-  triton secret rm api-key --no-revocations
+  triton secret ls
+  triton secret rm api-key
 
   # Inside a machine, read a secret through the Confidential Data Hub
   curl http://127.0.0.1:8006/cdh/resource/<account>/secret/db-password";
@@ -857,8 +857,7 @@ mod tests {
             #[command(flatten)]
             args: Args,
         }
-        let cli = Cli::try_parse_from(["t", "put", "db", "--from-file", "x", "--no-revocations"])
-            .unwrap();
+        let cli = Cli::try_parse_from(["t", "put", "db", "--from-file", "x"]).unwrap();
         assert!(matches!(cli.args.command, Command::Put(_)));
         assert!(Cli::try_parse_from(["t", "list", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["t", "delete", "db"]).is_ok());

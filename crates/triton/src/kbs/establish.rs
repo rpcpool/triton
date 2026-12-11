@@ -2,7 +2,7 @@
 //! The accepted releases come from the genesis record and the handoff chain of the KBS.
 //! Nothing is trusted or stored before the genesis pin matches.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use triton_attest::{GenesisRecord, Product, Revocations, Roots, Tcb};
@@ -50,13 +50,17 @@ impl Net for Live {
     }
 
     async fn release(&self, tag: &str) -> anyhow::Result<Loaded> {
-        if !release::complete(&self.dir.join(tag)) {
-            eprintln!(
-                "triton: fetching KBS release {tag} into {}",
-                self.dir.display()
-            );
-            release::fetch(&self.dir, tag).await?;
+        // A saved copy that is whole and still verifies needs no download.
+        if release::complete(&self.dir.join(tag))
+            && let Ok(saved) = release::load(&self.dir, tag, &self.root)
+        {
+            return Ok(saved);
         }
+        eprintln!(
+            "triton: fetching KBS release {tag} into {}",
+            self.dir.display()
+        );
+        release::fetch(&self.dir, tag).await?;
         release::load(&self.dir, tag, &self.root)
     }
 
@@ -69,6 +73,9 @@ impl Net for Live {
 pub(super) struct Ground {
     pub roots: Roots,
     pub floor: fn(Product) -> Tcb,
+    /// The genesis pins of this build, as (series, genesis hash), and its revoked release tags.
+    pub pins: &'static [(&'static str, &'static str)],
+    pub revoked: &'static [&'static str],
     /// The config file, and the folder of the generation floors.
     pub config: PathBuf,
     pub floors: PathBuf,
@@ -79,6 +86,8 @@ impl Ground {
         Ok(Self {
             roots: Roots::pinned()?,
             floor: triton_attest::tcb::floor,
+            pins: series::DEFAULT_PINS,
+            revoked: triton_attest::allowlist::REVOKED,
             config: config::path()?,
             floors: floor::root()?,
         })
@@ -133,6 +142,18 @@ async fn accepted(
     Ok(Releases::of(&loaded))
 }
 
+/// The revocations of a run: the compiled tags, and the tags of the `--revocations` file.
+fn revocations(compiled: &[&str], more: Option<&Path>) -> anyhow::Result<Revocations> {
+    let mut revoked = Revocations::of(compiled)?;
+    if let Some(p) = more {
+        let raw = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
+        let list =
+            Revocations::from_json(&raw).with_context(|| format!("parse {}", p.display()))?;
+        revoked.add(&list);
+    }
+    Ok(revoked)
+}
+
 /// Runs every check against the KBS in `wanted`, then the pin of its series. Only after the
 /// pin matches does it store the generation floor.
 pub(super) async fn run(
@@ -148,17 +169,10 @@ pub(super) async fn run(
     for tag in &args.releases {
         triton_attest::allowlist::check_release_tag(tag).context("--release")?;
     }
-    let revocations = match (&args.revocations, args.no_revocations) {
-        (Some(p), _) => {
-            let raw = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
-            Revocations::from_json(&raw).with_context(|| format!("parse {}", p.display()))?
-        }
-        (None, true) => Revocations::default(),
-        (None, false) => bail!(
-            "pass --revocations with the published revocations.json, or --no-revocations to \
-             accept every listed release"
-        ),
-    };
+    if let Some(pin) = args.genesis.as_deref().filter(|g| !g.is_empty()) {
+        triton_attest::genesis::parse_pin(pin).context("--genesis")?;
+    }
+    let revocations = revocations(ground.revoked, args.revocations.as_deref())?;
     let file = config::load(&ground.config)?;
     let local = series::local(
         args.series.as_deref(),
@@ -192,15 +206,15 @@ pub(super) async fn run(
         file.kbs_genesis.as_ref(),
         &ground.config,
         &checked.series,
+        ground.pins,
     )?;
-    let action = verify::check_pin(
+    verify::check_pin(
         &checked.series,
         &checked.genesis,
         pin.as_ref(),
-        args.tofu,
         &ground.config,
     )?;
-    verify::commit(&mut checked, action, &ground.config, &ground.floors, wanted)?;
+    verify::commit(&mut checked, &ground.floors, wanted)?;
     Ok(checked)
 }
 
@@ -304,10 +318,12 @@ mod tests {
     }
 
     /// The test AMD chain and its TCB, with the config file and the floors in `dir`.
-    fn ground(dir: &std::path::Path) -> Ground {
+    fn ground(dir: &Path) -> Ground {
         Ground {
             roots: testing::roots(),
             floor: |_| testing::TCB,
+            pins: &[],
+            revoked: &[],
             config: dir.join("config.toml"),
             floors: dir.join("floors"),
         }
@@ -337,10 +353,8 @@ mod tests {
             releases: Vec::new(),
             measurements: None,
             revocations: None,
-            no_revocations: true,
             min_tcb: None,
             genesis: None,
-            tofu: false,
         }
     }
 
@@ -426,6 +440,233 @@ mod tests {
             "this KBS names the release kbs-v0.1.0, and --release accepts only kbs-v0.2.0"
         );
         assert_eq!(net.calls(), [format!("session {KBS_A}")]);
+    }
+
+    /// A genesis hash that no fixture has.
+    const OTHER: &str = "0707070707070707070707070707070707070707070707070707070707070707\
+                         0707070707070707070707070707070707070707070707070707070707070707";
+    /// Test-only compiled pins: `genesis` for `series`. No real series is in the list.
+    fn pins(series: &'static str, genesis: &str) -> &'static [(&'static str, &'static str)] {
+        let genesis: &'static str = genesis.to_owned().leak();
+        vec![(series, genesis)].leak()
+    }
+
+    #[tokio::test]
+    async fn the_compiled_revocations_always_apply_and_a_file_only_adds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        let file = |tags: &str| {
+            let path = dir.path().join("revocations.json");
+            std::fs::write(&path, format!(r#"{{"version":1,"revoked":[{tags}]}}"#)).unwrap();
+            Some(path)
+        };
+        let revoked = |err: anyhow::Error| format!("{err:#}").contains("kbs-v0.1.0 is revoked");
+        // With no file the compiled list applies.
+        ground.revoked = &[V1];
+        let err = run_fixture(&series_a(), &Fake::fixture(), &ground).await;
+        assert!(revoked(err.unwrap_err()));
+        // A file with other tags, or with none, takes nothing off the compiled list.
+        let mut args = series_a();
+        for tags in ["", r#""kbs-v0.2.0""#] {
+            args.revocations = file(tags);
+            let err = run_fixture(&args, &Fake::fixture(), &ground).await;
+            assert!(revoked(err.unwrap_err()), "{tags}");
+        }
+        assert!(!ground.floors.exists());
+        // A file adds its tags to a compiled list that does not hold them.
+        ground.revoked = &[];
+        args.revocations = file(r#""kbs-v0.1.0""#);
+        let err = run_fixture(&args, &Fake::fixture(), &ground).await;
+        assert!(revoked(err.unwrap_err()));
+        args.revocations = file(r#""kbs-v0.2.0""#);
+        run_fixture(&args, &Fake::fixture(), &ground).await.unwrap();
+        // The default: no file, and a release that no list revokes.
+        run_fixture(&series_a(), &Fake::fixture(), &ground)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_user_pin_must_agree_with_the_compiled_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ground = ground(dir.path());
+        ground.pins = pins("a", &fixture_genesis());
+        // The compiled pin alone is the default path: no flag, no config file.
+        let checked = run_fixture(&series_a(), &Fake::fixture(), &ground)
+            .await
+            .unwrap();
+        assert_eq!(checked.pin, "matched");
+        assert!(!ground.config.exists());
+        // A flag pin and a config pin that agree with it change nothing.
+        let mut same = series_a();
+        same.genesis = Some(fixture_genesis());
+        pin_in_config(&ground, &fixture_genesis());
+        run_fixture(&same, &Fake::fixture(), &ground).await.unwrap();
+        // Another pin from the flag stops the command, and so does one from the config file.
+        let mut flag = series_a();
+        flag.genesis = Some(OTHER.into());
+        let err = run_fixture(&flag, &Fake::fixture(), &ground)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("--genesis or TRITON_KBS_GENESIS pins the genesis 0707"),
+            "{err}"
+        );
+        pin_in_config(&ground, OTHER);
+        let err = run_fixture(&series_a(), &Fake::fixture(), &ground)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().starts_with("kbs_genesis in "), "{err}");
+        assert!(err.to_string().contains("this triton build pins"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_user_pin_never_replaces_a_compiled_pin_of_another_genesis() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ground = ground(dir.path());
+        // The build pins another genesis for series a than the one that this KBS presents.
+        ground.pins = pins("a", OTHER);
+        let err = run_fixture(&series_a(), &Fake::fixture(), &ground)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is not the pinned genesis 0707"),
+            "{err}"
+        );
+        // A flag or a config pin for the presented genesis does not make it the series.
+        let mut flag = series_a();
+        flag.genesis = Some(fixture_genesis());
+        let err = run_fixture(&flag, &Fake::fixture(), &ground)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("this triton build pins 0707"),
+            "{err}"
+        );
+        pin_in_config(&ground, &fixture_genesis());
+        let err = run_fixture(&series_a(), &Fake::fixture(), &ground)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("this triton build pins 0707"),
+            "{err}"
+        );
+        assert!(!ground.floors.exists());
+    }
+
+    #[tokio::test]
+    async fn a_series_without_a_compiled_pin_takes_the_pin_of_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ground = ground(dir.path());
+        // The build pins series b alone. Series a takes the config pin, then the flag.
+        ground.pins = pins("b", OTHER);
+        pin_in_config(&ground, &fixture_genesis());
+        run_fixture(&series_a(), &Fake::fixture(), &ground)
+            .await
+            .unwrap();
+        std::fs::remove_file(&ground.config).unwrap();
+        let mut flag = series_a();
+        flag.genesis = Some(fixture_genesis());
+        run_fixture(&flag, &Fake::fixture(), &ground).await.unwrap();
+        flag.genesis = Some(OTHER.into());
+        let err = run_fixture(&flag, &Fake::fixture(), &ground)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("is not the pinned genesis"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_series_without_any_pin_stores_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        let net = Fake::fixture();
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.starts_with("no genesis pin for KBS series a: "),
+            "{text}"
+        );
+        let lines = format!("\n[kbs_genesis]\na = \"{}\"", fixture_genesis());
+        assert!(text.ends_with(&lines), "{text}");
+        // The hash it prints is verified, so the release was read. Nothing was written.
+        assert_eq!(
+            net.calls(),
+            [format!("session {KBS_A}"), format!("release {V1}")]
+        );
+        assert!(!ground.config.exists() && !ground.floors.exists());
+    }
+
+    #[tokio::test]
+    async fn a_bad_flag_or_file_stops_before_any_network_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        type Edit = fn(&mut TrustArgs);
+        let cases: [(&str, Edit); 5] = [
+            ("https://", |a| {
+                a.url = Some("http://kbs-a.ontriton.io".into())
+            }),
+            ("--release", |a| a.releases = vec!["v0.1.0".into()]),
+            ("read ", |a| {
+                a.revocations = Some("/nonexistent/revocations.json".into())
+            }),
+            ("--series", |a| a.series = Some("A".into())),
+            ("--genesis", |a| a.genesis = Some("short".into())),
+        ];
+        for (want, edit) in cases {
+            let mut args = series_a();
+            edit(&mut args);
+            let net = Fake::fixture();
+            let err = run_fixture(&args, &net, &ground).await.unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+            assert!(net.calls().is_empty(), "{want}: {:?}", net.calls());
+        }
+        // A revocations file that does not parse stops the run too.
+        let bad = dir.path().join("revocations.json");
+        std::fs::write(&bad, r#"{"version":1,"revoked":["v1"]}"#).unwrap();
+        let mut args = series_a();
+        args.revocations = Some(bad);
+        let net = Fake::fixture();
+        assert!(run_fixture(&args, &net, &ground).await.is_err());
+        assert!(net.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_kbs_at_another_host_gets_no_release_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        // The leaf of the fixture names the host of series a, and the run selects series b.
+        let mut args = series_a();
+        args.series = Some("b".into());
+        let net = Fake::fixture();
+        let err = run_fixture(&args, &net, &ground).await.unwrap_err();
+        assert!(format!("{err:#}").contains("does not name"), "{err:#}");
+        assert_eq!(net.calls(), ["session https://kbs-b.ontriton.io"]);
+        assert!(!ground.floors.exists());
+    }
+
+    #[tokio::test]
+    async fn a_record_without_a_vcek_reads_kds_after_the_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        let mut record: serde_json::Value = serde_json::from_slice(GENESIS).unwrap();
+        record.as_object_mut().unwrap().remove("vcek");
+        let record = serde_json::to_vec(&record).unwrap();
+        let net = Fake::with(session(&record, &[LEAF]), &[(V1, 0x11)]);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        let want = [
+            format!("session {KBS_A}"),
+            format!("release {V1}"),
+            "kds".into(),
+        ];
+        assert_eq!(net.calls(), want);
     }
 
     /// A test-only approval key, and the descriptor that requires it after the pipeline.

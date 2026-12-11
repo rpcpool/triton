@@ -410,7 +410,9 @@ mod tests {
         assert!(Cli::try_parse_from(["t", "--kbs-registry-auth"]).is_err());
         // A user certificate is no longer a way to trust a KBS.
         assert!(Cli::try_parse_from(["t", "--kbs-cert", "x.pem"]).is_err());
-        assert!(Cli::try_parse_from(["t", "--revocations", "r", "--no-revocations"]).is_err());
+        // No flag waives the revocations or trusts a genesis on first use.
+        assert!(Cli::try_parse_from(["t", "--no-revocations"]).is_err());
+        assert!(Cli::try_parse_from(["t", "--tofu"]).is_err());
     }
 
     #[tokio::test]
@@ -423,10 +425,10 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["t", "--no-kbs"]).unwrap();
         assert!(cli.kbs.resolve().await.unwrap().is_none());
-        // Without --no-kbs the checks run, and they need a revocation decision first.
-        let cli = Cli::try_parse_from(["t", "--release", "kbs-v0.1.0"]).unwrap();
+        // Without --no-kbs the checks run. A URL without TLS stops them before any request.
+        let cli = Cli::try_parse_from(["t", "--kbs-url", "http://kbs-a.ontriton.io"]).unwrap();
         let err = cli.kbs.resolve().await.err().unwrap();
-        assert!(err.to_string().contains("--no-revocations"), "{err}");
+        assert!(err.to_string().contains("https://"), "{err}");
     }
 
     #[tokio::test]
