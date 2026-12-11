@@ -2,7 +2,7 @@
 //! The accepted releases come from the genesis record and the handoff chain of the KBS.
 //! Nothing is trusted or stored before the genesis pin matches.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use triton_attest::{GenesisRecord, Product, Revocations, Roots, Tcb};
@@ -142,18 +142,6 @@ async fn accepted(
     Ok(Releases::of(&loaded))
 }
 
-/// The revocations of a run: the compiled tags, and the tags of the `--revocations` file.
-fn revocations(compiled: &[&str], more: Option<&Path>) -> anyhow::Result<Revocations> {
-    let mut revoked = Revocations::of(compiled)?;
-    if let Some(p) = more {
-        let raw = std::fs::read(p).with_context(|| format!("read {}", p.display()))?;
-        let list =
-            Revocations::from_json(&raw).with_context(|| format!("parse {}", p.display()))?;
-        revoked.add(&list);
-    }
-    Ok(revoked)
-}
-
 /// Runs every check against the KBS in `wanted`, then the pin of its series. Only after the
 /// pin matches does it store the generation floor.
 pub(super) async fn run(
@@ -172,7 +160,7 @@ pub(super) async fn run(
     if let Some(pin) = args.genesis.as_deref().filter(|g| !g.is_empty()) {
         triton_attest::genesis::parse_pin(pin).context("--genesis")?;
     }
-    let revocations = revocations(ground.revoked, args.revocations.as_deref())?;
+    let revocations = Revocations::of(ground.revoked)?;
     let file = config::load(&ground.config)?;
     let local = series::local(
         args.series.as_deref(),
@@ -222,6 +210,7 @@ pub(super) async fn run(
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::path::Path;
 
     use p384::ecdsa::signature::Signer as _;
     use p384::pkcs8::EncodePublicKey as _;
@@ -352,7 +341,6 @@ mod tests {
             url: None,
             releases: Vec::new(),
             measurements: None,
-            revocations: None,
             min_tcb: None,
             genesis: None,
         }
@@ -452,36 +440,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_compiled_revocations_always_apply_and_a_file_only_adds() {
+    async fn the_compiled_revocations_always_apply() {
         let dir = tempfile::tempdir().unwrap();
         let mut ground = ground(dir.path());
         pin_in_config(&ground, &fixture_genesis());
-        let file = |tags: &str| {
-            let path = dir.path().join("revocations.json");
-            std::fs::write(&path, format!(r#"{{"version":1,"revoked":[{tags}]}}"#)).unwrap();
-            Some(path)
-        };
-        let revoked = |err: anyhow::Error| format!("{err:#}").contains("kbs-v0.1.0 is revoked");
-        // With no file the compiled list applies.
         ground.revoked = &[V1];
         let err = run_fixture(&series_a(), &Fake::fixture(), &ground).await;
-        assert!(revoked(err.unwrap_err()));
-        // A file with other tags, or with none, takes nothing off the compiled list.
-        let mut args = series_a();
-        for tags in ["", r#""kbs-v0.2.0""#] {
-            args.revocations = file(tags);
-            let err = run_fixture(&args, &Fake::fixture(), &ground).await;
-            assert!(revoked(err.unwrap_err()), "{tags}");
-        }
+        let err = format!("{:#}", err.unwrap_err());
+        assert!(err.contains("kbs-v0.1.0 is revoked"), "{err}");
         assert!(!ground.floors.exists());
-        // A file adds its tags to a compiled list that does not hold them.
-        ground.revoked = &[];
-        args.revocations = file(r#""kbs-v0.1.0""#);
-        let err = run_fixture(&args, &Fake::fixture(), &ground).await;
-        assert!(revoked(err.unwrap_err()));
-        args.revocations = file(r#""kbs-v0.2.0""#);
-        run_fixture(&args, &Fake::fixture(), &ground).await.unwrap();
-        // The default: no file, and a release that no list revokes.
+        // A list that names another release leaves this KBS accepted.
+        ground.revoked = &[V2];
         run_fixture(&series_a(), &Fake::fixture(), &ground)
             .await
             .unwrap();
@@ -602,19 +571,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bad_flag_or_file_stops_before_any_network_read() {
+    async fn a_bad_flag_stops_before_any_network_read() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
         pin_in_config(&ground, &fixture_genesis());
         type Edit = fn(&mut TrustArgs);
-        let cases: [(&str, Edit); 5] = [
+        let cases: [(&str, Edit); 4] = [
             ("https://", |a| {
                 a.url = Some("http://kbs-a.ontriton.io".into())
             }),
             ("--release", |a| a.releases = vec!["v0.1.0".into()]),
-            ("read ", |a| {
-                a.revocations = Some("/nonexistent/revocations.json".into())
-            }),
             ("--series", |a| a.series = Some("A".into())),
             ("--genesis", |a| a.genesis = Some("short".into())),
         ];
@@ -626,14 +592,6 @@ mod tests {
             assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
             assert!(net.calls().is_empty(), "{want}: {:?}", net.calls());
         }
-        // A revocations file that does not parse stops the run too.
-        let bad = dir.path().join("revocations.json");
-        std::fs::write(&bad, r#"{"version":1,"revoked":["v1"]}"#).unwrap();
-        let mut args = series_a();
-        args.revocations = Some(bad);
-        let net = Fake::fixture();
-        assert!(run_fixture(&args, &net, &ground).await.is_err());
-        assert!(net.calls().is_empty());
     }
 
     #[tokio::test]

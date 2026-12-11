@@ -85,10 +85,6 @@ pub struct TrustArgs {
         verbatim_doc_comment
     )]
     pub measurements: Option<PathBuf>,
-    /// More revoked KBS releases, as revocations.json. The file adds to the revocations that
-    /// this triton build holds. It never replaces them.
-    #[arg(long, env = "TRITON_KBS_REVOCATIONS", verbatim_doc_comment)]
-    pub revocations: Option<PathBuf>,
     /// Raise the per-product TCB floor, such as `ucode=230` or `fmc=2`. Keys: bl, tee, snp, ucode,
     /// fmc. It never lowers a floor; `fmc` applies to products that report it (Turin).
     #[arg(long, value_parser = parse_tcb_raise, verbatim_doc_comment)]
@@ -1564,9 +1560,6 @@ pub(crate) mod tests {
         if !args.contains(&"--measurements") {
             trust.measurements = None;
         }
-        if !args.contains(&"--revocations") {
-            trust.revocations = None;
-        }
         trust.genesis = None;
         trust
     }
@@ -1653,7 +1646,7 @@ pub(crate) mod tests {
     #[test]
     fn the_help_shows_the_flags_of_the_default_path_and_of_stricter_trust() {
         let help = trust_help();
-        for shown in ["--kbs-series", "--revocations", "--min-tcb", "--genesis"] {
+        for shown in ["--kbs-series", "--min-tcb", "--genesis"] {
             assert!(help.contains(shown), "{shown}: {help}");
         }
         for hidden in ["--release", "--kbs-url", "--url", "--measurements"] {
@@ -1690,17 +1683,22 @@ pub(crate) mod tests {
             #[command(flatten)]
             trust: TrustArgs,
         }
-        for removed in ["--no-revocations", "--tofu"] {
-            let err = Cli::try_parse_from(["t", removed]).unwrap_err();
+        for removed in ["--no-revocations", "--tofu", "--revocations"] {
+            let err = Cli::try_parse_from(["t", removed, "r.json"]).unwrap_err();
             assert_eq!(
                 err.kind(),
                 clap::error::ErrorKind::UnknownArgument,
                 "{removed}"
             );
         }
-        // A revocations file needs no second flag beside it.
-        let t = trust(&["--revocations", "r.json"]);
-        assert_eq!(t.revocations.as_deref(), Some(Path::new("r.json")));
+        // No argument reads a revocation list from the environment.
+        use clap::CommandFactory as _;
+        let envs: Vec<String> = Cli::command()
+            .get_arguments()
+            .filter_map(|a| a.get_env().map(|e| e.to_string_lossy().into_owned()))
+            .collect();
+        assert!(envs.contains(&"TRITON_KBS_GENESIS".to_owned()), "{envs:?}");
+        assert!(!envs.iter().any(|e| e.contains("REVOCATION")), "{envs:?}");
     }
 
     #[test]

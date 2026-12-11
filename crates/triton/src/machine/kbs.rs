@@ -412,6 +412,7 @@ mod tests {
         assert!(Cli::try_parse_from(["t", "--kbs-cert", "x.pem"]).is_err());
         // No flag waives the revocations or trusts a genesis on first use.
         assert!(Cli::try_parse_from(["t", "--no-revocations"]).is_err());
+        assert!(Cli::try_parse_from(["t", "--revocations", "r.json"]).is_err());
         assert!(Cli::try_parse_from(["t", "--tofu"]).is_err());
     }
 
