@@ -82,12 +82,27 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: &str, token: Token) -> anyhow::Result<Self> {
+        let base = base.trim_end_matches('/');
+        let origin = reqwest::Url::parse(base)
+            .with_context(|| format!("the API URL {base:?}"))?
+            .origin();
+        // Every request carries the token, so a redirect never leaves the origin of the API.
+        let inside = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.url().origin() != origin {
+                attempt.error("the API redirects to another origin")
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        });
         let http = reqwest::Client::builder()
             .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(60))
+            .redirect(inside)
             .build()?;
         Ok(Self {
-            base: base.trim_end_matches('/').to_owned(),
+            base: base.to_owned(),
             token,
             http,
         })
@@ -506,6 +521,39 @@ mod tests {
             assert_eq!(tok.as_deref(), Some("tok-1"), "{what}");
             assert_eq!((auth, owner), (&None, &None), "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_token_never_follows_a_redirect_to_another_origin() {
+        use axum::response::Redirect;
+        let (other, seen) = serve().await;
+        let out = format!("{other}v1/account");
+        let app = axum::Router::new()
+            .route(
+                "/v1/account",
+                get(move || async move { Redirect::temporary(&out) }),
+            )
+            .route(
+                "/v1/kbs/ticket",
+                post(|| async { Redirect::temporary("/v1/moved") }),
+            )
+            .route(
+                "/v1/moved",
+                post(|h: HeaderMap| async move {
+                    let token = h["x-token"].to_str().unwrap().to_owned();
+                    Json(json!({"ticket": token, "expires_at": 1}))
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let c = Client::new(&base, Token::new("tok-1").unwrap()).unwrap();
+        let err = c.account().await.unwrap_err();
+        assert!(format!("{err:#?}").contains("another origin"), "{err:#?}");
+        assert!(seen.lock().unwrap().is_empty());
+        // A redirect inside the API keeps the token.
+        assert_eq!(c.kbs_ticket("a").await.unwrap().ticket, "tok-1");
+        assert!(Client::new("not a url", Token::new("t").unwrap()).is_err());
     }
 
     #[tokio::test]

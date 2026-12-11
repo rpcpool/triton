@@ -179,9 +179,10 @@ fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     let limit = MAX_VALUE as u64 + 1;
     match file {
         Some(p) => {
-            std::fs::File::open(p)
-                .with_context(|| format!("open {}", p.display()))?
-                .take(limit)
+            let file = std::fs::File::open(p).with_context(|| format!("open {}", p.display()))?;
+            // A path such as /dev/stdin can name the terminal too.
+            refuse_terminal(file.is_terminal())?;
+            file.take(limit)
                 .read_to_end(&mut value)
                 .with_context(|| format!("read {}", p.display()))?;
         }
@@ -203,8 +204,8 @@ fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
 fn refuse_terminal(is_terminal: bool) -> anyhow::Result<()> {
     ensure!(
         !is_terminal,
-        "stdin is a terminal, which would show the secret as you type it: pass --from-file, \
-         or pipe the value into this command"
+        "the value would come from a terminal, which shows the secret as you type it: pass \
+         --from-file with a regular file, or pipe the value into this command"
     );
     Ok(())
 }
@@ -231,6 +232,7 @@ pub async fn put(
         .put(&s.ticket, &s.owner, Kind::Secret, name, value)
         .await?;
     // The KBS holds the value now, so a local names error is a warning and never the result.
+    noted(Names::restored(root, s, name));
     Ok(noted(record_put(s, root, name).await))
 }
 
@@ -274,8 +276,12 @@ async fn remote_names(s: &Session) -> anyhow::Result<BTreeSet<String>> {
 
 /// Saves `secrets` as the names under the session's identity.
 fn record(root: &Path, s: &Session, secrets: BTreeSet<String>) -> anyhow::Result<()> {
-    let mut local = Names::load(root, &s.genesis, s)?;
-    local.secrets = secrets;
+    // The file is replaced and never read, so a damaged one heals here.
+    let local = Names {
+        url: s.url.clone(),
+        owner: s.owner.clone(),
+        secrets,
+    };
     local.save(root, &s.genesis)
 }
 
@@ -444,6 +450,12 @@ impl Names {
         if names.secrets.remove(name) {
             names.save(root, &s.genesis)?;
         }
+        Self::restored(root, s, name)
+    }
+
+    /// Removes `name` under every other identity: this identity holds it now, so a later
+    /// delete from any computer brings no reminder back.
+    fn restored(root: &Path, s: &Session, name: &str) -> anyhow::Result<()> {
         for genesis in Self::identities(root)? {
             if genesis == s.genesis {
                 continue;
@@ -677,6 +689,60 @@ mod tests {
         let err = refuse_terminal(true).unwrap_err().to_string();
         assert!(err.contains("--from-file") && err.contains("pipe"), "{err}");
         refuse_terminal(false).unwrap();
+    }
+
+    /// The pty multiplexer is a terminal that every Linux has. A read from it would block.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_that_is_a_terminal_never_gives_the_value() {
+        let tty = Path::new("/dev/ptmx");
+        if !std::fs::File::open(tty).is_ok_and(|f| f.is_terminal()) {
+            return;
+        }
+        let err = read_value(Some(tty)).unwrap_err().to_string();
+        assert!(err.contains("terminal"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_restored_secret_that_is_deleted_elsewhere_brings_no_reminder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, _) = session(G1).await;
+        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        put(&old, dir.path(), "api-key", b"k".to_vec())
+            .await
+            .unwrap();
+        let (new, store) = session(G2).await;
+        put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        // Another computer deletes the restored secret: this one hears of it only by the list.
+        let key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
+        store.lock().unwrap().remove(&key).unwrap();
+        let (names, missing) = ls(&new, dir.path()).await.unwrap();
+        assert!(names.is_empty());
+        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+    }
+
+    #[tokio::test]
+    async fn a_damaged_names_file_is_replaced_by_the_kbs_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = session(G1).await;
+        put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        let path = Names::path(dir.path(), G1, &s.url, &s.owner).unwrap();
+        for damaged in [
+            &b"{"[..],
+            br#"{"url":"https://kbs.example.org","owner":"x","secrets":[]}"#,
+        ] {
+            std::fs::write(&path, damaged).unwrap();
+            assert!(Names::load(dir.path(), G1, &s).is_err());
+            let (names, missing) = ls(&s, dir.path()).await.unwrap();
+            assert_eq!(names, BTreeSet::from(["db".into()]));
+            assert!(missing.is_empty());
+            assert_eq!(Names::load(dir.path(), G1, &s).unwrap().secrets, names);
+        }
+        // A put heals it too.
+        std::fs::write(&path, b"{").unwrap();
+        put(&s, dir.path(), "api-key", b"k".to_vec()).await.unwrap();
+        let want = BTreeSet::from(["api-key".into(), "db".into()]);
+        assert_eq!(Names::load(dir.path(), G1, &s).unwrap().secrets, want);
     }
 
     #[tokio::test]
