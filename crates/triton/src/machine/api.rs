@@ -72,6 +72,19 @@ pub enum RegistryScope {
     Pull,
 }
 
+/// A short-lived ticket that lets the KBS accept writes to the caller's resources.
+#[derive(Deserialize)]
+pub struct KbsTicket {
+    pub ticket: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for KbsTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KbsTicket(<redacted>, expires_at {})", self.expires_at)
+    }
+}
+
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
 
@@ -83,12 +96,27 @@ pub struct Client {
 
 impl Client {
     pub fn new(base: &str, token: Token) -> anyhow::Result<Self> {
+        let base = base.trim_end_matches('/');
+        let origin = reqwest::Url::parse(base)
+            .with_context(|| format!("the API URL {base:?}"))?
+            .origin();
+        // Every request carries the token, so a redirect never leaves the origin of the API.
+        let inside = reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.url().origin() != origin {
+                attempt.error("the API redirects to another origin")
+            } else if attempt.previous().len() > 10 {
+                attempt.error("too many redirects")
+            } else {
+                attempt.follow()
+            }
+        });
         let http = reqwest::Client::builder()
             .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(60))
+            .redirect(inside)
             .build()?;
         Ok(Self {
-            base: base.trim_end_matches('/').to_owned(),
+            base: base.to_owned(),
             token,
             http,
         })
@@ -120,6 +148,19 @@ impl Client {
         }
         self.must(Method::POST, "/v1/registry/token", Some(&body))
             .await
+    }
+
+    /// A KBS write ticket for the caller's account and the KBS of `series`. It is valid for
+    /// five minutes, and its audience is the host name of that series.
+    pub async fn kbs_ticket(&self, series: &str) -> anyhow::Result<KbsTicket> {
+        let body = serde_json::json!({ "series": series });
+        let t: KbsTicket = self
+            .must(Method::POST, "/v1/kbs/ticket", Some(&body))
+            .await?;
+        if t.ticket.is_empty() || !t.ticket.bytes().all(|b| b.is_ascii_graphic()) {
+            bail!("the API answered an invalid KBS write ticket");
+        }
+        Ok(t)
     }
 
     async fn call<T: DeserializeOwned>(
@@ -260,6 +301,63 @@ fn snippet(body: &[u8]) -> String {
     match words.char_indices().nth(200) {
         Some((i, _)) => format!("{}...", &words[..i]),
         None => words,
+    }
+}
+
+/// A mock Triton API for the account and the KBS write ticket.
+#[cfg(test)]
+pub(crate) mod mock {
+    use std::sync::{Arc, Mutex};
+
+    use axum::Json;
+    use axum::http::HeaderMap;
+    use axum::routing::{get, post};
+    use serde_json::{Value, json};
+
+    use super::{Client, Token};
+
+    pub(crate) const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+
+    /// Each call: its name and its JSON body.
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    fn authed(h: &HeaderMap) -> bool {
+        h.get("x-token").is_some_and(|v| v == "tok-1")
+    }
+
+    /// Serves the API for [`OWNER`].
+    pub(crate) async fn serve() -> (Client, Seen) {
+        let seen = Seen::default();
+        let s1 = seen.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/account",
+                get(|h: HeaderMap| async move {
+                    authed(&h)
+                        .then(|| Json(json!({ "owner": OWNER })))
+                        .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                }),
+            )
+            .route(
+                "/v1/kbs/ticket",
+                post(move |h: HeaderMap, Json(b): Json<Value>| async move {
+                    let audience = format!("kbs-{}.ontriton.io", b["series"].as_str().unwrap());
+                    s1.lock().unwrap().push(("kbs-ticket".into(), b));
+                    authed(&h)
+                        .then(|| {
+                            Json(json!({
+                                "ticket": crate::kbs::write::double::ticket_for(OWNER, &audience),
+                                "expires_at": 1_900_000_000,
+                            }))
+                        })
+                        .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let client = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
+        (client, seen)
     }
 }
 
@@ -449,6 +547,58 @@ mod tests {
             assert_eq!(tok.as_deref(), Some("tok-1"), "{what}");
             assert_eq!((auth, owner), (&None, &None), "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_token_never_follows_a_redirect_to_another_origin() {
+        use axum::response::Redirect;
+        let (other, seen) = serve().await;
+        let out = format!("{other}v1/account");
+        let app = axum::Router::new()
+            .route(
+                "/v1/account",
+                get(move || async move { Redirect::temporary(&out) }),
+            )
+            .route(
+                "/v1/kbs/ticket",
+                post(|| async { Redirect::temporary("/v1/moved") }),
+            )
+            .route(
+                "/v1/moved",
+                post(|h: HeaderMap| async move {
+                    let token = h["x-token"].to_str().unwrap().to_owned();
+                    Json(json!({"ticket": token, "expires_at": 1}))
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let c = Client::new(&base, Token::new("tok-1").unwrap()).unwrap();
+        let err = c.account().await.unwrap_err();
+        assert!(format!("{err:#?}").contains("another origin"), "{err:#?}");
+        assert!(seen.lock().unwrap().is_empty());
+        // A redirect inside the API keeps the token.
+        assert_eq!(c.kbs_ticket("a").await.unwrap().ticket, "tok-1");
+        assert!(Client::new("not a url", Token::new("t").unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_kbs_ticket_comes_from_the_token_and_never_prints() {
+        let (c, seen) = mock::serve().await;
+        let t = c.kbs_ticket("b").await.unwrap();
+        crate::kbs::write::check_ticket(&t.ticket, "kbs-b.ontriton.io").unwrap();
+        assert!(crate::kbs::write::check_ticket(&t.ticket, "kbs-a.ontriton.io").is_err());
+        assert!(!format!("{t:?}").contains(&t.ticket));
+        let call = seen.lock().unwrap()[0].clone();
+        assert_eq!(call, ("kbs-ticket".into(), json!({"series": "b"})));
+        let bad = Client::new(&c.base, Token::new("wrong").unwrap()).unwrap();
+        assert!(
+            bad.kbs_ticket("a")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("401")
+        );
     }
 
     #[tokio::test]

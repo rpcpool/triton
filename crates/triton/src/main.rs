@@ -9,6 +9,7 @@ mod machine;
 #[cfg(all(feature = "shreds", target_os = "linux"))]
 mod receive;
 mod registry;
+mod secret;
 #[cfg(feature = "shreds")]
 mod status;
 
@@ -16,7 +17,7 @@ mod status;
 #[command(
     name = "triton",
     version,
-    about = "Triton customer CLI: verify the confidential KBS (`triton kbs`) and run confidential machines (`triton machine`)"
+    about = "Triton customer CLI: verify the confidential KBS (`triton kbs`), store secrets in it (`triton secret`), run confidential machines (`triton machine`) and log Docker in to the registry (`triton registry`)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,6 +37,9 @@ enum Command {
     Kbs(kbs::Command),
     /// Log Docker in to the machine registry and print registry tokens.
     Registry(registry::Args),
+    /// Store, list and delete secrets in the confidential KBS for your machines.
+    #[command(after_help = secret::EXAMPLES)]
+    Secret(secret::Args),
 }
 
 #[cfg(feature = "shreds")]
@@ -61,6 +65,7 @@ async fn main() -> ExitCode {
         Command::Machine(args) => machine::run(args).await,
         Command::Kbs(command) => kbs::run(command).await,
         Command::Registry(args) => registry::run(args).await,
+        Command::Secret(args) => secret::run(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
