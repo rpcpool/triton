@@ -228,12 +228,15 @@ pub async fn put(
 ) -> anyhow::Result<BTreeSet<String>> {
     // The lock covers the write and the record of its name, so runs record in the KBS order.
     let _lock = lock(root).await?;
-    s.writer
-        .put(&s.ticket, &s.owner, Kind::Secret, name, value)
-        .await?;
+    let stored = s.writer.put(&s.ticket, &s.owner, Kind::Secret, name, value);
+    stored.await.map_err(hint_unknown)?;
     // The KBS holds the value now, so a local names error is a warning and never the result.
-    noted(Names::restored(root, s, name));
-    Ok(noted(record_put(s, root, name).await))
+    let recorded = record_put(s, root, name).await;
+    // The reminders of other identities go only after this identity has recorded the name.
+    Ok(noted(recorded.and_then(|missing| {
+        Names::restored(root, s, name)?;
+        Ok(missing)
+    })))
 }
 
 /// Records the names after a put and returns the names to put again.
@@ -250,6 +253,17 @@ async fn record_put(s: &Session, root: &Path, name: &str) -> anyhow::Result<BTre
             names.save(root, &s.genesis)?;
             Ok(BTreeSet::new())
         }
+    }
+}
+
+/// Names the command that shows the state of the KBS after a change with an unknown outcome.
+fn hint_unknown(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<write::UnknownOutcome>() {
+        Some(_) => e.context(
+            "run `triton secret ls` to see what the KBS holds, then run this command again \
+             if the change is not there",
+        ),
+        None => e,
     }
 }
 
@@ -299,10 +313,8 @@ pub async fn ls(s: &Session, root: &Path) -> anyhow::Result<(BTreeSet<String>, B
 /// False when the KBS had no such secret.
 pub async fn rm(s: &Session, root: &Path, name: &str) -> anyhow::Result<bool> {
     let _lock = lock(root).await?;
-    let existed = s
-        .writer
-        .delete(&s.ticket, &s.owner, Kind::Secret, name)
-        .await?;
+    let deleted = s.writer.delete(&s.ticket, &s.owner, Kind::Secret, name);
+    let existed = deleted.await.map_err(hint_unknown)?;
     noted(Names::forget(root, s, name));
     Ok(existed)
 }
@@ -719,6 +731,49 @@ mod tests {
         let (names, missing) = ls(&new, dir.path()).await.unwrap();
         assert!(names.is_empty());
         assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+    }
+
+    #[tokio::test]
+    async fn a_change_with_an_unknown_outcome_names_the_list_command() {
+        let unknown = hint_unknown(anyhow::anyhow!("timed out").context(write::UnknownOutcome));
+        let text = format!("{unknown:#}");
+        assert!(text.contains("`triton secret ls`"), "{text}");
+        assert!(text.contains("outcome is unknown"), "{text}");
+        let plain = format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused")));
+        assert_eq!(plain, "connection refused");
+        // `put` and `rm` give the hint when the KBS takes the request and never answers.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = l.accept().await {
+                open.push(socket);
+            }
+        });
+        let timeout = std::time::Duration::from_millis(300);
+        let http = reqwest::Client::builder().timeout(timeout).build().unwrap();
+        let (mut s, _) = session(G1).await;
+        s.writer = Writer::with_client(&silent, http);
+        let dir = tempfile::tempdir().unwrap();
+        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
+        let e = rm(&s, dir.path(), "db").await.unwrap_err();
+        assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_reminder_stays_until_the_restore_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, _) = session(G1).await;
+        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        // The folder of the new identity is a file, so its names cannot be saved.
+        std::fs::write(dir.path().join(G2), b"").unwrap();
+        let (new, store) = session(G2).await;
+        put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        let key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
+        assert_eq!(store.lock().unwrap()[&key], b"pw");
+        let kept = Names::load(dir.path(), G1, &old).unwrap().secrets;
+        assert_eq!(kept, BTreeSet::from(["db".into()]));
     }
 
     #[tokio::test]

@@ -10,6 +10,8 @@ use crate::machine::{config, store};
 
 const FILE: &str = "generation.json";
 const LOCK: &str = "generation.lock";
+/// The folders above a genesis folder that this CLI creates: `kbs`, `triton` and the data home.
+const OWN_DEPTH: usize = 3;
 
 /// `$XDG_DATA_HOME/triton/kbs`, or `~/.local/share/triton/kbs`.
 pub fn root() -> anyhow::Result<PathBuf> {
@@ -34,6 +36,10 @@ fn open(root: &Path, genesis: &str) -> anyhow::Result<(PathBuf, std::fs::File)> 
     let created: Vec<&Path> = dir.ancestors().take_while(|p| !p.exists()).collect();
     store::create_private_dir(&dir)?;
     for parent in created.iter().filter_map(|p| p.parent()) {
+        sync_dir(parent)?;
+    }
+    // Another run may have created the folders just now and not synced them yet.
+    for parent in dir.ancestors().skip(1).take(OWN_DEPTH) {
         sync_dir(parent)?;
     }
     let lock = std::fs::File::create(dir.join(LOCK))
@@ -96,7 +102,8 @@ pub fn advance(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<()
              recorded for the same genesis in {}: the KBS runs rolled-back state",
             path.display()
         ),
-        Some(seen) if generation == seen => Ok(()),
+        // An earlier run may have renamed the file and failed to sync the folder.
+        Some(seen) if generation == seen => sync_dir(&dir),
         _ => {
             let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
             serde_json::to_writer(&mut tmp, &Floor { generation })?;

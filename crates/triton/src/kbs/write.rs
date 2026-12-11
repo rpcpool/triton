@@ -317,7 +317,7 @@ impl Writer {
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<reqwest::Response> {
         check_ticket(ticket, &self.audience)?;
-        // The hold lasts until the answer, so no run records a later generation meanwhile.
+        // The hold guards the dispatch: it lasts until the answer or until the request fails.
         let _hold = match &self.floor {
             Some(v) => {
                 let (root, genesis, generation) = (v.root.clone(), v.genesis.clone(), v.generation);
@@ -340,9 +340,31 @@ impl Writer {
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
                 .body(b);
         }
-        req.send()
-            .await
-            .with_context(|| format!("{method} {}{path}", self.base))
+        let sent = req.send().await;
+        let unknown = sent.as_ref().is_err_and(|e| !never_sent(e)) && method != Method::GET;
+        let sent = sent.with_context(|| format!("{method} {}{path}", self.base));
+        match unknown {
+            true => sent.context(UnknownOutcome),
+            false => sent,
+        }
+    }
+}
+
+/// Whether the request failed before any of it reached the KBS.
+fn never_sent(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_builder()
+}
+
+/// A change that was sent and got no answer. The KBS can still apply it after this run.
+#[derive(Debug)]
+pub struct UnknownOutcome;
+
+impl std::fmt::Display for UnknownOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the request was sent and the KBS gave no answer, so the outcome is unknown: the \
+             KBS may still apply the change",
+        )
     }
 }
 
@@ -781,6 +803,41 @@ mod tests {
         assert!(e.to_string().contains("ES384 only"), "{e}");
         let long = format!("{}.{}", double::ticket(A), "a".repeat(MAX_TICKET_LEN));
         assert!(check_ticket(&long, AUD).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_change_without_an_answer_has_an_unknown_outcome() {
+        // This KBS takes the request and never answers.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = l.accept().await {
+                open.push(socket);
+            }
+        });
+        let quick = || {
+            let timeout = Duration::from_millis(300);
+            reqwest::Client::builder().timeout(timeout).build().unwrap()
+        };
+        let w = Writer::with_client(&silent, quick());
+        let t = double::ticket(A);
+        let unknown = |e: &anyhow::Error| e.downcast_ref::<UnknownOutcome>().is_some();
+        let e = w.put(&t, A, Kind::Secret, "db", b"v".to_vec()).await;
+        let e = e.unwrap_err();
+        assert!(unknown(&e), "{e:#}");
+        assert!(format!("{e:#}").contains("outcome is unknown"), "{e:#}");
+        let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
+        assert!(unknown(&e), "{e:#}");
+        // A list changes nothing, so its failure is a plain error.
+        assert!(!unknown(&w.list(&t, A).await.unwrap_err()));
+        // A request that never left is a plain error too: the KBS holds what it held.
+        let refused = Writer::with_client("http://127.0.0.1:1", quick());
+        let e = refused.put(&t, A, Kind::Secret, "db", b"v".to_vec()).await;
+        assert!(!unknown(&e.unwrap_err()));
+        assert!(!unknown(
+            &refused.delete(&t, A, Kind::Secret, "db").await.unwrap_err()
+        ));
     }
 
     #[tokio::test]
