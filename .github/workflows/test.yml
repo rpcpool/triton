@@ -26,6 +26,20 @@ jobs:
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
+      - name: Install protoc
+        # The genpolicy crate's gRPC dependencies compile .proto files. GitHub lists this archive with
+        # the SHA-256 af27ea66...8c6904; the SHA-384 is of the same bytes. Keep it in sync with release.yml.
+        env:
+          PROTOC_VERSION: "34.1"
+          PROTOC_SHA384: 633a023d2f1ef6b4eed7c546685840840900b11d8ebcb714f3ed2ee7704bd0016f4fdf4959a82f05bfa5cee1c302dcdc
+        run: |
+          set -euo pipefail
+          asset=protoc-$PROTOC_VERSION-linux-x86_64.zip
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
+          echo "$PROTOC_SHA384  $RUNNER_TEMP/$asset" | sha384sum -c -
+          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
       - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: |
