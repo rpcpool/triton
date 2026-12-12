@@ -12,7 +12,7 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - A series is one KBS master key and everything descended from it. It starts at a genesis record, and its genesis hash is the value that clients pin. A short label such as `a` names it.
 - A generation is one VM that holds the key of a series. Each handoff raises it by one.
 - Each series is served at `https://kbs-<series>.ontriton.io`. `triton kbs verify --series a` selects one.
-- The trust document at `https://trust.ontriton.io/v1.json` names the current series. Its signed part holds the genesis hash of each series, the revoked releases and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
+- The trust document at `https://kbs.ontriton.io/.well-known/triton-kbs/v1.json` names the current series. Its signed part holds the genesis hash of each series, the revoked releases and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
 
 ## Build
 

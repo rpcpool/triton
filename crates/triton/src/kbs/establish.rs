@@ -10,13 +10,13 @@ use triton_release::sigstore::TrustedRoot;
 
 use super::release::{self, Loaded, Releases};
 use super::verify::{self, Checked, Policy, Session, Target, TrustArgs};
-use super::{floor, series, trust};
+use super::{domain, floor, series, trust};
 use crate::machine::config;
 
 /// The network reads of a verification.
 pub(super) trait Net {
-    /// The body of the trust document.
-    async fn trust_document(&self) -> anyhow::Result<Vec<u8>>;
+    /// The body of the trust document at `url`.
+    async fn trust_document(&self, url: &str) -> anyhow::Result<Vec<u8>>;
     /// The genesis record, the evidence, the chain and the leaves of the KBS at `url`.
     async fn session(&self, url: &str) -> anyhow::Result<Session>;
     /// The signed files of the release `tag`, verified.
@@ -41,8 +41,8 @@ impl Live {
 }
 
 impl Net for Live {
-    async fn trust_document(&self) -> anyhow::Result<Vec<u8>> {
-        series::trust_document().await
+    async fn trust_document(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        series::trust_document(url).await
     }
 
     async fn session(&self, url: &str) -> anyhow::Result<Session> {
@@ -78,6 +78,7 @@ pub(super) struct Ground {
     /// The revoked release tags of this build.
     pub revoked: &'static [&'static str],
     /// The key of the trust document, the folder of its verified copies, and the time.
+    pub trust_url: String,
     pub trust_key: Option<trust::Key>,
     pub trust: PathBuf,
     pub now: u64,
@@ -93,7 +94,8 @@ impl Ground {
             floor: triton_attest::tcb::floor,
             pins: &[],
             revoked: triton_attest::allowlist::REVOKED,
-            trust_key: trust::Key::compiled()?,
+            trust_url: domain::OFFICIAL.trust_url()?,
+            trust_key: domain::OFFICIAL.key()?,
             trust: trust::root()?,
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -174,11 +176,12 @@ pub(super) async fn run(
     let file = config::load(&ground.config)?;
     // A build with a key reads the signed part first. A build without one reads only the hint.
     let mut document = None;
+    let trust_url = ground.trust_url.as_str();
     let held = match &ground.trust_key {
         Some(key) => {
-            let fetched = net.trust_document().await;
+            let fetched = net.trust_document(trust_url).await;
             document = fetched.as_ref().ok().cloned();
-            trust::settle(fetched, key, &ground.trust, ground.now)?
+            trust::settle(fetched, key, trust_url, &ground.trust, ground.now)?
         }
         None => trust::Held::default(),
     };
@@ -196,9 +199,15 @@ pub(super) async fn run(
             let body = match (document, &ground.trust_key) {
                 (Some(body), _) => body,
                 (None, Some(_)) => bail!("{}", series::NO_SERIES),
-                (None, None) => net.trust_document().await.context(series::NO_SERIES)?,
+                (None, None) => net
+                    .trust_document(trust_url)
+                    .await
+                    .context(series::NO_SERIES)?,
             };
-            series::hinted(series::hint_of(&body).context(series::NO_SERIES)?)?
+            series::hinted(
+                series::hint_of(&body).context(series::NO_SERIES)?,
+                trust_url,
+            )?
         }
     };
     let url = target.url.clone();
@@ -323,7 +332,8 @@ mod tests {
     }
 
     impl Net for Fake {
-        async fn trust_document(&self) -> anyhow::Result<Vec<u8>> {
+        async fn trust_document(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+            assert_eq!(url, domain::OFFICIAL.trust_url().unwrap());
             self.calls.borrow_mut().push("trust document".into());
             self.document.borrow().clone().context("connection refused")
         }
@@ -354,6 +364,7 @@ mod tests {
             floor: |_| testing::TCB,
             pins: &[],
             revoked: &[],
+            trust_url: domain::OFFICIAL.trust_url().unwrap(),
             trust_key: None,
             trust: dir.join("trust"),
             now: NOW,
@@ -947,7 +958,7 @@ mod tests {
             let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
             assert!(
                 err.to_string().starts_with(
-                    "cannot read the trust document https://trust.ontriton.io/v1.json"
+                    "cannot read the trust document https://kbs.ontriton.io/.well-known/triton-kbs/v1.json"
                 ),
                 "{err}"
             );

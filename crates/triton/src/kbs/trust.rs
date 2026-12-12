@@ -17,7 +17,6 @@ use sha2::{Digest as _, Sha384, Sha512};
 use triton_attest::handoff::{APPROVAL_LEN, product_key};
 use triton_attest::{Product, Tcb};
 
-use super::series::TRUST_URL;
 use crate::machine::store;
 
 /// The prefix of the signed bytes. No other message of the approval key starts with it.
@@ -170,9 +169,9 @@ pub struct Key {
 }
 
 impl Key {
-    /// The approval key of this triton build. None in a build that names no key.
-    pub fn compiled() -> anyhow::Result<Option<Self>> {
-        let descriptor = triton_attest::authority::descriptor();
+    /// The key of a key ID and an unpadded base64url SubjectPublicKeyInfo. None gives none.
+    pub fn of(approval_key: Option<(&str, &str)>) -> anyhow::Result<Option<Self>> {
+        let descriptor = triton_attest::authority::descriptor_with(approval_key);
         match descriptor.approval_key()? {
             Some(k) => Ok(Some(Self {
                 id: k.key_id.clone(),
@@ -227,11 +226,11 @@ pub struct Held {
 
 impl Held {
     /// Adds `signed`. A genesis that differs from a held one is an error.
-    fn absorb(&mut self, signed: &Signed, path: &Path) -> anyhow::Result<()> {
+    fn absorb(&mut self, signed: &Signed, path: &Path, url: &str) -> anyhow::Result<()> {
         for (label, hash) in &signed.genesis {
             match self.genesis.get(label) {
                 Some(held) if held != hash => bail!(
-                    "the trust document {TRUST_URL} gives genesis {hash} for KBS series {label}, \
+                    "the trust document {url} gives genesis {hash} for KBS series {label}, \
                      and this client recorded {held} for it in {}: the genesis of a series never \
                      changes",
                     path.display()
@@ -297,9 +296,9 @@ fn date(unix: u64) -> String {
     humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(unix)).to_string()
 }
 
-fn decode(field: &str, value: &str) -> anyhow::Result<Vec<u8>> {
+fn decode(field: &str, value: &str, url: &str) -> anyhow::Result<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(value).with_context(|| {
-        format!("the signed part of the trust document {TRUST_URL} is malformed: {field} is not unpadded base64url")
+        format!("the signed part of the trust document {url} is malformed: {field} is not unpadded base64url")
     })
 }
 
@@ -314,19 +313,23 @@ fn parts(body: &[u8]) -> Result<(String, String), Unreadable> {
 }
 
 /// Verifies the signature and the form of a signed part.
-fn verified(key: &Key, signed: &str, signature: &str) -> anyhow::Result<(Vec<u8>, Signed)> {
-    let canonical = decode("signed", signed)?;
-    let raw = decode("signature", signature)?;
+fn verified(
+    key: &Key,
+    signed: &str,
+    signature: &str,
+    url: &str,
+) -> anyhow::Result<(Vec<u8>, Signed)> {
+    let canonical = decode("signed", signed, url)?;
+    let raw = decode("signature", signature, url)?;
     key.verify(&canonical, &raw).with_context(|| {
         format!(
-            "the trust document {TRUST_URL} is not signed by the approval key {} of this triton \
+            "the trust document {url} is not signed by the approval key {} of this triton \
              build",
             key.id
         )
     })?;
-    let parsed = Signed::from_canonical_json(&canonical).with_context(|| {
-        format!("the signed part of the trust document {TRUST_URL} is malformed")
-    })?;
+    let parsed = Signed::from_canonical_json(&canonical)
+        .with_context(|| format!("the signed part of the trust document {url} is malformed"))?;
     Ok((canonical, parsed))
 }
 
@@ -334,11 +337,12 @@ fn expired(signed: &Signed, now: u64) -> Option<u64> {
     signed.not_after.filter(|end| now > *end)
 }
 
-/// The signed data that this run stands on. `fetched` is the document body, or why the read
-/// failed. It stores a verified document under `root` and never accepts an earlier sequence.
+/// The signed data that this run stands on. `fetched` is the body of the document at `url`,
+/// or why the read failed. It stores a verified document under `root` and never accepts an earlier sequence.
 pub fn settle(
     fetched: anyhow::Result<Vec<u8>>,
     key: &Key,
+    url: &str,
     root: &Path,
     now: u64,
 ) -> anyhow::Result<Held> {
@@ -366,7 +370,7 @@ pub fn settle(
     };
     let read = match read {
         Ok((signed, signature)) => {
-            let (canonical, parsed) = verified(key, &signed, &signature)?;
+            let (canonical, parsed) = verified(key, &signed, &signature, url)?;
             match expired(&parsed, now) {
                 Some(end) => Err(Unreadable(format!("the document expired on {}", date(end)))),
                 None => Ok((signed, signature, canonical, parsed)),
@@ -382,19 +386,19 @@ pub fn settle(
                 let (n, m) = (parsed.seq, state.seq);
                 ensure!(
                     n >= m,
-                    "the trust document {TRUST_URL} has sequence {n}, below sequence {m} that \
+                    "the trust document {url} has sequence {n}, below sequence {m} that \
                      this client recorded in {}: the document is rolled back",
                     path.display()
                 );
                 ensure!(
                     n > m || sha512 == state.sha512,
-                    "the trust document {TRUST_URL} has sequence {n} with other content than the \
+                    "the trust document {url} has sequence {n} with other content than the \
                      copy of sequence {n} in {}: one sequence number has one document",
                     path.display()
                 );
                 held = state.held.clone();
             }
-            held.absorb(&parsed, &path)?;
+            held.absorb(&parsed, &path, url)?;
             let next = State {
                 seq: parsed.seq,
                 sha512,
@@ -415,17 +419,17 @@ pub fn settle(
         Err(Unreadable(cause)) => {
             let Some(state) = state else {
                 bail!(
-                    "cannot read the trust document {TRUST_URL}: {cause}. This client holds no \
+                    "cannot read the trust document {url}: {cause}. This client holds no \
                      verified copy, so it knows no revocations and no genesis pins. Restore the \
-                     connection to {TRUST_URL} and run the command again"
+                     connection to {url} and run the command again"
                 );
             };
-            let (_, copy) = verified(key, &state.signed, &state.signature)
+            let (_, copy) = verified(key, &state.signed, &state.signature, url)
                 .with_context(|| format!("the copy in {}", path.display()))?;
             if let Some(end) = expired(&copy, now) {
                 bail!(
-                    "cannot read the trust document {TRUST_URL}: {cause}. The copy on this \
-                     client expired on {}. Restore the connection to {TRUST_URL} and run the \
+                    "cannot read the trust document {url}: {cause}. The copy on this \
+                     client expired on {}. Restore the connection to {url} and run the \
                      command again",
                     date(end)
                 );
@@ -436,7 +440,7 @@ pub fn settle(
             match age {
                 Some(age) if age <= limit => {
                     eprintln!(
-                        "triton: cannot read the trust document {TRUST_URL}: {cause}. Using the \
+                        "triton: cannot read the trust document {url}: {cause}. Using the \
                          copy of sequence {} that this client verified {} hours ago",
                         state.seq,
                         age / 3600
@@ -444,16 +448,16 @@ pub fn settle(
                     Ok(state.held)
                 }
                 Some(age) => bail!(
-                    "cannot read the trust document {TRUST_URL}: {cause}. The copy on this \
+                    "cannot read the trust document {url}: {cause}. The copy on this \
                      client is {} days old, and the limit is {} days. Restore the connection to \
-                     {TRUST_URL} and run the command again",
+                     {url} and run the command again",
                     age / 86400,
                     limit / 86400
                 ),
                 None => bail!(
-                    "cannot read the trust document {TRUST_URL}: {cause}. The copy on this \
+                    "cannot read the trust document {url}: {cause}. The copy on this \
                      client has a time in the future, {}, so its age is unknown. Check the \
-                     clock of this computer, restore the connection to {TRUST_URL} and run the \
+                     clock of this computer, restore the connection to {url} and run the \
                      command again",
                     date(state.fetched_at)
                 ),
@@ -505,6 +509,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub const NOW: u64 = 1_800_000_000;
+    pub const URL: &str = "https://kbs.ontriton.io/.well-known/triton-kbs/v1.json";
     const DAY: u64 = 86400;
     const G1: &str = "0101010101010101010101010101010101010101010101010101010101010101\
                       0101010101010101010101010101010101010101010101010101010101010101";
@@ -576,7 +581,7 @@ pub(crate) mod tests {
     }
 
     fn settle_at(root: &Path, body: Option<Vec<u8>>, now: u64) -> anyhow::Result<Held> {
-        settle(body.context("connection refused"), &key(), root, now)
+        settle(body.context("connection refused"), &key(), URL, root, now)
     }
 
     #[test]
@@ -731,7 +736,7 @@ pub(crate) mod tests {
                 .to_string();
             assert!(
                 err.starts_with(
-                    "cannot read the trust document https://trust.ontriton.io/v1.json: "
+                    "cannot read the trust document https://kbs.ontriton.io/.well-known/triton-kbs/v1.json: "
                 ) && err.contains("This client holds no verified copy"),
                 "{err}"
             );
@@ -819,9 +824,9 @@ pub(crate) mod tests {
         };
         assert_ne!(other.folder().unwrap(), key().folder().unwrap());
         // The other key did not sign the document, and it holds no copy.
-        let err = settle(Ok(body(&full(9))), &other, dir.path(), NOW).unwrap_err();
+        let err = settle(Ok(body(&full(9))), &other, URL, dir.path(), NOW).unwrap_err();
         assert!(err.to_string().contains("test-only:v2"), "{err}");
-        let err = settle(Err(anyhow::anyhow!("down")), &other, dir.path(), NOW).unwrap_err();
+        let err = settle(Err(anyhow::anyhow!("down")), &other, URL, dir.path(), NOW).unwrap_err();
         assert!(err.to_string().contains("holds no verified copy"), "{err}");
     }
 

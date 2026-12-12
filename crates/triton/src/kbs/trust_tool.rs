@@ -91,7 +91,9 @@ fn key(path: &Option<PathBuf>) -> anyhow::Result<Key> {
         let id = path.display().to_string();
         return Ok(Key { id, key });
     }
-    Key::compiled()?.context("this triton build names no approval key; pass --public-key")
+    super::domain::OFFICIAL
+        .key()?
+        .context("this triton build names no approval key; pass --public-key")
 }
 
 /// The signed part of a document file, with its bytes and its raw signature.
@@ -214,7 +216,7 @@ mod tests {
     use p384::pkcs8::EncodePublicKey as _;
 
     use super::*;
-    use crate::kbs::trust::tests::{NOW, key, signer};
+    use crate::kbs::trust::tests::{NOW, URL, key, signer};
 
     const INPUT: &str = r#"
 seq = 2
@@ -317,7 +319,7 @@ fmc = 1
         // A client accepts the document that the tool wrote.
         let body = std::fs::read(bench.path("v1.json")).unwrap();
         assert_eq!(crate::kbs::series::hint_of(&body).unwrap(), "a");
-        let held = trust::settle(Ok(body), &key(), &bench.path("trust"), NOW).unwrap();
+        let held = trust::settle(Ok(body), &key(), URL, &bench.path("trust"), NOW).unwrap();
         assert_eq!(held.min_generation["a"], 1);
         // A signature over other bytes is not wrapped, and a changed document fails.
         std::fs::write(bench.path("trust.tbs"), b"other").unwrap();

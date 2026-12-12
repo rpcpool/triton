@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls};
 use triton_attest::handoff::SuccessorEntry;
 use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
-use triton_attest::series::{HOST_TEMPLATE, check_host as check_series_host};
+use triton_attest::series::check_host as check_series_host;
 use triton_attest::{
     BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Revocations, Roots, Tcb,
     Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
@@ -43,8 +43,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub struct TrustArgs {
     /// KBS series label, such as a. The KBS of a series is at https://kbs-<series>.ontriton.io.
     /// Without it: `kbs_series` in the config file, then the label that the trust document at
-    /// https://trust.ontriton.io/v1.json names. The label only selects a host. The genesis pin
-    /// decides the trust.
+    /// https://kbs.ontriton.io/.well-known/triton-kbs/v1.json names. The label only selects a
+    /// host. The genesis pin decides the trust.
     #[arg(
         long = "kbs-series",
         visible_alias = "series",
@@ -370,13 +370,17 @@ impl Target {
         out.url = Some(check_url(recorded)?);
         if let Some(label) = flags.series.as_deref().filter(|s| !s.is_empty()) {
             let host = reqwest::Url::parse(recorded)?;
-            check_series_host(HOST_TEMPLATE, label, host.host_str().unwrap_or_default())
-                .with_context(|| {
-                    format!(
-                        "KBS series {label} is not the series of {recorded}, the KBS that the \
+            check_series_host(
+                super::domain::OFFICIAL.host_template,
+                label,
+                host.host_str().unwrap_or_default(),
+            )
+            .with_context(|| {
+                format!(
+                    "KBS series {label} is not the series of {recorded}, the KBS that the \
                          machine reads"
-                    )
-                })?;
+                )
+            })?;
         }
         Ok(out)
     }

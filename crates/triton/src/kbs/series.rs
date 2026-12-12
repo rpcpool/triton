@@ -9,11 +9,10 @@ use std::time::Duration;
 use anyhow::{Context as _, bail, ensure};
 use serde::Deserialize;
 use triton_attest::genesis::parse_pin;
-use triton_attest::series::{HOST_TEMPLATE, check_host, check_label, host_name};
+use triton_attest::series::{check_host, check_label, host_name};
 
-/// The trust document: plain WebPKI HTTPS, no KBS. Its `series` field names the current
-/// production series. The field is a hint that only selects a label.
-pub const TRUST_URL: &str = "https://trust.ontriton.io/v1.json";
+use super::domain::OFFICIAL;
+
 /// The largest trust document that the CLI reads.
 const MAX_TRUST_LEN: usize = 64 * 1024;
 const TRUST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,7 +37,10 @@ pub struct Target {
 
 /// `https://kbs-<label>.ontriton.io` from the compiled template.
 pub fn url_of(label: &str) -> anyhow::Result<String> {
-    Ok(format!("https://{}", host_name(HOST_TEMPLATE, label)?))
+    Ok(format!(
+        "https://{}",
+        host_name(OFFICIAL.host_template, label)?
+    ))
 }
 
 /// The target without the trust document: `Some` when the flags or the config file settle it.
@@ -72,8 +74,8 @@ pub fn local(
 }
 
 /// The target of the label that the trust document hints at. The label only selects a host.
-pub fn hinted(label: String) -> anyhow::Result<Target> {
-    eprintln!("triton: the trust document {TRUST_URL} selects KBS series {label}");
+pub fn hinted(label: String, url: &str) -> anyhow::Result<Target> {
+    eprintln!("triton: the trust document {url} selects KBS series {label}");
     Ok(Target {
         url: url_of(&label)?,
         series: Some((label, Source::TrustDocument)),
@@ -83,14 +85,14 @@ pub fn hinted(label: String) -> anyhow::Result<Target> {
 /// The message of a run that no flag, config file or hint gives a series.
 pub const NO_SERIES: &str = "no KBS series: pass --series, or set kbs_series in the config file. The trust document gave none";
 
-/// The body of the trust document at [`TRUST_URL`], read once.
-pub async fn trust_document() -> anyhow::Result<Vec<u8>> {
+/// The body of the trust document at `url`, read once. It is plain WebPKI HTTPS, no KBS.
+pub async fn trust_document(url: &str) -> anyhow::Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .timeout(TRUST_TIMEOUT)
         .build()?;
-    body(&client, TRUST_URL).await
+    body(&client, url).await
 }
 
 /// The hint of the trust document. Other fields are ignored, so a URL in it has no effect.
@@ -149,7 +151,7 @@ pub fn check_target(target: &Target, record_series: &str) -> anyhow::Result<()> 
     let parsed =
         reqwest::Url::parse(&target.url).with_context(|| format!("parse {}", target.url))?;
     let host = parsed.host_str().unwrap_or_default();
-    check_host(HOST_TEMPLATE, record_series, host).with_context(|| {
+    check_host(OFFICIAL.host_template, record_series, host).with_context(|| {
         format!(
             "the KBS at {} holds series {record_series}, which this host does not serve",
             target.url
@@ -314,9 +316,7 @@ mod tests {
         assert_eq!(label, "b2");
         assert_eq!(url_of(&label).unwrap(), "https://kbs-b2.ontriton.io");
         // The document is not a KBS: its host is no host of the series template.
-        let host = reqwest::Url::parse(TRUST_URL).unwrap();
-        assert_eq!(host.scheme(), "https");
-        assert!(check_host(HOST_TEMPLATE, "a", host.host_str().unwrap()).is_err());
+        assert!(check_host(OFFICIAL.host_template, "a", OFFICIAL.name).is_err());
     }
 
     #[tokio::test]
