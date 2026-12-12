@@ -91,6 +91,10 @@ pub struct Signed {
     /// Unix seconds after which the document counts as unreadable. None: no expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_after: Option<u64>,
+    /// The accepted pod templates in the order of their approval: the SHA-384 of each file,
+    /// 96 hex characters. The last one is the current one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pod_templates: Vec<String>,
     /// The revoked KBS release tags, sorted.
     #[serde(default)]
     pub revoked: Vec<String>,
@@ -102,6 +106,11 @@ pub struct Signed {
 
 fn version() -> u32 {
     1
+}
+
+/// Whether `hash` has the form of a SHA-384: 96 lowercase hex characters.
+pub fn is_sha384_hex(hash: &str) -> bool {
+    hash.len() == 96 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn product_of(key: &str) -> anyhow::Result<Product> {
@@ -142,6 +151,16 @@ impl Signed {
             ensure!(
                 product.has_fmc() || min.fmc.is_none(),
                 "min_tcb of {key} has fmc, and {key} reports none"
+            );
+        }
+        for (i, hash) in self.pod_templates.iter().enumerate() {
+            ensure!(
+                is_sha384_hex(hash),
+                "pod_templates entry {hash:?} is not 96 lowercase hex characters"
+            );
+            ensure!(
+                !self.pod_templates[..i].contains(hash),
+                "pod_templates names {hash} twice"
             );
         }
         for tag in &self.revoked {
@@ -232,7 +251,8 @@ pub struct Document {
     pub signature: Option<String>,
 }
 
-/// Everything signed that this client has verified, united. It only grows.
+/// Everything signed that this client has verified, united. It only grows, except the pod
+/// templates: they are the list of the newest document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Held {
     #[serde(default)]
@@ -243,6 +263,8 @@ pub struct Held {
     pub min_generation: BTreeMap<String, u64>,
     #[serde(default)]
     pub min_tcb: BTreeMap<String, Min>,
+    #[serde(default)]
+    pub pod_templates: Vec<String>,
     #[serde(default)]
     pub revoked: BTreeSet<String>,
 }
@@ -283,6 +305,7 @@ impl Held {
             let held = self.min_tcb.entry(product.clone()).or_insert(*min);
             *held = held.raised(*min);
         }
+        self.pod_templates.clone_from(&signed.pod_templates);
         self.revoked.extend(signed.revoked.iter().cloned());
         Ok(())
     }
@@ -546,12 +569,28 @@ pub fn reread(key: &Key, url: &str, root: &Path, held: &Held) -> anyhow::Result<
         min_generation: held.min_generation.clone(),
         min_tcb: held.min_tcb.clone(),
         not_after: None,
+        pod_templates: now.pod_templates.clone(),
         revoked: held.revoked.iter().cloned().collect(),
         seq: state.seq,
         v: 1,
     };
     now.absorb(&own, &path, url)?;
     Ok(now)
+}
+
+/// The pod templates of a newer document: the kept ones in their order, then the new ones.
+/// A document that had templates keeps at least one, so no build falls back to its own copy.
+fn check_templates(previous: &[String], next: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        previous.is_empty() || !next.is_empty(),
+        "pod_templates is empty, and the previous document names templates"
+    );
+    let kept: Vec<&String> = previous.iter().filter(|h| next.contains(h)).collect();
+    ensure!(
+        next.iter().take(kept.len()).eq(kept.iter().copied()),
+        "pod_templates changes the order of the previous templates, or puts a new one before them"
+    );
+    Ok(())
 }
 
 /// What a newer signed part must keep from `previous`. The offline tool checks it.
@@ -586,6 +625,7 @@ pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
             "min_tcb of {product} is below the previous one, or missing"
         );
     }
+    check_templates(&previous.pod_templates, &next.pod_templates)?;
     for tag in &previous.revoked {
         ensure!(
             next.revoked.contains(tag),
@@ -629,6 +669,7 @@ pub(crate) mod tests {
             min_generation: BTreeMap::new(),
             min_tcb: BTreeMap::new(),
             not_after: None,
+            pod_templates: Vec::new(),
             revoked: Vec::new(),
             seq,
             v: 1,
@@ -732,6 +773,31 @@ pub(crate) mod tests {
             "\"min_generation\"",
             "\"genesis_release_sums\":{},\"min_generation\"",
         );
+        assert!(Signed::from_canonical_json(empty.as_bytes()).is_err());
+        // The pod templates keep their order: the list is no set.
+        let mut listed = signed(1);
+        listed.pod_templates = vec!["0b".repeat(48), "0a".repeat(48)];
+        let json = listed.canonical_json().unwrap();
+        assert_eq!(
+            String::from_utf8(json.clone()).unwrap(),
+            format!(
+                r#"{{"genesis":{{}},"min_generation":{{}},"min_tcb":{{}},"pod_templates":["{}","{}"],"revoked":[],"seq":1,"v":1}}"#,
+                "0b".repeat(48),
+                "0a".repeat(48)
+            )
+        );
+        assert_eq!(Signed::from_canonical_json(&json).unwrap(), listed);
+        for bad in [
+            vec!["0a".repeat(48), "0a".repeat(48)],
+            vec!["0A".repeat(48)],
+            vec!["0a".repeat(47)],
+            vec!["0a".repeat(32)],
+        ] {
+            listed.pod_templates = bad;
+            assert!(listed.canonical_json().is_err());
+        }
+        let empty = String::from_utf8(signed(1).canonical_json().unwrap()).unwrap();
+        let empty = empty.replace("\"revoked\"", "\"pod_templates\":[],\"revoked\"");
         assert!(Signed::from_canonical_json(empty.as_bytes()).is_err());
         // Without an expiry the key is absent.
         let plain = signed(1).canonical_json().unwrap();
@@ -839,6 +905,30 @@ pub(crate) mod tests {
         // A document without the hash does not remove it from what this client holds.
         let held = settle_at(dir.path(), Some(with(3, None)), NOW).unwrap();
         assert_eq!(held.genesis_release_sums["a"], "0a".repeat(32));
+    }
+
+    #[test]
+    fn the_pod_templates_are_the_list_of_the_newest_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |seq: u64, list: &[&str]| {
+            let mut s = full(seq);
+            s.pod_templates = list.iter().map(|h| h.repeat(48)).collect();
+            Some(body(&s))
+        };
+        let list = |held: Held| held.pod_templates;
+        let (a, b) = ("0a".repeat(48), "0b".repeat(48));
+        let held = settle_at(dir.path(), with(1, &["0a", "0b"]), NOW).unwrap();
+        assert_eq!(list(held), [a, b.clone()]);
+        // A removal takes effect: the list is not united with the earlier one.
+        let held = settle_at(dir.path(), with(2, &["0b"]), NOW).unwrap();
+        assert_eq!(list(held), std::slice::from_ref(&b));
+        // Without the network the list of the stored document stands.
+        assert_eq!(list(settle_at(dir.path(), None, NOW).unwrap()), [b]);
+        // The earlier document is a rollback, so its list never returns.
+        assert!(settle_at(dir.path(), with(1, &["0a", "0b"]), NOW).is_err());
+        // The other signed data stays united.
+        let held = settle_at(dir.path(), with(3, &[]), NOW).unwrap();
+        assert!(held.pod_templates.is_empty() && held.revoked.contains("kbs-v0.1.0"));
     }
 
     #[test]

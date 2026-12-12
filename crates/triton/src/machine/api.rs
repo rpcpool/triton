@@ -40,11 +40,6 @@ pub struct CreateRequest<'a> {
     pub init_data: &'a str,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct PodTemplate {
-    pub template: String,
-}
-
 #[derive(Debug, Deserialize)]
 struct Account {
     owner: String,
@@ -217,11 +212,6 @@ impl Client {
         self.call(method.clone(), path, body)
             .await?
             .with_context(|| format!("{method} {path}: empty response"))
-    }
-
-    pub async fn pod_template(&self) -> anyhow::Result<PodTemplate> {
-        self.must(Method::GET, "/v1/pod-template", None::<&()>)
-            .await
     }
 
     pub async fn create(&self, req: &CreateRequest<'_>) -> anyhow::Result<Machine> {
@@ -510,10 +500,6 @@ mod tests {
                 post(|| async { Json(machine("pending")) }),
             )
             .route(
-                "/v1/pod-template",
-                get(|| async { Json(json!({"template": "{}", "placeholders": {"${ID}": "id"}})) }),
-            )
-            .route(
                 "/v1/account",
                 get({
                     let r = rec(s.clone(), "account");
@@ -572,7 +558,6 @@ mod tests {
         assert_eq!(c.stop(ID).await.unwrap().status, "stopped");
         assert_eq!(c.start(ID).await.unwrap().status, "pending");
         c.delete(ID).await.unwrap();
-        assert_eq!(c.pod_template().await.unwrap().template, "{}");
 
         let seen = seen.lock().unwrap();
         let (what, tok, auth, owner, body) = &seen[0];

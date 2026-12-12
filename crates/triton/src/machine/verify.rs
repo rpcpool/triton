@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::api::Client;
 use super::attest::{self, BrokerKeys, Check, Expect, Outcome, Summary};
-use super::{initdata, store};
+use super::{initdata, store, template};
 
 const MAX_BODY: usize = 256 * 1024;
 
@@ -75,6 +75,11 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
             read_init_data(&raw)?
         }
     };
+    // A machine that names its pod template must name an accepted one.
+    let ground = template::Ground::compiled()?;
+    template::check_machine(&init.toml, &template::Web, &ground)
+        .await
+        .with_context(|| format!("the pod template of machine {}", args.id))?;
     let vcpus = match args.vcpus {
         Some(v) => v,
         None => client.get(&args.id).await?.spec.vcpus,

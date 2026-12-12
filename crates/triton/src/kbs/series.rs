@@ -92,7 +92,18 @@ pub async fn trust_document(url: &str) -> anyhow::Result<Vec<u8>> {
         .https_only(true)
         .timeout(TRUST_TIMEOUT)
         .build()?;
-    body(&client, url).await
+    body(&client, url, MAX_TRUST_LEN).await
+}
+
+/// The body of the pod template file at `url`, at most `limit` bytes. The caller checks its hash.
+pub async fn pod_template(url: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+    ensure!(url.starts_with("https://"), "{url} is not an https:// URL");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .timeout(TRUST_TIMEOUT)
+        .build()?;
+    body(&client, url, limit).await
 }
 
 /// The hint of the trust document. Other fields are ignored, so a URL in it has no effect.
@@ -108,9 +119,9 @@ pub fn hint_of(body: &[u8]) -> anyhow::Result<String> {
     Ok(answer.series)
 }
 
-/// GETs the trust document once. It follows no redirect and reads at most [`MAX_TRUST_LEN`]
-/// bytes of an `application/json` answer.
-async fn body(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
+/// GETs `url` once. It follows no redirect and reads at most `limit` bytes of an
+/// `application/json` answer.
+async fn body(client: &reqwest::Client, url: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
     let response = client
         .get(url)
         .send()
@@ -128,14 +139,14 @@ async fn body(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
         kind.as_deref() == Some("application/json"),
         "GET {url}: the answer is not application/json"
     );
-    super::http::read_bounded(response, MAX_TRUST_LEN)
+    super::http::read_bounded(response, limit)
         .await
         .with_context(|| format!("GET {url}"))
 }
 
 #[cfg(test)]
 async fn hint(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
-    hint_of(&body(client, url).await?).with_context(|| format!("GET {url}"))
+    hint_of(&body(client, url, MAX_TRUST_LEN).await?).with_context(|| format!("GET {url}"))
 }
 
 /// Checks the verified genesis record against the target: the record names the selected

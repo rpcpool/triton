@@ -59,11 +59,14 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
     push::check_owner_image(&args.image, &owner, &registry)?;
     let id = template::new_id()?;
-    let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref().map(|r| &r.kbs))?;
-    // The scheduler renders the Pod, so its template must be the one the policy is made for.
-    template::check_api(client)
+    // The init-data names the template, and the scheduler renders the Pod from that one.
+    let ground = template::Ground::compiled()?;
+    let (hash, pod_template, origin) = template::for_create(&template::Web, &ground)
         .await
-        .context("check the pod template")?;
+        .context("get the current pod template")?;
+    eprintln!("pod template {hash}, the current one of {origin}");
+    let kbs_of = kbs.as_ref().map(|r| &r.kbs);
+    let base = kbs::initdata_toml(&id, Some(&owner), kbs_of, Some(&hash))?;
     let stores = kbs.as_ref().filter(|r| r.kbs.registry_auth);
     let pull = local_pull(client, stores.is_some()).await?;
     let resolver = Resolver::new()?;
@@ -80,6 +83,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     let tools = args.tools.tools().await?;
     let render::Rendered { init, pod_yaml } = render::init_data(
         &tools,
+        &pod_template,
         &template::Values {
             id: &id,
             owner: template::OWNER_STAND_IN,
