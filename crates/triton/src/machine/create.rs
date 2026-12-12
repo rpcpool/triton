@@ -66,7 +66,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         .context("get the current pod template")?;
     eprintln!("pod template {hash}, the current one of {origin}");
     let kbs_of = kbs.as_ref().map(|r| &r.kbs);
-    let base = kbs::initdata_toml(&id, Some(&owner), kbs_of, Some(&hash))?;
+    let base = kbs::initdata_for(&id, Some(&owner), kbs_of, Some(&hash))?;
     let stores = kbs.as_ref().filter(|r| r.kbs.registry_auth);
     let pull = local_pull(client, stores.is_some()).await?;
     let resolver = Resolver::new()?;

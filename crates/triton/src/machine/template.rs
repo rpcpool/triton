@@ -409,7 +409,7 @@ pub(crate) mod tests {
     }
 
     fn init_data(named: Option<&str>) -> String {
-        crate::machine::kbs::initdata_toml("0123456789abcdef", Some("acct-1"), None, named).unwrap()
+        crate::machine::kbs::initdata_for("0123456789abcdef", Some("acct-1"), None, named).unwrap()
     }
 
     #[tokio::test]

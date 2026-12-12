@@ -86,7 +86,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .await
         .with_context(|| format!("the pod template of machine {}", m.id))?;
     let kbs_of = kbs.as_ref().map(|r| &r.kbs);
-    let base = kbs::initdata_toml(&m.id, owner, kbs_of, named.as_deref())?;
+    let base = kbs::initdata_for(&m.id, owner, kbs_of, named.as_deref())?;
     let tools = args.tools.tools().await?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
     let own = Reference::parse(&m.spec.image)

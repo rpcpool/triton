@@ -389,8 +389,7 @@ mod tests {
                     crate::machine::kbs::Kbs::new("https://kbs-a.ontriton.io", cert.into(), true)
                         .unwrap();
                 let base =
-                    crate::machine::kbs::initdata_toml(&id, Some("acct-1"), Some(&kbs), None)
-                        .unwrap();
+                    crate::machine::kbs::initdata_toml(&id, Some("acct-1"), Some(&kbs)).unwrap();
                 let init = tools.run(work.path(), &base, None).await.unwrap();
                 let out = std::fs::read_to_string(work.path().join("pod.yaml")).unwrap();
                 assert!(out.contains("m-0123456789abcdef") && !out.contains("${INIT_DATA}"));

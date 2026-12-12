@@ -262,7 +262,12 @@ fn table(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
 }
 
 /// The init-data TOML before genpolicy adds the policy. `owner` must be the machine's owner.
-pub fn initdata_toml(
+pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow::Result<String> {
+    initdata_for(id, owner, kbs, None)
+}
+
+/// [`initdata_toml`], with the hash of the pod template that the machine is made from.
+pub fn initdata_for(
     id: &str,
     owner: Option<&str>,
     kbs: Option<&Kbs>,
@@ -348,7 +353,7 @@ mod tests {
     #[test]
     fn init_data_carries_owner_and_kbs() {
         let kbs = Kbs::new("https://kbs-a.ontriton.io/", CERT.into(), false).unwrap();
-        let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs), None).unwrap());
+        let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
         assert_eq!(d[OWNER_KEY].as_str(), Some("acct-1"));
         let aa = sub(&d, "aa.toml");
         let token = &aa["token_configs"]["kbs"];
@@ -368,7 +373,7 @@ mod tests {
     #[test]
     fn registry_auth_points_cdh_at_the_owner_resource() {
         let kbs = Kbs::new(URL, CERT.into(), true).unwrap();
-        let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs), None).unwrap());
+        let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
         let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
         assert_eq!(
             image["authenticated_registry_credentials_uri"].as_str(),
@@ -377,23 +382,23 @@ mod tests {
         let reg = image["registry_config"]["registry"][0].as_table().unwrap();
         assert_eq!(reg["prefix"].as_str(), Some("registry.ontriton.io"));
         assert!(reg.get("insecure").is_none());
-        assert!(initdata_toml(ID, None, Some(&kbs), None).is_err());
+        assert!(initdata_toml(ID, None, Some(&kbs)).is_err());
     }
 
     #[test]
     fn no_kbs_and_no_owner_names_only_the_machine() {
-        let d = data(&initdata_toml(ID, None, None, None).unwrap());
+        let d = data(&initdata_toml(ID, None, None).unwrap());
         assert_eq!(d.len(), 1);
         assert_eq!(d[MACHINE_KEY].as_str(), Some(ID));
-        let d = data(&initdata_toml(ID, Some("acct-1"), None, None).unwrap());
+        let d = data(&initdata_toml(ID, Some("acct-1"), None).unwrap());
         assert_eq!(d.len(), 2);
-        assert!(initdata_toml("../x", None, None, None).is_err());
+        assert!(initdata_toml("../x", None, None).is_err());
         // The pod template hash is its own key, and only a SHA-384 in lowercase hex goes in.
         let hash = "0a".repeat(48);
-        let d = data(&initdata_toml(ID, None, None, Some(&hash)).unwrap());
+        let d = data(&initdata_for(ID, None, None, Some(&hash)).unwrap());
         assert_eq!(d["triton.pod-template"].as_str(), Some(hash.as_str()));
         for bad in ["", "0a", &"0A".repeat(48), &"0a".repeat(49)] {
-            assert!(initdata_toml(ID, None, None, Some(bad)).is_err(), "{bad}");
+            assert!(initdata_for(ID, None, None, Some(bad)).is_err(), "{bad}");
         }
     }
 
@@ -403,7 +408,7 @@ mod tests {
         assert!(Kbs::new("ftp://kbs", CERT.into(), false).is_err());
         assert!(Kbs::new("http://kbs:8080", CERT.into(), false).is_err());
         assert!(Kbs::new("https://kbs", "not pem".into(), false).is_err());
-        assert!(initdata_toml(ID, Some("Bad Owner"), None, None).is_err());
+        assert!(initdata_toml(ID, Some("Bad Owner"), None).is_err());
     }
 
     #[test]
@@ -504,15 +509,15 @@ mod tests {
         let with = Kbs::new(URL, CERT.into(), true).unwrap();
         let without = Kbs::new(URL, CERT.into(), false).unwrap();
         let owner = Some("acct-1");
-        let toml = initdata_toml(ID, owner, Some(&with), None).unwrap();
+        let toml = initdata_toml(ID, owner, Some(&with)).unwrap();
         let recorded = recorded_registry_kbs(&toml).unwrap().unwrap();
         assert_eq!(
             (recorded.url.as_str(), recorded.cert.trim()),
             (URL, CERT.trim())
         );
-        let toml = initdata_toml(ID, owner, Some(&without), None).unwrap();
+        let toml = initdata_toml(ID, owner, Some(&without)).unwrap();
         assert_eq!(recorded_registry_kbs(&toml).unwrap(), None);
-        let toml = initdata_toml(ID, owner, None, None).unwrap();
+        let toml = initdata_toml(ID, owner, None).unwrap();
         assert_eq!(recorded_registry_kbs(&toml).unwrap(), None);
         // Damaged init-data is an error, never "no credentials".
         assert!(recorded_registry_kbs("not toml [").is_err());
@@ -534,7 +539,7 @@ mod tests {
     #[test]
     fn a_refresh_needs_the_resource_and_the_registry_that_it_writes() {
         let with = Kbs::new(URL, CERT.into(), true).unwrap();
-        let toml = initdata_toml(ID, Some("acct-1"), Some(&with), None).unwrap();
+        let toml = initdata_toml(ID, Some("acct-1"), Some(&with)).unwrap();
         let ours = recorded_registry_kbs(&toml).unwrap().unwrap();
         assert_eq!(ours, recorded_with(&ours.cert));
         check_refreshable(&ours, "acct-1").unwrap();
