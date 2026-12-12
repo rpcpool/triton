@@ -1,24 +1,36 @@
-//! `triton machine image push`: uploads a local image to the owner's repository in the machine
-//! registry over the OCI distribution API, then checks the manifest digest the registry stores.
+//! `triton machine image push`: encrypts the layers of a local image with the owner's image key,
+//! uploads it to the owner's repository in the machine registry over the OCI distribution API,
+//! then checks the manifest digest the registry stores.
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
+use triton_machine_image::encrypt::{EncryptError, Kek, KeyId, encrypt_image};
 use triton_machine_image::{Digest, Verifier};
 
 use super::api::Client;
 use super::apicred::{ApiCredential, same_host};
+use super::imagekey::{self, KeyArgs};
 use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, read_capped};
 
 /// The Triton Machines registry. The scheduler's `--owner-registry` names the same host.
 pub const DEFAULT_REGISTRY: &str = "registry.ontriton.io";
 
+/// A blob upload fails when the registry takes no data and sends no answer for this long.
+const UPLOAD_IDLE: Duration = Duration::from_secs(300);
+/// The longest time for one blob upload. Every other request keeps the client's 60 seconds.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// The time to read a registry error answer. An upload request has no shorter deadline.
+const ERROR_READ: Duration = Duration::from_secs(30);
+/// A registry error answer is a short JSON list.
+const MAX_ERROR: usize = 64 * 1024;
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -40,6 +52,12 @@ pub struct Args {
     /// Use plain HTTP. For a local development registry only.
     #[arg(long)]
     plain_http: bool,
+    /// Push the layers unencrypted. A development switch for a local registry: the machine
+    /// registry accepts encrypted images only.
+    #[arg(long, verbatim_doc_comment)]
+    no_encrypt: bool,
+    #[command(flatten)]
+    key: KeyArgs,
 }
 
 /// The pushed image, pinned by the digest the registry stores.
@@ -48,17 +66,33 @@ pub struct Pushed {
     pub image: String,
     pub digest: String,
     pub tag: String,
+    /// The KBS resource of the key that wraps the layer keys. None with `--no-encrypt`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
     // Images live under <registry>/<owner>/, and the scheduler finds the owner from the token.
     let owner = client.account().await.context("look up your account")?;
+    let source = prepare(&args, &owner).await?;
+    let key = match args.no_encrypt {
+        true => None,
+        false => Some(imagekey::resolve(client, &args.key).await?),
+    };
     let fallback = if args.plain_http {
         None
     } else {
         registry_creds(client, &args.registry).await
     };
-    push(&Resolver::new()?, &args, &owner, fallback.as_ref()).await
+    let wrap = key.as_ref().map(|k| (&k.kek, &k.id));
+    let pushed = push(&Resolver::new()?, &args, source, fallback.as_ref(), wrap).await?;
+    if let Some(k) = &key {
+        eprintln!(
+            "encrypted the layers with image key {} in KBS series {}",
+            k.id, k.series
+        );
+    }
+    Ok(pushed)
 }
 
 /// A scheduler-minted push token for `registry`. Docker credentials still win when they exist.
@@ -124,12 +158,22 @@ fn parse_source(s: &str) -> Source {
     Source::Docker(s.to_owned())
 }
 
-async fn push(
-    resolver: &Resolver,
-    args: &Args,
-    owner: &str,
-    fallback: Option<&ApiCredential>,
-) -> anyhow::Result<Pushed> {
+/// The source image, selected and named, before anything is encrypted or sent.
+struct Prepared {
+    layout: Layout,
+    image: Selected,
+    dest: Reference,
+    tag: String,
+}
+
+/// Opens the source and checks the flags and the destination name.
+async fn prepare(args: &Args, owner: &str) -> anyhow::Result<Prepared> {
+    if args.no_encrypt && in_registry_host(&args.registry, DEFAULT_REGISTRY) {
+        bail!(
+            "--no-encrypt is for a local development registry: {DEFAULT_REGISTRY} accepts \
+             encrypted images only"
+        );
+    }
     let (layout, mut hint) = match parse_source(&args.source) {
         Source::Docker(r) => {
             let tmp = tempfile::tempdir()?;
@@ -153,9 +197,9 @@ async fn push(
         }
         Source::Oci(p) => (Layout::open(p, None)?, Hint::default()),
     };
-    let image = layout.select()?;
+    let mut image = layout.select()?;
     if hint.name.is_none() {
-        hint = image.hint;
+        hint = std::mem::take(&mut image.hint);
     }
     let name = args
         .name
@@ -175,13 +219,54 @@ async fn push(
         tag: Some(tag.clone()),
         digest: None,
     };
+    if !args.no_encrypt
+        && let Some(l) = image
+            .manifest
+            .layers
+            .iter()
+            .find(|l| l.media_type.contains("zstd"))
+    {
+        bail!(zstd_refusal(&l.digest.to_string()));
+    }
+    Ok(Prepared {
+        layout,
+        image,
+        dest,
+        tag,
+    })
+}
 
+/// Encrypts the image when `key` is set, then uploads it and checks the stored manifest.
+async fn push(
+    resolver: &Resolver,
+    args: &Args,
+    source: Prepared,
+    fallback: Option<&ApiCredential>,
+    key: Option<(&Kek, &KeyId)>,
+) -> anyhow::Result<Pushed> {
+    let Prepared {
+        mut layout,
+        mut image,
+        dest,
+        tag,
+    } = source;
+    let key_id = match key {
+        Some((kek, id)) => {
+            // Encryption checks every source blob against its digest as it reads it.
+            (layout, image) = encrypt(&layout, &image, kek, id).await?;
+            Some(id.to_string())
+        }
+        None => {
+            let blobs = std::iter::once(&image.manifest.config).chain(&image.manifest.layers);
+            for b in blobs {
+                layout.verify_blob(b)?;
+            }
+            None
+        }
+    };
     let blobs: Vec<&Descriptor> = std::iter::once(&image.manifest.config)
         .chain(&image.manifest.layers)
         .collect();
-    for b in &blobs {
-        layout.verify_blob(b)?;
-    }
 
     let s = Session::connect(resolver, &dest, args.plain_http, fallback).await?;
     for b in &blobs {
@@ -194,7 +279,13 @@ async fn push(
     }
     let header = s
         .put_manifest(&tag, &image.bytes, &image.media_type)
-        .await?;
+        .await
+        .map_err(|e| match key_id {
+            None if e.to_string().contains("DENIED") => e.context(
+                "the registry refused the unencrypted image; push it again without --no-encrypt",
+            ),
+            _ => e,
+        })?;
     if let Some(h) = header
         && h != image.digest
     {
@@ -216,7 +307,58 @@ async fn push(
         image: dest.pinned(&image.digest),
         digest: image.digest.to_string(),
         tag,
+        key_id,
     })
+}
+
+/// Writes the encrypted copy of `image` to a new temporary layout and selects it there.
+async fn encrypt(
+    layout: &Layout,
+    image: &Selected,
+    kek: &Kek,
+    id: &KeyId,
+) -> anyhow::Result<(Layout, Selected)> {
+    let tmp = tempfile::tempdir()?;
+    let dst = tmp.path().join("encrypted");
+    let (src, manifest, out) = (layout.root.clone(), image.digest, dst.clone());
+    let (kek, id) = (Kek::from_slice(kek.as_bytes())?, id.clone());
+    eprintln!("encrypting the layers of {manifest}");
+    let made = tokio::task::spawn_blocking(move || encrypt_image(&src, &manifest, &out, &kek, &id))
+        .await?
+        .map_err(encrypt_error)?;
+    let encrypted = Layout::open(dst, Some(tmp))?;
+    let selected = encrypted.select()?;
+    if selected.digest != made.digest {
+        bail!(
+            "the encrypted layout names manifest {}, not {}",
+            selected.digest,
+            made.digest
+        );
+    }
+    Ok((encrypted, selected))
+}
+
+fn zstd_refusal(digest: &str) -> String {
+    format!(
+        "layer {digest} is zstd-compressed, and machines cannot decrypt zstd layers. Rebuild the \
+         image with gzip layers, for example with `docker buildx build --output \
+         type=docker,compression=gzip,force-compression=true .`, and push it again"
+    )
+}
+
+fn encrypt_error(e: EncryptError) -> anyhow::Error {
+    match e {
+        EncryptError::ZstdLayer { digest } => anyhow::anyhow!(zstd_refusal(&digest)),
+        EncryptError::AlreadyEncrypted { digest } => anyhow::anyhow!(
+            "layer {digest} is already encrypted; push takes an unencrypted image and encrypts it"
+        ),
+        e => anyhow::Error::new(e).context("encrypt the image"),
+    }
+}
+
+/// Whether `registry` is `host` in any spelling [`same_host`] accepts.
+fn in_registry_host(registry: &str, host: &str) -> bool {
+    same_host(registry.trim_end_matches('/'), host)
 }
 
 /// Repository names under the owner prefix: OCI path components joined by `/`.
@@ -571,13 +713,13 @@ impl<'a> Session<'a> {
         url.query_pairs_mut()
             .append_pair("digest", &d.digest.to_string());
         let file = tokio::fs::File::open(path).await?;
-        let resp = self
+        let req = self
             .req(Method::PUT, url)?
             .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, d.size)
-            .body(reqwest::Body::from(file))
-            .send()
-            .await?;
+            .header(CONTENT_LENGTH, d.size);
+        let resp = send_file(req, file, UPLOAD_IDLE)
+            .await
+            .with_context(|| format!("upload {}", d.digest))?;
         if resp.status() != StatusCode::CREATED {
             bail!("upload {}: {}", d.digest, reg_error(resp).await);
         }
@@ -620,7 +762,39 @@ impl<'a> Session<'a> {
         if !resp.status().is_success() {
             bail!("get manifest {d}: {}", reg_error(resp).await);
         }
-        Ok(Digest::of(&read_capped(resp).await?))
+        Ok(Digest::of(
+            &read_capped(resp, MAX_MANIFEST, "manifest").await?,
+        ))
+    }
+}
+
+/// Sends `file` as the body of `req`, with [`UPLOAD_LIMIT`] in place of the client's deadline.
+/// It fails when the file position stands still for `idle` and no answer comes.
+async fn send_file(
+    req: reqwest::RequestBuilder,
+    file: tokio::fs::File,
+    idle: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    // The clone shares the file position with the body that reqwest reads.
+    let mut probe = file.try_clone().await?.into_std().await;
+    let send = req
+        .timeout(UPLOAD_LIMIT)
+        .body(reqwest::Body::from(file))
+        .send();
+    tokio::pin!(send);
+    let (mut at, mut since) = (0, Instant::now());
+    loop {
+        tokio::select! {
+            resp = &mut send => return Ok(resp?),
+            () = tokio::time::sleep(idle / 4) => {
+                let now = probe.stream_position()?;
+                if now != at {
+                    (at, since) = (now, Instant::now());
+                } else if since.elapsed() >= idle {
+                    bail!("the registry took no data and sent no answer for {idle:?}");
+                }
+            }
+        }
     }
 }
 
@@ -633,6 +807,11 @@ fn digest_header(resp: &reqwest::Response) -> Option<Digest> {
 
 /// Formats an OCI distribution error answer: the status and the first error code and message.
 async fn reg_error(resp: reqwest::Response) -> String {
+    reg_error_within(resp, ERROR_READ).await
+}
+
+/// [`reg_error`], with the status alone when the body takes longer than `limit`.
+async fn reg_error_within(resp: reqwest::Response, limit: Duration) -> String {
     #[derive(Deserialize)]
     struct E {
         errors: Vec<Item>,
@@ -644,7 +823,9 @@ async fn reg_error(resp: reqwest::Response) -> String {
         message: String,
     }
     let status = resp.status();
-    let body = resp.bytes().await.unwrap_or_default();
+    let body = read_capped(resp, MAX_ERROR, "the registry error");
+    let body = tokio::time::timeout(limit, body).await;
+    let body = body.ok().and_then(Result::ok).unwrap_or_default();
     match serde_json::from_slice::<E>(&body) {
         Ok(E { errors }) if !errors.is_empty() => {
             let e = &errors[0];
@@ -678,9 +859,91 @@ mod tests {
         uploads: usize,
         /// Serve this instead of the stored manifest on GET.
         tampered: Option<Vec<u8>>,
+        /// Refuse a manifest with a layer that is not encrypted, as the Triton registry does.
+        encrypted_only: bool,
     }
 
     type Shared = Arc<Mutex<Store>>;
+
+    /// A file of `len` bytes, open for an upload.
+    async fn upload_file(dir: &Path, len: usize) -> tokio::fs::File {
+        let path = dir.join("blob");
+        std::fs::write(&path, vec![7u8; len]).unwrap();
+        tokio::fs::File::open(path).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_blob_upload_outlives_the_deadline_of_control_requests() {
+        // The registry takes the blob after 600 ms. The client's own deadline is 200 ms.
+        let app = axum::Router::new().fallback(|body: Bytes| async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            (S::CREATED, body.len().to_string())
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = upload_file(dir.path(), 4096).await;
+        let resp = send_file(http.put(&url), file, Duration::from_secs(30)).await;
+        assert_eq!(resp.unwrap().text().await.unwrap(), "4096");
+        // A control request on the same client still has its deadline.
+        assert!(http.put(&url).send().await.unwrap_err().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn an_error_answer_whose_body_never_comes_shows_the_status() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // The server sends the head of an error answer, promises a body and sends none.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = l.accept().await {
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let head = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 10\r\n\r\n";
+                socket.write_all(head.as_bytes()).await.unwrap();
+                held.push(socket);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = upload_file(dir.path(), 16).await;
+        let idle = Duration::from_secs(30);
+        let resp = send_file(reqwest::Client::new().put(&url), file, idle).await;
+        let shown = reg_error_within(resp.unwrap(), Duration::from_millis(300));
+        let shown = tokio::time::timeout(Duration::from_secs(10), shown).await;
+        assert_eq!(
+            shown.expect("the read must stop"),
+            "500 Internal Server Error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_blob_upload_fails() {
+        // The server accepts the connection, reads nothing and answers nothing.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = l.accept().await {
+                held.push(socket);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        // A blob larger than the socket buffers stalls mid-file; a small one stalls at its end.
+        for len in [64 * 1024 * 1024, 1024] {
+            let file = upload_file(dir.path(), len).await;
+            let req = reqwest::Client::new().put(&url);
+            let sent = send_file(req, file, Duration::from_millis(400));
+            let sent = tokio::time::timeout(Duration::from_secs(20), sent).await;
+            let err = sent.expect("the upload must give up").unwrap_err();
+            assert!(err.to_string().contains("took no data"), "{len}: {err}");
+        }
+    }
 
     /// A registry with Basic auth for `acct:tok` that hashes everything it stores itself.
     async fn registry(store: Shared) -> String {
@@ -750,6 +1013,12 @@ mod tests {
                 with_digest(S::CREATED, &actual)
             }
             (M::PUT, Some(("manifests", tag))) => {
+                if s.encrypted_only && !encrypted_layers(&body) {
+                    let msg = "this account accepts encrypted layers only: media type \
+                               application/vnd.oci.image.layer.v1.tar+encrypted";
+                    let e = serde_json::json!({"errors": [{"code": "DENIED", "message": msg}]});
+                    return (S::FORBIDDEN, e.to_string()).into_response();
+                }
                 let d = Digest::of(&body);
                 s.manifests.insert(tag.to_owned(), body.to_vec());
                 s.manifests.insert(d.to_string(), body.to_vec());
@@ -763,6 +1032,15 @@ mod tests {
             }
             _ => S::METHOD_NOT_ALLOWED.into_response(),
         }
+    }
+
+    fn encrypted_layers(manifest: &[u8]) -> bool {
+        let m: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+        m["layers"].as_array().unwrap().iter().all(|l| {
+            let t = l["mediaType"].as_str().unwrap();
+            t == triton_machine_image::encrypt::LAYER_TAR_ENCRYPTED
+                || t == triton_machine_image::encrypt::LAYER_TAR_GZIP_ENCRYPTED
+        })
     }
 
     fn write_blob(dir: &Path, bytes: &[u8]) -> Digest {
@@ -779,18 +1057,25 @@ mod tests {
     /// An OCI layout with one image. With `as_index`, the top entry is an index with an amd64
     /// manifest and an arm64 manifest that is not in the layout. Returns the manifest digest.
     fn layout(dir: &Path, as_index: bool) -> (Digest, Digest) {
+        layout_with(dir, as_index, "application/vnd.oci.image.layer.v1.tar")
+    }
+
+    const LAYER: &[u8] = b"not really a tar, the registry does not care";
+    const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+
+    fn layout_with(dir: &Path, as_index: bool, layer_type: &str) -> (Digest, Digest) {
         std::fs::create_dir_all(dir.join("blobs/sha256")).unwrap();
         std::fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
         let config =
             br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#;
-        let layer = b"not really a tar, the registry does not care";
+        let layer = LAYER;
         let cd = write_blob(dir, config);
         let ld = write_blob(dir, layer);
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schemaVersion": 2,
             "mediaType": OCI_MANIFEST,
             "config": desc("application/vnd.oci.image.config.v1+json", &cd, config.len()),
-            "layers": [desc("application/vnd.oci.image.layer.v1.tar", &ld, layer.len())],
+            "layers": [desc(layer_type, &ld, layer.len())],
         }))
         .unwrap();
         let md = write_blob(dir, &manifest);
@@ -818,14 +1103,31 @@ mod tests {
         Resolver::with_creds(Box::new(|_| Box::pin(async { Ok(None) }))).unwrap()
     }
 
+    /// Plain push arguments: `--no-encrypt` to the test registry.
     fn args(source: &Path, registry: &str) -> Args {
-        Args {
-            source: format!("oci:{}", source.display()),
-            name: None,
-            tag: None,
-            registry: registry.into(),
-            plain_http: false,
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            push: Args,
         }
+        let source = format!("oci:{}", source.display());
+        let cli = Cli::try_parse_from(["t", &source, "--registry", registry, "--no-encrypt"]);
+        let mut a = cli.unwrap().push;
+        a.name = None;
+        a.tag = None;
+        a.plain_http = false;
+        a
+    }
+
+    async fn push_as(
+        a: &Args,
+        owner: &str,
+        fallback: Option<&ApiCredential>,
+        key: Option<(&Kek, &KeyId)>,
+    ) -> anyhow::Result<Pushed> {
+        let source = prepare(a, owner).await?;
+        push(&resolver(), a, source, fallback, key).await
     }
 
     /// The API credential for the test registry at `host`.
@@ -840,14 +1142,9 @@ mod tests {
             let host = registry(store.clone()).await;
             let dir = tempfile::tempdir().unwrap();
             let (md, _) = layout(dir.path(), as_index);
-            let p = push(
-                &resolver(),
-                &args(dir.path(), &host),
-                "acct",
-                Some(&creds(&host)),
-            )
-            .await
-            .unwrap();
+            let p = push_as(&args(dir.path(), &host), "acct", Some(&creds(&host)), None)
+                .await
+                .unwrap();
             assert_eq!(p.image, format!("{host}/acct/app@{md}"));
             assert_eq!(p.tag, "v1");
             let s = store.lock().unwrap();
@@ -864,10 +1161,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         layout(dir.path(), false);
         let a = args(dir.path(), &host);
-        push(&resolver(), &a, "acct", Some(&creds(&host)))
+        push_as(&a, "acct", Some(&creds(&host)), None)
             .await
             .unwrap();
-        push(&resolver(), &a, "acct", Some(&creds(&host)))
+        push_as(&a, "acct", Some(&creds(&host)), None)
             .await
             .unwrap();
         assert_eq!(store.lock().unwrap().uploads, 2);
@@ -886,14 +1183,9 @@ mod tests {
             b"changed",
         )
         .unwrap();
-        let err = push(
-            &resolver(),
-            &args(dir.path(), &host),
-            "acct",
-            Some(&creds(&host)),
-        )
-        .await
-        .unwrap_err();
+        let err = push_as(&args(dir.path(), &host), "acct", Some(&creds(&host)), None)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string()
                 .contains(&format!("blob {ld} in the layout does not match")),
@@ -909,14 +1201,9 @@ mod tests {
         let host = registry(store).await;
         let dir = tempfile::tempdir().unwrap();
         layout(dir.path(), false);
-        let err = push(
-            &resolver(),
-            &args(dir.path(), &host),
-            "acct",
-            Some(&creds(&host)),
-        )
-        .await
-        .unwrap_err();
+        let err = push_as(&args(dir.path(), &host), "acct", Some(&creds(&host)), None)
+            .await
+            .unwrap_err();
         assert!(
             err.to_string().contains("the registry serves manifest"),
             "{err}"
@@ -928,7 +1215,7 @@ mod tests {
         let host = registry(Shared::default()).await;
         let dir = tempfile::tempdir().unwrap();
         layout(dir.path(), false);
-        let err = push(&resolver(), &args(dir.path(), &host), "acct", None)
+        let err = push_as(&args(dir.path(), &host), "acct", None, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("needs credentials"), "{err}");
@@ -956,11 +1243,146 @@ mod tests {
         let mut a = args(&tar_path, &host);
         a.name = None;
         a.tag = Some("prod".into());
-        let p = push(&resolver(), &a, "acct", Some(&creds(&host)))
+        let p = push_as(&a, "acct", Some(&creds(&host)), None)
             .await
             .unwrap();
         assert_eq!(p.image, format!("{host}/acct/app@{md}"));
         assert!(store.lock().unwrap().manifests.contains_key("prod"));
+    }
+
+    /// The layer key options inside a key packet, unwrapped with the KEK as CDH does.
+    fn unwrap_packet(packet: &str, kek: &Kek, kid: &KeyId) -> Vec<u8> {
+        use aes_gcm::aead::{Aead as _, KeyInit as _};
+        let packet: serde_json::Value =
+            serde_json::from_slice(&STANDARD.decode(packet).unwrap()).unwrap();
+        assert_eq!(packet["kid"], kid.as_str());
+        assert_eq!(packet["wrap_type"], "A256GCM");
+        let iv = STANDARD.decode(packet["iv"].as_str().unwrap()).unwrap();
+        let wrapped = STANDARD
+            .decode(packet["wrapped_data"].as_str().unwrap())
+            .unwrap();
+        aes_gcm::Aes256Gcm::new(kek.as_bytes().into())
+            .decrypt(aes_gcm::Nonce::from_slice(&iv), wrapped.as_slice())
+            .unwrap()
+    }
+
+    fn encrypting(dir: &Path, host: &str) -> (Args, Kek, KeyId) {
+        let mut a = args(dir, host);
+        a.no_encrypt = false;
+        let id = imagekey::key_id(OWNER, "default").unwrap();
+        (a, Kek::from_slice(&[4; 32]).unwrap(), id)
+    }
+
+    #[tokio::test]
+    async fn push_encrypts_every_layer_for_the_guest() {
+        use tokio::io::AsyncReadExt as _;
+        use triton_machine_image::encrypt::{
+            ANNOTATION_KEY_PACKET, ANNOTATION_PUBOPTS, LAYER_TAR_ENCRYPTED,
+        };
+        for as_index in [false, true] {
+            let store = Shared::default();
+            store.lock().unwrap().encrypted_only = true;
+            let host = registry(store.clone()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let (plain, ld) = layout(dir.path(), as_index);
+            let (a, kek, id) = encrypting(dir.path(), &host);
+            let p = push_as(&a, "acct", Some(&creds(&host)), Some((&kek, &id)))
+                .await
+                .unwrap();
+            assert_eq!(p.key_id.as_deref(), Some(id.as_str()));
+            let json = serde_json::to_value(&p).unwrap();
+            assert_eq!(json["key_id"], id.as_str());
+            let (stored, blobs) = {
+                let s = store.lock().unwrap();
+                (s.manifests["v1"].clone(), s.blobs.clone())
+            };
+            let stored = &stored;
+            assert_ne!(Digest::of(stored), plain);
+            assert_eq!(p.image, format!("{host}/acct/app@{}", Digest::of(stored)));
+            let m: serde_json::Value = serde_json::from_slice(stored).unwrap();
+            assert_eq!(m["mediaType"], OCI_MANIFEST);
+            let layers = m["layers"].as_array().unwrap();
+            assert_eq!(layers.len(), 1);
+            let layer = &layers[0];
+            assert_eq!(layer["mediaType"], LAYER_TAR_ENCRYPTED);
+            let ann: BTreeMap<String, String> =
+                serde_json::from_value(layer["annotations"].clone()).unwrap();
+            assert!(ann.contains_key(ANNOTATION_PUBOPTS));
+            // The stored blob opens with the KEK through the guest's decrypt call.
+            let ct = &blobs[layer["digest"].as_str().unwrap()];
+            assert_ne!(ct.as_slice(), LAYER);
+            let opts = unwrap_packet(&ann[ANNOTATION_KEY_PACKET], &kek, &id);
+            let (mut r, digest) =
+                ocicrypt_rs::encryption::async_decrypt_layer(ct.as_slice(), Some(&ann), &opts)
+                    .unwrap();
+            let mut out = Vec::new();
+            r.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, LAYER);
+            assert_eq!(digest, ld.to_string());
+            // The config travels unchanged; the plain layer never reaches the registry.
+            assert!(blobs.contains_key(m["config"]["digest"].as_str().unwrap()));
+            assert!(!blobs.contains_key(&ld.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_registry_refusal_of_a_plain_image_is_shown() {
+        let store = Shared::default();
+        store.lock().unwrap().encrypted_only = true;
+        let host = registry(store.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        layout(dir.path(), false);
+        let a = args(dir.path(), &host);
+        let e = push_as(&a, "acct", Some(&creds(&host)), None).await;
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.contains("without --no-encrypt"), "{e}");
+        assert!(
+            e.contains("DENIED this account accepts encrypted layers only"),
+            "{e}"
+        );
+        assert!(store.lock().unwrap().manifests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_encrypt_is_refused_for_the_machine_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        layout(dir.path(), false);
+        for r in [
+            DEFAULT_REGISTRY,
+            "Registry.OnTriton.io",
+            "registry.ontriton.io:443/",
+        ] {
+            let a = args(dir.path(), r);
+            let e = push_as(&a, "acct", None, None).await.unwrap_err();
+            assert!(
+                e.to_string().contains("accepts encrypted images only"),
+                "{e}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zstd_layer_is_refused_before_any_upload() {
+        let store = Shared::default();
+        let host = registry(store.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        layout_with(
+            dir.path(),
+            false,
+            "application/vnd.oci.image.layer.v1.tar+zstd",
+        );
+        let (a, kek, id) = encrypting(dir.path(), &host);
+        let e = push_as(&a, "acct", Some(&creds(&host)), Some((&kek, &id)))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("zstd") && e.contains("compression=gzip"), "{e}");
+        assert!(store.lock().unwrap().blobs.is_empty());
+        // The same words come from the encryption itself.
+        let mapped = encrypt_error(EncryptError::ZstdLayer {
+            digest: "sha256:00".into(),
+        });
+        assert!(mapped.to_string().contains("force-compression=true"));
     }
 
     #[test]

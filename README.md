@@ -16,14 +16,15 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 
 ## Registry
 
-`triton registry` gives Docker access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.
+`triton registry` gives Docker and other registry tools access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.
 
 ```bash
 ln -s "$(command -v triton)" "$(dirname "$(command -v triton)")/docker-credential-triton"
 triton registry login
-docker push registry.ontriton.io/<account>/app:v1
+docker pull registry.ontriton.io/<account>/app:v1
 ```
 
+- Push images with `triton machine image push`, which encrypts them first. See [Image push](#image-push). The registry refuses a `docker push` of a plain image.
 - `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key. It replaces the registry's `credHelpers` and `auths` entries under every spelling the config already has, such as `registry.ontriton.io:443` or another letter case. A different port is another registry. Each edit holds a lock on `config.json.lock` next to the real config file.
 - `docker-credential-triton` is the `triton` binary under another name. Docker runs it for each push and pull. It mints a short-lived push token and never writes it to disk.
 - `login` first checks that the API issues a token and that `docker-credential-triton` is on `PATH`. If the helper is missing, it prints the `ln -s` command and leaves the Docker config as it is. It refuses a registry other than `registry.ontriton.io`.
@@ -36,6 +37,26 @@ docker push registry.ontriton.io/<account>/app:v1
 ```bash
 triton registry token | docker login registry.ontriton.io -u <account> --password-stdin
 ```
+
+## Image push
+
+`triton machine image push` encrypts an image on your computer and pushes it to `registry.ontriton.io/<account>/`. A machine decrypts it inside the guest, after attestation.
+
+```bash
+docker pull nginx:1.27
+triton machine image push nginx:1.27
+triton machine image key list
+```
+
+- The source is a local Docker image or an OCI layout. Run `docker pull` first to push a public image.
+- Push encrypts the layer contents. The manifest and the image config stay readable, including the entrypoint, the environment and the labels.
+- Your image key is 32 random bytes. Push creates it on first use and saves it at `~/.config/triton/image-keys/<account>/default.key` with mode 0600. It also stores it in the KBS at `kbs:///<account>/image-key/default`, where only attested machines read it.
+- The KBS never returns the key to the CLI, so keep the local file. Without it, new pushes need a new key: pass `--image-key <tag>` to start one. Images that you pushed before keep working.
+- `--image-key-file` (or `TRITON_IMAGE_KEY_FILE`) reads the key from another file, for CI. Push never replaces a key that the KBS already holds.
+- The key goes to the KBS series that `--kbs-series` selects. Push again with another series to store the key there too.
+- Layers must be gzip or uncompressed. Rebuild zstd images with gzip layers.
+- A machine unpacks the image in guest memory, so guest memory bounds the image size.
+- `--no-encrypt` pushes a plain image to a local development registry. The machine registry refuses it.
 
 ## Build
 

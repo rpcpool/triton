@@ -27,6 +27,8 @@ use super::{floor, http};
 pub const MAX_VALUE: usize = 64 * 1024;
 /// The most resources that the KBS stores for one account.
 pub const MAX_RESOURCES: usize = 1000;
+/// The size of an `image-key` value.
+pub const IMAGE_KEY_LEN: usize = 32;
 /// The issuer that the KBS writer requires in a write ticket.
 pub const TICKET_ISSUER: &str = "https://api.ontriton.io";
 /// The longest write ticket that the KBS writer reads.
@@ -41,6 +43,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub enum Kind {
     Registry,
     Secret,
+    /// A 32-byte key that wraps the layer keys of an encrypted image.
+    ImageKey,
 }
 
 impl Kind {
@@ -48,6 +52,7 @@ impl Kind {
         match self {
             Kind::Registry => "registry",
             Kind::Secret => "secret",
+            Kind::ImageKey => "image-key",
         }
     }
 }
@@ -263,6 +268,11 @@ impl Writer {
     ) -> anyhow::Result<()> {
         ensure!(!value.is_empty(), "the value is empty");
         ensure!(
+            kind != Kind::ImageKey || value.len() == IMAGE_KEY_LEN,
+            "an image key is exactly {IMAGE_KEY_LEN} bytes, not {}",
+            value.len()
+        );
+        ensure!(
             value.len() <= MAX_VALUE,
             "the value is {} bytes; the KBS stores at most {MAX_VALUE} bytes",
             value.len()
@@ -406,6 +416,9 @@ async fn check(
         StatusCode::FORBIDDEN => {
             bail!("the KBS refused {method} {what}: the ticket is for another account")
         }
+        StatusCode::NOT_FOUND if kind == Kind::ImageKey => bail!(
+            "the KBS answered 404 for {method} {what}: this KBS release does not store image keys yet"
+        ),
         StatusCode::NOT_FOUND => bail!(
             "the KBS answered 404 for {method} {what}: this KBS release may not accept writes \
              or this resource type"
@@ -572,7 +585,10 @@ pub(crate) mod double {
     }
 
     fn checked(h: &HeaderMap, owner: &str, kind: &str, tag: &str) -> Result<(), StatusCode> {
-        if !valid_owner(owner) || !matches!(kind, "registry" | "secret") || !valid_name(tag) {
+        if !valid_owner(owner)
+            || !matches!(kind, "registry" | "secret" | "image-key")
+            || !valid_name(tag)
+        {
             return Err(StatusCode::NOT_FOUND);
         }
         if owner_of(h)? != owner {
@@ -752,6 +768,23 @@ mod tests {
         );
         assert!(w.delete(&t, A, Kind::Secret, "db").await.unwrap());
         assert!(!w.delete(&t, A, Kind::Secret, "db").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_image_key_is_32_bytes() {
+        let (w, store) = double::writer().await;
+        let t = double::ticket(A);
+        let e = w.put(&t, A, Kind::ImageKey, "default", vec![1; 31]);
+        assert!(e.await.unwrap_err().to_string().contains("exactly 32"));
+        w.put(&t, A, Kind::ImageKey, "default", vec![1; 32])
+            .await
+            .unwrap();
+        let key = (A.to_owned(), "image-key".to_owned(), "default".to_owned());
+        assert_eq!(store.lock().unwrap()[&key], vec![1; 32]);
+        assert_eq!(
+            uri(A, Kind::ImageKey, "v2"),
+            format!("kbs:///{A}/image-key/v2")
+        );
     }
 
     #[tokio::test]

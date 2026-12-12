@@ -43,9 +43,10 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
 toml = "0.9"
 triton-attest = { path = "../triton-attest" }
-triton-machine-image.workspace = true
+triton-machine-image = { workspace = true, features = ["encrypt"] }
 triton-shreds = { workspace = true, optional = true }
 x509-cert = { version = "0.3.0", features = ["pem"] }
+zeroize = "1"
 zstd = "0.13"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -58,6 +59,9 @@ tracing-journald = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 
 [dev-dependencies]
+# Decrypt pushed layers the way the guest does, in the push tests.
+aes-gcm = "0.10"
+ocicrypt-rs = { git = "https://github.com/confidential-containers/guest-components", rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a", default-features = false, features = ["async-io", "block-cipher-ring"] }
 # Only the test that an ES256 token and a P-256 key are refused.
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 axum = "0.8"
