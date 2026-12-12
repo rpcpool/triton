@@ -240,6 +240,18 @@ pub(super) async fn run(
         let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
         checked.url = url.clone();
         series::check_target(&target, &checked.series)?;
+        if let Some(named) = held.genesis_release_sums.get(&checked.series) {
+            let tag = &checked.genesis_release;
+            let have = session.signed.get(tag).map(|s| hex::encode(s.sums_sha256));
+            anyhow::ensure!(
+                have.as_ref() == Some(named),
+                "the signed trust document names the SHA256SUMS hash {named} for {tag}, the \
+                 genesis release of KBS series {}, and the verified SHA256SUMS of {tag} has the \
+                 hash {}: the release files are not the ones that the approval key holder named",
+                checked.series,
+                have.as_deref().unwrap_or("none")
+            );
+        }
         let pin = series::resolve_pin(
             args.genesis.as_deref(),
             file.kbs_genesis.as_ref(),
@@ -272,6 +284,7 @@ pub(super) async fn run(
             checked = judge(&now)?;
         }
     }
+    checked.approval_key = ground.trust_key.as_ref().map(|key| key.id.clone());
     verify::commit(&mut checked, &ground.floors, wanted)?;
     Ok(checked)
 }
@@ -1061,6 +1074,7 @@ mod tests {
         };
         let checked = run_fixture(&no_flags, &net, &ground).await.unwrap();
         assert_eq!(checked.pin, "matched");
+        assert_eq!(checked.approval_key.as_deref(), Some("test-only:v1"));
         // One read of the document gives the signed part and the hint.
         assert_eq!(
             net.calls(),
@@ -1163,7 +1177,8 @@ mod tests {
         // With a series flag it never reads the document, and a config pin still works.
         pin_in_config(&ground, &fixture_genesis());
         net.calls.borrow_mut().clear();
-        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(checked.approval_key, None);
         assert!(!net.calls().contains(&"trust document".to_owned()));
         assert!(!ground.trust.exists());
     }
@@ -1318,6 +1333,63 @@ mod tests {
             assert!(err.to_string().starts_with(&want), "{name}: {err:#}");
             assert!(!ground.floors.exists(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_signed_hash_of_the_genesis_release_files_binds_the_release() {
+        // The fixture release kbs-v0.1.0 has the SHA256SUMS hash 11..11.
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = signed_pin(1);
+        signed
+            .genesis_release_sums
+            .insert("a".into(), "11".repeat(32));
+        let (ground, net) = with_trust(dir.path(), &signed);
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(checked.pin, "matched");
+        // Other signed files under the same tag stop the run before the pin is accepted.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, mut net) = with_trust(dir.path(), &signed);
+        net.releases.insert(V1.into(), {
+            let mut other = loaded(V1, 0x11);
+            other.signed.sums_sha256 = [0x33; 32];
+            other
+        });
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the signed trust document names the SHA256SUMS hash {} for kbs-v0.1.0, the \
+                 genesis release of KBS series a, and the verified SHA256SUMS of kbs-v0.1.0 has \
+                 the hash {}: the release files are not the ones that the approval key holder \
+                 named",
+                "11".repeat(32),
+                "33".repeat(32)
+            )
+        );
+        assert!(!ground.floors.exists());
+        // A hash for another series changes nothing for this one.
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = signed_pin(1);
+        signed.genesis.insert("b".into(), OTHER.into());
+        signed
+            .genesis_release_sums
+            .insert("b".into(), "44".repeat(32));
+        let (ground, net) = with_trust(dir.path(), &signed);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // A hash that another run stores meanwhile binds this run too.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+        let mut newer = signed_pin(2);
+        newer
+            .genesis_release_sums
+            .insert("a".into(), "33".repeat(32));
+        store_meanwhile(&net, &ground, &newer);
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string().contains("names the SHA256SUMS hash"),
+            "{err}"
+        );
+        assert!(!ground.floors.exists());
     }
 
     #[tokio::test]
