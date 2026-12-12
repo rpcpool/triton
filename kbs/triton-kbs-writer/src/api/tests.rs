@@ -392,6 +392,158 @@ impl Harness {
     }
 }
 
+/// Sends `head` lines and `sent` as they are and returns the status. The request may stay open.
+async fn raw_put(addr: SocketAddr, path: &str, auth: &str, head: &str, sent: &[u8]) -> u16 {
+    let mut tcp = TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "PUT {path} HTTP/1.1\r\nHost: kbs.ontriton.io\r\nAuthorization: {auth}\r\n{head}\r\n\r\n"
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(sent).await.unwrap();
+    let mut raw = [0u8; 12];
+    let read = tokio::time::timeout(std::time::Duration::from_secs(10), tcp.read_exact(&mut raw));
+    read.await
+        .expect("no answer while the body is open")
+        .unwrap();
+    String::from_utf8_lossy(&raw[9..12]).parse().unwrap()
+}
+
+/// A value over the cap of its type is refused at the cap: 400 for an image key, whose length
+/// is fixed, and 413 for the other types. The writer reads no body that declares more.
+#[tokio::test]
+async fn a_value_over_the_cap_of_its_type_is_refused_at_the_cap() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let key = path(TEST_OWNER, "image-key", "default");
+    let secret = path(TEST_OWNER, "secret", "s");
+    let put = |p: &str, len: usize| {
+        let (p, auth, writer) = (p.to_owned(), auth.clone(), h.writer);
+        async move {
+            call(writer, "PUT", &p, Some(&auth), &vec![7; len])
+                .await
+                .status
+        }
+    };
+    for len in [33, MAX_VALUE, MAX_VALUE + 1, 4 * MAX_VALUE] {
+        assert_eq!(put(&key, len).await, 400, "an image key of {len} bytes");
+    }
+    assert_eq!(put(&secret, MAX_VALUE + 1).await, 413);
+    assert_eq!(put(&secret, 4 * MAX_VALUE).await, 413);
+    assert!(h.calls().is_empty() && h.stored().is_empty());
+    assert!(!h.index.join(TEST_OWNER).exists());
+
+    // A declared length over the cap gets its answer while no byte of the body has arrived.
+    let declared = |n: usize| format!("Content-Length: {n}");
+    assert_eq!(
+        raw_put(h.writer, &key, &auth, &declared(33), b"").await,
+        400
+    );
+    assert_eq!(
+        raw_put(h.writer, &key, &auth, &declared(1 << 40), b"").await,
+        400
+    );
+    let over = declared(MAX_VALUE + 1);
+    assert_eq!(raw_put(h.writer, &secret, &auth, &over, b"").await, 413);
+    // A chunked body has no length. The answer comes at the first byte over the cap.
+    let chunked = "Transfer-Encoding: chunked";
+    let chunk = |len: usize| {
+        [
+            format!("{len:x}\r\n").into_bytes(),
+            vec![7; len],
+            b"\r\n".to_vec(),
+        ]
+        .concat()
+    };
+    assert_eq!(
+        raw_put(h.writer, &key, &auth, chunked, &chunk(33)).await,
+        400
+    );
+    // One large frame ends the read as well: the writer keeps none of it.
+    for len in [4096, MAX_VALUE + 1] {
+        let frame = chunk(len);
+        assert_eq!(raw_put(h.writer, &key, &auth, chunked, &frame).await, 400);
+    }
+    let split = [chunk(32), chunk(1)].concat();
+    assert_eq!(raw_put(h.writer, &key, &auth, chunked, &split).await, 400);
+    let long = chunk(MAX_VALUE + 1);
+    assert_eq!(raw_put(h.writer, &secret, &auth, chunked, &long).await, 413);
+    assert!(h.calls().is_empty() && h.stored().is_empty());
+
+    // At the cap each type stores: 32 bytes chunked for the key, 64 KiB for a secret.
+    let whole = |len: usize| [chunk(len), b"0\r\n\r\n".to_vec()].concat();
+    let close = format!("{chunked}\r\nConnection: close");
+    assert_eq!(
+        raw_put(h.writer, &key, &auth, &close, &whole(32)).await,
+        204
+    );
+    assert_eq!(
+        raw_put(h.writer, &key, &auth, &close, &whole(31)).await,
+        400
+    );
+    assert_eq!(put(&secret, MAX_VALUE).await, 204);
+    assert_eq!(
+        h.stored()[&format!("{TEST_OWNER}/image-key/default")],
+        [7; 32]
+    );
+    assert_eq!(
+        h.stored()[&format!("{TEST_OWNER}/secret/s")].len(),
+        MAX_VALUE
+    );
+}
+
+/// An image key is exactly 32 bytes. Any other length stores nothing and marks nothing.
+#[tokio::test]
+async fn an_image_key_is_exactly_32_bytes() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let key = path(TEST_OWNER, "image-key", "default");
+    let name = format!("{TEST_OWNER}/image-key/default");
+    let put = |p: String, value: Vec<u8>| {
+        let auth = auth.clone();
+        let writer = h.writer;
+        async move { call(writer, "PUT", &p, Some(&auth), &value).await.status }
+    };
+    for len in [1, 16, 31, 33, 64, 4096] {
+        assert_eq!(put(key.clone(), vec![7; len]).await, 400, "{len} bytes");
+    }
+    assert_eq!(put(key.clone(), Vec::new()).await, 400);
+    assert!(h.calls().is_empty() && h.stored().is_empty());
+    assert!(!h.index.join(TEST_OWNER).exists());
+    assert_eq!(put(key.clone(), vec![7; 32]).await, 204);
+    assert_eq!(h.stored()[&name], [7; 32]);
+    // A stored key keeps its value when a put of another length comes.
+    for len in [31, 33] {
+        assert_eq!(put(key.clone(), vec![9; len]).await, 400, "{len} bytes");
+    }
+    assert_eq!(h.stored()[&name], [7; 32]);
+    assert_eq!(put(key.clone(), vec![9; 32]).await, 204);
+    assert_eq!(h.stored()[&name], [9; 32]);
+    // The ticket of another owner writes no key of this one.
+    let other = bearer(OTHER_OWNER);
+    let a = call(h.writer, "PUT", &key, Some(&other), &[1; 32]).await;
+    assert_eq!(a.status, 403);
+    // The other types take any length from one byte, as before.
+    for (kind, len) in [
+        ("secret", 31),
+        ("secret", 32),
+        ("secret", 33),
+        ("registry", 32),
+    ] {
+        let p = path(TEST_OWNER, kind, &format!("n{len}"));
+        assert_eq!(put(p, vec![1; len]).await, 204, "{kind} {len}");
+    }
+    // The list names the key under the rules of every type, and a delete removes it.
+    let list = h.list(TEST_OWNER).await;
+    assert_eq!(
+        list.body,
+        r#"{"resources":[{"type":"image-key","tag":"default"},{"type":"registry","tag":"n32"},{"type":"secret","tag":"n31"},{"type":"secret","tag":"n32"},{"type":"secret","tag":"n33"}]}"#
+    );
+    let a = call(h.writer, "DELETE", &key, Some(&auth), b"").await;
+    assert_eq!(a.status, 204);
+    assert!(!h.stored().contains_key(&name));
+    assert!(!h.index.join(TEST_OWNER).join("image-key").exists());
+}
+
 #[tokio::test]
 async fn write_list_delete() {
     let h = harness().await;

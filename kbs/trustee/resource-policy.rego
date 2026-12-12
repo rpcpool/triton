@@ -44,7 +44,7 @@ owner_ok if {
 
 path_ok if {
 	count(path) == 3
-	path[1] in {"registry", "secret"}
+	path[1] in {"image-key", "registry", "secret"}
 	is_string(path[2])
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
 }
