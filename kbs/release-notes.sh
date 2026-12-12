@@ -58,7 +58,7 @@ sha256sum -c --ignore-missing triton-kbs-checksums.txt
 ## 2. Signatures
 
 \`\`\`bash
-for f in SHA256SUMS triton-kbs-checksums.txt kbs-images.txt; do
+for f in SHA256SUMS triton-kbs-checksums.txt; do
   cosign verify-blob "\$f" --bundle "\$f.sigstore.json" \\
     --certificate-identity '$identity' \\
     --certificate-oidc-issuer '$issuer' \\
@@ -110,20 +110,12 @@ Launch parameters: $vcpus vCPUs, guest features \`$features\`, guest policy \`$p
 
 ## 6. Images
 
-The VM image \`$vm_image\` runs the KBS. The SNP hardware check image \`$snp_image\` checks the KBS on an SNP host.
+The VM image \`$vm_image\` runs the KBS. The SNP hardware check image \`$snp_image\` checks the KBS on an SNP host. \`kbs-vm-image.txt\` and \`kbs-snp-check-image.txt\` hold their digests. Pull and run them by digest.
 
-\`kbs-images.txt\` names both images by digest, one \`<name>@<digest>\` per line. Step 2 checks its signature, which uses an ECDSA P-384 key. That signed file binds the images to this release. Pull and run the images by the digests in it.
-
-\`\`\`bash
-cat kbs-images.txt
-grep -qxF '$vm_image'@\$(cat kbs-vm-image.txt) kbs-images.txt
-grep -qxF '$snp_image'@\$(cat kbs-snp-check-image.txt) kbs-images.txt
-\`\`\`
-
-\`cosign verify\` and the provenance attestation are two more checks of the images. Both use an ECDSA P-256 key. Use cosign v3.1.6 or later. An older \`cosign verify\` can accept the provenance attestation alone as an image signature ([GHSA-8984-84r5-8mvx](https://github.com/sigstore/cosign/security/advisories/GHSA-8984-84r5-8mvx)).
+Use cosign v3.1.6 or later. An older \`cosign verify\` can accept the provenance attestation alone as an image signature ([GHSA-8984-84r5-8mvx](https://github.com/sigstore/cosign/security/advisories/GHSA-8984-84r5-8mvx)).
 
 \`\`\`bash
-for ref in \$(cat kbs-images.txt); do
+for ref in '$vm_image'@\$(cat kbs-vm-image.txt) '$snp_image'@\$(cat kbs-snp-check-image.txt); do
   cosign verify "\$ref" \\
     --certificate-identity '$identity' \\
     --certificate-oidc-issuer '$issuer' \\
