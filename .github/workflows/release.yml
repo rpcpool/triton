@@ -191,7 +191,7 @@ jobs:
           set -euo pipefail
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$TAG"
           test "https://github.com/$GITHUB_WORKFLOW_REF" = "$identity"
-          cosign sign-blob --yes --bundle triton-checksums.txt.sigstore.json triton-checksums.txt
+          cosign sign-blob --yes --signing-algorithm ecdsa-sha2-384-nistp384 --bundle triton-checksums.txt.sigstore.json triton-checksums.txt
           cosign verify-blob triton-checksums.txt --bundle triton-checksums.txt.sigstore.json \
             --certificate-identity "$identity" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com

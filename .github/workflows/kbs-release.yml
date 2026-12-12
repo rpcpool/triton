@@ -517,7 +517,7 @@ jobs:
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/kbs-release.yml@refs/tags/$TAG"
           test "https://github.com/$GITHUB_WORKFLOW_REF" = "$identity"
           for f in SHA256SUMS triton-kbs-checksums.txt; do
-            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+            cosign sign-blob --yes --signing-algorithm ecdsa-sha2-384-nistp384 --bundle "$f.sigstore.json" "$f"
             cosign verify-blob "$f" --bundle "$f.sigstore.json" \
               --certificate-identity "$identity" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
