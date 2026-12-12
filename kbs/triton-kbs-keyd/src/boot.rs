@@ -122,11 +122,11 @@ pub fn read_floor(dir: &Path, me: &Identity) -> Result<Option<Floor>> {
 }
 
 /// Refuses `state` when its generation or its grant count is below the floor. It writes
-/// nothing.
-pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
+/// nothing. Returns whether `state` is the floor.
+pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<bool> {
     let at = (state.generation, state.grants);
     let Some(floor) = read_floor(dir, me)? else {
-        return Ok(());
+        return Ok(false);
     };
     let held = (floor.generation, floor.grants);
     // The grant count carries over each handoff, so neither value ever falls.
@@ -137,21 +137,27 @@ pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
             at.0, at.1, held.0, held.1
         )));
     }
-    Ok(())
+    Ok(at == held)
 }
 
-/// [`check_floor`], and then writes `state` as the floor and syncs it, also when the floor
-/// file holds it already: an earlier write may have failed after its rename.
+/// [`check_floor`], and then raises the floor to `state`. A floor file that holds `state`
+/// already is synced again with its directory: an earlier write may have failed after its rename.
 pub fn hold_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
     let at = (state.generation, state.grants);
-    check_floor(dir, me, state)?;
+    let path = floor_path(dir, me);
+    if check_floor(dir, me, state)? {
+        let synced = fs::File::open(&path).and_then(|f| f.sync_all());
+        return synced
+            .and_then(|()| sync_dir(dir))
+            .map_err(|e| Error::Io(path.display().to_string(), e));
+    }
     let floor = Floor {
         generation: at.0,
         grants: at.1,
         v: 1,
     };
     let json = serde_json::to_vec(&floor).map_err(|e| Error::Disk(e.to_string()))?;
-    write_atomic(&floor_path(dir, me), &json, true)
+    write_atomic(&path, &json, true)
 }
 
 /// Refuses genesis under a pre-release tag unless the host asked for it by name.

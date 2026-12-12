@@ -1746,8 +1746,20 @@ fn hold_floor_syncs_a_floor_that_already_holds_the_state() {
     assert!(boot::hold_floor(&f.dir, &me, &state).is_err());
     assert_eq!(f.disk.floor(), (0, 4));
     let synced = boot::DIR_SYNCS.get();
+    // The floor file is synced as it is: a full data area still boots.
+    use std::os::unix::fs::MetadataExt as _;
+    let path = f.dir.join(format!(
+        "seal-floor-{}.json",
+        hex::encode(&me.measurement[..16])
+    ));
+    let inode = std::fs::metadata(&path).unwrap().ino();
     boot::hold_floor(&f.dir, &me, &state).unwrap();
     assert!(boot::DIR_SYNCS.get() > synced);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(std::fs::read_dir(&f.dir).unwrap().count(), {
+        boot::hold_floor(&f.dir, &me, &state).unwrap();
+        std::fs::read_dir(&f.dir).unwrap().count()
+    });
     // A sync that fails again is an error again, and a state below the floor is still refused.
     boot::FAIL_DIR_SYNCS.set(1);
     assert!(boot::hold_floor(&f.dir, &me, &state).is_err());

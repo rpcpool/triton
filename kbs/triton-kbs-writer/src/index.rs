@@ -350,9 +350,9 @@ impl Index {
                 return Err(io::ErrorKind::NotFound.into());
             }
             create(&kind, &resource.tag)?;
-            self.sync(&kind)?;
         }
         if old {
+            self.sync(&kind)?;
             unlinkat(&kind, &*pending, AtFlags::empty())?;
             self.sync(&kind)?;
         }

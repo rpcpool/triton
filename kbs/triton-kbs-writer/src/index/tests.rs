@@ -403,3 +403,25 @@ fn a_confirm_whose_sync_fails_keeps_a_marker() {
     index.confirm(&r).unwrap();
     assert!(kind.join("a").is_file() && !kind.join(".a").exists());
 }
+
+/// A name with both markers may have a listed marker that is not on the disk yet. `confirm`
+/// syncs it before the pending marker goes.
+#[test]
+fn a_confirm_with_both_markers_syncs_before_the_pending_one_goes() {
+    let (dir, index) = Temp::new("both-sync");
+    let r = resource(OWNER, "secret", "a");
+    let kind = dir.0.join(OWNER).join("secret");
+    index.mark(&r).unwrap();
+    std::fs::write(kind.join("a"), "").unwrap();
+    index.fail_syncs(&kind, 1);
+    assert!(index.confirm(&r).is_err());
+    assert!(kind.join(".a").is_file() && kind.join("a").is_file());
+    let before = index.syncs();
+    index.confirm(&r).unwrap();
+    assert!(index.syncs() >= before + 2);
+    assert!(kind.join("a").is_file() && !kind.join(".a").exists());
+    // A listed name with no pending marker needs no sync.
+    let before = index.syncs();
+    index.confirm(&r).unwrap();
+    assert_eq!(index.syncs(), before);
+}
