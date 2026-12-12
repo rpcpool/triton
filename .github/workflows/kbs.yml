@@ -150,8 +150,8 @@ jobs:
           test -n "$rev"
           test "$rev" = "$tagged"
 
-      - name: Check Trustee's default policies and the pinned source patch
-        # The SNP signature does not cover these claims. The build applies exactly one patch.
+      - name: Check Trustee's default policies and the pinned source patches
+        # The SNP signature does not cover these claims. The build applies exactly the pinned patches.
         run: |
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
@@ -161,17 +161,21 @@ jobs:
             test "$attempt" -lt 3 && sleep $((attempt * 10))
           done
           git -C trustee checkout -q FETCH_HEAD
-          # The patch is the pinned file, it is the only one, and it applies to the pinned commit.
-          patch=kbs/trustee/es384-token-signer.patch
-          pinned=$(sed -n 's/^ *patchSha256 = "\([0-9a-f]\{64\}\)";$/\1/p' kbs/trustee/default.nix)
-          test -n "$pinned"
-          echo "$pinned  $patch" | sha256sum -c -
-          test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$patch"
-          grep -Fx '  patch = ./es384-token-signer.patch;' kbs/trustee/default.nix
-          grep -Fx '      patches = [ patch ];' kbs/trustee/default.nix
-          test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 1
-          git -C trustee apply --check "../$patch"
-          test "$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs "
+          # The patches are the pinned files, there is no other, and they apply to the pinned commit.
+          pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
+          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch)"
+          echo "$pinned" | sha256sum -c -
+          test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}')"
+          grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
+          grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
+          test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
+          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 2
+          touched=
+          for patch in $(echo "$pinned" | awk '{print $2}'); do
+            git -C trustee apply --check "../$patch"
+            touched="$touched$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')"
+          done
+          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs "
           ls trustee/attestation-service/src/ear_token/*.rego
           if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
@@ -180,7 +184,7 @@ jobs:
   trustee-patch:
     name: Patched Trustee token signer tests
     # The Nix build of Trustee runs no tests. This job runs the broker tests of the patched source,
-    # so a real ES384 token from a P-384 signer is issued and verified.
+    # so a real ES384 token from a P-384 signer is issued and verified, and the LocalFs tests.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -190,20 +194,20 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libssl-dev pkg-config
 
-      - name: Fetch the pinned Trustee commit and apply the pinned patch
+      - name: Fetch the pinned Trustee commit and apply the pinned patches
         run: |
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
-          pinned=$(sed -n 's/^ *patchSha256 = "\([0-9a-f]\{64\}\)";$/\1/p' kbs/trustee/default.nix)
-          test -n "$rev" && test -n "$pinned"
-          echo "$pinned  kbs/trustee/es384-token-signer.patch" | sha256sum -c -
+          pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
+          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 2
+          echo "$pinned" | sha256sum -c -
           git init -q trustee
           for attempt in 1 2 3; do
             git -C trustee fetch -q --depth 1 https://github.com/confidential-containers/trustee "$rev" && break
             test "$attempt" -lt 3 && sleep $((attempt * 10))
           done
           git -C trustee checkout -q FETCH_HEAD
-          git -C trustee apply ../kbs/trustee/es384-token-signer.patch
+          for patch in $(echo "$pinned" | awk '{print $2}'); do git -C trustee apply "../$patch"; done
 
       - name: Run the broker tests
         # The feature set is the one the image builds the AS with, less the gRPC binary.
@@ -215,6 +219,18 @@ jobs:
           cargo test --locked -p attestation-service --no-default-features --features snp-verifier --lib ear_token::broker 2>&1 | tee broker-tests.log
           grep -Fx 'test ear_token::broker::tests::test_issue_ear_with_p384_signer ... ok' broker-tests.log
           grep -Fx 'test ear_token::broker::tests::test_issue_and_validate_ear ... ok' broker-tests.log
+
+      - name: Run the LocalFs tests
+        # The feature set is the one that the image's KBS and AS build the storage crate with.
+        working-directory: trustee
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          cargo test --locked -p key-value-storage --lib local_fs 2>&1 | tee local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_overwrite_replaces_the_file ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_ignores_a_leftover_value_tmp ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
 
   plan:
     name: Plan parts

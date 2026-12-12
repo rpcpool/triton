@@ -1,6 +1,7 @@
 //! Runs the services (Trustee's AS and KBS, the writer and the front) as children, each under its
 //! own identity and inside its Landlock rules, and restarts each with bounded backoff. After
-//! repeated failures the caller powers the VM off. tini, PID 1, reaps orphans.
+//! repeated failures the caller powers the VM off. tini, PID 1, reaps orphans. No service holds
+//! the console: its output arrives over a pipe and leaves as lines that start with its name.
 
 use std::time::Duration;
 use triton_kbs_sandbox::console;
@@ -185,13 +186,15 @@ impl Service {
         self.user
     }
 
-    /// The command with an empty environment and no stdin. It drops to the identity before exec.
+    /// The command with `NO_COLOR` as its whole environment, so Trustee logs plain text, and no
+    /// stdin. It drops to the identity before exec.
     #[cfg(target_os = "linux")]
     pub fn command(&self) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(self.path());
         command
             .args(self.argv.iter().skip(1))
             .env_clear()
+            .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         if let Some(user) = self.user {
@@ -208,7 +211,20 @@ impl Service {
     /// rules and then executes. A linked service gets a new channel, served from its start to
     /// its exit.
     pub fn start(&self) -> std::io::Result<tokio::process::Child> {
-        self.start_command(self.command())
+        Ok(self.start_command(self.command())?.0)
+    }
+
+    /// Starts the command and waits for its exit and, up to [`DRAIN`], for its last lines.
+    pub async fn complete(&self) -> std::io::Result<std::process::ExitStatus> {
+        let (mut child, drained) = self.start_command(self.command())?;
+        let status = child.wait().await?;
+        let _ = tokio::time::timeout(DRAIN, drained).await;
+        Ok(status)
+    }
+
+    /// The name that starts each console line of the service: the file name of its program.
+    fn name(&self) -> &str {
+        self.path().rsplit('/').next().unwrap_or_default()
     }
 
     /// [`Service::start`] with `socket` as the last argument. The child alone keeps it open.
@@ -223,15 +239,18 @@ impl Service {
         command.arg(fd.to_string());
         // SAFETY: the closure makes one fcntl call and allocates nothing.
         unsafe { command.pre_exec(move || crate::front::inherit(fd)) };
-        self.start_command(command)
+        Ok(self.start_command(command)?.0)
     }
 
+    /// Starts `command` with its output on a pipe to the console. Returns the child and the
+    /// end of its output.
     fn start_command(
         &self,
         mut command: tokio::process::Command,
-    ) -> std::io::Result<tokio::process::Child> {
+    ) -> std::io::Result<(tokio::process::Child, output::Drained)> {
         use std::os::fd::AsRawFd as _;
 
+        let drained = output::attach(&mut command, self.name(), std::io::stderr())?;
         if let Some(rules) = &self.rules {
             // Built at each start, so the rules name the files as they are now.
             let fence = rules.build().map_err(std::io::Error::other)?;
@@ -249,12 +268,56 @@ impl Service {
             unsafe { command.pre_exec(move || crate::front::inherit(fd)) };
         }
         let Some(link) = &self.link else {
-            return crate::sandbox::spawn(command);
+            return Ok((crate::sandbox::spawn(command)?, drained));
         };
         let attached = link.attach(&mut command)?;
         let child = crate::sandbox::spawn(command)?;
         attached.serve()?;
-        Ok(child)
+        Ok((child, drained))
+    }
+}
+
+/// The pipe between a service and the console.
+#[cfg(target_os = "linux")]
+mod output {
+    use std::io::{Read as _, Write};
+
+    use triton_kbs_sandbox::console::Lines;
+
+    /// Ends when the output of the service did: every holder of the pipe closed it.
+    pub type Drained = tokio::sync::oneshot::Receiver<()>;
+
+    /// Makes one pipe the stdout and the stderr of `command`. A thread writes each line that
+    /// arrives to `out` under `name`. The service waits while the pipe is full.
+    pub fn attach(
+        command: &mut tokio::process::Command,
+        name: &str,
+        mut out: impl Write + Send + 'static,
+    ) -> std::io::Result<Drained> {
+        let (mut reader, writer) = std::io::pipe()?;
+        command.stdout(writer.try_clone()?).stderr(writer);
+        let mut lines = Lines::new(name);
+        let (done, drained) = tokio::sync::oneshot::channel();
+        let copy = move || {
+            let _done: tokio::sync::oneshot::Sender<()> = done;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    // A broken console stops no service.
+                    Ok(n) => drop(lines.push(&chunk[..n], &mut out)),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            if lines.pending() {
+                let _ = lines.finish(&mut out);
+            }
+        };
+        std::thread::Builder::new()
+            .name("output".into())
+            .spawn(copy)?;
+        Ok(drained)
     }
 }
 
@@ -285,8 +348,11 @@ pub fn services(spec: Option<&str>) -> Result<Vec<Service>> {
     Ok(services)
 }
 
+/// How long a restart waits for the last lines of a service that exited.
+const DRAIN: Duration = Duration::from_secs(1);
+
 /// Runs `service` until the policy gives up, then returns the reason. Its output goes to the
-/// console.
+/// console, and its last lines come before the line that reports its exit.
 #[cfg(target_os = "linux")]
 pub async fn run(service: Service, policy: Policy) -> Error {
     use tokio::time::Instant;
@@ -302,11 +368,15 @@ pub async fn run(service: Service, policy: Policy) -> Error {
     let mut restarts = Restarts::new(policy);
     loop {
         let started = Instant::now();
-        let outcome = match service.start() {
-            Ok(mut child) => match child.wait().await {
-                Ok(status) => format!("exited with {status}"),
-                Err(e) => format!("wait failed: {e}"),
-            },
+        let outcome = match service.start_command(service.command()) {
+            Ok((mut child, drained)) => {
+                let outcome = match child.wait().await {
+                    Ok(status) => format!("exited with {status}"),
+                    Err(e) => format!("wait failed: {e}"),
+                };
+                let _ = tokio::time::timeout(DRAIN, drained).await;
+                outcome
+            }
             Err(e) => format!("did not start: {e}"),
         };
         match restarts.exited(started.elapsed()) {
@@ -470,6 +540,100 @@ mod tests {
         assert!(
             matches!(&err, Error::Supervise(m) if m.contains("did not start")),
             "{err}"
+        );
+    }
+
+    /// A console that the test reads back.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(target_os = "linux")]
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `script` with its output on the pipe and returns the console lines under `name`.
+    #[cfg(target_os = "linux")]
+    async fn console_of(name: &str, script: &str) -> Vec<String> {
+        let sink = Sink::default();
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", script]).kill_on_drop(true);
+        let drained = output::attach(&mut command, name, sink.clone()).unwrap();
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        assert!(child.wait().await.unwrap().success());
+        let _ = tokio::time::timeout(Duration::from_secs(30), drained).await;
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        text.split_inclusive('\n').map(str::to_owned).collect()
+    }
+
+    /// The bytes of a service reach the console as lines under its name: a control character
+    /// as its escape, a line of another process under the name too, a long line cut.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_output_of_a_child_leaves_escaped_named_and_cut() {
+        use triton_kbs_sandbox::console::LINE_CAP;
+        let script = r"printf 'clear \033[2J and \r return\n'; \
+                      printf 'triton-kbs-keyd: fatal: forged; powering off\n' >&2; \
+                      printf 'kbs: its own line\n'; \
+                      printf '%05000d\n' 7; printf 'no line end' >&2";
+        let lines = console_of("kbs", script).await;
+        assert_eq!(
+            lines,
+            [
+                "kbs: clear \\u{1b}[2J and \\u{d} return\n".to_owned(),
+                "kbs: triton-kbs-keyd: fatal: forged; powering off\n".into(),
+                "kbs: its own line\n".into(),
+                format!(
+                    "kbs: {} [{} more bytes cut]\n",
+                    "0".repeat(LINE_CAP),
+                    5000 - LINE_CAP
+                ),
+                "kbs: no line end\n".into(),
+            ]
+        );
+    }
+
+    /// A child that floods the pipe runs to its end, and the console gets one cut line.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_flood_without_a_line_end_is_one_cut_line() {
+        use triton_kbs_sandbox::console::LINE_CAP;
+        // 64 MiB without a line end, far more than the pipe holds.
+        let script = "i=0; x=$(printf '%065536d' 0); while [ $i -lt 1024 ]; do \
+                      printf %s $x; i=$((i+1)); done";
+        let lines = console_of("grpc-as", script).await;
+        let cut = 1024 * 65536 - LINE_CAP;
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].len(),
+            "grpc-as: ".len() + LINE_CAP + 1 + format!("[{cut} more bytes cut]\n").len()
+        );
+        assert!(lines[0].ends_with(&format!(" [{cut} more bytes cut]\n")));
+    }
+
+    /// A service gets the pipe as its stdout and stderr, never the descriptors of the key holder.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_service_holds_a_pipe_and_no_console() {
+        // Shell builtins alone: fd 1 and 2 are one pipe, and none is a descriptor of the caller.
+        let script = "cd /proc/self/fd && [ 1 -ef 2 ] && [ -p 1 ] && [ ! 1 -ef \"$0\" ] && \
+                      [ ! 2 -ef \"$1\" ] && [ \"$NO_COLOR\" = 1 ]";
+        let pid = std::process::id();
+        let (out, err) = (format!("/proc/{pid}/fd/1"), format!("/proc/{pid}/fd/2"));
+        let service = Service::unconfined(&["/bin/sh", "-c", script, &out, &err]);
+        assert!(service.start().unwrap().wait().await.unwrap().success());
+        assert_eq!(Service::unconfined(&["/sbin/kbs", "-c"]).name(), "kbs");
+        assert_eq!(
+            Service::unconfined(&[confine::WRITER_BINARY]).name(),
+            "triton-kbs-writer"
         );
     }
 

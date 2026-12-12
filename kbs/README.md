@@ -31,7 +31,7 @@ The writer keeps one empty marker file for each resource name on the data disk, 
 
 - A put of a new name makes the pending marker `.<tag>`, stores the value in Trustee and then replaces the marker with the listed marker `<tag>`.
 - A delete deletes the value in Trustee and then removes the marker. The marker stays as it is until Trustee confirms the delete.
-- Trustee's store and the index share the data disk. After Trustee confirms a put or a delete, the writer syncs that file system. It changes the marker and answers 204 after the sync.
+- Trustee writes a value to a temporary file, syncs it and renames it over the stored one. It confirms a put or a delete after it synced the directory. A stop of the VM leaves the old value or the new one.
 - The list returns the listed names alone. A name appears in it only after Trustee stored its value.
 - A failed put of a new name leaves it pending. A put of the name stores and lists it, and a delete removes it.
 - A failed delete leaves a stored name listed, because Trustee may still serve its value. A repeated delete removes it.

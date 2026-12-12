@@ -818,7 +818,7 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
             service = service.linked(link.clone());
         }
         let io = |e| Error::Io(format!("confined probe as {}", user.name), e);
-        let status = service.start().map_err(io)?.wait().await.map_err(io)?;
+        let status = service.complete().await.map_err(io)?;
         if !status.success() {
             return Err(Error::Supervise(format!(
                 "test probe: confined {}: {status}",
@@ -831,7 +831,7 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
         let argv = [SELF, ARG, user.name, SANDBOXED].map(str::to_owned).into();
         let io = |e| Error::Io(format!("sandboxed probe as {}", user.name), e);
         let service = Service::as_service(argv, user);
-        let status = service.start().map_err(io)?.wait().await.map_err(io)?;
+        let status = service.complete().await.map_err(io)?;
         // The front, the writer and the verifier end at a call that their own allow filter kills.
         use std::os::unix::process::ExitStatusExt as _;
         let own = [confine::FRONT, confine::WRITER, confine::RELVERIFY].contains(&user);
