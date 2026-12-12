@@ -105,7 +105,13 @@ impl Reference {
 
 /// Loopback hosts, which the client reaches over plain HTTP.
 fn is_local(host: &str) -> bool {
-    host.starts_with("localhost") || host.starts_with("127.0.0.1")
+    let (name, port) = match host.strip_prefix("[::1]") {
+        Some(rest) => ("[::1]", rest),
+        None => host.split_at(host.find(':').unwrap_or(host.len())),
+    };
+    let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(digits);
+    port_ok && (name == "[::1]" || name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1220,6 +1226,34 @@ mod tests {
         .unwrap();
         for host in ["other.example:443", "Other.Example", "OTHER.EXAMPLE:443"] {
             assert_eq!(creds_from_config(&cfg, host).await.unwrap(), None, "{host}");
+        }
+    }
+
+    #[test]
+    fn only_loopback_hosts_use_plain_http() {
+        let scheme = |host: &str| {
+            let r = Reference::parse(&format!("{host}/acct/app:v1")).unwrap();
+            let url = r.url(false);
+            url.split_once("://").unwrap().0.to_owned()
+        };
+        for host in [
+            "localhost",
+            "LocalHost:5000",
+            "127.0.0.1:5000",
+            "[::1]:5000",
+            "[::1]",
+        ] {
+            assert_eq!(scheme(host), "http", "{host}");
+        }
+        for host in [
+            "localhost.example.com",
+            "127.0.0.1.example.com",
+            "localhostx:5000",
+            "127.0.0.10",
+            "localhost:5000x",
+            "[::1]x",
+        ] {
+            assert_eq!(scheme(host), "https", "{host}");
         }
     }
 
