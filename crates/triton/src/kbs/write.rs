@@ -187,19 +187,8 @@ impl Writer {
             .host_str()
             .with_context(|| format!("the KBS URL {base:?} names no host"))?
             .to_owned();
-        let verifier = Arc::new(GenesisLeaf {
-            ca_pub: ca_pub(&checked.ca_certificate)?,
-            host,
-            leaves: checked.leaves.clone(),
-            algorithms: rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        });
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        let ca_pub = ca_pub(&checked.ca_certificate)?;
+        let tls = tls(GenesisLeaf::new(ca_pub, host, checked.leaves.clone()))?;
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
@@ -437,6 +426,17 @@ fn ca_pub(pem: &str) -> anyhow::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(spki))
 }
 
+/// The TLS settings of the writer connection: the provider of the verification connection.
+fn tls(verifier: GenesisLeaf) -> anyhow::Result<rustls::ClientConfig> {
+    Ok(
+        rustls::ClientConfig::builder_with_provider(super::verify::provider())
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
+    )
+}
+
 /// Accepts a leaf only if the genesis CA key signed it, it names the KBS host and it is one of
 /// the leaves that the verification run checked against the release policy.
 #[derive(Debug)]
@@ -448,6 +448,16 @@ struct GenesisLeaf {
 }
 
 impl GenesisLeaf {
+    /// A verifier that checks handshake signatures as the verification connection does.
+    fn new(ca_pub: String, host: String, leaves: Vec<Vec<u8>>) -> Self {
+        Self {
+            ca_pub,
+            host,
+            leaves,
+            algorithms: super::verify::provider().signature_verification_algorithms,
+        }
+    }
+
     fn check(&self, leaf: &[u8]) -> Result<(), rustls::Error> {
         check_issued_by(leaf, &self.ca_pub)
             .map_err(|e| rustls::Error::General(format!("the KBS leaf: {e}")))?;
@@ -696,6 +706,25 @@ mod tests {
     const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
     const B: &str = "0b7d3c2a-1e4f-4a8b-9c6d-5e2f1a0b3c4d";
     const AUD: &str = double::AUDIENCE;
+
+    #[test]
+    fn the_writer_handshake_accepts_only_ecdsa_p384_sha384_on_secp384r1() {
+        let verifier = GenesisLeaf::new(String::new(), "kbs-a.ontriton.io".into(), Vec::new());
+        assert_eq!(
+            verifier.supported_verify_schemes(),
+            [SignatureScheme::ECDSA_NISTP384_SHA384]
+        );
+        let config = tls(verifier).unwrap();
+        let provider = config.crypto_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [rustls::NamedGroup::secp384r1]);
+        assert_eq!(
+            provider
+                .signature_verification_algorithms
+                .supported_schemes(),
+            [SignatureScheme::ECDSA_NISTP384_SHA384]
+        );
+    }
 
     #[test]
     fn names_follow_the_contract() {

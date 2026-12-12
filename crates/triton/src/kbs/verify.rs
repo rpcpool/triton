@@ -887,7 +887,7 @@ static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
 };
 
 /// The rustls provider for the KBS connection. It agrees keys on secp384r1 only.
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(super) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
         signature_verification_algorithms: SIGNATURES,
         kx_groups: vec![rustls::crypto::ring::kx_group::SECP384R1],

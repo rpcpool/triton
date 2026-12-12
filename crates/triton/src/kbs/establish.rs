@@ -128,6 +128,9 @@ fn named_releases(session: &Session) -> anyhow::Result<Vec<String>> {
     Ok(tags)
 }
 
+/// The most releases that one series may name. Each one costs reads before any signature check.
+const MAX_RELEASES: usize = 16;
+
 /// The releases that this run accepts: the ones the KBS names, each with verified signed files.
 /// `only` is `--release`. When it lists tags, a named release outside it stops the run.
 async fn accepted(
@@ -142,6 +145,12 @@ async fn accepted(
             only.join(", ")
         );
     }
+    anyhow::ensure!(
+        tags.len() <= MAX_RELEASES,
+        "this KBS names {} releases in its genesis record and handoff chain, and this triton \
+         reads at most {MAX_RELEASES}. Nothing was fetched",
+        tags.len()
+    );
     let mut loaded = Vec::new();
     for tag in tags {
         let one = net
@@ -913,6 +922,49 @@ mod tests {
         let net = Fake::with(missing.session.clone(), &[(V1, 0x11)]);
         let err = accepted(&mut missing.session, &[], &net).await.unwrap_err();
         assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
+    }
+
+    /// The session of [`upgraded`] with a chain whose entries name `count` successor releases.
+    fn naming(count: usize) -> Session {
+        let mut session = upgraded().session;
+        let mut chain = Chain::from_json(&session.handoffs).unwrap();
+        let link = chain.records[0].clone();
+        let entry = SuccessorEntry::from_canonical_json(&link.entry).unwrap();
+        chain.records = (0..count)
+            .map(|i| {
+                let mut entry = entry.clone();
+                entry.release = ReleaseTag::parse(&format!("kbs-v0.2.{i}")).unwrap();
+                Link {
+                    entry: entry.canonical_json().unwrap(),
+                    ..link.clone()
+                }
+            })
+            .collect();
+        session.handoffs = chain.to_json().unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_names_too_many_releases_gets_no_release_read() {
+        // The genesis release and 15 successors are read.
+        let mut session = naming(MAX_RELEASES - 1);
+        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
+        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
+        assert_eq!(
+            net.calls(),
+            [format!("release {V1}"), "release kbs-v0.2.0".to_owned()]
+        );
+        // One more stops the run before any read.
+        let mut session = naming(MAX_RELEASES);
+        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
+        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "this KBS names 17 releases in its genesis record and handoff chain, and this \
+             triton reads at most 16. Nothing was fetched"
+        );
+        assert!(net.calls().is_empty());
     }
 
     #[tokio::test]
