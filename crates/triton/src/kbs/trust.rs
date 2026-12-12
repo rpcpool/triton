@@ -79,6 +79,9 @@ pub struct Signed {
     /// The genesis hash of each series, 128 hex characters.
     #[serde(default)]
     pub genesis: BTreeMap<String, String>,
+    /// The SHA-256 of `SHA256SUMS` of the genesis release of a series, 64 hex characters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub genesis_release_sums: BTreeMap<String, String>,
     /// The lowest generation that the KBS of each series may present.
     #[serde(default)]
     pub min_generation: BTreeMap<String, u64>,
@@ -120,6 +123,16 @@ impl Signed {
             triton_attest::series::check_label(label).context("genesis")?;
             triton_attest::genesis::parse_pin(hash)
                 .with_context(|| format!("genesis of series {label}"))?;
+        }
+        for (label, sums) in &self.genesis_release_sums {
+            ensure!(
+                self.genesis.contains_key(label),
+                "genesis_release_sums names series {label}, and genesis does not"
+            );
+            ensure!(
+                sums.len() == 64 && sums.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "genesis_release_sums of series {label} is not 64 lowercase hex characters"
+            );
         }
         for label in self.min_generation.keys() {
             triton_attest::series::check_label(label).context("min_generation")?;
@@ -225,6 +238,8 @@ pub struct Held {
     #[serde(default)]
     pub genesis: BTreeMap<String, String>,
     #[serde(default)]
+    pub genesis_release_sums: BTreeMap<String, String>,
+    #[serde(default)]
     pub min_generation: BTreeMap<String, u64>,
     #[serde(default)]
     pub min_tcb: BTreeMap<String, Min>,
@@ -244,6 +259,20 @@ impl Held {
                     path.display()
                 ),
                 _ => drop(self.genesis.insert(label.clone(), hash.clone())),
+            }
+        }
+        for (label, sums) in &signed.genesis_release_sums {
+            match self.genesis_release_sums.get(label) {
+                Some(held) if held != sums => bail!(
+                    "the trust document {url} gives the SHA256SUMS hash {sums} for the genesis \
+                     release of KBS series {label}, and this client recorded {held} for it in \
+                     {}: the genesis release of a series never changes",
+                    path.display()
+                ),
+                _ => drop(
+                    self.genesis_release_sums
+                        .insert(label.clone(), sums.clone()),
+                ),
             }
         }
         for (label, min) in &signed.min_generation {
@@ -303,7 +332,11 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("sync {}", dir.display()))
 }
 
+/// The date of a time, or the number for a time after the year 9999.
 fn date(unix: u64) -> String {
+    if unix > MAX_NOT_AFTER {
+        return format!("unix time {unix}");
+    }
     humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(unix)).to_string()
 }
 
@@ -488,6 +521,39 @@ pub fn settle(
     }
 }
 
+/// Everything held now: the copy under `root` as another run may have left it, joined with
+/// `held` of this run. A copy that is missing, unreadable or unverified stops the run.
+pub fn reread(key: &Key, url: &str, root: &Path, held: &Held) -> anyhow::Result<Held> {
+    let dir = root.join(key.folder()?);
+    let path = dir.join(FILE);
+    let gone = || {
+        format!(
+            "cannot read {} again, the verified copy of the trust document {url} that this \
+             run stands on. Run the command again",
+            path.display()
+        )
+    };
+    let lock = std::fs::File::open(dir.join(LOCK)).with_context(gone)?;
+    lock.lock().with_context(gone)?;
+    let state: State =
+        serde_json::from_slice(&std::fs::read(&path).with_context(gone)?).with_context(gone)?;
+    let (_, copy) = verified(key, &state.signed, &state.signature, url).with_context(gone)?;
+    let mut now = state.held;
+    now.absorb(&copy, &path, url)?;
+    let own = Signed {
+        genesis: held.genesis.clone(),
+        genesis_release_sums: held.genesis_release_sums.clone(),
+        min_generation: held.min_generation.clone(),
+        min_tcb: held.min_tcb.clone(),
+        not_after: None,
+        revoked: held.revoked.iter().cloned().collect(),
+        seq: state.seq,
+        v: 1,
+    };
+    now.absorb(&own, &path, url)?;
+    Ok(now)
+}
+
 /// What a newer signed part must keep from `previous`. The offline tool checks it.
 pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
     ensure!(
@@ -500,6 +566,12 @@ pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
         ensure!(
             next.genesis.get(label) == Some(hash),
             "the genesis of series {label} is changed or missing: the previous document gives {hash}"
+        );
+    }
+    for (label, sums) in &previous.genesis_release_sums {
+        ensure!(
+            next.genesis_release_sums.get(label) == Some(sums),
+            "genesis_release_sums of series {label} is changed or missing: the previous document gives {sums}"
         );
     }
     for (label, min) in &previous.min_generation {
@@ -553,6 +625,7 @@ pub(crate) mod tests {
     pub fn signed(seq: u64) -> Signed {
         Signed {
             genesis: BTreeMap::new(),
+            genesis_release_sums: BTreeMap::new(),
             min_generation: BTreeMap::new(),
             min_tcb: BTreeMap::new(),
             not_after: None,
@@ -629,6 +702,37 @@ pub(crate) mod tests {
         s.not_after = Some(MAX_NOT_AFTER);
         s.validate().unwrap();
         assert_eq!(date(MAX_NOT_AFTER), "9999-12-31T23:59:59Z");
+        // The hash of the genesis release files sits after the genesis hash of its series.
+        let mut bound = signed(1);
+        bound.genesis.insert("a".into(), G1.into());
+        bound
+            .genesis_release_sums
+            .insert("a".into(), "0a".repeat(32));
+        let json = bound.canonical_json().unwrap();
+        assert_eq!(
+            String::from_utf8(json.clone()).unwrap(),
+            format!(
+                r#"{{"genesis":{{"a":"{G1}"}},"genesis_release_sums":{{"a":"{}"}},"min_generation":{{}},"min_tcb":{{}},"revoked":[],"seq":1,"v":1}}"#,
+                "0a".repeat(32)
+            )
+        );
+        assert_eq!(Signed::from_canonical_json(&json).unwrap(), bound);
+        // A hash needs the genesis of its series and 64 lowercase hex characters.
+        for (label, sums) in [
+            ("b", "0a".repeat(32)),
+            ("a", "0A".repeat(32)),
+            ("a", "0a".repeat(31)),
+        ] {
+            let mut bad = bound.clone();
+            bad.genesis_release_sums = BTreeMap::from([(label.to_owned(), sums)]);
+            assert!(bad.canonical_json().is_err(), "{label}");
+        }
+        let empty = String::from_utf8(signed(1).canonical_json().unwrap()).unwrap();
+        let empty = empty.replace(
+            "\"min_generation\"",
+            "\"genesis_release_sums\":{},\"min_generation\"",
+        );
+        assert!(Signed::from_canonical_json(empty.as_bytes()).is_err());
         // Without an expiry the key is absent.
         let plain = signed(1).canonical_json().unwrap();
         assert_eq!(
@@ -707,6 +811,34 @@ pub(crate) mod tests {
         assert_eq!(revoked, ["kbs-v0.1.0", "kbs-v0.2.0"]);
         // A run without the network stands on the same united data.
         assert_eq!(settle_at(dir.path(), None, NOW).unwrap(), held);
+    }
+
+    #[test]
+    fn the_hash_of_a_genesis_release_is_held_and_never_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |seq: u64, sums: Option<&str>| {
+            let mut s = full(seq);
+            if let Some(sums) = sums {
+                s.genesis_release_sums.insert("a".into(), sums.repeat(32));
+            }
+            body(&s)
+        };
+        // A later document may add the hash.
+        settle_at(dir.path(), Some(with(1, None)), NOW).unwrap();
+        let held = settle_at(dir.path(), Some(with(2, Some("0a"))), NOW).unwrap();
+        assert_eq!(held.genesis_release_sums["a"], "0a".repeat(32));
+        let before = std::fs::read(file(dir.path())).unwrap();
+        // Another hash for the series stops, and the copy stays.
+        let err = settle_at(dir.path(), Some(with(3, Some("0b"))), NOW).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the genesis release of a series never changes"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(file(dir.path())).unwrap(), before);
+        // A document without the hash does not remove it from what this client holds.
+        let held = settle_at(dir.path(), Some(with(3, None)), NOW).unwrap();
+        assert_eq!(held.genesis_release_sums["a"], "0a".repeat(32));
     }
 
     #[test]
@@ -796,7 +928,17 @@ pub(crate) mod tests {
             assert!(err.contains("has a time in the future"), "{err}");
             assert_eq!(std::fs::read(file(dir.path())).unwrap(), before);
         }
-        // A stripped document names the cause.
+        // A damaged copy with a time that no date holds stops with a message.
+        let text = std::fs::read_to_string(file(dir.path())).unwrap();
+        for late in [MAX_NOT_AFTER + 1, u64::MAX] {
+            let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+            state["fetched_at"] = late.into();
+            std::fs::write(file(dir.path()), serde_json::to_vec(&state).unwrap()).unwrap();
+            let err = settle_at(dir.path(), None, NOW).unwrap_err().to_string();
+            let want = format!("has a time in the future, unix time {late}, so");
+            assert!(err.contains(&want), "{err}");
+        }
+        std::fs::write(file(dir.path()), &before).unwrap();
         let err = settle_at(
             dir.path(),
             Some(br#"{"series":"a"}"#.to_vec()),

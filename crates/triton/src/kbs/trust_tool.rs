@@ -24,7 +24,8 @@ pub enum Command {
 #[derive(clap::Args)]
 pub struct BuildArgs {
     /// The input, as TOML: `seq`, optional `not_after`, `revoked`, and the tables `genesis`,
-    /// `min_generation` and `min_tcb.<product>` with bl, tee, snp, ucode and fmc on Turin.
+    /// `genesis_release_sums`, `min_generation` and `min_tcb.<product>` with bl, tee, snp,
+    /// ucode and fmc on Turin.
     #[arg(long, verbatim_doc_comment)]
     input: PathBuf,
     /// The trust document that is live now. The new one must keep everything it holds.
@@ -135,6 +136,9 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
     };
     for (series, hash) in &signed.genesis {
         text += &format!("genesis         series {series} {hash}\n");
+    }
+    for (series, sums) in &signed.genesis_release_sums {
+        text += &format!("genesis sums    series {series} {sums}\n");
     }
     for (series, min) in &signed.min_generation {
         text += &format!("min generation  series {series} {min}\n");
@@ -438,6 +442,25 @@ fmc = 1
             })
             .unwrap_err();
             assert!(format!("{err:#}").contains("pass --public-key"), "{err:#}");
+        }
+        // The hash of the genesis release files may be added, and then never changes.
+        let sums = |hex: &str| {
+            format!(
+                "{next}\n[genesis_release_sums]\na = \"{}\"\n",
+                hex.repeat(32)
+            )
+        };
+        let text = bench.build(&sums("0a"), Some("live.json")).unwrap();
+        let line = format!("genesis sums    series a {}\n", "0a".repeat(32));
+        assert!(text.contains(&line), "{text}");
+        bench.assemble("bound.json").unwrap();
+        let later =
+            |input: String| bench.build(&input.replace("seq = 3", "seq = 4"), Some("bound.json"));
+        later(sums("0a")).unwrap();
+        for input in [sums("0b"), next.clone()] {
+            let err = later(input).unwrap_err();
+            let want = "genesis_release_sums of series a is changed or missing";
+            assert!(format!("{err:#}").contains(want), "{err:#}");
         }
         // The latest expiry prints, and a later one is refused before any summary.
         let last = INPUT.replace("seq = 2", "seq = 3\nnot_after = 253402300799");

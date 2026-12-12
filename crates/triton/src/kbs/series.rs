@@ -200,6 +200,17 @@ pub fn resolve_pin(
         None => None,
     };
     let Some((_, own)) = signed.iter().find(|(label, _)| *label == series) else {
+        if let (Some(flag), Some(config)) = (flag, config) {
+            ensure!(
+                flag == config,
+                "--genesis or TRITON_KBS_GENESIS pins the genesis {} for KBS series {series}, \
+                 and kbs_genesis in {} pins {} for it. Remove one of the two pins: a series has \
+                 one genesis, and a KBS with another genesis is another KBS",
+                hex::encode(flag),
+                path.display(),
+                hex::encode(config)
+            );
+        }
         return Ok(flag.or(config));
     };
     let own = parse_pin(own)?;
@@ -404,10 +415,24 @@ mod tests {
         // A series without a pin has none: the pin of another series never stands in.
         assert_eq!(resolve_pin(None, pins, p, "c", &[]).unwrap(), None);
         assert_eq!(resolve_pin(None, None, p, "a", &[]).unwrap(), None);
-        // The flag pins the series of the command.
+        // The flag pins a series that the config file does not pin, and may repeat its pin.
         assert_eq!(
-            resolve_pin(Some(&b), pins, p, "a", &[]).unwrap(),
+            resolve_pin(Some(&b), pins, p, "c", &[]).unwrap(),
             Some([0xbb; 64])
+        );
+        assert_eq!(
+            resolve_pin(Some(&a), pins, p, "a", &[]).unwrap(),
+            Some([0xaa; 64])
+        );
+        // A flag that differs from the config pin of the series stops: neither one wins.
+        let err = resolve_pin(Some(&b), pins, p, "a", &[]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "--genesis or TRITON_KBS_GENESIS pins the genesis {b} for KBS series a, and \
+                 kbs_genesis in /x pins {a} for it. Remove one of the two pins: a series has one \
+                 genesis, and a KBS with another genesis is another KBS"
+            )
         );
         assert_eq!(
             resolve_pin(Some(""), pins, p, "a", &[]).unwrap(),

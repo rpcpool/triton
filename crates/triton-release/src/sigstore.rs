@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use sigstore_verify::VerificationResult;
 use sigstore_verify::crypto::FulcioCiClaims;
 pub use sigstore_verify::trust_root::TrustedRoot;
-use sigstore_verify::types::{Bundle, TimeRange};
+use sigstore_verify::types::{Bundle, SignatureContent, TimeRange};
 use sigstore_verify::{IdentityMatcher, VerificationPolicy};
 
 /// The Sigstore public-good trusted root. `sigstore/README.md` says how to update it.
@@ -110,6 +110,10 @@ pub fn verify_blob(
     );
     let json = std::str::from_utf8(bundle_json).context("the bundle is not UTF-8")?;
     let bundle = Bundle::from_json(json).context("parse the bundle")?;
+    ensure!(
+        matches!(bundle.content, SignatureContent::MessageSignature(_)),
+        "the bundle carries an attestation, and a signature of the file is required"
+    );
     let policy = VerificationPolicy::new(IdentityMatcher::Uri(signer.san()), signer.issuer);
     let first = sigstore_verify::verify(blob, &bundle, &policy, root)
         .context("verify the cosign bundle")?;
@@ -202,6 +206,28 @@ mod tests {
     #[test]
     fn a_real_github_actions_bundle_verifies() {
         check(BLOB, BUNDLE, &SIGNER).unwrap();
+    }
+
+    #[test]
+    fn an_attestation_about_the_file_is_no_signature_of_it() {
+        // An in-toto statement that names the SHA-256 of the file, in place of the signature.
+        let statement = format!(
+            r#"{{"_type":"https://in-toto.io/Statement/v1","subject":[{{"name":"checksums.txt","digest":{{"sha256":"{}"}}}}],"predicateType":"p","predicate":{{}}}}"#,
+            hex::encode(Sha256::digest(BLOB))
+        );
+        let mut v: serde_json::Value = serde_json::from_slice(BUNDLE).unwrap();
+        let signature = v["messageSignature"]["signature"].clone();
+        v.as_object_mut().unwrap().remove("messageSignature");
+        v["dsseEnvelope"] = serde_json::json!({
+            "payload": STANDARD.encode(statement),
+            "payloadType": "application/vnd.in-toto+json",
+            "signatures": [{"sig": signature}],
+        });
+        let err = check(BLOB, &serde_json::to_vec(&v).unwrap(), &SIGNER).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the bundle carries an attestation, and a signature of the file is required"
+        );
     }
 
     #[test]
