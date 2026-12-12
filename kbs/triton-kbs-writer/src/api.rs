@@ -148,12 +148,18 @@ impl Default for Writes {
 impl Writes {
     pub const LOCKS: usize = 64;
 
-    /// The number of the lock that `owner` takes.
+    /// The number of the lock that `owner` takes. The hash key is random in each run, so no
+    /// account can choose a name that shares the lock of another one.
     pub fn lock_of(owner: &str) -> usize {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        owner.hash(&mut hasher);
-        (hasher.finish() % Self::LOCKS as u64) as usize
+        static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+            std::sync::OnceLock::new();
+        Self::lock_under(KEY.get_or_init(Default::default), owner)
+    }
+
+    /// The number of the lock that `owner` takes under the hash key `key`.
+    fn lock_under(key: &std::collections::hash_map::RandomState, owner: &str) -> usize {
+        use std::hash::BuildHasher as _;
+        (key.hash_one(owner) % Self::LOCKS as u64) as usize
     }
 
     /// The lock of one owner's puts and deletes.
@@ -611,8 +617,13 @@ async fn store(
             Ok(false) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
             Ok(true) => match app.trustee.put(&resource, value, now).await {
                 Ok(()) => {
+                    // Trustee's file reaches the disk before the name is listed or acknowledged.
                     let stored = resource.clone();
-                    match app.index(move |index| index.confirm(&stored)).await {
+                    let listed = move |index: &Index| {
+                        index.settle()?;
+                        index.confirm(&stored)
+                    };
+                    match app.index(listed).await {
                         Ok(()) => (StatusCode::NO_CONTENT, None),
                         Err(e) => index_failed(e),
                     }
@@ -659,8 +670,13 @@ async fn remove(
                 // marker stays as it is, so a stored name stays listed. A second delete ends it.
                 Ok(true) => match app.trustee.delete(&resource, now).await {
                     Ok(()) => {
+                        // The removal reaches the disk before the marker goes.
                         let marked = resource.clone();
-                        match app.index(move |index| index.unmark(&marked)).await {
+                        let unlisted = move |index: &Index| {
+                            index.settle()?;
+                            index.unmark(&marked)
+                        };
+                        match app.index(unlisted).await {
                             Ok(_) => (StatusCode::NO_CONTENT, None),
                             Err(e) => index_failed(e),
                         }
