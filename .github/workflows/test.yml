@@ -44,6 +44,11 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace --exclude triton-shreds --exclude triton-shreds-common --exclude triton-shreds-ebpf
 
+      - name: Check the encrypt feature
+        run: |
+          cargo clippy --locked -p triton-machine-image --features encrypt --all-targets -- -D warnings
+          cargo test --locked -p triton-machine-image --features encrypt
+
       - name: Build release binary
         run: cargo build --locked --release -p triton
 

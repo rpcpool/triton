@@ -1,10 +1,14 @@
-//! Machine image code shared by the triton CLI and the Triton Machines scheduler. It has
-//! no I/O or platform code, so both sides compute identical digests.
+//! Machine image code shared by the triton CLI and the Triton Machines scheduler. The default
+//! build has no I/O or platform code, so both sides compute identical digests.
+//! The `encrypt` feature adds OCI layer encryption for the CLI.
 
 use std::fmt;
 use std::str::FromStr;
 
 use sha2::{Digest as _, Sha256};
+
+#[cfg(feature = "encrypt")]
+pub mod encrypt;
 
 /// A sha256 OCI content digest, written as `sha256:<64 lowercase hex>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
