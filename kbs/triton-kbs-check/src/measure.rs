@@ -89,7 +89,7 @@ struct Entry<'a> {
 }
 
 /// The entries of an uncompressed `newc` cpio archive, as the kernel unpacks them.
-/// It refuses a repeated path, a hard link and bytes after the trailer, so each path has one content.
+/// It refuses a second spelling of a path, a hard link and bytes after the trailer, so each path has one content.
 fn cpio_entries(raw: &[u8]) -> Result<Vec<Entry<'_>>, String> {
     const HEADER: usize = 110;
     let bad = |at: usize, why: &str| format!("initrd: {why} at byte {at}");
@@ -122,6 +122,10 @@ fn cpio_entries(raw: &[u8]) -> Result<Vec<Entry<'_>>, String> {
         at = (data_at + size as usize).next_multiple_of(4);
         if name == "TRAILER!!!" {
             break;
+        }
+        // The kernel reads a name up to its first NUL and resolves empty, `.` and `..` parts.
+        if name.contains('\0') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            return Err(format!("initrd: {name:?} is not a canonical path"));
         }
         if mode & 0o170000 != 0o040000 && links != 1 {
             return Err(bad(at, "a hard link"));
@@ -420,6 +424,25 @@ mod tests {
         );
         let linked = entry("sbin/init", 0o100555, 2, b"the init");
         refused(&with(&[linked, json.clone()]), "a hard link");
+        // The kernel unpacks each of these spellings to /sbin/init, after the entry that was hashed.
+        for name in [
+            "sbin//init",
+            "./sbin/init",
+            "sbin/./init",
+            "sbin/../sbin/init",
+            "/sbin/init",
+            "sbin/init\0x",
+            "sbin/init/",
+        ] {
+            let again = entry(name, 0o100555, 1, b"another init");
+            let named = [
+                files.to_vec(),
+                vec![(format!("/{name}"), outside("other", b"another init"))],
+            ]
+            .concat();
+            let e = initrd_files(&with(&[init.clone(), json.clone(), again]), &named).unwrap_err();
+            assert!(e.contains("is not a canonical path"), "{name:?}: {e}");
+        }
         // The kernel unpacks every archive of the file, so nothing follows the trailer.
         let mut two = good.clone();
         two.extend(archive(&[entry("sbin/late", 0o100555, 1, b"x")]));
