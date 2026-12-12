@@ -1,6 +1,6 @@
 # Trustee v0.23.0 as static musl binaries: `kbs` without a built-in AS, and `grpc-as` with the
 # SNP verifier only. Cargo features select both. One source patch lets the AS sign tokens with
-# a P-384 key (ES384) and lets the KBS verify them.
+# a P-384 key (ES384) and lets the KBS verify them. One makes LocalFs replace a value atomically.
 { pkgs }:
 let
   static = pkgs.pkgsStatic;
@@ -13,9 +13,12 @@ let
     inherit rev;
     hash = "sha256-MK2VEMSlJdKvGjrIWUsDf9cLXowbP7gZ22/aEFAi4sA=";
   };
-  # The only source patch. The KBS workflow checks this hash and applies the patch to `rev`.
-  patch = ./es384-token-signer.patch;
-  patchSha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3";
+  # The source patches with their SHA-256. The KBS workflow checks the hashes and applies them to `rev`.
+  pinned = [
+    { name = "es384-token-signer.patch"; sha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3"; }
+    { name = "local-fs-atomic-set.patch"; sha256 = "d923c1c1912b84c6f472f7278fc8fd408efb2d0df93ba559377219a78a7e95be"; }
+  ];
+  file = patch: ./. + "/${patch.name}";
 
   build =
     {
@@ -24,10 +27,10 @@ let
       bin,
       features,
     }:
-    assert builtins.hashFile "sha256" patch == patchSha256;
+    assert builtins.all (patch: builtins.hashFile "sha256" (file patch) == patch.sha256) pinned;
     static.rustPlatform.buildRustPackage {
       inherit pname version src;
-      patches = [ patch ];
+      patches = map file pinned;
       # Trustee's own Cargo.lock, git dependencies included.
       cargoHash = "sha256-b74PbQnkWiCfpErSFpNruVN12dpbS5dNHWMrqgQ5hWA=";
       buildNoDefaultFeatures = true;
@@ -87,7 +90,7 @@ pkgs.symlinkJoin {
     inherit
       version
       rev
-      patchSha256
+      pinned
       kbs
       as
       ;

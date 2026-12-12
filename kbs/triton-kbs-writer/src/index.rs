@@ -36,7 +36,6 @@ pub struct Index {
 #[derive(Default)]
 struct TestHooks {
     syncs: std::sync::atomic::AtomicU64,
-    settles: std::sync::atomic::AtomicU64,
     faults: Mutex<(u32, Option<(u64, u64)>)>,
     delay: Mutex<std::time::Duration>,
     /// Counts one failed sync after the next successful sync of the whole file system.
@@ -199,18 +198,6 @@ impl Index {
         synced
     }
 
-    /// Syncs the whole file system of the index. Trustee's store is on it, so the values that
-    /// Trustee wrote before this call are on the disk after it. A failure closes the index.
-    pub fn settle(&self) -> io::Result<()> {
-        #[cfg(test)]
-        self.test.settles.fetch_add(1, Ordering::SeqCst);
-        let synced = self.test_sync(None).and_then(|()| Ok(syncfs(&self.root)?));
-        if synced.is_err() {
-            self.failed();
-        }
-        synced
-    }
-
     /// Records one failed sync.
     fn failed(&self) {
         self.failures.fetch_add(1, Ordering::SeqCst);
@@ -258,18 +245,6 @@ impl Index {
         use std::os::unix::fs::MetadataExt as _;
         let meta = std::fs::metadata(target).unwrap();
         *self.test.faults.lock().unwrap() = (n, Some((meta.dev(), meta.ino())));
-    }
-
-    /// The calls of [`Index::settle`].
-    #[cfg(test)]
-    pub(crate) fn settles(&self) -> u64 {
-        self.test.settles.load(Ordering::SeqCst)
-    }
-
-    /// Fails the next `n` syncs of the whole file system with `EIO`, and no directory sync.
-    #[cfg(test)]
-    pub(crate) fn fail_settles(&self, n: u32) {
-        *self.test.faults.lock().unwrap() = (n, Some((u64::MAX, u64::MAX)));
     }
 
     /// The index directory, for the Landlock rule of the writer.
