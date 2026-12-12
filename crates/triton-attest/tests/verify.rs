@@ -341,3 +341,54 @@ fn the_launch_tcb_must_meet_the_minimum() {
     assert_eq!(report.launch_tcb().unwrap(), low);
     assert_eq!(report.lowest_tcb().unwrap(), low);
 }
+
+/// A caller that passes no minimum and checks the verified TCB itself sees the launch TCB too.
+#[test]
+fn the_verified_tcb_is_the_lower_of_the_reported_and_the_launch_tcb() {
+    let zero = Tcb {
+        bootloader: 0,
+        tee: 0,
+        snp: 0,
+        microcode: 0,
+        fmc: None,
+    };
+    let allow = allowlist(&hex::encode([0x11; 48]), "0x30000");
+    let none = Revocations::default();
+    let verified = |launch: Option<Tcb>| {
+        let fields = testing::ReportFields {
+            launch_tcb: launch,
+            ..Default::default()
+        };
+        let e = test_expect(&fields, zero, &allow, &none);
+        let raw = testing::signed_report(&fields);
+        verify_with_roots(&raw, testing::VCEK_DER, &e, &testing::roots()).unwrap()
+    };
+    let lower = |change: fn(&mut Tcb)| {
+        let mut tcb = testing::TCB;
+        change(&mut tcb);
+        tcb
+    };
+    // Each component that launched lower shows in the verified TCB, and fails the caller's minimum.
+    for low in [
+        lower(|t| t.bootloader -= 1),
+        lower(|t| t.snp -= 1),
+        lower(|t| t.microcode -= 1),
+    ] {
+        let v = verified(Some(low));
+        assert_eq!(v.tcb, low);
+        assert!(!v.tcb.meets(&testing::TCB));
+    }
+    // A launch at or above the reported TCB leaves the reported one.
+    let above = lower(|t| t.snp += 1);
+    for launch in [None, Some(testing::TCB), Some(above)] {
+        let v = verified(launch);
+        assert_eq!(v.tcb, testing::TCB);
+        assert!(v.tcb.meets(&testing::TCB));
+    }
+    // Lower in one component and higher in another: the verified TCB takes the lower of each.
+    let mixed = lower(|t| {
+        t.snp -= 1;
+        t.microcode += 1;
+    });
+    assert_eq!(verified(Some(mixed)).tcb, lower(|t| t.snp -= 1));
+}

@@ -32,6 +32,7 @@ pub struct Verified {
     pub release: String,
     pub measurement: [u8; 48],
     pub policy: GuestPolicy,
+    /// The lower of REPORTED_TCB and LAUNCH_TCB in each component.
     pub tcb: Tcb,
     /// The report's 64-byte CHIP_ID. On Turin the hwID is its first 8 bytes and the rest are zero.
     pub chip_id: Vec<u8>,
@@ -105,7 +106,7 @@ pub fn verify_with_roots(
         release: entry.release.clone(),
         measurement: *report.measurement(),
         policy,
-        tcb,
+        tcb: report.lowest_tcb()?,
         chip_id: report.chip_id().to_vec(),
     })
 }
