@@ -225,6 +225,7 @@ fn serve(
             &min_tcb,
             adopt,
             &roots,
+            &triton_attest::authority::known()?,
             series.as_deref(),
         ),
     };
@@ -258,6 +259,7 @@ fn serve(
         &state,
         adopt.as_ref().map(|a| &a.chain),
         &roots,
+        &handoff::adopt::Approvers::of(&record.doc)?,
     )?;
     console!(
         "triton-kbs-keyd: generation {} with {} grants",

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Writes test-ark.pem, test-ask.pem and test-vcek.der: a fake AMD chain for tests only.
+With the argument `turin` it writes the Turin chain: test-turin-ark.pem, test-turin-ask.pem
+and test-turin-vcek.der, whose hwID has 8 bytes.
 The ARK and ASK keys are random and discarded. The VCEK key is SHA-384 of a fixed label,
 so src/testing.rs can sign reports with it. Run from this folder with python3-cryptography."""
 import datetime
 import hashlib
+import sys
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -39,25 +42,32 @@ def der_int(v):
     return bytes([0x02, 0x01, v])
 
 
-ark_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-ask_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-ark = cert("TEST-ONLY-ARK-Milan", "TEST-ONLY-ARK-Milan", ark_key.public_key(), ark_key)
-ask = cert("TEST-ONLY-SEV-Milan", "TEST-ONLY-ARK-Milan", ask_key.public_key(), ark_key)
-
+amd = "1.3.6.1.4.1.3704."
 scalar = int.from_bytes(hashlib.sha384(b"triton-attest test VCEK").digest(), "big")
 vcek_key = ec.derive_private_key(scalar, ec.SECP384R1())
-amd = "1.3.6.1.4.1.3704."
-product = b"Milan-B0"
-exts = [
-    x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.2"), bytes([0x16, len(product)]) + product),
-    x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.3.1"), der_int(3)),
-    x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.3.2"), der_int(0)),
-    x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.3.3"), der_int(8)),
-    x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.3.8"), der_int(0x73)),
-    x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.4"), hashlib.sha512(b"triton-attest test chip").digest()),
-]
-vcek = cert("TEST-ONLY-SEV-VCEK", "TEST-ONLY-SEV-Milan", vcek_key.public_key(), ask_key, exts)
+chip = hashlib.sha512(b"triton-attest test chip").digest()
 
-open("test-ark.pem", "wb").write(ark.public_bytes(serialization.Encoding.PEM))
-open("test-ask.pem", "wb").write(ask.public_bytes(serialization.Encoding.PEM))
-open("test-vcek.der", "wb").write(vcek.public_bytes(serialization.Encoding.DER))
+
+def spl(n, v):
+    return x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.3." + str(n)), der_int(v))
+
+
+def chain(family, product, prefix, spls, hw_id):
+    ark_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ask_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    ark = cert(f"TEST-ONLY-ARK-{family}", f"TEST-ONLY-ARK-{family}", ark_key.public_key(), ark_key)
+    ask = cert(f"TEST-ONLY-SEV-{family}", f"TEST-ONLY-ARK-{family}", ask_key.public_key(), ark_key)
+    name_ext = x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.2"), bytes([0x16, len(product)]) + product)
+    hw_ext = x509.UnrecognizedExtension(x509.ObjectIdentifier(amd + "1.4"), hw_id)
+    exts = [name_ext] + [spl(n, v) for n, v in spls] + [hw_ext]
+    vcek = cert("TEST-ONLY-SEV-VCEK", f"TEST-ONLY-SEV-{family}", vcek_key.public_key(), ask_key, exts)
+    open(prefix + "ark.pem", "wb").write(ark.public_bytes(serialization.Encoding.PEM))
+    open(prefix + "ask.pem", "wb").write(ask.public_bytes(serialization.Encoding.PEM))
+    open(prefix + "vcek.der", "wb").write(vcek.public_bytes(serialization.Encoding.DER))
+
+
+if sys.argv[1:] == ["turin"]:
+    # blSPL 3, teeSPL 2, snpSPL 8, ucodeSPL 0x7b, fmcSPL 1.
+    chain("Turin", b"Turin-C1", "test-turin-", [(1, 3), (2, 2), (3, 8), (8, 0x7B), (9, 1)], chip[:8])
+else:
+    chain("Milan", b"Milan-B0", "test-", [(1, 3), (2, 0), (3, 8), (8, 0x73)], chip)
