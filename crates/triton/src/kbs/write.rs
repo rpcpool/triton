@@ -16,7 +16,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use triton_attest::check_server_name;
 use triton_attest::genesis::check_issued_by;
-use triton_attest::series::{HOST_TEMPLATE, host_name};
+use triton_attest::series::host_name;
 use x509_cert::Certificate;
 use x509_cert::der::{DecodePem as _, Encode as _};
 
@@ -86,7 +86,7 @@ pub fn valid_owner(owner: &str) -> bool {
 
 /// The host name that a write ticket for `series` must name as its audience.
 pub fn audience_of(series: &str) -> anyhow::Result<String> {
-    Ok(host_name(HOST_TEMPLATE, series)?)
+    Ok(host_name(super::domain::OFFICIAL.host_template, series)?)
 }
 
 /// The claims of a write ticket that the CLI reads. The KBS verifies the signature.

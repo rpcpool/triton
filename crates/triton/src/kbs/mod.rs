@@ -1,11 +1,14 @@
 //! `triton kbs`: check the confidential KBS before you trust it with secrets.
 
+mod domain;
 pub mod entry;
 mod establish;
 pub mod floor;
 mod http;
 pub mod release;
 pub mod series;
+pub mod trust;
+mod trust_tool;
 pub mod verify;
 pub mod write;
 
@@ -40,6 +43,9 @@ pub enum Command {
     /// Write and check a successor entry: the approval of an upgrade handoff.
     #[command(subcommand)]
     Entry(entry::Command),
+    /// Build and check the signed trust document. The approval key stays offline.
+    #[command(subcommand)]
+    Trust(trust_tool::Command),
 }
 
 #[derive(clap::Args)]
@@ -55,6 +61,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Verify(args) => verify::run(args).await,
         Command::Entry(command) => entry::run(command).await,
+        Command::Trust(command) => trust_tool::run(command),
         Command::FetchRelease(args) => {
             let dir = match args.measurements {
                 Some(d) => d,

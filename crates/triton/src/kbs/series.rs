@@ -9,18 +9,15 @@ use std::time::Duration;
 use anyhow::{Context as _, bail, ensure};
 use serde::Deserialize;
 use triton_attest::genesis::parse_pin;
-use triton_attest::series::{HOST_TEMPLATE, check_host, check_label, host_name};
+use triton_attest::series::{check_host, check_label, host_name};
 
-/// The trust document: plain WebPKI HTTPS, no KBS. Its `series` field names the current
-/// production series. The field is a hint that only selects a label.
-pub const TRUST_URL: &str = "https://trust.ontriton.io/v1.json";
+use super::domain::OFFICIAL;
+
 /// The largest trust document that the CLI reads.
-const MAX_TRUST_LEN: usize = 64 * 1024;
+pub(super) const MAX_TRUST_LEN: usize = 64 * 1024;
 const TRUST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The series that a single `kbs_genesis = "<hash>"` line in the config file pins.
 const SINGLE_PIN_SERIES: &str = "a";
-/// The compiled-in pins, as (series, genesis hash). Empty until a production genesis runs.
-pub const DEFAULT_PINS: &[(&str, &str)] = &[];
 
 /// Where the series label of a command came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,7 +37,10 @@ pub struct Target {
 
 /// `https://kbs-<label>.ontriton.io` from the compiled template.
 pub fn url_of(label: &str) -> anyhow::Result<String> {
-    Ok(format!("https://{}", host_name(HOST_TEMPLATE, label)?))
+    Ok(format!(
+        "https://{}",
+        host_name(OFFICIAL.host_template, label)?
+    ))
 }
 
 /// The target without the trust document: `Some` when the flags or the config file settle it.
@@ -73,21 +73,26 @@ pub fn local(
     }))
 }
 
-/// The target that the trust document selects. Its hint gives a label and nothing else.
-pub async fn from_trust_document() -> anyhow::Result<Target> {
+/// The target of the label that the trust document hints at. The label only selects a host.
+pub fn hinted(label: String, url: &str) -> anyhow::Result<Target> {
+    eprintln!("triton: the trust document {url} selects KBS series {label}");
+    Ok(Target {
+        url: url_of(&label)?,
+        series: Some((label, Source::TrustDocument)),
+    })
+}
+
+/// The message of a run that no flag, config file or hint gives a series.
+pub const NO_SERIES: &str = "no KBS series: pass --series, or set kbs_series in the config file. The trust document gave none";
+
+/// The body of the trust document at `url`, read once. It is plain WebPKI HTTPS, no KBS.
+pub async fn trust_document(url: &str) -> anyhow::Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
         .timeout(TRUST_TIMEOUT)
         .build()?;
-    let label = hint(&client, TRUST_URL).await.with_context(|| {
-        format!("no KBS series: pass --series, or set kbs_series in the config file. The trust document {TRUST_URL} gave none")
-    })?;
-    eprintln!("triton: the trust document {TRUST_URL} selects KBS series {label}");
-    Ok(Target {
-        url: url_of(&label)?,
-        series: Some((label, Source::TrustDocument)),
-    })
+    body(&client, url).await
 }
 
 /// The hint of the trust document. Other fields are ignored, so a URL in it has no effect.
@@ -96,9 +101,16 @@ struct Hint {
     series: String,
 }
 
-/// GETs the trust document once and returns the label of its hint. It follows no redirect and
-/// reads at most [`MAX_TRUST_LEN`] bytes of an `application/json` answer.
-async fn hint(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
+/// The label of the hint in a trust document body.
+pub fn hint_of(body: &[u8]) -> anyhow::Result<String> {
+    let answer: Hint = serde_json::from_slice(body).context("parse the trust document")?;
+    check_label(&answer.series).context("the series of the trust document")?;
+    Ok(answer.series)
+}
+
+/// GETs the trust document once. It follows no redirect and reads at most [`MAX_TRUST_LEN`]
+/// bytes of an `application/json` answer.
+async fn body(client: &reqwest::Client, url: &str) -> anyhow::Result<Vec<u8>> {
     let response = client
         .get(url)
         .send()
@@ -116,13 +128,14 @@ async fn hint(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
         kind.as_deref() == Some("application/json"),
         "GET {url}: the answer is not application/json"
     );
-    let body = super::http::read_bounded(response, MAX_TRUST_LEN)
+    super::http::read_bounded(response, MAX_TRUST_LEN)
         .await
-        .with_context(|| format!("GET {url}"))?;
-    let answer: Hint =
-        serde_json::from_slice(&body).with_context(|| format!("GET {url}: parse the answer"))?;
-    check_label(&answer.series).with_context(|| format!("GET {url}"))?;
-    Ok(answer.series)
+        .with_context(|| format!("GET {url}"))
+}
+
+#[cfg(test)]
+async fn hint(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
+    hint_of(&body(client, url).await?).with_context(|| format!("GET {url}"))
 }
 
 /// Checks the verified genesis record against the target: the record names the selected
@@ -138,7 +151,7 @@ pub fn check_target(target: &Target, record_series: &str) -> anyhow::Result<()> 
     let parsed =
         reqwest::Url::parse(&target.url).with_context(|| format!("parse {}", target.url))?;
     let host = parsed.host_str().unwrap_or_default();
-    check_host(HOST_TEMPLATE, record_series, host).with_context(|| {
+    check_host(OFFICIAL.host_template, record_series, host).with_context(|| {
         format!(
             "the KBS at {} holds series {record_series}, which this host does not serve",
             target.url
@@ -166,14 +179,14 @@ impl Pins {
     }
 }
 
-/// The pin of `series`. A pin in `compiled` is the pin, and a flag or config pin for the same
+/// The pin of `series`. A pin in `signed` is the pin, and a flag or config pin for the same
 /// series must agree with it. Without one: the flag or `TRITON_KBS_GENESIS`, then the config file.
 pub fn resolve_pin(
     flag: Option<&str>,
     file: Option<&Pins>,
     path: &Path,
     series: &str,
-    compiled: &[(&str, &str)],
+    signed: &[(&str, &str)],
 ) -> anyhow::Result<Option<[u8; 64]>> {
     let flag = match flag.filter(|g| !g.is_empty()) {
         Some(p) => Some(parse_pin(p).context("--genesis")?),
@@ -186,7 +199,7 @@ pub fn resolve_pin(
         ),
         None => None,
     };
-    let Some((_, own)) = compiled.iter().find(|(label, _)| *label == series) else {
+    let Some((_, own)) = signed.iter().find(|(label, _)| *label == series) else {
         return Ok(flag.or(config));
     };
     let own = parse_pin(own)?;
@@ -197,8 +210,8 @@ pub fn resolve_pin(
     for (name, pin) in named {
         if let Some(pin) = pin.filter(|pin| *pin != own) {
             bail!(
-                "{name} pins the genesis {} for KBS series {series}, and this triton build \
-                 pins {} for it. Remove that pin: a series has one genesis, and a KBS with \
+                "{name} pins the genesis {} for KBS series {series}, and the signed trust \
+                 document pins {} for it. Remove that pin: a series has one genesis, and a KBS with \
                  another genesis is another KBS",
                 hex::encode(pin),
                 hex::encode(own)
@@ -303,9 +316,7 @@ mod tests {
         assert_eq!(label, "b2");
         assert_eq!(url_of(&label).unwrap(), "https://kbs-b2.ontriton.io");
         // The document is not a KBS: its host is no host of the series template.
-        let host = reqwest::Url::parse(TRUST_URL).unwrap();
-        assert_eq!(host.scheme(), "https");
-        assert!(check_host(HOST_TEMPLATE, "a", host.host_str().unwrap()).is_err());
+        assert!(check_host(OFFICIAL.host_template, "a", OFFICIAL.name).is_err());
     }
 
     #[tokio::test]
@@ -445,7 +456,7 @@ mod tests {
             err.to_string(),
             format!(
                 "--genesis or TRITON_KBS_GENESIS pins the genesis {b} for KBS series a, and \
-                 this triton build pins {a} for it. Remove that pin: a series has one genesis, \
+                 the signed trust document pins {a} for it. Remove that pin: a series has one genesis, \
                  and a KBS with another genesis is another KBS"
             )
         );
