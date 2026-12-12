@@ -153,7 +153,7 @@
       vendor = pkgs.rustPlatform.importCargoLock {
         lockFile = ./Cargo.lock;
         # nixpkgs keys git hashes by commit, so this one entry covers every Kata crate.
-        outputHashes."genpolicy-0.1.0" = lib.fakeHash;
+        outputHashes."genpolicy-0.1.0" = "sha256-afEm5lcXD4qC2Ezhx7wyZXD5pj4uLPoSnJrvFJL+7qU=";
       };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
