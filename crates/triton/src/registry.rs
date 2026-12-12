@@ -358,7 +358,6 @@ async fn login_helper(
     path_env: Option<OsString>,
     exe: &Path,
 ) -> anyhow::Result<Value> {
-    let lock = ConfigLock::take(path).await?;
     let t = client
         .registry_push_token()
         .await
@@ -373,6 +372,7 @@ async fn login_helper(
         );
         bail!("{HELPER_BIN} is not on PATH; the Docker config is unchanged");
     }
+    let lock = ConfigLock::take(path).await?;
     let mut hosts = Vec::new();
     edit_config(path, &lock, false, |c| {
         hosts = install(c, &t.registry, Entry::Helper)?;
@@ -383,9 +383,8 @@ async fn login_helper(
     }))
 }
 
-/// Holds the config lock from the `credsStore` check through the mint to the write.
+/// Checks `credsStore` before the mint and again under the config lock at the write.
 async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
-    let lock = ConfigLock::take(path).await?;
     if let (_, Some((c, _))) = load_config(path)? {
         refuse_creds_store(&c, path)?;
     }
@@ -395,6 +394,7 @@ async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
         .context("mint a registry token")?;
     triton_registry(&t.registry)?;
     let auth = STANDARD.encode(format!("{}:{}", t.username, t.token));
+    let lock = ConfigLock::take(path).await?;
     let mut hosts = Vec::new();
     edit_config(path, &lock, true, |c| {
         refuse_creds_store(c, path)?;
@@ -700,14 +700,15 @@ async fn helper(
             let Some(host) = helper_host(server) else {
                 return Err(NOT_FOUND.into());
             };
-            // A failed mint for a host other than the default registry means "no credentials".
+            // Only the default registry is bound by name, so no token is minted for another.
+            if !same_host(host, DEFAULT_REGISTRY) {
+                return Err(NOT_FOUND.into());
+            }
             let t = match async { client()?.registry_push_token().await }.await {
                 Ok(t) => t,
-                Err(_) if !same_host(host, DEFAULT_REGISTRY) => return Err(NOT_FOUND.into()),
                 Err(e) => return Err(format!("triton: {e:#}")),
             };
-            // Tokens for another registry are never handed out: only the default one is bound.
-            if !same_host(&t.registry, host) || !same_host(host, DEFAULT_REGISTRY) {
+            if !same_host(&t.registry, host) {
                 return Err(NOT_FOUND.into());
             }
             Ok(
@@ -1147,11 +1148,15 @@ mod tests {
             "registry.ontriton.io.evil",
             "",
         ] {
-            let (c, _) = ok().await;
+            let (c, seen) = ok().await;
             assert_eq!(
                 helper("get", server, || Ok(c)).await.unwrap_err(),
                 NOT_FOUND,
                 "{server}"
+            );
+            assert!(
+                seen.lock().unwrap().is_empty(),
+                "no token minted for {server}"
             );
         }
         // The API names another registry, so this host gets no credentials.
@@ -1181,6 +1186,7 @@ mod tests {
         let (c, _) = serve(StatusCode::OK, other).await;
         assert!(login_static(&c, &cfg).await.is_err());
         assert!(!cfg.exists());
+        assert!(!dir.path().join("config.json.lock").exists());
     }
 
     #[tokio::test]

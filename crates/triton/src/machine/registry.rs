@@ -94,10 +94,18 @@ impl Reference {
     /// The registry API base. Loopback hosts and `plain_http` use HTTP, all others HTTPS.
     pub(super) fn url(&self, plain_http: bool) -> String {
         let host = self.api_host();
-        let local = host.starts_with("localhost") || host.starts_with("127.0.0.1");
-        let scheme = if local || plain_http { "http" } else { "https" };
+        let scheme = if is_local(host) || plain_http {
+            "http"
+        } else {
+            "https"
+        };
         format!("{scheme}://{host}")
     }
+}
+
+/// Loopback hosts, which the client reaches over plain HTTP.
+fn is_local(host: &str) -> bool {
+    host.starts_with("localhost") || host.starts_with("127.0.0.1")
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -601,7 +609,8 @@ async fn docker_creds(host: &str) -> anyhow::Result<Option<Creds>> {
 }
 
 /// The credential for `host`. With no entry for its exact spelling, the lower-case host without
-/// `:443` is tried, as `triton registry login` writes it. Other ports are other registries.
+/// `:443` is tried, as `triton registry login` writes it. Other ports and loopback hosts,
+/// reached over plain HTTP, are other registries.
 async fn creds_from_config(cfg: &DockerConfig, host: &str) -> anyhow::Result<Option<Creds>> {
     let listed = |h: &str| {
         let keys = config_keys(h);
@@ -613,7 +622,7 @@ async fn creds_from_config(cfg: &DockerConfig, host: &str) -> anyhow::Result<Opt
         .unwrap_or(host)
         .to_ascii_lowercase();
     match listed(host) {
-        false if canonical != host => creds_exact(cfg, &canonical).await,
+        false if canonical != host && !is_local(&canonical) => creds_exact(cfg, &canonical).await,
         _ => creds_exact(cfg, host).await,
     }
 }
@@ -1211,5 +1220,24 @@ mod tests {
             creds_from_config(&cfg, "other.example").await.unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_loopback_host_keeps_its_exact_spelling() {
+        // `localhost` is plain HTTP on port 80; `localhost:443` is another origin.
+        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({"auths": {
+            "localhost": {"auth": STANDARD.encode("u:p")},
+            "127.0.0.1": {"auth": STANDARD.encode("u:p")},
+        }}))
+        .unwrap();
+        for host in [
+            "localhost:443",
+            "LOCALHOST:443",
+            "Localhost",
+            "127.0.0.1:443",
+        ] {
+            assert_eq!(creds_from_config(&cfg, host).await.unwrap(), None, "{host}");
+        }
+        assert_eq!(creds_from_config(&cfg, "localhost").await.unwrap(), up());
     }
 }
