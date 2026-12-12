@@ -25,6 +25,14 @@ impl Product {
         matches!(self, Product::Turin)
     }
 
+    /// The length of the VCEK hwID: the bytes of CHIP_ID that name the chip. The rest are zero.
+    pub fn hw_id_len(self) -> usize {
+        match self {
+            Product::Milan | Product::Genoa => 64,
+            Product::Turin => 8,
+        }
+    }
+
     /// The `sev` crate's builtin ARK and ASK PEMs. They count only after [`Product::ca_chain`].
     fn builtin_pems(self) -> (&'static [u8], &'static [u8]) {
         match self {
@@ -101,6 +109,13 @@ impl Roots {
         Ok(Self {
             chains: vec![(product, chain)],
         })
+    }
+
+    /// These roots and the chains of `other`.
+    #[cfg(feature = "testing")]
+    pub fn and(mut self, other: Roots) -> Self {
+        self.chains.extend(other.chains);
+        self
     }
 
     pub(crate) fn chains(&self) -> &[(Product, ca::Chain)] {

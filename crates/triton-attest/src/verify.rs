@@ -33,6 +33,7 @@ pub struct Verified {
     pub measurement: [u8; 48],
     pub policy: GuestPolicy,
     pub tcb: Tcb,
+    /// The report's 64-byte CHIP_ID. On Turin the hwID is its first 8 bytes and the rest are zero.
     pub chip_id: Vec<u8>,
 }
 
@@ -56,13 +57,15 @@ pub fn verify_with_roots(
     report.verify_signature(&vcek)?;
     report.check_matches_vcek(&vcek, product)?;
 
-    // 3. The TCB minimum.
+    // 3. The TCB minimum, for the reported TCB and for the TCB that launched the guest.
     let tcb = report.reported_tcb()?;
-    if !tcb.meets(&expect.min_tcb) {
-        return Err(Error::TcbTooLow {
-            actual: tcb,
-            minimum: expect.min_tcb,
-        });
+    for actual in [tcb, report.launch_tcb()?] {
+        if !actual.meets(&expect.min_tcb) {
+            return Err(Error::TcbTooLow {
+                actual,
+                minimum: expect.min_tcb,
+            });
+        }
     }
 
     // 4. REPORT_DATA. The caller checks the binding doc against the TLS session.
@@ -103,6 +106,6 @@ pub fn verify_with_roots(
         measurement: *report.measurement(),
         policy,
         tcb,
-        chip_id: vcek.hw_id().to_vec(),
+        chip_id: report.chip_id().to_vec(),
     })
 }

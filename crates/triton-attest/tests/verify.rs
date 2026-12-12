@@ -208,3 +208,136 @@ fn malformed_input_is_rejected() {
         Err(Error::Vcek(_))
     ));
 }
+
+fn test_expect<'a>(
+    fields: &testing::ReportFields,
+    min_tcb: Tcb,
+    allow: &'a Allowlist,
+    none: &'a Revocations,
+) -> Expectations<'a> {
+    Expectations {
+        min_tcb,
+        report_data: fields.report_data,
+        ..expect(allow, none)
+    }
+}
+
+#[test]
+fn a_turin_report_verifies_with_its_whole_chip_id() {
+    let fields = testing::turin::fields();
+    let allow = allowlist(&hex::encode(fields.measurement), "0x30000");
+    let none = Revocations::default();
+    let e = test_expect(&fields, testing::turin::TCB, &allow, &none);
+    let roots = testing::turin::roots();
+    let raw = testing::turin::signed_report(&fields);
+    let v = verify_with_roots(&raw, testing::turin::VCEK_DER, &e, &roots).unwrap();
+    assert_eq!(v.product, Product::Turin);
+    assert_eq!(v.tcb, testing::turin::TCB);
+    // The chip ID is the 64-byte report field, the value that records and entries hold.
+    assert_eq!(v.chip_id, testing::turin::chip_id());
+    assert_eq!(v.chip_id.len(), 64);
+    assert_eq!(v.chip_id[8..], [0; 56]);
+
+    // A byte after the 8-byte hwID names another chip, at each end of the rest of the field.
+    for at in [8, 63] {
+        let mut chip = testing::turin::chip_id();
+        chip[at] = 1;
+        let raw = testing::turin::signed_report_on(&fields, &chip);
+        let err = verify_with_roots(&raw, testing::turin::VCEK_DER, &e, &roots).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::VcekMismatch {
+                    field: "CHIP_ID",
+                    ..
+                }
+            ),
+            "byte {at}: {err}"
+        );
+    }
+    // Another hwID in the first 8 bytes fails too.
+    let mut chip = testing::turin::chip_id();
+    chip[7] ^= 1;
+    let raw = testing::turin::signed_report_on(&fields, &chip);
+    assert!(verify_with_roots(&raw, testing::turin::VCEK_DER, &e, &roots).is_err());
+}
+
+#[test]
+fn a_hw_id_of_another_length_than_the_product_is_refused() {
+    let turin = triton_attest::Vcek::from_der(testing::turin::VCEK_DER).unwrap();
+    let milan = triton_attest::Vcek::from_der(testing::VCEK_DER).unwrap();
+    assert_eq!(
+        turin.chip_id(Product::Turin).unwrap(),
+        testing::turin::chip_id()
+    );
+    assert_eq!(milan.chip_id(Product::Milan).unwrap(), testing::chip_id());
+    assert_eq!(milan.chip_id(Product::Genoa).unwrap(), testing::chip_id());
+    assert!(turin.chip_id(Product::Milan).is_err());
+    assert!(turin.chip_id(Product::Genoa).is_err());
+    assert!(milan.chip_id(Product::Turin).is_err());
+    // The public AMD samples: 64 bytes on Milan, 8 on Turin.
+    let sample = triton_attest::Vcek::from_der(VCEK_TURIN).unwrap();
+    assert_eq!(sample.chip_id(Product::Turin).unwrap()[8..], [0; 56]);
+    let sample = triton_attest::Vcek::from_der(VCEK_MILAN).unwrap();
+    assert_eq!(sample.chip_id(Product::Milan).unwrap()[..], *sample.hw_id());
+}
+
+#[test]
+fn the_launch_tcb_must_meet_the_minimum() {
+    let low = Tcb {
+        snp: testing::TCB.snp - 1,
+        ..testing::TCB
+    };
+    let allow = allowlist(&hex::encode([0x11; 48]), "0x30000");
+    let none = Revocations::default();
+    let verify_fields = |fields: &testing::ReportFields| {
+        let e = test_expect(fields, testing::TCB, &allow, &none);
+        let raw = testing::signed_report(fields);
+        verify_with_roots(&raw, testing::VCEK_DER, &e, &testing::roots())
+    };
+    // The guest launched under a firmware below the minimum, and the host updated it later.
+    let launched_low = testing::ReportFields {
+        launch_tcb: Some(low),
+        ..Default::default()
+    };
+    let err = verify_fields(&launched_low).unwrap_err();
+    assert!(
+        matches!(err, Error::TcbTooLow { actual, .. } if actual == low),
+        "{err}"
+    );
+    // Each component counts.
+    for low in [
+        Tcb {
+            bootloader: 2,
+            ..testing::TCB
+        },
+        Tcb {
+            microcode: 0x72,
+            ..testing::TCB
+        },
+    ] {
+        let fields = testing::ReportFields {
+            launch_tcb: Some(low),
+            ..Default::default()
+        };
+        assert!(matches!(
+            verify_fields(&fields),
+            Err(Error::TcbTooLow { .. })
+        ));
+    }
+    // A launch TCB at or above the minimum passes, also above the reported TCB.
+    let above = Tcb {
+        snp: testing::TCB.snp + 1,
+        ..testing::TCB
+    };
+    for launch in [None, Some(testing::TCB), Some(above)] {
+        let fields = testing::ReportFields {
+            launch_tcb: launch,
+            ..Default::default()
+        };
+        assert_eq!(verify_fields(&fields).unwrap().tcb, testing::TCB);
+    }
+    let report = Report::from_bytes(&testing::signed_report(&launched_low)).unwrap();
+    assert_eq!(report.launch_tcb().unwrap(), low);
+    assert_eq!(report.lowest_tcb().unwrap(), low);
+}

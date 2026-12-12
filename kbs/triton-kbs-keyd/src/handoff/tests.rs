@@ -243,7 +243,7 @@ fn fixture(setup: Setup) -> Fixture {
     let dir = std::env::temp_dir().join(format!("triton-kbs-handoff-{}", hex::encode(name)));
     std::fs::create_dir(&dir).unwrap();
     let release = setup.release.unwrap_or(RELEASE);
-    let roots = testing::roots();
+    let roots = testing::roots().and(testing::turin::roots());
     let own: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
     let identity = Identity::from_report(&own.report(&[0; 64]).unwrap().report).unwrap();
     let disk = FakeDisk::new(dir.clone());
@@ -303,7 +303,10 @@ fn fixture(setup: Setup) -> Fixture {
         release: release.to_owned(),
         descriptor,
         chips: setup.chips,
-        floors: vec![(Product::Milan, setup.floor.unwrap_or(ZERO_TCB))],
+        floors: vec![
+            (Product::Milan, setup.floor.unwrap_or(ZERO_TCB)),
+            (Product::Turin, TURIN_ZERO_TCB),
+        ],
         predecessors: Vec::new(),
     };
     let chain = Arc::new(Chain::of(&booted.state, &genesis_hash));
@@ -392,7 +395,7 @@ fn successor(f: &Fixture, release: &str, measurement: [u8; 48]) -> Successor {
 
 fn sign(key: &SigningKey, entry: &SuccessorEntry) -> Vec<u8> {
     let signature: Signature = key.sign(&entry.approval_message().unwrap());
-    signature.to_bytes().to_vec()
+    signature.normalize_s().to_bytes().to_vec()
 }
 
 impl Fixture {
@@ -816,13 +819,107 @@ fn a_signed_move_of_the_own_build_to_a_listed_chip_passes() {
         ..Setup::default()
     });
     f.denied(&f.same_build().request, "not in the chip list");
-    let own = successor(&f, RELEASE, ReportFields::default().measurement);
+    // An entry that leaves out the sender's chip moves no count: the receiver would refuse it.
+    let receiver_only = successor(&f, RELEASE, ReportFields::default().measurement);
+    f.denied(
+        &f.upgrade(&receiver_only).request,
+        "the entry does not name this chip, the sender",
+    );
+    let mut near = successor(&f, RELEASE, ReportFields::default().measurement);
+    let mut almost = [0x77; 64];
+    almost[63] = 0x76;
+    near.entry.products[0].chips = vec![almost, testing::chip_id()];
+    near.entry.products[0].chips.sort();
+    f.denied(
+        &f.upgrade(&near).request,
+        "the entry does not name this chip, the sender",
+    );
+    let mut own = successor(&f, RELEASE, ReportFields::default().measurement);
+    own.entry.products[0].chips = vec![[0x77; 64], testing::chip_id()];
+    own.entry.products[0].chips.sort();
     let peer = f.upgrade(&own);
     let granted = f.grant(&peer.request).unwrap();
     let record = Record::from_canonical_json(&granted.record).unwrap();
     assert_eq!(record.entry, hex::encode(own.entry.hash().unwrap()));
     assert_eq!(record.from.chip_id, hex::encode([0x77; 64]));
     assert_eq!(f.asked(), 1);
+}
+
+const TURIN_ZERO_TCB: Tcb = Tcb {
+    fmc: Some(0),
+    ..ZERO_TCB
+};
+
+/// A successor release with a Milan and a Turin MEASUREMENT, and the chips of `turin`.
+fn turin_successor(f: &Fixture, turin: Vec<[u8; 64]>) -> Successor {
+    let measurements = format!(
+        r#"{{"artifacts":{{}},"launch":{{"policy":"0x30000","vcpus":4}},"measurements":{{"EPYC-Milan":"{}","EPYC-Turin":"{}"}}}}"#,
+        hex::encode([0x33; 48]),
+        hex::encode(NEXT_MEASUREMENT)
+    )
+    .into_bytes();
+    let sums = format!(
+        "{}  measurements.json\n",
+        hex::encode(Sha256::digest(&measurements))
+    )
+    .into_bytes();
+    let product = |product, measurement, chips| ProductEntry {
+        product,
+        measurement,
+        chips,
+        min_tcb: Some(match product {
+            Product::Turin => TURIN_ZERO_TCB,
+            _ => ZERO_TCB,
+        }),
+    };
+    let entry = SuccessorEntry {
+        genesis_id: f.genesis.doc.genesis_id.clone(),
+        release: ReleaseTag::parse(NEXT).unwrap(),
+        products: vec![
+            product(Product::Milan, [0x33; 48], vec![testing::chip_id()]),
+            product(Product::Turin, NEXT_MEASUREMENT, turin),
+        ],
+        policy: GuestPolicy(0x30000),
+        sums_sha256: Sha256::digest(&sums).into(),
+    };
+    Successor {
+        entry,
+        sums,
+        measurements,
+    }
+}
+
+#[test]
+fn a_turin_receiver_takes_the_identity_under_its_whole_chip_id() {
+    let f = fixture(Setup::default());
+    // The request of a receiver on the Turin test chip under `successor`.
+    let request = |successor: &Successor| {
+        let mut peer = f.upgrade(successor);
+        let fields = ReportFields {
+            measurement: NEXT_MEASUREMENT,
+            report_data: peer.receiver.offer().report_data().unwrap(),
+            ..testing::turin::fields()
+        };
+        peer.request.report = testing::turin::signed_report(&fields);
+        peer.request.vcek = testing::turin::VCEK_DER.to_vec();
+        peer.request
+    };
+    // An entry names a Turin chip by its 64-byte CHIP_ID. The bare 8-byte hwID is in no entry.
+    let mut padded = [0xff; 64];
+    padded[..8].copy_from_slice(&testing::turin::chip_id()[..8]);
+    for other in [vec![padded], vec![testing::chip_id()], Vec::new()] {
+        let mut next = turin_successor(&f, other);
+        if next.entry.products[1].chips.is_empty() {
+            next.entry.products[1].min_tcb = None;
+        }
+        f.denied(&request(&next), "the chip is not in the entry");
+    }
+    let next = turin_successor(&f, vec![testing::turin::chip_id()]);
+    let granted = f.grant(&request(&next)).unwrap();
+    let record = Record::from_canonical_json(&granted.record).unwrap();
+    assert_eq!(record.to.chip_id, hex::encode(testing::turin::chip_id()));
+    assert_eq!(record.to.chip_id.len(), 128);
+    assert_eq!(record.from.chip_id, hex::encode(testing::chip_id()));
 }
 
 #[test]
@@ -1114,6 +1211,14 @@ fn the_receiver_evidence_is_checked() {
                 ..good.clone()
             },
             "committed TCB",
+        ),
+        (
+            "a low launch TCB",
+            ReportFields {
+                launch_tcb: Some(low),
+                ..good.clone()
+            },
+            "below the minimum",
         ),
     ] {
         let peer = f.peer(RELEASE, &fields);
