@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Record, ReleaseTag, SuccessorEntry, VERSION, bad, check_succession};
 use crate::authority::Descriptor;
+use crate::policy::GuestPolicy;
 use crate::release::Measurements;
 use crate::{Error, GenesisDoc, Product, Report, Result, Roots, Tcb, Vcek};
 
@@ -32,8 +33,8 @@ mod b64 {
     }
 }
 
-/// The product of a VM's chip and the TCB that its report names.
-pub type Platform = (Product, Tcb);
+/// The product of a VM's chip, the lower of its reported and launch TCB, and its guest policy.
+pub type Platform = (Product, Tcb, GuestPolicy);
 
 /// One handoff: the record doc, the sender's report over it, the receiver's acceptance report,
 /// and for an upgrade the successor entry with its approval signature.
@@ -100,8 +101,7 @@ impl Link {
         Ok(self.verify_reports_with_platforms(roots)?.0)
     }
 
-    /// [`Link::verify_reports`], with the product and the reported TCB of the sender and of
-    /// the receiver.
+    /// [`Link::verify_reports`], with the [`Platform`] of the sender and of the receiver.
     pub fn verify_reports_with_platforms(
         &self,
         roots: &Roots,
@@ -121,11 +121,9 @@ impl Link {
         {
             return bad("the receiver's report does not bind the record");
         }
-        let platforms = (
-            (from_product, from.reported_tcb()?),
-            (to_product, to.reported_tcb()?),
-        );
-        Ok((record, platforms.0, platforms.1))
+        let from = (from_product, from.lowest_tcb()?, from.policy());
+        let to = (to_product, to.lowest_tcb()?, to.policy());
+        Ok((record, from, to))
     }
 }
 
@@ -158,7 +156,7 @@ pub struct Holder<'a> {
     /// 96 lowercase hex characters.
     pub measurement: &'a str,
     pub product: Product,
-    /// The reported TCB at the handoff.
+    /// The lower of the reported TCB and the launch TCB at the handoff.
     pub tcb: Tcb,
 }
 
@@ -219,10 +217,12 @@ impl Walk<'_> {
             handoff_authority: self.genesis.handoff_authority.clone(),
             steps: Vec::new(),
         };
+        // The launch policy of the holder's release, once an entry in the chain names it.
+        let mut release_policy: Option<GuestPolicy> = None;
         for (i, link) in chain.records.iter().enumerate() {
-            let (record, (from_product, from_tcb), (to_product, to_tcb)) = link
-                .verify_reports_with_platforms(self.roots)
-                .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
+            let (record, (from_product, from_tcb, from_policy), (to_product, to_tcb, to_policy)) =
+                link.verify_reports_with_platforms(self.roots)
+                    .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
             if record.from.release != end.release
                 || record.from.measurement != end.measurement
                 || record.from.chip_id != end.chip_id
@@ -231,16 +231,25 @@ impl Walk<'_> {
                     "record {i}: the sender is not the instance of the record before it"
                 ));
             }
+            if release_policy.is_some_and(|policy| policy != from_policy) {
+                return bad(format!(
+                    "record {i}: the sender's guest policy {from_policy} is not the policy of its release"
+                ));
+            }
             let upgrade = !record.entry.is_empty();
             if upgrade {
-                self.check_upgrade(
+                release_policy = Some(self.check_upgrade(
                     i,
                     link,
                     &record,
                     &end.handoff_authority,
                     from_product,
-                    (to_product, to_tcb),
-                )?;
+                    (to_product, to_tcb, to_policy),
+                )?);
+            } else if to_policy != from_policy {
+                return bad(format!(
+                    "record {i}: the receiver's guest policy {to_policy} is not the sender's {from_policy}"
+                ));
             } else if record.to.release != record.from.release
                 || record.to.measurement != record.from.measurement
                 || record.to.handoff_authority != end.handoff_authority
@@ -293,8 +302,8 @@ impl Walk<'_> {
         record: &Record,
         authority: &str,
         from_product: Product,
-        (to_product, to_tcb): Platform,
-    ) -> Result<()> {
+        (to_product, to_tcb, to_policy): Platform,
+    ) -> Result<GuestPolicy> {
         let fail = |m: &str| bad(format!("record {i}: {m}"));
         let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
         if entry.genesis_id != self.genesis.genesis_id {
@@ -315,6 +324,9 @@ impl Walk<'_> {
         entry.verify_approval(&key.key()?, &link.approval)?;
         if entry.release.as_str() != record.to.release {
             return fail("the entry names another release than the receiver");
+        }
+        if to_policy != entry.policy {
+            return fail("the receiver's guest policy is not the policy of the entry");
         }
         // The sender's order rule. The lowest release of an identity is never below genesis.
         let own_build = entry
@@ -355,7 +367,8 @@ impl Walk<'_> {
         if signed.sums_sha256 != entry.sums_sha256 {
             return fail("the entry names another SHA256SUMS than the signed release");
         }
-        entry.check_measurements(&signed.measurements)
+        entry.check_measurements(&signed.measurements)?;
+        Ok(entry.policy)
     }
 }
 
@@ -589,5 +602,273 @@ mod tests {
         let last = unsigned.report.len() - 600;
         unsigned.report[last] ^= 1;
         assert!(unsigned.verify_reports(&roots).is_err());
+    }
+
+    const OLD: [u8; 48] = [0x11; 48];
+    const NEW: [u8; 48] = [0x22; 48];
+    const POLICY: GuestPolicy = GuestPolicy(0x30000);
+    /// A confidential policy other than [`POLICY`]: it sets SINGLE_SOCKET too.
+    const OTHER_POLICY: u64 = 0x130000;
+
+    /// An upgrade from kbs-v0.1.0 on the Milan test chip to kbs-v0.2.0 on the Turin one, then
+    /// a move of that build to itself. `Parts` holds what each test changes.
+    struct Parts {
+        entry: SuccessorEntry,
+        sender: testing::ReportFields,
+        receiver: testing::ReportFields,
+        /// The reports of the second record: the Turin build as sender and as receiver.
+        second: Option<(testing::ReportFields, testing::ReportFields)>,
+    }
+
+    fn parts() -> Parts {
+        let turin = testing::ReportFields {
+            measurement: NEW,
+            ..testing::turin::fields()
+        };
+        Parts {
+            entry: SuccessorEntry {
+                genesis_id: crate::genesis::tests::doc().genesis_id,
+                release: ReleaseTag::parse("kbs-v0.2.0").unwrap(),
+                products: vec![
+                    crate::handoff::ProductEntry {
+                        product: Product::Milan,
+                        measurement: [0x33; 48],
+                        chips: vec![testing::chip_id()],
+                        min_tcb: Some(testing::TCB),
+                    },
+                    crate::handoff::ProductEntry {
+                        product: Product::Turin,
+                        measurement: NEW,
+                        chips: vec![testing::turin::chip_id()],
+                        min_tcb: Some(testing::turin::TCB),
+                    },
+                ],
+                policy: POLICY,
+                sums_sha256: [0x5a; 32],
+            },
+            sender: testing::ReportFields {
+                measurement: OLD,
+                ..Default::default()
+            },
+            receiver: turin.clone(),
+            second: Some((turin.clone(), turin)),
+        }
+    }
+
+    /// Walks the chain of `parts`. The holder policy is `holder`.
+    fn walk(parts: &Parts, holder: &dyn Fn(&Holder<'_>) -> Result<()>) -> Result<End> {
+        use p384::ecdsa::signature::Signer as _;
+        use p384::pkcs8::EncodePublicKey as _;
+
+        let key = p384::ecdsa::SigningKey::from_slice(&[7; 48]).unwrap();
+        let spki = key.verifying_key().to_public_key_der().unwrap();
+        let descriptor = crate::authority::descriptor_with(Some((
+            "test-only:v1",
+            &URL_SAFE_NO_PAD.encode(spki.as_bytes()),
+        )));
+        let authority = hex::encode(descriptor.hash().unwrap());
+        let doc = GenesisDoc {
+            handoff_authority: authority.clone(),
+            ..crate::genesis::tests::doc()
+        };
+        let genesis = doc.hash().unwrap();
+        let signature: p384::ecdsa::Signature = key.sign(&parts.entry.approval_message().unwrap());
+        let milan = hex::encode(testing::chip_id());
+        let turin = hex::encode(testing::turin::chip_id());
+        let first = Record {
+            ca_epoch: 0,
+            entry: hex::encode(parts.entry.hash().unwrap()),
+            from: RecordFrom {
+                chip_id: milan,
+                measurement: hex::encode(OLD),
+                release: "kbs-v0.1.0".into(),
+            },
+            generation: 1,
+            genesis: hex::encode(genesis),
+            grants: 1,
+            parent: hex::encode(genesis),
+            to: RecordTo {
+                chip_id: turin.clone(),
+                handoff_authority: authority.clone(),
+                hpke_pub: "AAAA".into(),
+                measurement: hex::encode(NEW),
+                release: "kbs-v0.2.0".into(),
+            },
+            v: VERSION,
+        };
+        let data = |fields: &testing::ReportFields, report_data| testing::ReportFields {
+            report_data,
+            ..fields.clone()
+        };
+        let mut records = vec![Link {
+            accept_report: testing::turin::signed_report(&data(
+                &parts.receiver,
+                first.accept_report_data().unwrap(),
+            )),
+            accept_vcek: testing::turin::VCEK_DER.to_vec(),
+            approval: signature.normalize_s().to_bytes().to_vec(),
+            entry: parts.entry.canonical_json().unwrap(),
+            record: first.canonical_json().unwrap(),
+            report: testing::signed_report(&data(
+                &parts.sender,
+                first.grant_report_data().unwrap(),
+            )),
+            vcek: testing::VCEK_DER.to_vec(),
+        }];
+        if let Some((from, to)) = &parts.second {
+            let second = Record {
+                entry: String::new(),
+                from: RecordFrom {
+                    chip_id: turin,
+                    measurement: hex::encode(NEW),
+                    release: "kbs-v0.2.0".into(),
+                },
+                generation: 2,
+                grants: 2,
+                parent: hex::encode(first.hash().unwrap()),
+                ..first.clone()
+            };
+            records.push(Link {
+                accept_report: testing::turin::signed_report(&data(
+                    to,
+                    second.accept_report_data().unwrap(),
+                )),
+                accept_vcek: testing::turin::VCEK_DER.to_vec(),
+                approval: Vec::new(),
+                entry: Vec::new(),
+                record: second.canonical_json().unwrap(),
+                report: testing::turin::signed_report(&data(
+                    from,
+                    second.grant_report_data().unwrap(),
+                )),
+                vcek: testing::turin::VCEK_DER.to_vec(),
+            });
+        }
+        let signed = SignedRelease {
+            sums_sha256: parts.entry.sums_sha256,
+            measurements: Measurements {
+                products: vec![(Product::Milan, [0x33; 48]), (Product::Turin, NEW)],
+                policy: POLICY,
+            },
+        };
+        Walk {
+            genesis: &doc,
+            genesis_measurement: OLD,
+            genesis_chip: testing::chip_id(),
+            roots: &testing::roots().and(testing::turin::roots()),
+            authorities: std::slice::from_ref(&descriptor),
+            release: &|tag| (tag == "kbs-v0.2.0").then(|| signed.clone()),
+            holder,
+        }
+        .verify(&Chain { genesis, records })
+    }
+
+    fn refused(parts: &Parts, why: &str) {
+        let err = walk(parts, &|_| Ok(())).unwrap_err().to_string();
+        assert!(err.contains(why), "{err:?} lacks {why:?}");
+    }
+
+    #[test]
+    fn a_chain_moves_to_a_turin_chip_and_on() {
+        let end = walk(&parts(), &|_| Ok(())).unwrap();
+        assert_eq!(end.generation, 2);
+        assert_eq!(end.release, "kbs-v0.2.0");
+        // The end names the whole 64-byte CHIP_ID: the 8-byte hwID, then zeros.
+        assert_eq!(end.chip_id, hex::encode(testing::turin::chip_id()));
+        assert!(end.chip_id.ends_with(&"00".repeat(56)));
+        assert!(end.steps[0].upgrade && !end.steps[1].upgrade);
+    }
+
+    #[test]
+    fn the_entry_names_the_chip_of_the_sender_too() {
+        let mut p = parts();
+        p.entry.products[0].chips = vec![[0x01; 64]];
+        refused(&p, "the entry does not name the sender's chip");
+        p.entry.products[0].chips = Vec::new();
+        p.entry.products[0].min_tcb = None;
+        refused(&p, "the entry does not name the sender's chip");
+        // The receiver's chip under the sender's product is another chip.
+        p.entry.products[0].chips = vec![testing::turin::chip_id()];
+        p.entry.products[0].min_tcb = Some(testing::TCB);
+        refused(&p, "the entry does not name the sender's chip");
+    }
+
+    #[test]
+    fn a_holder_runs_under_the_policy_of_its_release() {
+        // The receiver of an upgrade has the policy of the entry.
+        let mut p = parts();
+        p.receiver.policy = OTHER_POLICY;
+        refused(
+            &p,
+            "record 0: the receiver's guest policy is not the policy of the entry",
+        );
+        // A later sender of that release has it too.
+        let mut p = parts();
+        p.second.as_mut().unwrap().0.policy = OTHER_POLICY;
+        refused(
+            &p,
+            "record 1: the sender's guest policy 0x130000 is not the policy",
+        );
+        // A receiver of the sender's build has the sender's policy.
+        let mut p = parts();
+        p.second.as_mut().unwrap().1.policy = OTHER_POLICY;
+        refused(
+            &p,
+            "record 1: the receiver's guest policy 0x130000 is not the sender's",
+        );
+        // Before any entry, the sender and the receiver of a step still agree.
+        let mut same = chain(1);
+        let record = Record::from_canonical_json(&same.records[0].record).unwrap();
+        same.records[0].accept_report = testing::signed_report(&testing::ReportFields {
+            policy: OTHER_POLICY,
+            report_data: record.accept_report_data().unwrap(),
+            ..Default::default()
+        });
+        let (_, from, to) = same.records[0]
+            .verify_reports_with_platforms(&testing::roots())
+            .unwrap();
+        assert_eq!((from.2, to.2), (POLICY, GuestPolicy(OTHER_POLICY)));
+    }
+
+    #[test]
+    fn a_holder_shows_the_lower_of_its_reported_and_launch_tcb() {
+        let low = Tcb {
+            snp: testing::turin::TCB.snp - 1,
+            ..testing::turin::TCB
+        };
+        let floor = |h: &Holder<'_>| {
+            let min = match h.product {
+                Product::Turin => testing::turin::TCB,
+                _ => testing::TCB,
+            };
+            if h.tcb.meets(&min) {
+                Ok(())
+            } else {
+                bad(format!("the TCB {} is below {min}", h.tcb))
+            }
+        };
+        walk(&parts(), &floor).unwrap();
+        // The receiver launched under a firmware below the client's minimum.
+        let mut p = parts();
+        p.receiver.launch_tcb = Some(low);
+        p.entry.products[1].min_tcb = Some(low);
+        let err = walk(&p, &floor).unwrap_err().to_string();
+        assert!(err.contains("record 0: handoff: the TCB"), "{err}");
+        // The floor of the entry holds for the launch TCB too.
+        let mut p = parts();
+        p.receiver.launch_tcb = Some(low);
+        refused(&p, "the receiver's TCB is below the floor of the entry");
+        // A sender in the same state.
+        let mut p = parts();
+        p.second.as_mut().unwrap().0.launch_tcb = Some(low);
+        let err = walk(&p, &floor).unwrap_err().to_string();
+        assert!(err.contains("record 1: handoff: the TCB"), "{err}");
+        let mut p = parts();
+        p.sender.launch_tcb = Some(Tcb {
+            microcode: testing::TCB.microcode - 1,
+            ..testing::TCB
+        });
+        let err = walk(&p, &floor).unwrap_err().to_string();
+        assert!(err.contains("record 0: handoff: the TCB"), "{err}");
     }
 }

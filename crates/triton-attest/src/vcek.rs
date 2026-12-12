@@ -97,9 +97,24 @@ impl Vcek {
         self.tcb
     }
 
-    /// The chip ID: 64 bytes on Milan and Genoa, 8 bytes on Turin.
+    /// The hwID extension: 64 bytes on Milan and Genoa, 8 bytes on Turin.
     pub fn hw_id(&self) -> &[u8] {
         &self.hw_id
+    }
+
+    /// The 64-byte CHIP_ID of a report from this chip: the hwID, then zeros. A hwID of another
+    /// length than `product` defines is an error.
+    pub fn chip_id(&self, product: Product) -> Result<[u8; 64]> {
+        if self.hw_id.len() != product.hw_id_len() {
+            return Err(Error::Vcek(format!(
+                "the hwID has {} bytes, and {product} has {}",
+                self.hw_id.len(),
+                product.hw_id_len()
+            )));
+        }
+        let mut chip = [0u8; 64];
+        chip[..self.hw_id.len()].copy_from_slice(&self.hw_id);
+        Ok(chip)
     }
 
     pub fn certificate(&self) -> &Certificate {
