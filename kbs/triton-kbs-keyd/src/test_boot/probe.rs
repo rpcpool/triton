@@ -46,6 +46,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// An RCAR request in KBS protocol 0.4.0, the version Trustee v0.23 accepts.
 const AUTH_BODY: &str = r#"{"version":"0.4.0","tee":"snp","extra-params":""}"#;
 
+/// An RCAR request whose tee name holds the front's serving line between two line feeds.
+const FORGED_LINE_BODY: &str = r#"{"version":"0.4.0","tee":"x\ntriton-kbs-front: serving with a new leaf\n","extra-params":""}"#;
+
 /// Paths that Trustee serves only through its admin API. The proxy answers 404, and Trustee
 /// answers 401 to a request without the admin token.
 const ADMIN: [(&str, &str); 8] = [
@@ -311,6 +314,21 @@ async fn probe(
     console!(
         "triton-kbs-keyd: test: kbs attest without evidence {}",
         attest.status
+    );
+
+    // Trustee logs the parse error with the tee name in it. The name carries a whole console line.
+    let forged = client
+        .tls("POST", "/kbs/v0/auth", &[], FORGED_LINE_BODY)
+        .await?;
+    if forged.status != 401 {
+        return Err(failed(
+            "kbs auth with a console line in the tee name",
+            &forged,
+        ));
+    }
+    console!(
+        "triton-kbs-keyd: test: kbs auth with a console line in the tee name {}",
+        forged.status
     );
 
     let resource = client
