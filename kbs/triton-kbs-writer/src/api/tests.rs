@@ -458,6 +458,11 @@ async fn a_value_over_the_cap_of_its_type_is_refused_at_the_cap() {
         raw_put(h.writer, &key, &auth, chunked, &chunk(33)).await,
         400
     );
+    // One large frame ends the read as well: the writer keeps none of it.
+    for len in [4096, MAX_VALUE + 1] {
+        let frame = chunk(len);
+        assert_eq!(raw_put(h.writer, &key, &auth, chunked, &frame).await, 400);
+    }
     let split = [chunk(32), chunk(1)].concat();
     assert_eq!(raw_put(h.writer, &key, &auth, chunked, &split).await, 400);
     let long = chunk(MAX_VALUE + 1);

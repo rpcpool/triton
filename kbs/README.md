@@ -36,7 +36,7 @@ The writer keeps one empty marker file for each resource name on the data disk, 
 - A failed put of a new name leaves it pending. A put of the name stores and lists it, and a delete removes it.
 - A failed delete leaves a stored name listed, because Trustee may still serve its value. A repeated delete removes it.
 - A pending name counts toward the limit of 1000 resources for each owner, because Trustee may store its value.
-- An `image-key` value is exactly 32 bytes. A put of any other length stores nothing. The writer answers 400 and reads at most 33 bytes of it. The front answers 413 to a body over 64 KiB of any type, before the writer sees it. The limit, the list and the release to the owner's guests are the same for every type.
+- An `image-key` value is exactly 32 bytes. A put of any other length stores nothing. The writer answers 400. It reads no body that declares more than 32 bytes, and it stops at the first frame that passes 32 bytes of a body without a length. The front answers 413 to a body over 64 KiB of any type, before the writer sees it. The limit, the list and the release to the owner's guests are the same for every type.
 - At each start the writer reads Trustee's name list once. It lists each stored name and removes each marker that has no resource.
 
 ## Handoff

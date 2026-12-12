@@ -603,7 +603,7 @@ async fn store(
         Err(denied) => return denied.respond("put", &owner, Some(&resource)),
     };
     // A body that declares more than the cap of its type is refused unread. Any other body is
-    // read up to the cap.
+    // read to the first frame that passes the cap.
     let cap = resource.max_value();
     let declared = headers.get(header::CONTENT_LENGTH);
     let declared = declared.and_then(|n| n.to_str().ok()?.parse::<u64>().ok());
