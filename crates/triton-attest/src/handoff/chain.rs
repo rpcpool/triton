@@ -428,11 +428,12 @@ impl Chain {
         Ok(())
     }
 
-    /// Checks the links: record `i` has generation `i + 1`, names this genesis, and names the
-    /// hash of the record before it, or the genesis hash, as its parent. Returns the records.
+    /// Checks the links: record `i` has generation `i + 1`, names this genesis, names the hash
+    /// of the record before it, or the genesis hash, as its parent, and counts more grants.
     pub fn linked(&self) -> Result<Vec<Record>> {
         let genesis = hex::encode(self.genesis);
         let mut head = genesis.clone();
+        let mut grants = 0;
         let mut records = Vec::with_capacity(self.records.len());
         for (i, link) in self.records.iter().enumerate() {
             let record = link.record()?;
@@ -445,6 +446,13 @@ impl Chain {
             if record.parent != head {
                 return bad(format!("record {i} does not follow the record before it"));
             }
+            if record.grants <= grants {
+                return bad(format!(
+                    "record {i} names {} grants after {grants}: each grant raises the count",
+                    record.grants
+                ));
+            }
+            grants = record.grants;
             head = hex::encode(record.hash()?);
             records.push(record);
         }
@@ -570,6 +578,32 @@ mod tests {
         let mut unknown = String::from_utf8(good.to_json().unwrap()).unwrap();
         unknown.insert_str(1, "\"x\":1,");
         assert!(Chain::from_json(unknown.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_grant_count_rises_along_the_chain() {
+        let with = |grants: &[u64]| {
+            let genesis = [7u8; 64];
+            let mut head = genesis;
+            let mut records = Vec::new();
+            for (i, grants) in grants.iter().enumerate() {
+                let mut r = record(i as u64 + 1, head, genesis);
+                r.grants = *grants;
+                head = r.hash().unwrap();
+                records.push(link(&r));
+            }
+            Chain { genesis, records }.linked()
+        };
+        // A failed grant leaves a gap, so the count may rise by more than one.
+        assert_eq!(with(&[1, 2, 5]).unwrap().len(), 3);
+        for (grants, want) in [
+            (&[9, 1][..], "record 1 names 1 grants after 9"),
+            (&[1, 1], "record 1 names 1 grants after 1"),
+            (&[2, 3, 3], "record 2 names 3 grants after 3"),
+        ] {
+            let err = with(grants).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
     }
 
     #[test]

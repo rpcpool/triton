@@ -932,7 +932,7 @@ mod tests {
             .await
             .unwrap();
         // Another run verifies generation 2. The run that verified generation 1 sends nothing.
-        floor::advance(dir.path(), "aa", 2).unwrap();
+        floor::advance(dir.path(), "aa", &vec!["head".to_owned(); 3]).unwrap();
         let old = at(1);
         let e = old
             .put(&t, A, Kind::Secret, "db", b"old".to_vec())

@@ -336,6 +336,9 @@ pub struct Checked {
     /// The DER of every leaf this run verified. The writer connects only to one of them.
     #[serde(skip)]
     pub leaves: Vec<Vec<u8>>,
+    /// The chain head at each generation from 0, for the floor of this client.
+    #[serde(skip)]
+    pub chain_heads: Vec<String>,
 }
 
 /// Resolves the series once, runs every check against its KBS and handles the pin of that
@@ -422,7 +425,7 @@ pub(super) fn commit(
 ) -> anyhow::Result<()> {
     target.check(checked)?;
     checked.pin = "matched".into();
-    floor::advance(floor_root, &checked.genesis, checked.generation)
+    floor::advance(floor_root, &checked.genesis, &checked.chain_heads)
 }
 
 /// Trims the URL and requires https://.
@@ -465,6 +468,7 @@ pub fn check(
     let known = triton_attest::authority::known()?;
     let end = walk(session, &record.doc, &genesis, &known, policy, roots)
         .context("verify the handoff chain from genesis")?;
+    let marks = Marks::of(&session.handoffs)?;
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
     }
@@ -476,9 +480,12 @@ pub fn check(
             .check(&v)
             .context("verify the live RA-TLS certificate")?;
         check_chain_end(&end, &v, &binding).context("the live RA-TLS certificate")?;
+        marks
+            .check_grants(&binding)
+            .context("the live RA-TLS certificate")?;
         live.push(live_leaf(v, binding, &record.doc, &own_authority));
     }
-    let evidence = check_evidence(session, &record.doc, policy, roots, &end)
+    let evidence = check_evidence(session, &record.doc, policy, roots, &end, &marks)
         .context("verify the evidence answer to a fresh nonce")?;
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
@@ -513,6 +520,7 @@ pub fn check(
         ca_certificate,
         pin: String::new(),
         leaves: session.leaves.clone(),
+        chain_heads: marks.heads,
     })
 }
 
@@ -524,6 +532,7 @@ fn check_evidence(
     policy: &Policy<'_>,
     roots: &Roots,
     end: &End,
+    marks: &Marks,
 ) -> anyhow::Result<Verified> {
     let answer: EvidenceResponse =
         serde_json::from_slice(&session.evidence).context("parse the evidence answer")?;
@@ -549,6 +558,7 @@ fn check_evidence(
                 check_binding_keys(&binding, doc)?;
                 policy.check(&v)?;
                 check_chain_end(end, &v, &binding)?;
+                marks.check_grants(&binding)?;
                 return Ok(v);
             }
             Err(e) => last = Some(e),
@@ -558,6 +568,37 @@ fn check_evidence(
         || anyhow::anyhow!("the session has no leaf"),
         anyhow::Error::new,
     ))
+}
+
+/// What the linked chain fixes beside its end: the head at each generation and the grant count.
+pub(super) struct Marks {
+    pub(super) heads: Vec<String>,
+    pub(super) grants: u64,
+}
+
+impl Marks {
+    pub(super) fn of(chain: &[u8]) -> anyhow::Result<Self> {
+        let chain = Chain::from_json(chain).context("parse the handoff chain")?;
+        let records = chain.linked()?;
+        let mut heads = vec![hex::encode(chain.genesis)];
+        for record in &records {
+            heads.push(hex::encode(record.hash()?));
+        }
+        let grants = records.last().map_or(0, |r| r.grants);
+        Ok(Self { heads, grants })
+    }
+
+    /// A live instance names the grant count of the record that made it, or 0 at genesis.
+    fn check_grants(&self, binding: &BindingDoc) -> anyhow::Result<()> {
+        ensure!(
+            binding.grants == self.grants,
+            "it names {} grants, and the chain ends at {} grants: the live instance is not \
+             exactly the end of the chain, and another VM may hold the same state",
+            binding.grants,
+            self.grants
+        );
+        Ok(())
+    }
 }
 
 /// The release tags of the successor entries in a chain.
@@ -1240,6 +1281,33 @@ pub(crate) mod tests {
             format!("{err:#}").contains("the chain ends at generation 0"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn a_live_instance_names_the_grant_count_of_the_chain_end() {
+        // At generation 0 the chain is empty and holds no grant.
+        let mut s = session(GENESIS, &[LEAF]);
+        let marks = Marks::of(&s.handoffs).unwrap();
+        let genesis = hex::encode(GenesisRecord::from_json(GENESIS).unwrap().hash().unwrap());
+        assert_eq!((marks.heads.as_slice(), marks.grants), (&[genesis][..], 0));
+        let binding = RaTlsEvidence::from_certificate(LEAF).unwrap().binding;
+        let mut binding = BindingDoc::from_canonical_json(&binding).unwrap();
+        marks.check_grants(&binding).unwrap();
+        // A leaf of an instance that has granted its state names a higher count.
+        binding.grants = 1;
+        let err = marks.check_grants(&binding).unwrap_err().to_string();
+        assert!(
+            err.starts_with("it names 1 grants, and the chain ends at 0 grants"),
+            "{err}"
+        );
+        // The evidence answer names the count too.
+        s.evidence = evidence_with(LEAF, NONCE, |b| b.grants = 1);
+        let err = run_with(&s, &good_releases(), test_floor).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("it names 1 grants, and the chain ends at 0 grants"),
+            "{err:#}"
+        );
+        run_with(&session(GENESIS, &[LEAF]), &good_releases(), test_floor).unwrap();
     }
 
     #[test]

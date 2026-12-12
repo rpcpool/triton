@@ -967,6 +967,50 @@ mod tests {
         assert!(net.calls().is_empty());
     }
 
+    #[test]
+    fn the_chain_fixes_a_head_for_each_generation_and_the_last_grant_count() {
+        let u = upgraded();
+        let marks = verify::Marks::of(&u.session.handoffs).unwrap();
+        let chain = Chain::from_json(&u.session.handoffs).unwrap();
+        let record = chain.records[0].record().unwrap();
+        assert_eq!(
+            marks.heads,
+            [
+                hex::encode(chain.genesis),
+                hex::encode(record.hash().unwrap())
+            ]
+        );
+        assert_eq!(marks.grants, record.grants);
+    }
+
+    #[tokio::test]
+    async fn a_verified_chain_must_hold_the_head_that_this_client_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        let net = Fake::fixture();
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // The floor holds the generation and the chain head: the genesis hash at generation 0.
+        let file = ground.floors.join(&checked.genesis).join("generation.json");
+        let genesis = fixture_genesis();
+        let stored = format!(r#"{{"generation":0,"chain_head":"{genesis}"}}"#);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), stored);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // A client that recorded another head at this generation saw another branch.
+        let other = stored.replace(&genesis, OTHER);
+        std::fs::write(&file, &other).unwrap();
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string().contains("another branch of the state"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+        // A floor of an earlier triton holds the generation alone, and gains the head once.
+        std::fs::write(&file, r#"{"generation":0}"#).unwrap();
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), stored);
+    }
+
     #[tokio::test]
     async fn a_chain_release_outside_the_release_flag_fails() {
         let both = [(V1, 0x11), (V2, 0x22)];
