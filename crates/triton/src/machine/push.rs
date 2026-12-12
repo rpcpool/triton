@@ -24,6 +24,8 @@ pub const DEFAULT_REGISTRY: &str = "registry.ontriton.io";
 const UPLOAD_IDLE: Duration = Duration::from_secs(300);
 /// The longest time for one blob upload. Every other request keeps the client's 60 seconds.
 const UPLOAD_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// The time to read a registry error answer. An upload request has no shorter deadline.
+const ERROR_READ: Duration = Duration::from_secs(30);
 /// A registry error answer is a short JSON list.
 const MAX_ERROR: usize = 64 * 1024;
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
@@ -672,6 +674,11 @@ fn digest_header(resp: &reqwest::Response) -> Option<Digest> {
 
 /// Formats an OCI distribution error answer: the status and the first error code and message.
 async fn reg_error(resp: reqwest::Response) -> String {
+    reg_error_within(resp, ERROR_READ).await
+}
+
+/// [`reg_error`], with the status alone when the body takes longer than `limit`.
+async fn reg_error_within(resp: reqwest::Response, limit: Duration) -> String {
     #[derive(Deserialize)]
     struct E {
         errors: Vec<Item>,
@@ -684,7 +691,8 @@ async fn reg_error(resp: reqwest::Response) -> String {
     }
     let status = resp.status();
     let body = read_capped(resp, MAX_ERROR, "the registry error");
-    let body = body.await.unwrap_or_default();
+    let body = tokio::time::timeout(limit, body).await;
+    let body = body.ok().and_then(Result::ok).unwrap_or_default();
     match serde_json::from_slice::<E>(&body) {
         Ok(E { errors }) if !errors.is_empty() => {
             let e = &errors[0];
@@ -749,6 +757,34 @@ mod tests {
         assert_eq!(resp.unwrap().text().await.unwrap(), "4096");
         // A control request on the same client still has its deadline.
         assert!(http.put(&url).send().await.unwrap_err().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn an_error_answer_whose_body_never_comes_shows_the_status() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // The server sends the head of an error answer, promises a body and sends none.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = l.accept().await {
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let head = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 10\r\n\r\n";
+                socket.write_all(head.as_bytes()).await.unwrap();
+                held.push(socket);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = upload_file(dir.path(), 16).await;
+        let idle = Duration::from_secs(30);
+        let resp = send_file(reqwest::Client::new().put(&url), file, idle).await;
+        let shown = reg_error_within(resp.unwrap(), Duration::from_millis(300));
+        let shown = tokio::time::timeout(Duration::from_secs(10), shown).await;
+        assert_eq!(
+            shown.expect("the read must stop"),
+            "500 Internal Server Error"
+        );
     }
 
     #[tokio::test]

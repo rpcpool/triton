@@ -174,9 +174,20 @@ fn check_platform() -> anyhow::Result<()> {
     )
 }
 
+/// The sha256 of the regular file at `path`. A link, a pipe, a device or a file larger than
+/// the tarball is an error, so the read always ends.
 fn sha256_of(path: &Path) -> std::io::Result<String> {
+    let regular = |m: std::fs::Metadata| m.is_file() && m.len() <= MAX_TARBALL;
+    let refused = || std::io::Error::other("not a regular file of the expected size");
+    if !regular(std::fs::symlink_metadata(path)?) {
+        return Err(refused());
+    }
+    let file = File::open(path)?;
+    if !regular(file.metadata()?) {
+        return Err(refused());
+    }
     let mut hasher = Sha256::new();
-    std::io::copy(&mut BufReader::new(File::open(path)?), &mut hasher)?;
+    std::io::copy(&mut BufReader::new(file).take(MAX_TARBALL), &mut hasher)?;
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -204,7 +215,10 @@ async fn install(cache: &Path, url: &str, release: Release) -> anyhow::Result<Pa
     std::fs::create_dir_all(cache).with_context(|| format!("create {}", cache.display()))?;
     let lock = cache.join(".install.lock");
     let lock = tokio::task::spawn_blocking(move || -> anyhow::Result<File> {
-        let file = File::create(&lock).with_context(|| format!("create {}", lock.display()))?;
+        // The lock file keeps its content: a link in its place must not empty the target.
+        let mut open = std::fs::OpenOptions::new();
+        let file = open.create(true).truncate(false).write(true).open(&lock);
+        let file = file.with_context(|| format!("create {}", lock.display()))?;
         file.lock()
             .with_context(|| format!("lock {}", lock.display()))?;
         Ok(file)
@@ -216,33 +230,39 @@ async fn install(cache: &Path, url: &str, release: Release) -> anyhow::Result<Pa
     }
     eprintln!("downloading genpolicy from Kata {KATA_VERSION} ({url})");
     let tarball = tempfile::NamedTempFile::new_in(cache)?;
-    download(url, tarball.path(), tarball_sha256, MAX_TARBALL).await?;
+    let limits = (MAX_TARBALL, DOWNLOAD_IDLE);
+    download(url, tarball.path(), tarball_sha256, limits).await?;
     let (cache, tar_path) = (cache.to_owned(), tarball.path().to_owned());
     let unpack = move || extract(&tar_path, &cache, tarball_sha256, files);
     tokio::task::spawn_blocking(unpack).await??;
     Ok(dir)
 }
 
-/// Downloads `url` to `to` and checks its sha256. It reads at most `max` bytes.
-async fn download(url: &str, to: &Path, sha256: &str, max: u64) -> anyhow::Result<()> {
+/// Downloads `url` to `to` and checks its sha256. It reads at most `max` bytes, and it fails
+/// when the answer or the next part of it takes longer than `idle`.
+async fn download(
+    url: &str,
+    to: &Path,
+    sha256: &str,
+    (max, idle): (u64, Duration),
+) -> anyhow::Result<()> {
+    let silent = || format!("download {url}: no data for {idle:?}");
     let client = reqwest::Client::builder()
         .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
         .timeout(DOWNLOAD_LIMIT)
         .build()?;
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
+    let resp = tokio::time::timeout(idle, client.get(url).send()).await;
+    let mut resp = resp
+        .with_context(silent)?
         .and_then(|r| r.error_for_status())
         .with_context(|| format!("download {url}"))?;
     let mut file = File::create(to)?;
     let mut hasher = Sha256::new();
     let mut len = resp.content_length().unwrap_or(0);
     while len <= max {
-        let chunk = tokio::time::timeout(DOWNLOAD_IDLE, resp.chunk()).await;
-        let chunk =
-            chunk.with_context(|| format!("download {url}: no data for {DOWNLOAD_IDLE:?}"))?;
+        let chunk = tokio::time::timeout(idle, resp.chunk()).await;
+        let chunk = chunk.with_context(silent)?;
         let Some(chunk) = chunk.with_context(|| format!("download {url}"))? else {
             break;
         };
@@ -352,7 +372,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         let tmp = tempfile::tempdir().unwrap();
         let to = tmp.path().join("t");
-        let err = download(&url, &to, TARBALL_SHA256, MAX_TARBALL).await;
+        let err = download(&url, &to, TARBALL_SHA256, (MAX_TARBALL, DOWNLOAD_IDLE)).await;
         let err = err.unwrap_err();
         assert!(err.to_string().contains(TARBALL_SHA256), "{err}");
     }
@@ -444,6 +464,106 @@ mod tests {
         assert_eq!(left.len(), 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cache_entry_that_is_no_regular_file_is_replaced_without_a_hang() {
+        use std::os::unix::fs::symlink;
+        let (bytes, release) = tarball(b"#!/bin/sh\n");
+        let (url, hits) = serve_tarball(bytes).await;
+        let cache = tempfile::tempdir().unwrap();
+        let dir = install(cache.path(), &url, release).await.unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let copy = outside.path().join("genpolicy");
+        std::fs::copy(dir.join("genpolicy"), &copy).unwrap();
+        // The check runs on its own thread, so a read that never ends fails the test.
+        let check = |dir: PathBuf| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(verified(&dir, release.1)));
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("the check must end")
+        };
+        let entry = dir.join("genpolicy");
+        let swaps: [&dyn Fn(); 4] = [
+            &|| symlink("/dev/zero", &entry).unwrap(),
+            &|| {
+                let made = std::process::Command::new("mkfifo").arg(&entry).status();
+                assert!(made.unwrap().success());
+            },
+            // A link to a file with the right content is still no regular file.
+            &|| symlink(&copy, &entry).unwrap(),
+            &|| std::fs::create_dir(&entry).unwrap(),
+        ];
+        for (n, swap) in swaps.iter().enumerate() {
+            std::fs::remove_file(&entry).unwrap();
+            swap();
+            assert!(!check(dir.clone()), "swap {n}");
+            install(cache.path(), &url, release).await.unwrap();
+            assert!(check(dir.clone()), "swap {n}");
+            assert_eq!(count(&hits), n as u32 + 2);
+            assert!(std::fs::symlink_metadata(&entry).unwrap().is_file());
+        }
+        assert_eq!(std::fs::read(&copy).unwrap(), b"#!/bin/sh\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_in_place_of_the_lock_keeps_its_target() {
+        let (bytes, release) = tarball(b"#!/bin/sh\n");
+        let (url, _) = serve_tarball(bytes).await;
+        let (cache, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let target = outside.path().join("notes");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, cache.path().join(".install.lock")).unwrap();
+        let dir = install(cache.path(), &url, release).await.unwrap();
+        assert!(verified(&dir, release.1));
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        // A lock file from an earlier run keeps its content too.
+        std::fs::remove_file(cache.path().join(".install.lock")).unwrap();
+        std::fs::write(cache.path().join(".install.lock"), b"old").unwrap();
+        std::fs::remove_file(dir.join("rules.rego")).unwrap();
+        install(cache.path(), &url, release).await.unwrap();
+        assert_eq!(
+            std::fs::read(cache.path().join(".install.lock")).unwrap(),
+            b"old"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_download_without_an_answer_or_without_data_stops() {
+        // One server never answers. The other sends the head and one part, then nothing.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let no_answer = format!("http://{}/t", silent.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = silent.accept().await {
+                held.push(socket);
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let no_data = format!("http://{}/t", l.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/t",
+            axum::routing::get(|| async {
+                let first = futures_util::stream::iter([Ok::<_, std::io::Error>(vec![b'x'; 10])]);
+                let rest = futures_util::stream::pending();
+                axum::body::Body::from_stream(futures_util::StreamExt::chain(first, rest))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let tmp = tempfile::tempdir().unwrap();
+        let to = tmp.path().join("t");
+        let limits = (MAX_TARBALL, Duration::from_millis(300));
+        for url in [no_answer, no_data] {
+            let got = download(&url, &to, TARBALL_SHA256, limits);
+            let got = tokio::time::timeout(Duration::from_secs(10), got).await;
+            let err = got.expect("the download must stop").unwrap_err();
+            assert!(
+                err.to_string().contains("no data for 300ms"),
+                "{url}: {err}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_installs_download_once_and_leave_one_complete_copy() {
         let (bytes, release) = tarball(b"#!/bin/sh\n");
@@ -496,12 +616,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let to = tmp.path().join("t");
         let sha = hex::encode(Sha256::digest(vec![b'x'; 1000]));
-        download(&format!("{base}/known"), &to, &sha, 1000)
+        download(&format!("{base}/known"), &to, &sha, (1000, DOWNLOAD_IDLE))
             .await
             .unwrap();
         for path in ["/known", "/endless"] {
             let url = format!("{base}{path}");
-            let got = tokio::time::timeout(Duration::from_secs(10), download(&url, &to, &sha, 999));
+            let got = tokio::time::timeout(
+                Duration::from_secs(10),
+                download(&url, &to, &sha, (999, DOWNLOAD_IDLE)),
+            );
             let err = got.await.expect("the download must stop").unwrap_err();
             assert!(
                 err.to_string().ends_with("is larger than 999 bytes"),
