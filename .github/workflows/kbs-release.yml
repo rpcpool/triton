@@ -494,6 +494,9 @@ jobs:
           done
           test "${VM#*@}" = "$(cat vm/kbs-vm-image.txt)"
           test "${SNP_CHECK#*@}" = "$(cat vm/kbs-snp-check-image.txt)"
+          # One line per image, as <name>@<digest>. The sign step below signs this file.
+          printf '%s\n' "$VM" "$SNP_CHECK" > release/assets/kbs-images.txt
+          test "$(grep -cxE '[^ @]+/triton-kbs-(vm|snp-check)@sha256:[0-9a-f]{64}' release/assets/kbs-images.txt)" = 2
           {
             echo
             echo '## Images'
@@ -502,21 +505,21 @@ jobs:
             echo
             echo "The SNP hardware check image of this release is \`$SNP_CHECK\`. It boots the release image and a diagnostic image on an SNP host and checks the measurement, the sealing key, genesis and the evidence endpoint. It is a diagnostic tool, not a KBS. \`kbs-snp-check-image.txt\` holds its digest."
             echo
-            echo "Both images have a cosign signature and a provenance attestation for this workflow and tag. \`VERIFY.md\` shows how to check them."
+            echo "\`kbs-images.txt\` names both images by digest. Its signature, \`kbs-images.txt.sigstore.json\`, binds the images to this release. \`VERIFY.md\` shows how to check it."
           } >> release/notes/release-notes.md
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
 
-      - name: Sign the checksum files
+      - name: Sign the checksum files and the image digests
         # Rekor records each signature. The bundle holds the certificate, the signature and the Rekor entry.
         working-directory: release/assets
         run: |
           set -euo pipefail
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/kbs-release.yml@refs/tags/$TAG"
           test "https://github.com/$GITHUB_WORKFLOW_REF" = "$identity"
-          for f in SHA256SUMS triton-kbs-checksums.txt; do
+          for f in SHA256SUMS triton-kbs-checksums.txt kbs-images.txt; do
             cosign sign-blob --yes --signing-algorithm ecdsa-sha2-384-nistp384 --bundle "$f.sigstore.json" "$f"
             cosign verify-blob "$f" --bundle "$f.sigstore.json" \
               --certificate-identity "$identity" \
