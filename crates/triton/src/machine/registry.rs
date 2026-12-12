@@ -111,7 +111,11 @@ fn is_local(host: &str) -> bool {
     };
     let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(digits);
-    port_ok && (name == "[::1]" || name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
+    let v4 = name.parse::<std::net::Ipv4Addr>();
+    port_ok
+        && (name == "[::1]"
+            || v4.is_ok_and(|a| a.is_loopback())
+            || name.eq_ignore_ascii_case("localhost"))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1240,6 +1244,8 @@ mod tests {
             "localhost",
             "LocalHost:5000",
             "127.0.0.1:5000",
+            "127.0.0.10",
+            "127.255.255.254:5000",
             "[::1]:5000",
             "[::1]",
         ] {
@@ -1249,7 +1255,9 @@ mod tests {
             "localhost.example.com",
             "127.0.0.1.example.com",
             "localhostx:5000",
-            "127.0.0.10",
+            "128.0.0.1",
+            "127.1",
+            "127.0.0.256",
             "localhost:5000x",
             "[::1]x",
         ] {
