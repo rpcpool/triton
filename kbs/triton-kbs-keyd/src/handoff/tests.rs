@@ -42,6 +42,12 @@ struct Disk {
     torn: std::sync::atomic::AtomicBool,
     /// The next slot write lands in full and then reports a flush failure.
     unsynced: std::sync::atomic::AtomicBool,
+    /// The next write of a landed slot lands in full and then reports a flush failure.
+    landed_unsynced: std::sync::atomic::AtomicBool,
+    /// In the next recovery of a landed count, the directory sync of the floor write fails.
+    landed_floor_unsynced: std::sync::atomic::AtomicBool,
+    /// In the next recovery, the host puts these bytes into the slot after the header read.
+    landed_replaced: Mutex<Option<(crate::header::Slot, [u8; crate::header::SECTOR])>>,
 }
 
 impl Sealed for Disk {
@@ -55,13 +61,48 @@ impl Sealed for Disk {
         boot::count_grant(&inner.0, &inner.1, &self.me, &ZERO_TCB, held)
     }
 
-    fn read(&self) -> Result<State> {
+    fn hold_landed(&self, landed: &Held) -> Result<()> {
         let inner = self.inner.lock().unwrap();
-        boot::sealed_state(&inner.0, &inner.1, &self.me, &ZERO_TCB)
+        let unsynced = self.landed_unsynced.swap(false, Ordering::SeqCst);
+        inner.0.unsynced.set(unsynced);
+        let replaced = self.landed_replaced.lock().unwrap().take();
+        inner.0.replaced_after_read.set(replaced);
+        if self.landed_floor_unsynced.swap(false, Ordering::SeqCst) {
+            boot::FAIL_DIR_SYNCS.set(1);
+        }
+        boot::hold_landed(&inner.0, &inner.1, &self.me, &ZERO_TCB, landed)
     }
 }
 
 impl Disk {
+    /// The sealed state in the newest slot that opens, with no write.
+    fn read(&self) -> Result<State> {
+        let inner = self.inner.lock().unwrap();
+        boot::sealed_state(&inner.0, &inner.1, &self.me, &ZERO_TCB)
+    }
+
+    /// The generation and the grant count of the seal floor.
+    fn floor(&self) -> (u64, u64) {
+        let dir = self.inner.lock().unwrap().0.dir.clone();
+        let floor = boot::read_floor(&dir, &self.me).unwrap().unwrap();
+        (floor.generation, floor.grants)
+    }
+
+    /// Boots the disk as it is, with the header slot `lost` zeroed first.
+    fn boot_without(&self, lost: crate::header::Slot) -> Result<State> {
+        let inner = self.inner.lock().unwrap();
+        inner.0.slots.borrow_mut()[lost as usize] = [0; crate::header::SECTOR];
+        let boot::Header::Sealed(slots) = boot::read_header(&inner.0)? else {
+            panic!("blank header");
+        };
+        boot::boot(&inner.0, &slots, &inner.1, &self.me, &ZERO_TCB).map(|booted| booted.state)
+    }
+
+    /// The slot of the last write.
+    fn last_written(&self) -> crate::header::Slot {
+        *self.inner.lock().unwrap().0.writes.borrow().last().unwrap()
+    }
+
     fn writes(&self) -> usize {
         self.inner.lock().unwrap().0.writes.borrow().len()
     }
@@ -272,6 +313,9 @@ fn fixture(setup: Setup) -> Fixture {
         me: identity,
         torn: false.into(),
         unsynced: false.into(),
+        landed_unsynced: false.into(),
+        landed_floor_unsynced: false.into(),
+        landed_replaced: Mutex::new(None),
     });
     let verifier = Arc::new(FakeVerifier {
         mode: Mutex::new(Verifier::Signed),
@@ -1511,6 +1555,8 @@ fn a_header_of_another_identity_under_a_running_sender_gets_no_grant() {
 #[test]
 fn a_count_that_lands_with_a_flush_failure_is_adopted() {
     let f = fixture(Setup::default());
+    assert_eq!(f.disk.floor(), (0, 0));
+    let writes = f.disk.writes();
     f.disk.unsynced.store(true, Ordering::SeqCst);
     match f.grant(&f.same_build().request) {
         Err(Refused::Failed(why)) => assert!(why.contains("flush failed"), "{why}"),
@@ -1519,6 +1565,9 @@ fn a_count_that_lands_with_a_flush_failure_is_adopted() {
     // The header holds one grant. The sender names it, so the old leaf is spent.
     assert_eq!(f.disk.read().unwrap().grants, 1);
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    // The slot was written a second time, and the floor holds the count that the sender names.
+    assert_eq!(f.disk.writes(), writes + 2);
+    assert_eq!(f.disk.floor(), (0, 1));
     // The next grant counts from the header.
     let peer = f.same_build();
     f.sender
@@ -1526,11 +1575,79 @@ fn a_count_that_lands_with_a_flush_failure_is_adopted() {
         .unwrap();
     assert_eq!(f.disk.read().unwrap().grants, 2);
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 2);
+    assert_eq!(f.disk.floor(), (0, 2));
+}
+
+/// After the sender named a landed count, a boot that finds only the older slot is refused.
+#[test]
+fn a_boot_below_an_adopted_count_is_refused() {
+    let f = fixture(Setup::default());
+    f.disk.unsynced.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.grant(&f.same_build().request),
+        Err(Refused::Failed(_))
+    ));
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    // The slot with the landed count is lost, and the other slot holds no grant.
+    let err = f.disk.boot_without(f.disk.last_written()).unwrap_err();
+    assert!(matches!(err, Error::Rollback(_)), "{err}");
+    assert!(err.to_string().contains("with 0 grants"), "{err}");
+}
+
+/// The floor never passes the durable slot: a landed count whose second write fails too is
+/// not named, the floor stays, and the disk boots from either slot.
+#[test]
+fn a_landed_count_that_is_not_durable_is_not_adopted() {
+    for lost_newer in [false, true] {
+        let f = fixture(Setup::default());
+        f.disk.unsynced.store(true, Ordering::SeqCst);
+        f.disk.landed_unsynced.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            f.grant(&f.same_build().request),
+            Err(Refused::Failed(_))
+        ));
+        assert_eq!(f.disk.read().unwrap().grants, 1);
+        assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
+        assert_eq!(f.disk.floor(), (0, 0));
+        let newer = f.disk.last_written();
+        let lost = if lost_newer { newer } else { newer.other() };
+        let state = f.disk.boot_without(lost).unwrap();
+        assert_eq!(state.grants, u64::from(!lost_newer));
+    }
+}
+
+/// A landed count that was not adopted is adopted by the next grant request, floor first.
+#[test]
+fn a_later_grant_adopts_a_landed_count_that_was_left() {
+    let f = fixture(Setup::default());
+    f.disk.unsynced.store(true, Ordering::SeqCst);
+    f.disk.landed_unsynced.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.grant(&f.same_build().request),
+        Err(Refused::Failed(_))
+    ));
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
+    // The header is one grant ahead of the sender, so this request gets no ciphertext.
+    let peer = f.same_build();
+    match f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 2) {
+        Err(Refused::Failed(why)) => assert!(why.contains("with 1 grants"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(f.disk.read().unwrap().grants, 1);
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    assert_eq!(f.disk.floor(), (0, 1));
+    let peer = f.same_build();
+    f.sender
+        .grant(&peer.request, f.start + GRANT_INTERVAL * 4)
+        .unwrap();
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 2);
+    assert_eq!(f.disk.floor(), (0, 2));
 }
 
 #[test]
 fn a_torn_count_is_not_adopted() {
     let f = fixture(Setup::default());
+    let writes = f.disk.writes();
     f.disk.torn.store(true, Ordering::SeqCst);
     assert!(matches!(
         f.grant(&f.same_build().request),
@@ -1538,6 +1655,149 @@ fn a_torn_count_is_not_adopted() {
     ));
     assert_eq!(f.disk.read().unwrap().grants, 0);
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
+    // The header does not hold the count, so no slot is written again and the floor stays.
+    assert_eq!(f.disk.writes(), writes + 1);
+    assert_eq!(f.disk.floor(), (0, 0));
+}
+
+/// The host replaces the landed slot between the header read and the second write. The
+/// recovery writes the bytes that it checked, so the disk still boots at the named count.
+#[test]
+fn a_slot_replaced_during_the_recovery_gets_the_checked_bytes() {
+    for stale in ["blank", "older"] {
+        let f = fixture(Setup::default());
+        if stale == "older" {
+            // Two grants first, so the slot of the third count holds the first count.
+            for i in 0..2 {
+                let peer = f.same_build();
+                let at = f.start + GRANT_INTERVAL * (2 * i + 2);
+                f.sender.grant(&peer.request, at).unwrap();
+            }
+        }
+        let before = f.chain.grants.load(Ordering::SeqCst);
+        // The slot that the next count goes to, as it reads now.
+        let target = f.disk.last_written().other();
+        let old = f.disk.inner.lock().unwrap().0.slots.borrow()[target as usize];
+        *f.disk.landed_replaced.lock().unwrap() = Some((target, old));
+        f.disk.unsynced.store(true, Ordering::SeqCst);
+        let peer = f.same_build();
+        assert!(matches!(
+            f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 8),
+            Err(Refused::Failed(_))
+        ));
+        assert_eq!(f.chain.grants.load(Ordering::SeqCst), before + 1, "{stale}");
+        assert_eq!(f.disk.floor(), (0, before + 1), "{stale}");
+        assert_eq!(f.disk.last_written(), target);
+        // The other slot is lost, and the slot of the named count opens.
+        let state = f.disk.boot_without(target.other()).unwrap();
+        assert_eq!(state.grants, before + 1, "{stale}");
+    }
+}
+
+/// A floor write whose directory sync failed is visible and may not be durable. The next
+/// recovery writes the floor again before the sender names the count.
+#[test]
+fn a_floor_whose_sync_failed_is_written_again_before_the_count_is_named() {
+    let f = fixture(Setup::default());
+    f.disk.unsynced.store(true, Ordering::SeqCst);
+    f.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.grant(&f.same_build().request),
+        Err(Refused::Failed(_))
+    ));
+    // The floor file names the count, its rename is not synced, and the sender names nothing.
+    assert_eq!(f.disk.floor(), (0, 1));
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
+    let synced = boot::DIR_SYNCS.get();
+    let peer = f.same_build();
+    assert!(matches!(
+        f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 2),
+        Err(Refused::Failed(_))
+    ));
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    assert!(
+        boot::DIR_SYNCS.get() > synced,
+        "the sender named a count whose floor was never synced"
+    );
+    // A recovery whose floor sync keeps failing names nothing.
+    let g = fixture(Setup::default());
+    g.disk.unsynced.store(true, Ordering::SeqCst);
+    g.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
+    assert!(g.grant(&g.same_build().request).is_err());
+    g.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
+    let peer = g.same_build();
+    assert!(
+        g.sender
+            .grant(&peer.request, g.start + GRANT_INTERVAL * 2)
+            .is_err()
+    );
+    assert_eq!(g.chain.grants.load(Ordering::SeqCst), 0);
+}
+
+/// A floor that already holds the state is written and synced again: the earlier write may
+/// have failed after its rename.
+#[test]
+fn hold_floor_syncs_a_floor_that_already_holds_the_state() {
+    let f = fixture(Setup::default());
+    let me = f.disk.me.clone();
+    let mut state = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
+    state.grants = 4;
+    boot::FAIL_DIR_SYNCS.set(1);
+    assert!(boot::hold_floor(&f.dir, &me, &state).is_err());
+    assert_eq!(f.disk.floor(), (0, 4));
+    let synced = boot::DIR_SYNCS.get();
+    // The floor file is synced as it is: a full data area still boots.
+    use std::os::unix::fs::MetadataExt as _;
+    let path = f.dir.join(format!(
+        "seal-floor-{}.json",
+        hex::encode(&me.measurement[..16])
+    ));
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    boot::hold_floor(&f.dir, &me, &state).unwrap();
+    assert!(boot::DIR_SYNCS.get() > synced);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+    assert_eq!(std::fs::read_dir(&f.dir).unwrap().count(), {
+        boot::hold_floor(&f.dir, &me, &state).unwrap();
+        std::fs::read_dir(&f.dir).unwrap().count()
+    });
+    // A sync that fails again is an error again, and a state below the floor is still refused.
+    boot::FAIL_DIR_SYNCS.set(1);
+    assert!(boot::hold_floor(&f.dir, &me, &state).is_err());
+    state.grants = 3;
+    let synced = boot::DIR_SYNCS.get();
+    let err = boot::hold_floor(&f.dir, &me, &state).unwrap_err();
+    assert!(matches!(err, Error::Rollback(_)), "{err}");
+    assert_eq!(boot::DIR_SYNCS.get(), synced);
+    assert_eq!(f.disk.floor(), (0, 4));
+}
+
+/// A header at another position than the landed count gets no write and no floor.
+#[test]
+fn a_header_that_is_not_the_landed_count_gets_no_write_and_no_floor() {
+    let f = fixture(Setup::default());
+    let held = |generation, grants| Held {
+        genesis_id: f.sender.me.genesis_id.clone(),
+        genesis_hash: f.sender.me.genesis_hash,
+        generation,
+        grants,
+        head: f.chain.head,
+    };
+    f.grant(&f.same_build().request).unwrap();
+    assert_eq!(f.disk.floor(), (0, 1));
+    let writes = f.disk.writes();
+    for (generation, grants) in [(0, 0), (0, 2), (1, 1)] {
+        let err = f.disk.hold_landed(&held(generation, grants)).unwrap_err();
+        assert!(matches!(err, Error::Handoff(_)), "{err}");
+    }
+    let mut other = held(0, 1);
+    other.genesis_id = "another".into();
+    assert!(f.disk.hold_landed(&other).is_err());
+    assert_eq!(f.disk.writes(), writes);
+    assert_eq!(f.disk.floor(), (0, 1));
+    // The position that the header holds is written again and keeps the floor.
+    f.disk.hold_landed(&held(0, 1)).unwrap();
+    assert_eq!(f.disk.writes(), writes + 1);
+    assert_eq!(f.disk.floor(), (0, 1));
 }
 
 /// A front session on the sender of `f`, with its own leaf.

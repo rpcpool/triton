@@ -86,10 +86,10 @@ pub struct App {
     pub keys: Keys,
     pub trustee: Trustee,
     pub clock: fn() -> i64,
-    /// The stored names. Every list, missing check and owner count reads it.
+    /// The names. Every list, missing check and owner count reads it.
     pub index: Arc<Index>,
-    /// One owner's put or delete holds that owner's lock from the index change to the Trustee
-    /// call. So parallel puts cannot pass the owner limit, and owners do not wait for each other.
+    /// One owner's put or delete holds that owner's lock from its first index change to its
+    /// last. So parallel puts cannot pass the owner limit, and owners do not wait for each other.
     pub writes: Writes,
     /// True once the index covers the store: [`reconcile`] succeeded once on this index, in
     /// this run or an earlier one. Until then every request gets 503.
@@ -193,7 +193,7 @@ pub struct Reconciled {
 pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Display + Send>> {
     let _writes = app.writes.all().await;
     // Pass one: a blocking thread takes each stored name from a bounded queue, notes it in
-    // `seen`, and marks it when it has no marker.
+    // `seen`, and lists it. Trustee named it, so its value is stored.
     let (names, mut queue) = tokio::sync::mpsc::channel::<String>(NAME_QUEUE);
     let index = app.index.clone();
     let worker = tokio::task::spawn_blocking(move || {
@@ -206,6 +206,7 @@ pub async fn reconcile(app: &App) -> Result<Reconciled, Box<dyn std::fmt::Displa
                 if !index.contains(&resource)? {
                     added += usize::from(index.mark(&resource)?);
                 }
+                index.confirm(&resource)?;
             }
         }
         Ok::<_, std::io::Error>((seen, stored, added))
@@ -545,11 +546,11 @@ async fn list(
     }
 }
 
-/// The index part of a put: the owner limit, then the marker. False at the limit.
-/// A name that is there already is marked again, so its marker is on the disk before the write.
+/// The index part of a put: the owner limit, which counts pending names too, then the marker.
+/// False at the limit. A marker that is there already is synced again before the write.
 fn mark_within_limit(index: &Index, resource: &Resource) -> std::io::Result<bool> {
     let new = !index.contains(resource)?;
-    if new && index.list(&resource.owner)?.len() >= MAX_RESOURCES_PER_OWNER {
+    if new && index.held(&resource.owner)?.len() >= MAX_RESOURCES_PER_OWNER {
         return Ok(false);
     }
     index.mark(resource).map(|_| true)
@@ -600,8 +601,8 @@ async fn store(
     to_the_end(async move {
         // Read after the wait for the lock, so the admin token of this put is fresh.
         let now = (app.clock)();
-        // The marker first. If the write below fails or the VM stops, the marker stays and the
-        // name reads as missing until a delete or the next start removes it.
+        // The marker first, and the list entry after the write. If the write fails or the VM
+        // stops, a new name stays pending: it is not listed, and a put or a delete repairs it.
         let marked = resource.clone();
         let (status, error): (_, Option<Failure>) = match app
             .index(move |index| mark_within_limit(index, &marked))
@@ -609,7 +610,13 @@ async fn store(
         {
             Ok(false) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
             Ok(true) => match app.trustee.put(&resource, value, now).await {
-                Ok(()) => (StatusCode::NO_CONTENT, None),
+                Ok(()) => {
+                    let stored = resource.clone();
+                    match app.index(move |index| index.confirm(&stored)).await {
+                        Ok(()) => (StatusCode::NO_CONTENT, None),
+                        Err(e) => index_failed(e),
+                    }
+                }
                 Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
             },
             Err(e) => index_failed(e),
@@ -648,8 +655,8 @@ async fn remove(
         let (status, error): (_, Option<Failure>) =
             match app.index(move |index| index.contains(&marked)).await {
                 Ok(false) => (StatusCode::NOT_FOUND, None),
-                // The resource first, then the marker. If the VM stops between the two, the
-                // marker stays and a second delete removes it.
+                // The resource first, then the marker. Until Trustee confirms the delete the
+                // marker stays as it is, so a stored name stays listed. A second delete ends it.
                 Ok(true) => match app.trustee.delete(&resource, now).await {
                     Ok(()) => {
                         let marked = resource.clone();

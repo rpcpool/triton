@@ -140,12 +140,16 @@ pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<bool> {
     Ok(at == held)
 }
 
-/// [`check_floor`], and then raises the floor to `state` when it is above. A header slot
-/// that fell back to an older count or generation stops here.
+/// [`check_floor`], and then raises the floor to `state`. A floor file that holds `state`
+/// already is synced again with its directory: an earlier write may have failed after its rename.
 pub fn hold_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
     let at = (state.generation, state.grants);
+    let path = floor_path(dir, me);
     if check_floor(dir, me, state)? {
-        return Ok(());
+        let synced = fs::File::open(&path).and_then(|f| f.sync_all());
+        return synced
+            .and_then(|()| sync_dir(dir))
+            .map_err(|e| Error::Io(path.display().to_string(), e));
     }
     let floor = Floor {
         generation: at.0,
@@ -153,7 +157,7 @@ pub fn hold_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
         v: 1,
     };
     let json = serde_json::to_vec(&floor).map_err(|e| Error::Disk(e.to_string()))?;
-    write_atomic(&floor_path(dir, me), &json, true)
+    write_atomic(&path, &json, true)
 }
 
 /// Refuses genesis under a pre-release tag unless the host asked for it by name.
@@ -428,7 +432,33 @@ pub fn count_grant(
     Ok(state)
 }
 
-/// The state in the newest header slot that opens, as a running instance reads it back.
+/// Makes a count that landed with a failure durable. The newest slot that opens must hold
+/// `landed`. Its checked bytes are written again, and the floor rises to it after that write.
+pub fn hold_landed(
+    disk: &dyn Storage,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    min_tcb: &Tcb,
+    landed: &crate::handoff::Held,
+) -> Result<()> {
+    let Header::Sealed(slots) = read_header(disk)? else {
+        return Err(Error::NoUsableSlot);
+    };
+    let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb)?;
+    landed.check(&unsealed.state)?;
+    // The first write may be in memory alone, and the floor must never pass the durable slot.
+    // The sector is built from the blob that opened: the host can change the disk meanwhile.
+    let blob = slots.0.iter().find_map(|s| match &s.parsed {
+        Ok(Some((_, blob))) if s.slot == slot => Some(blob),
+        _ => None,
+    });
+    let sector = header::encode(unsealed.generation, blob.ok_or(Error::NoUsableSlot)?)?;
+    disk.write_slot(slot, &sector)?;
+    hold_floor(disk.state_dir(), me, &unsealed.state)
+}
+
+/// The state in the newest header slot that opens, with no write.
+#[cfg(test)]
 pub fn sealed_state(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
@@ -778,8 +808,23 @@ fn tmp_name(name: &str) -> String {
     format!("{name}.tmp")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The directory syncs that this thread still fails, and the ones that it made.
+    pub(crate) static FAIL_DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    fs::File::open(dir).and_then(|d| d.sync_all())
+    #[cfg(test)]
+    if FAIL_DIR_SYNCS.get() > 0 {
+        FAIL_DIR_SYNCS.set(FAIL_DIR_SYNCS.get() - 1);
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    fs::File::open(dir).and_then(|d| d.sync_all())?;
+    #[cfg(test)]
+    DIR_SYNCS.set(DIR_SYNCS.get() + 1);
+    Ok(())
 }
 
 /// Writes through a synced temporary file and a rename. Without `replace`, an existing file
