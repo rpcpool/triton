@@ -337,8 +337,13 @@ mod tests {
     #[test]
     fn init_data_carries_owner_and_kbs() {
         let kbs = Kbs::new("https://kbs-a.ontriton.io/", CERT.into(), false).unwrap();
-        let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
-        assert_eq!(d[OWNER_KEY].as_str(), Some("acct-1"));
+        let d = data(
+            &initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), Some(&kbs)).unwrap(),
+        );
+        assert_eq!(
+            d[OWNER_KEY].as_str(),
+            Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10")
+        );
         let aa = sub(&d, "aa.toml");
         let token = &aa["token_configs"]["kbs"];
         assert_eq!(token["url"].as_str(), Some(URL));
@@ -357,11 +362,13 @@ mod tests {
     #[test]
     fn registry_auth_points_cdh_at_the_owner_resource() {
         let kbs = Kbs::new(URL, CERT.into(), true).unwrap();
-        let d = data(&initdata_toml(ID, Some("acct-1"), Some(&kbs)).unwrap());
+        let d = data(
+            &initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), Some(&kbs)).unwrap(),
+        );
         let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
         assert_eq!(
             image["authenticated_registry_credentials_uri"].as_str(),
-            Some("kbs:///acct-1/registry/auth")
+            Some("kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/auth")
         );
         let reg = image["registry_config"]["registry"][0].as_table().unwrap();
         assert_eq!(reg["prefix"].as_str(), Some("registry.ontriton.io"));
@@ -374,7 +381,8 @@ mod tests {
         let d = data(&initdata_toml(ID, None, None).unwrap());
         assert_eq!(d.len(), 1);
         assert_eq!(d[MACHINE_KEY].as_str(), Some(ID));
-        let d = data(&initdata_toml(ID, Some("acct-1"), None).unwrap());
+        let d =
+            data(&initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), None).unwrap());
         assert_eq!(d.len(), 2);
         assert!(initdata_toml("../x", None, None).is_err());
     }
@@ -485,7 +493,7 @@ mod tests {
     fn init_data_names_the_kbs_of_a_machine_with_registry_credentials() {
         let with = Kbs::new(URL, CERT.into(), true).unwrap();
         let without = Kbs::new(URL, CERT.into(), false).unwrap();
-        let owner = Some("acct-1");
+        let owner = Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10");
         let toml = initdata_toml(ID, owner, Some(&with)).unwrap();
         let recorded = recorded_registry_kbs(&toml).unwrap().unwrap();
         assert_eq!(
@@ -508,7 +516,7 @@ mod tests {
         Recorded {
             url: URL.into(),
             cert: format!("{CERT}\n"),
-            uri: registry_auth_uri("acct-1"),
+            uri: registry_auth_uri("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"),
             registries: vec![DEFAULT_REGISTRY.into()],
         }
     }
@@ -516,32 +524,46 @@ mod tests {
     #[test]
     fn a_refresh_needs_the_resource_and_the_registry_that_it_writes() {
         let with = Kbs::new(URL, CERT.into(), true).unwrap();
-        let toml = initdata_toml(ID, Some("acct-1"), Some(&with)).unwrap();
+        let toml = initdata_toml(
+            ID,
+            Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"),
+            Some(&with),
+        )
+        .unwrap();
         let ours = recorded_registry_kbs(&toml).unwrap().unwrap();
         assert_eq!(ours, recorded_with(&ours.cert));
-        check_refreshable(&ours, "acct-1").unwrap();
+        check_refreshable(&ours, "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10").unwrap();
         // Another owner's resource, another tag and another registry get no write.
         let err = check_refreshable(&ours, "acct-2").unwrap_err().to_string();
-        assert!(err.contains("kbs:///acct-1/registry/auth"), "{err}");
+        assert!(
+            err.contains("kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/auth"),
+            "{err}"
+        );
         let other = |uri: &str, registries: &[&str]| Recorded {
             uri: uri.into(),
             registries: registries.iter().map(|r| (*r).to_owned()).collect(),
             ..recorded()
         };
-        let uri = registry_auth_uri("acct-1");
+        let uri = registry_auth_uri("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10");
         for bad in [
-            other("kbs:///acct-1/registry/other", &[DEFAULT_REGISTRY]),
+            other(
+                "kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/other",
+                &[DEFAULT_REGISTRY],
+            ),
             other(&uri, &["registry.internal:5000"]),
             other(&uri, &[DEFAULT_REGISTRY, "registry.internal:5000"]),
             other(&uri, &[]),
         ] {
-            assert!(check_refreshable(&bad, "acct-1").is_err(), "{bad:?}");
+            assert!(
+                check_refreshable(&bad, "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10").is_err(),
+                "{bad:?}"
+            );
         }
         // The prefixes come from the init-data of the machine.
         let legacy = toml.replace(DEFAULT_REGISTRY, "registry.internal:5000");
         let legacy = recorded_registry_kbs(&legacy).unwrap().unwrap();
         assert_eq!(legacy.registries, ["registry.internal:5000"]);
-        let err = check_refreshable(&legacy, "acct-1").unwrap_err();
+        let err = check_refreshable(&legacy, "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10").unwrap_err();
         assert!(err.to_string().contains("nothing was written"), "{err}");
     }
 

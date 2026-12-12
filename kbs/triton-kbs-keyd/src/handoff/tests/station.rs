@@ -106,6 +106,14 @@ fn adoption(
     Adopt::parse(&Adopt::encode(&accepted.seal, &chain).unwrap()).unwrap()
 }
 
+/// The approvers that the adopting boot of these tests knows: the sender's descriptor.
+fn approvers(f: &Fixture) -> adopt::Approvers {
+    adopt::Approvers {
+        genesis: f.genesis.doc.handoff_authority.clone(),
+        known: vec![f.sender.build.descriptor.clone()],
+    }
+}
+
 /// One same-build handoff: the grant, the acceptance and the adoption file.
 fn moved(f: &Fixture) -> (Granted, Accepted, Adopt) {
     let station = station(f);
@@ -141,6 +149,7 @@ fn adopt_as(
         &ZERO_TCB,
         adopt,
         &testing::roots(),
+        &approvers(f).known,
         series,
     )
 }
@@ -227,7 +236,15 @@ fn a_receiver_takes_the_identity_and_adopts_it_on_the_disk() {
     let state = f.disk.state();
     assert_eq!((state.generation, state.grants), (1, 1));
     let genesis_hash = f.genesis.hash().unwrap();
-    let chain = adopt::load_chain(&f.dir, &genesis_hash, &state, None, &testing::roots()).unwrap();
+    let chain = adopt::load_chain(
+        &f.dir,
+        &genesis_hash,
+        &state,
+        None,
+        &testing::roots(),
+        &approvers(&f),
+    )
+    .unwrap();
     assert_eq!(chain.records.len(), 1);
     assert_eq!(chain.head().unwrap(), state.chain_head);
     let floor = boot::read_floor(&f.dir, &me).unwrap().unwrap();
@@ -304,10 +321,53 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
         measurement: NEXT_MEASUREMENT,
         ..f.disk.me.clone()
     };
+    // The adopting boot stores and serves the chain, so it checks the approval of the entry
+    // first. A chain with another approval writes no slot and no chain.
+    let writes = f.disk.writes();
+    let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
+    for (approval, why) in [
+        (sign(&stranger, &successor.entry), "does not verify"),
+        (sign(&f.approval, &other.entry), "does not verify"),
+        (vec![0; 96], "the approval signature"),
+        (Vec::new(), "96 bytes"),
+    ] {
+        let forged = Grant {
+            approval,
+            ..request.clone()
+        };
+        let adopt = adoption(&f, Vec::new(), &granted, &accepted, &forged);
+        let err = adopt_on(&f, &me, NEXT, &adopt).unwrap_err().to_string();
+        assert!(err.contains("record 0") && err.contains(why), "{err}");
+        assert_eq!(f.disk.writes(), writes);
+        assert!(!f.dir.join(adopt::STAGED_CHAIN_FILE).exists());
+        assert!(!f.dir.join(adopt::CHAIN_FILE).exists());
+    }
     let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
     let booted = adopt_on(&f, &me, NEXT, &adopt).unwrap();
     assert_eq!(booted.origin, boot::Origin::Adopted);
     assert_eq!((booted.state.generation, booted.state.grants), (1, 3));
+    // A later boot checks the stored chain the same way. A build that does not know the
+    // sender's authority has no chain to serve.
+    let genesis_hash = f.genesis.hash().unwrap();
+    let load = |known: Vec<Descriptor>| {
+        let approvers = adopt::Approvers {
+            known,
+            ..approvers(&f)
+        };
+        adopt::load_chain(
+            &f.dir,
+            &genesis_hash,
+            &booted.state,
+            None,
+            &testing::roots(),
+            &approvers,
+        )
+    };
+    assert_eq!(load(approvers(&f).known).unwrap(), adopt.chain);
+    for known in [Vec::new(), vec![authority::descriptor_with(None)]] {
+        let err = load(known).unwrap_err().to_string();
+        assert!(err.contains("unknown to this build"), "{err}");
+    }
     // The sender's slots do not open under the new build. Its older slot goes, its newer stays.
     assert_eq!(booted.slot, Slot::A);
     assert_eq!(f.disk.state().grants, 3);
@@ -521,6 +581,7 @@ fn the_adopting_boot_checks_the_seal_and_the_chain() {
         &ZERO_TCB,
         &adopt,
         &testing::roots(),
+        &approvers(&f).known,
         None,
     )
     .unwrap_err();
@@ -617,7 +678,7 @@ fn the_stored_chain_stays_until_the_adopted_slot_is_durable() {
     let state = f.disk.state();
     let genesis_hash = f.genesis.hash().unwrap();
     let roots = testing::roots();
-    let load = || adopt::load_chain(&f.dir, &genesis_hash, &state, None, &roots);
+    let load = || adopt::load_chain(&f.dir, &genesis_hash, &state, None, &roots, &approvers(&f));
     assert_eq!(load().unwrap().records.len(), 1);
     // A crash after the slot write leaves the chain staged. The next boot takes it.
     std::fs::rename(&stored, &staged).unwrap();
@@ -729,7 +790,16 @@ fn a_later_generation_needs_its_chain_on_the_data_area() {
     let state = f.disk.state();
     let genesis_hash = f.genesis.hash().unwrap();
     let roots = testing::roots();
-    let load = |offered| adopt::load_chain(&f.dir, &genesis_hash, &state, offered, &roots);
+    let load = |offered| {
+        adopt::load_chain(
+            &f.dir,
+            &genesis_hash,
+            &state,
+            offered,
+            &roots,
+            &approvers(&f),
+        )
+    };
 
     std::fs::remove_file(f.dir.join(adopt::CHAIN_FILE)).unwrap();
     let err = load(None).unwrap_err();
@@ -747,7 +817,8 @@ fn a_later_generation_needs_its_chain_on_the_data_area() {
     assert!(load(Some(&empty)).is_err());
     // Generation 0 has the empty chain and reads no file.
     let zero = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
-    let chain = adopt::load_chain(&f.dir, &genesis_hash, &zero, None, &roots).unwrap();
+    let chain =
+        adopt::load_chain(&f.dir, &genesis_hash, &zero, None, &roots, &approvers(&f)).unwrap();
     assert!(chain.records.is_empty());
 }
 
@@ -941,6 +1012,7 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
         &booted.state,
         None,
         &testing::roots(),
+        &approvers(&f),
     )
     .unwrap();
     let serving = routes(sender_context(&f, Some(&chain)), false);
@@ -1230,4 +1302,41 @@ fn a_slot_that_does_not_open_sets_no_generation() {
     let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
     assert_eq!(booted.origin, boot::Origin::Adopted);
     assert_eq!((booted.slot, booted.generation), (Slot::A, 3));
+}
+
+/// The host can write any generation into a slot header. With no slot that opens, a value
+/// near the top would leave no generation for the commits after the adoption.
+#[test]
+fn a_planted_slot_generation_leaves_room_for_later_commits() {
+    let top = boot::UNSEALED_GENERATION_MAX;
+    for (planted, want) in [(u64::MAX - 1, 41), (top + 1, 41), (top, top + 1), (7, 41)] {
+        let f = fixture(Setup::default());
+        let (_, _, adopt) = moved(&f);
+        let me = f.disk.me.clone();
+        // Neither slot opens: the seal binds the generation that the header names.
+        {
+            let inner = f.disk.inner.lock().unwrap();
+            for (slot, generation) in [(0, planted), (1, 40)] {
+                let sector = inner.0.slots.borrow()[slot];
+                let blob = crate::header::decode(&sector).unwrap().unwrap().blob;
+                inner.0.slots.borrow_mut()[slot] = crate::header::encode(generation, blob).unwrap();
+            }
+        }
+        let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
+        assert_eq!(booted.origin, boot::Origin::Adopted);
+        assert_eq!(booted.generation, want, "planted {planted}");
+        // The next commit has a generation, and it takes the place of the other slot.
+        let inner = f.disk.inner.lock().unwrap();
+        let psp = FakePsp::new(CHIP_SECRET, &me);
+        let (slot, generation) = boot::commit(
+            &inner.0,
+            &psp,
+            &me,
+            &booted.state,
+            booted.slot,
+            booted.generation,
+        )
+        .unwrap();
+        assert_eq!((slot, generation), (booted.slot.other(), want + 1));
+    }
 }

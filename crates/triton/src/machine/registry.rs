@@ -25,6 +25,8 @@ application/vnd.docker.distribution.manifest.v2+json";
 
 /// Manifests are small. This bounds what a hostile registry can make us read.
 pub(super) const MAX_MANIFEST: usize = 4 * 1024 * 1024;
+/// A token answer holds one or two tokens of a few kilobytes each.
+const MAX_TOKEN_ANSWER: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
@@ -104,7 +106,7 @@ impl Reference {
 }
 
 /// Loopback hosts, which the client reaches over plain HTTP.
-fn is_local(host: &str) -> bool {
+pub(super) fn is_local(host: &str) -> bool {
     let (name, port) = match host.strip_prefix("[::1]") {
         Some(rest) => ("[::1]", rest),
         None => host.split_at(host.find(':').unwrap_or(host.len())),
@@ -247,6 +249,7 @@ impl Resolver {
         let http = reqwest::Client::builder()
             .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(30))
             .redirect(redirects())
             .build()?;
         let triton = reqwest::Url::parse(&format!("https://{DEFAULT_REGISTRY}"))?;
@@ -310,7 +313,7 @@ impl Resolver {
             .get("docker-content-digest")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        let body = read_capped(resp).await?;
+        let body = read_capped(resp, MAX_MANIFEST, "manifest").await?;
         // The digest is the hash of the bytes we got; the header must agree.
         let digest = Digest::of(&body);
         if let Some(h) = header
@@ -522,17 +525,30 @@ pub(super) async fn read_token(
         token: Option<String>,
         access_token: Option<String>,
     }
-    let t: T = resp.json().await.context("decode registry token")?;
+    let body = read_capped(resp, MAX_TOKEN_ANSWER, "the registry token answer").await?;
+    let t: T = serde_json::from_slice(&body).context("decode registry token")?;
     t.token.or(t.access_token).context("registry sent no token")
 }
 
-pub(super) async fn read_capped(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+/// Reads the body of `resp`, named `what`, and refuses more than `max` bytes. It checks
+/// Content-Length first, then counts.
+pub(crate) async fn read_capped(
+    mut resp: reqwest::Response,
+    max: usize,
+    what: &str,
+) -> anyhow::Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.context("read manifest")? {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_MANIFEST {
-            bail!("manifest is larger than {MAX_MANIFEST} bytes");
+    let mut len = resp.content_length().unwrap_or(0);
+    while len <= max as u64
+        && let Some(chunk) = resp.chunk().await.with_context(|| format!("read {what}"))?
+    {
+        len = (body.len() + chunk.len()) as u64;
+        if len <= max as u64 {
+            body.extend_from_slice(&chunk);
         }
+    }
+    if len > max as u64 {
+        bail!("{what} is larger than {max} bytes");
     }
     Ok(body)
 }
