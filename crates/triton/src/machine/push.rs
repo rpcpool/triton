@@ -2,9 +2,10 @@
 //! registry over the OCI distribution API, then checks the manifest digest the registry stores.
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
@@ -19,6 +20,12 @@ use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, r
 /// The Triton Machines registry. The scheduler's `--owner-registry` names the same host.
 pub const DEFAULT_REGISTRY: &str = "registry.ontriton.io";
 
+/// A blob upload fails when the registry takes no data and sends no answer for this long.
+const UPLOAD_IDLE: Duration = Duration::from_secs(300);
+/// The longest time for one blob upload. Every other request keeps the client's 60 seconds.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// A registry error answer is a short JSON list.
+const MAX_ERROR: usize = 64 * 1024;
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -571,13 +578,13 @@ impl<'a> Session<'a> {
         url.query_pairs_mut()
             .append_pair("digest", &d.digest.to_string());
         let file = tokio::fs::File::open(path).await?;
-        let resp = self
+        let req = self
             .req(Method::PUT, url)?
             .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, d.size)
-            .body(reqwest::Body::from(file))
-            .send()
-            .await?;
+            .header(CONTENT_LENGTH, d.size);
+        let resp = send_file(req, file, UPLOAD_IDLE)
+            .await
+            .with_context(|| format!("upload {}", d.digest))?;
         if resp.status() != StatusCode::CREATED {
             bail!("upload {}: {}", d.digest, reg_error(resp).await);
         }
@@ -620,7 +627,39 @@ impl<'a> Session<'a> {
         if !resp.status().is_success() {
             bail!("get manifest {d}: {}", reg_error(resp).await);
         }
-        Ok(Digest::of(&read_capped(resp).await?))
+        Ok(Digest::of(
+            &read_capped(resp, MAX_MANIFEST, "manifest").await?,
+        ))
+    }
+}
+
+/// Sends `file` as the body of `req`, with [`UPLOAD_LIMIT`] in place of the client's deadline.
+/// It fails when the file position stands still for `idle` and no answer comes.
+async fn send_file(
+    req: reqwest::RequestBuilder,
+    file: tokio::fs::File,
+    idle: Duration,
+) -> anyhow::Result<reqwest::Response> {
+    // The clone shares the file position with the body that reqwest reads.
+    let mut probe = file.try_clone().await?.into_std().await;
+    let send = req
+        .timeout(UPLOAD_LIMIT)
+        .body(reqwest::Body::from(file))
+        .send();
+    tokio::pin!(send);
+    let (mut at, mut since) = (0, Instant::now());
+    loop {
+        tokio::select! {
+            resp = &mut send => return Ok(resp?),
+            () = tokio::time::sleep(idle / 4) => {
+                let now = probe.stream_position()?;
+                if now != at {
+                    (at, since) = (now, Instant::now());
+                } else if since.elapsed() >= idle {
+                    bail!("the registry took no data and sent no answer for {idle:?}");
+                }
+            }
+        }
     }
 }
 
@@ -644,7 +683,8 @@ async fn reg_error(resp: reqwest::Response) -> String {
         message: String,
     }
     let status = resp.status();
-    let body = resp.bytes().await.unwrap_or_default();
+    let body = read_capped(resp, MAX_ERROR, "the registry error");
+    let body = body.await.unwrap_or_default();
     match serde_json::from_slice::<E>(&body) {
         Ok(E { errors }) if !errors.is_empty() => {
             let e = &errors[0];
@@ -681,6 +721,58 @@ mod tests {
     }
 
     type Shared = Arc<Mutex<Store>>;
+
+    /// A file of `len` bytes, open for an upload.
+    async fn upload_file(dir: &Path, len: usize) -> tokio::fs::File {
+        let path = dir.join("blob");
+        std::fs::write(&path, vec![7u8; len]).unwrap();
+        tokio::fs::File::open(path).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_blob_upload_outlives_the_deadline_of_control_requests() {
+        // The registry takes the blob after 600 ms. The client's own deadline is 200 ms.
+        let app = axum::Router::new().fallback(|body: Bytes| async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            (S::CREATED, body.len().to_string())
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = upload_file(dir.path(), 4096).await;
+        let resp = send_file(http.put(&url), file, Duration::from_secs(30)).await;
+        assert_eq!(resp.unwrap().text().await.unwrap(), "4096");
+        // A control request on the same client still has its deadline.
+        assert!(http.put(&url).send().await.unwrap_err().is_timeout());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_blob_upload_fails() {
+        // The server accepts the connection, reads nothing and answers nothing.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/upload", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = l.accept().await {
+                held.push(socket);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        // A blob larger than the socket buffers stalls mid-file; a small one stalls at its end.
+        for len in [64 * 1024 * 1024, 1024] {
+            let file = upload_file(dir.path(), len).await;
+            let req = reqwest::Client::new().put(&url);
+            let sent = send_file(req, file, Duration::from_millis(400));
+            let sent = tokio::time::timeout(Duration::from_secs(20), sent).await;
+            let err = sent.expect("the upload must give up").unwrap_err();
+            assert!(err.to_string().contains("took no data"), "{len}: {err}");
+        }
+    }
 
     /// A registry with Basic auth for `acct:tok` that hashes everything it stores itself.
     async fn registry(store: Shared) -> String {

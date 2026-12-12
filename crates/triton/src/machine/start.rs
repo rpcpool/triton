@@ -100,7 +100,12 @@ mod tests {
     /// Encoded init-data of a machine with or without registry credentials in the KBS.
     fn init_data(registry_auth: bool) -> String {
         let kbs = kbs::Kbs::new("https://kbs-a.ontriton.io", CERT.into(), registry_auth).unwrap();
-        let toml = kbs::initdata_toml(mock::MACHINE, Some("acct-1"), Some(&kbs)).unwrap();
+        let toml = kbs::initdata_toml(
+            mock::MACHINE,
+            Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"),
+            Some(&kbs),
+        )
+        .unwrap();
         encode(toml.as_bytes())
     }
 
