@@ -1,10 +1,12 @@
 //! Runs the services (Trustee's AS and KBS, the writer and the front) as children, each under its
 //! own identity and inside its Landlock rules, and restarts each with bounded backoff. After
 //! repeated failures the caller powers the VM off. tini, PID 1, reaps orphans. No service holds
-//! the console: its output arrives over a pipe and leaves as lines that start with its name.
+//! the console: its output arrives over a pipe, and a line of Trustee starts with its name.
 
 use std::time::Duration;
 use triton_kbs_sandbox::console;
+#[cfg(target_os = "linux")]
+use triton_kbs_sandbox::console::Lines;
 
 use crate::confine::{self, User};
 use crate::{Error, Result};
@@ -222,9 +224,13 @@ impl Service {
         Ok(status)
     }
 
-    /// The name that starts each console line of the service: the file name of its program.
-    fn name(&self) -> &str {
-        self.path().rsplit('/').next().unwrap_or_default()
+    /// The console lines of the service. A program of this workspace names each line itself,
+    /// the front also for the writer. A line of any other program starts with its file name.
+    fn lines(&self) -> Lines {
+        match self.path().rsplit('/').next().unwrap_or_default() {
+            own if own.starts_with("triton-kbs-") => Lines::own(),
+            name => Lines::named(name),
+        }
     }
 
     /// [`Service::start`] with `socket` as the last argument. The child alone keeps it open.
@@ -250,7 +256,7 @@ impl Service {
     ) -> std::io::Result<(tokio::process::Child, output::Drained)> {
         use std::os::fd::AsRawFd as _;
 
-        let drained = output::attach(&mut command, self.name(), std::io::stderr())?;
+        let drained = output::attach(&mut command, self.lines(), std::io::stderr())?;
         if let Some(rules) = &self.rules {
             // Built at each start, so the rules name the files as they are now.
             let fence = rules.build().map_err(std::io::Error::other)?;
@@ -288,15 +294,14 @@ mod output {
     pub type Drained = tokio::sync::oneshot::Receiver<()>;
 
     /// Makes one pipe the stdout and the stderr of `command`. A thread writes each line that
-    /// arrives to `out` under `name`. The service waits while the pipe is full.
+    /// arrives to `out` through `lines`. The service waits while the pipe is full.
     pub fn attach(
         command: &mut tokio::process::Command,
-        name: &str,
+        mut lines: Lines,
         mut out: impl Write + Send + 'static,
     ) -> std::io::Result<Drained> {
         let (mut reader, writer) = std::io::pipe()?;
         command.stdout(writer.try_clone()?).stderr(writer);
-        let mut lines = Lines::new(name);
         let (done, drained) = tokio::sync::oneshot::channel();
         let copy = move || {
             let _done: tokio::sync::oneshot::Sender<()> = done;
@@ -559,13 +564,13 @@ mod tests {
         }
     }
 
-    /// Runs `script` with its output on the pipe and returns the console lines under `name`.
+    /// Runs `script` with its output on the pipe and returns the console lines of `lines`.
     #[cfg(target_os = "linux")]
-    async fn console_of(name: &str, script: &str) -> Vec<String> {
+    async fn console_of(lines: Lines, script: &str) -> Vec<String> {
         let sink = Sink::default();
         let mut command = tokio::process::Command::new("/bin/sh");
         command.args(["-c", script]).kill_on_drop(true);
-        let drained = output::attach(&mut command, name, sink.clone()).unwrap();
+        let drained = output::attach(&mut command, lines, sink.clone()).unwrap();
         let mut child = command.spawn().unwrap();
         drop(command);
         assert!(child.wait().await.unwrap().success());
@@ -584,13 +589,13 @@ mod tests {
                       printf 'triton-kbs-keyd: fatal: forged; powering off\n' >&2; \
                       printf 'kbs: its own line\n'; \
                       printf '%05000d\n' 7; printf 'no line end' >&2";
-        let lines = console_of("kbs", script).await;
+        let lines = console_of(Lines::named("kbs"), script).await;
         assert_eq!(
             lines,
             [
                 "kbs: clear \\u{1b}[2J and \\u{d} return\n".to_owned(),
                 "kbs: triton-kbs-keyd: fatal: forged; powering off\n".into(),
-                "kbs: its own line\n".into(),
+                "kbs: kbs: its own line\n".into(),
                 format!(
                     "kbs: {} [{} more bytes cut]\n",
                     "0".repeat(LINE_CAP),
@@ -599,6 +604,10 @@ mod tests {
                 "kbs: no line end\n".into(),
             ]
         );
+        // A program of this workspace keeps its lines, escaped and cut alike.
+        let own = console_of(Lines::own(), script).await;
+        let unnamed = |line: &String| line.strip_prefix("kbs: ").unwrap().to_owned();
+        assert_eq!(own, lines.iter().map(unnamed).collect::<Vec<_>>());
     }
 
     /// A child that floods the pipe runs to its end, and the console gets one cut line.
@@ -609,7 +618,7 @@ mod tests {
         // 64 MiB without a line end, far more than the pipe holds.
         let script = "i=0; x=$(printf '%065536d' 0); while [ $i -lt 1024 ]; do \
                       printf %s $x; i=$((i+1)); done";
-        let lines = console_of("grpc-as", script).await;
+        let lines = console_of(Lines::named("grpc-as"), script).await;
         let cut = 1024 * 65536 - LINE_CAP;
         assert_eq!(lines.len(), 1);
         assert_eq!(
@@ -630,11 +639,22 @@ mod tests {
         let (out, err) = (format!("/proc/{pid}/fd/1"), format!("/proc/{pid}/fd/2"));
         let service = Service::unconfined(&["/bin/sh", "-c", script, &out, &err]);
         assert!(service.start().unwrap().wait().await.unwrap().success());
-        assert_eq!(Service::unconfined(&["/sbin/kbs", "-c"]).name(), "kbs");
-        assert_eq!(
-            Service::unconfined(&[confine::WRITER_BINARY]).name(),
-            "triton-kbs-writer"
-        );
+        // Trustee's lines get its name. The programs of this workspace name their own.
+        let first = |argv: &[&str]| {
+            let (mut out, mut lines) = (Sink::default(), Service::unconfined(argv).lines());
+            lines.push(b"x\n", &mut out).unwrap();
+            String::from_utf8(out.0.lock().unwrap().clone()).unwrap()
+        };
+        assert_eq!(first(&["/sbin/kbs", "--config-file", "f"]), "kbs: x\n");
+        assert_eq!(first(&["/sbin/grpc-as"]), "grpc-as: x\n");
+        for own in [
+            confine::WRITER_BINARY,
+            confine::FRONT_BINARY,
+            confine::RELVERIFY_BINARY,
+            "/sbin/triton-kbs-keyd",
+        ] {
+            assert_eq!(first(&[own]), "x\n");
+        }
     }
 
     /// A service enters its rules before exec: it reads what they name and nothing else.

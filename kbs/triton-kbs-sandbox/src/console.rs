@@ -30,8 +30,8 @@ pub fn line(line: Arguments<'_>) {
 /// The longest line of another process that reaches the console whole, in bytes.
 pub const LINE_CAP: usize = 1024;
 
-/// Turns the output of one process into console lines that start with its name. It holds at
-/// most [`LINE_CAP`] bytes: a longer line leaves cut, with the count of the bytes it lost.
+/// Turns the output of one process into console lines. It holds at most [`LINE_CAP`] bytes: a
+/// longer line leaves cut, with the count of the bytes it lost.
 pub struct Lines {
     prefix: String,
     line: Vec<u8>,
@@ -39,9 +39,19 @@ pub struct Lines {
 }
 
 impl Lines {
-    pub fn new(name: &str) -> Self {
+    /// Lines that each start with `name`, for a program that does not name its lines.
+    pub fn named(name: &str) -> Self {
+        Self::with(format!("{name}: "))
+    }
+
+    /// Lines as the process wrote them, for a program that names each line itself.
+    pub fn own() -> Self {
+        Self::with(String::new())
+    }
+
+    fn with(prefix: String) -> Self {
         Self {
-            prefix: format!("{name}: "),
+            prefix,
             line: Vec::with_capacity(LINE_CAP),
             cut: 0,
         }
@@ -69,11 +79,7 @@ impl Lines {
         let (cut, text) = (self.cut, String::from_utf8_lossy(&self.line).into_owned());
         self.line.clear();
         self.cut = 0;
-        // A line that names its process already keeps its bytes. No line names another process.
-        let prefix = match text.starts_with(&self.prefix) {
-            true => "",
-            false => self.prefix.as_str(),
-        };
+        let prefix = &self.prefix;
         match cut {
             0 => write_line(out, format_args!("{prefix}{text}")),
             cut => write_line(out, format_args!("{prefix}{text} [{cut} more bytes cut]")),
@@ -215,7 +221,7 @@ mod tests {
     }
 
     fn lines(name: &str, chunks: &[&[u8]]) -> Vec<String> {
-        let (mut out, mut lines) = (Calls::new(), Lines::new(name));
+        let (mut out, mut lines) = (Calls::new(), Lines::named(name));
         for chunk in chunks {
             lines.push(chunk, &mut out).unwrap();
         }
@@ -242,15 +248,9 @@ mod tests {
         assert!(lines("kbs", &[]).is_empty());
     }
 
-    /// A line that names its process stays as it is. A line that names another one does not.
+    /// A named line never reads as the line of another process, whatever the client put in it.
     #[test]
-    fn a_line_never_names_another_process() {
-        let own = b"triton-kbs-writer: op=put status=204\n";
-        assert_eq!(
-            lines("triton-kbs-writer", &[own]),
-            ["triton-kbs-writer: op=put status=204\n"]
-        );
-        // Client text with a line feed in it starts a line. The line still names its process.
+    fn a_named_line_never_names_another_process() {
         let hostile = b"unknown variant `x\ntriton-kbs-keyd: fatal: forged; powering off\n`\n";
         assert_eq!(
             lines("kbs", &[hostile]),
@@ -261,8 +261,27 @@ mod tests {
             ]
         );
         assert_eq!(
-            lines("kbs", &[b"kbs\n", b"kbs:x\n"]),
-            ["kbs: kbs\n", "kbs: kbs:x\n"]
+            lines("kbs", &[b"kbs: x\n", b"kbs\n"]),
+            ["kbs: kbs: x\n", "kbs: kbs\n"]
+        );
+    }
+
+    /// The lines of a program that names them itself keep their bytes, escaped and cut alike.
+    #[test]
+    fn the_own_lines_of_a_program_keep_their_bytes() {
+        let (mut out, mut own) = (Calls::new(), Lines::own());
+        let long = "w".repeat(LINE_CAP + 2);
+        let text =
+            format!("triton-kbs-writer: op=put status=413\ntriton-kbs-front: a\x1bb\n{long}\n");
+        own.push(text.as_bytes(), &mut out).unwrap();
+        assert!(!own.pending());
+        assert_eq!(
+            out.writes,
+            [
+                b"triton-kbs-writer: op=put status=413\n".to_vec(),
+                b"triton-kbs-front: a\\u{1b}b\n".to_vec(),
+                format!("{} [2 more bytes cut]\n", "w".repeat(LINE_CAP)).into_bytes(),
+            ]
         );
     }
 
@@ -291,7 +310,7 @@ mod tests {
         assert_eq!(lines("kbs", &chunks), [cut, "kbs: next\n".into()]);
 
         // A flood without a line end: the buffer stays at the cap, and the count goes on.
-        let (mut out, mut flood) = (Calls::new(), Lines::new("kbs"));
+        let (mut out, mut flood) = (Calls::new(), Lines::named("kbs"));
         let chunk = [b'z'; 4096];
         for _ in 0..4096 {
             flood.push(&chunk, &mut out).unwrap();
