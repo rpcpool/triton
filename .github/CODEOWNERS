@@ -4,3 +4,14 @@
 /flake.nix              @ananthb
 /flake.lock             @ananthb
 /.github/workflows/kbs.yml @ananthb
+
+# Owners of the release builds, their pinned inputs and this file.
+/.github/workflows/kbs-release.yml @ananthb
+/.github/workflows/release.yml     @ananthb
+/.github/zig-requirements.txt      @ananthb
+/.goreleaser.kbs.yaml              @ananthb
+/.goreleaser.yaml                  @ananthb
+/crates/triton-release/            @ananthb
+/Cargo.lock                        @ananthb
+/rust-toolchain.toml               @ananthb
+/.github/CODEOWNERS                @ananthb

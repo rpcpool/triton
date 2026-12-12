@@ -2344,6 +2344,24 @@ fn genesis_under_a_pre_release_needs_the_named_boot_mode() {
     assert!(boot::check_genesis_tag("v1.2.3", true).is_err());
 }
 
+/// `kbs/RELEASE` holds one valid tag, and a build with `TRITON_KBS_RELEASE` holds that tag.
+#[test]
+fn the_release_tag_of_this_tree_passes_the_genesis_check_of_its_kind() {
+    use crate::config;
+    let tree = include_str!("../../RELEASE").strip_suffix('\n').unwrap();
+    let built = option_env!("TRITON_KBS_RELEASE").map_or(config::DEV_RELEASE, |_| tree);
+    assert_eq!(config::RELEASE, built);
+    for tag in [tree, config::RELEASE] {
+        let stable = triton_attest::handoff::ReleaseTag::parse(tag)
+            .unwrap()
+            .is_stable();
+        // A stable tag runs genesis on a blank disk. A pre-release needs the boot mode.
+        assert_eq!(boot::check_genesis_tag(tag, false).is_ok(), stable, "{tag}");
+        boot::check_genesis_tag(tag, true).unwrap();
+        crate::handoff::Build::compiled(tag).unwrap();
+    }
+}
+
 fn floor_name(me: &Identity) -> String {
     format!("seal-floor-{}.json", hex::encode(&me.measurement[..16]))
 }

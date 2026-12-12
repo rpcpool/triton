@@ -488,6 +488,10 @@ impl SuccessorEntry {
         }
         let signature = Signature::from_slice(signature)
             .map_err(|_| Error::Handoff("the approval signature is malformed".into()))?;
+        // One approval has one encoding: the form with S above half the order is refused.
+        if signature.normalize_s() != signature {
+            return bad("the approval signature has a high S");
+        }
         key.verify(&self.approval_message()?, &signature)
             .map_err(|_| Error::Handoff("the approval signature does not verify".into()))
     }

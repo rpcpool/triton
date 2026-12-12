@@ -1,4 +1,4 @@
-//! Renders a machine Pod from the scheduler template and runs genpolicy over it.
+//! Renders a machine Pod from the CLI's template and runs genpolicy over it.
 //! `create` and `policy` both use it, so they make the same init-data for the same inputs.
 
 use std::path::PathBuf;
@@ -34,15 +34,14 @@ pub struct Rendered {
     pub pod_yaml: String,
 }
 
-/// Fills `tpl` with `v`, then runs genpolicy with `base` as the init-data to extend.
+/// Fills the template with `v`, then runs genpolicy with `base` as the init-data to extend.
 pub async fn init_data(
     tools: &Tools,
-    tpl: &str,
     v: &template::Values<'_>,
     base: &str,
     auth: Option<&GenpolicyAuth<'_>>,
 ) -> anyhow::Result<Rendered> {
-    let pod = template::fill(tpl, v)?;
+    let pod = template::fill(v)?;
     let work = tempfile::tempdir()?;
     std::fs::write(work.path().join(store::POD), &pod)?;
     eprintln!("running genpolicy for {}", v.image);

@@ -7,7 +7,9 @@ use std::path::Path;
 use triton_kbs_sandbox::console;
 
 use triton_attest::Roots;
-use triton_attest::handoff::chain::{Chain, MAX_CHAIN_LEN};
+use triton_attest::authority::Descriptor;
+use triton_attest::handoff::SuccessorEntry;
+use triton_attest::handoff::chain::{Chain, Link, MAX_CHAIN_LEN};
 
 use crate::seal::State;
 use crate::{Error, Result};
@@ -78,14 +80,53 @@ impl Adopt {
     }
 }
 
+/// Who approves the upgrades in a chain: the handoff authority of the genesis build, as the
+/// genesis doc names it, and the descriptors that this build knows.
+pub struct Approvers {
+    pub genesis: String,
+    pub known: Vec<Descriptor>,
+}
+
+impl Approvers {
+    /// The approvers of the series of `doc` for this build.
+    pub fn of(doc: &triton_attest::GenesisDoc) -> Result<Self> {
+        Ok(Self {
+            genesis: doc.handoff_authority.clone(),
+            known: triton_attest::authority::known()?,
+        })
+    }
+
+    /// Checks the approval of the entry in `link` under the authority `authority`.
+    fn check(&self, i: usize, link: &Link, authority: &str) -> Result<()> {
+        let fail = |m: &str| bad(format!("record {i}: {m}"));
+        let mut known = None;
+        for d in &self.known {
+            if hex::encode(d.hash()?) == authority {
+                known = Some(d);
+            }
+        }
+        let Some(descriptor) = known else {
+            return fail("the sender's handoff authority is unknown to this build");
+        };
+        let Some(key) = descriptor.approval_key()? else {
+            return fail("the sender's handoff authority has no approval key");
+        };
+        let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
+        entry
+            .verify_approval(&key.key()?, &link.approval)
+            .map_err(|e| Error::Handoff(format!("record {i}: {e}")))
+    }
+}
+
 /// Checks `chain` for an instance with `state`: it starts at this genesis, it has one linked
-/// record per generation, its head is the sealed chain head, and every report verifies.
-/// Returns the chain cut to the generation of `state`.
+/// record per generation, its head is the sealed chain head, every report verifies, and the
+/// sender's authority approved each entry. Returns the chain cut to the generation of `state`.
 pub fn check_chain(
     chain: &Chain,
     genesis_hash: &[u8; 64],
     state: &State,
     roots: &Roots,
+    approvers: &Approvers,
 ) -> Result<Chain> {
     if &chain.genesis != genesis_hash {
         return bad("the chain starts at another genesis");
@@ -94,8 +135,13 @@ pub fn check_chain(
     if chain.head()? != chain_head(state, genesis_hash) {
         return bad("the chain does not end at the sealed chain head");
     }
-    for link in &chain.records {
-        link.verify_reports(roots)?;
+    let mut authority = approvers.genesis.clone();
+    for (i, link) in chain.records.iter().enumerate() {
+        let record = link.verify_reports(roots)?;
+        if !record.entry.is_empty() {
+            approvers.check(i, link, &authority)?;
+        }
+        authority = record.to.handoff_authority;
     }
     Ok(chain)
 }
@@ -142,6 +188,7 @@ pub fn load_chain(
     state: &State,
     offered: Option<&Chain>,
     roots: &Roots,
+    approvers: &Approvers,
 ) -> Result<Chain> {
     if state.generation == 0 {
         return Ok(Chain {
@@ -149,8 +196,9 @@ pub fn load_chain(
             records: Vec::new(),
         });
     }
-    let fits =
-        |file| read_chain(dir, file).and_then(|c| check_chain(&c, genesis_hash, state, roots));
+    let fits = |file| {
+        read_chain(dir, file).and_then(|c| check_chain(&c, genesis_hash, state, roots, approvers))
+    };
     let why = match fits(CHAIN_FILE) {
         Ok(chain) => return Ok(chain),
         Err(why) => why,
@@ -168,7 +216,7 @@ pub fn load_chain(
             state.generation
         ));
     };
-    let chain = check_chain(offered, genesis_hash, state, roots)?;
+    let chain = check_chain(offered, genesis_hash, state, roots, approvers)?;
     store_chain(dir, &chain)?;
     console!("triton-kbs-keyd: restored the chain from the adoption file ({why})");
     Ok(chain)
