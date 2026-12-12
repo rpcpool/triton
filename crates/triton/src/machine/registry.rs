@@ -155,7 +155,7 @@ impl<'a> GenpolicyAuth<'a> {
     }
 
     /// The Docker config that genpolicy reads from a private folder.
-    pub(super) fn docker_config(&self) -> Vec<u8> {
+    pub(super) fn docker_config(&self) -> anyhow::Result<Vec<u8>> {
         let own = self.api.as_deref().map(|a| (a, self.aliases.as_slice()));
         super::apicred::auth_file(own, &self.others)
     }
@@ -164,8 +164,8 @@ impl<'a> GenpolicyAuth<'a> {
     pub(super) fn hint(&self) -> Option<String> {
         let r = self.missing.as_deref()?;
         Some(format!(
-            "no credential for {r} was found, so genpolicy pulled anonymously; \
-             run triton registry login"
+            "no credential for {r} was found, so genpolicy pulled it anonymously; if the \
+             registry refused the pull, run triton registry login"
         ))
     }
 }
@@ -807,7 +807,7 @@ mod tests {
 
     /// The `auths` of the private config that genpolicy gets.
     fn auths(auth: &GenpolicyAuth<'_>) -> serde_json::Value {
-        let v: serde_json::Value = serde_json::from_slice(&auth.docker_config()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&auth.docker_config().unwrap()).unwrap();
         v["auths"].clone()
     }
 
@@ -893,7 +893,8 @@ mod tests {
                 .await;
             let got = got.unwrap().unwrap();
             assert_eq!(auths(&got), want);
-            assert!(got.hint().unwrap().contains("triton registry login"));
+            let hint = got.hint().unwrap();
+            assert!(hint.contains("if the registry refused the pull, run triton registry login"));
         }
     }
 
@@ -922,7 +923,7 @@ mod tests {
         ];
         let auth = docker.for_genpolicy(&image, Some(&api), &also).await;
         let config: serde_json::Value =
-            serde_json::from_slice(&auth.unwrap().unwrap().docker_config()).unwrap();
+            serde_json::from_slice(&auth.unwrap().unwrap().docker_config().unwrap()).unwrap();
         let hub = serde_json::json!({"auth": "aHViOmg="});
         let want = serde_json::json!({"auths": {
             "https://index.docker.io/v1/": hub, "index.docker.io": hub, "docker.io": hub,
@@ -932,7 +933,7 @@ mod tests {
         // No other image: the config names the registry of the credential alone.
         let auth = docker.for_genpolicy(&image, Some(&api), &[]).await;
         let config: serde_json::Value =
-            serde_json::from_slice(&auth.unwrap().unwrap().docker_config()).unwrap();
+            serde_json::from_slice(&auth.unwrap().unwrap().docker_config().unwrap()).unwrap();
         assert_eq!(
             config,
             serde_json::json!({"auths": {host.as_str(): {"auth": "dTpw"}}})

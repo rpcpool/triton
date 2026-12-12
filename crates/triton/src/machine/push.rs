@@ -246,12 +246,12 @@ fn check_tag(tag: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Returns an error when `image` is in the machine registry but outside the owner's prefix.
 /// Whether the image reference `r` is in `registry`, in any spelling [`same_host`] accepts.
 pub fn in_registry(r: &Reference, registry: &str) -> bool {
     same_host(&r.registry, registry.trim_end_matches('/'))
 }
 
+/// Returns an error when `image` is in the machine registry but outside the owner's prefix.
 pub fn check_owner_image(image: &str, owner: &str, registry: &str) -> anyhow::Result<()> {
     let r = Reference::parse(image)?;
     if in_registry(&r, registry) && !r.repository.starts_with(&format!("{owner}/")) {

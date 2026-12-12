@@ -142,6 +142,7 @@ impl Tools {
 fn docker_config(work: &Path, auth: &GenpolicyAuth<'_>) -> anyhow::Result<PathBuf> {
     use std::io::Write as _;
     let dir = work.join("docker");
+    let config = auth.docker_config()?;
     super::store::create_private_dir(&dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -150,7 +151,7 @@ fn docker_config(work: &Path, auth: &GenpolicyAuth<'_>) -> anyhow::Result<PathBu
     let path = dir.join("config.json");
     options
         .open(&path)
-        .and_then(|mut file| file.write_all(&auth.docker_config()))
+        .and_then(|mut file| file.write_all(&config))
         .with_context(|| format!("write {}", path.display()))?;
     Ok(dir)
 }

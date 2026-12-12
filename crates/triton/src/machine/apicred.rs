@@ -212,16 +212,25 @@ impl ApiCredential {
     /// The Docker auth file that names this credential for its registry and nothing else.
     /// The guest reads it from the KBS.
     pub(super) fn docker_auth(&self) -> Vec<u8> {
-        auth_file(Some((self, &[])), &[])
+        write_auths(Some((self, &[])), &[])
     }
 }
 
 /// A Docker auth file for genpolicy: `others`, each a config key and its credential, and `own`
-/// under its registry and each alias. The secret of `own` never leaves this module otherwise.
+/// under its registry and each alias. An alias must name the same registry as `own`.
 pub(super) fn auth_file(
     own: Option<(&ApiCredential, &[String])>,
     others: &[(String, Creds)],
-) -> Vec<u8> {
+) -> anyhow::Result<Vec<u8>> {
+    if let Some((api, aliases)) = own
+        && let Some(bad) = aliases.iter().find(|a| !same_host(a, &api.registry))
+    {
+        bail!("{bad:?} is not the registry {}", api.registry);
+    }
+    Ok(write_auths(own, others))
+}
+
+fn write_auths(own: Option<(&ApiCredential, &[String])>, others: &[(String, Creds)]) -> Vec<u8> {
     let entry = |pair: String| serde_json::json!({ "auth": STANDARD.encode(pair) });
     let mut auths = serde_json::Map::new();
     for (key, c) in others {
@@ -432,11 +441,20 @@ mod tests {
         let api = ApiCredential::for_origin(&https, "api", "s").unwrap();
         let aliases = ["Registry.OnTriton.io".to_owned()];
         let file: serde_json::Value =
-            serde_json::from_slice(&auth_file(Some((&api, &aliases)), &[])).unwrap();
+            serde_json::from_slice(&auth_file(Some((&api, &aliases)), &[]).unwrap()).unwrap();
         let entry = serde_json::json!({"auth": "YXBpOnM="});
         let want = serde_json::json!({"auths": {"registry.ontriton.io": entry, "Registry.OnTriton.io": entry}});
         assert_eq!(file, want);
-        assert_eq!(auth_file(None, &[]), br#"{"auths":{}}"#);
+        assert_eq!(auth_file(None, &[]).unwrap(), br#"{"auths":{}}"#);
+        // The secret is never written under another registry's name.
+        for foreign in [
+            "ghcr.io",
+            "registry.ontriton.io:444",
+            "registry.ontriton.io.evil",
+        ] {
+            let err = auth_file(Some((&api, &[foreign.to_owned()])), &[]).unwrap_err();
+            assert!(err.to_string().contains("is not the registry"), "{foreign}");
+        }
     }
 
     #[test]
