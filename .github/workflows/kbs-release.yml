@@ -386,6 +386,22 @@ jobs:
           workload_identity_provider: ${{ env.WIF_PROVIDER }}
           service_account: ${{ env.WIF_SERVICE_ACCOUNT }}
 
+      - name: Check that the tag is still the signed tag object
+        # Publish checks this again. This step keeps the images of a moved tag out of the registry.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ needs.validate.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")
+          now=$(jq -r .object.sha <<<"$ref")
+          if [ -z "$TAG_OBJECT" ] || [ "$now" != "$TAG_OBJECT" ]; then
+            echo "::error::$TAG moved during the release: it was $TAG_OBJECT and is $now"
+            exit 1
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$now" --jq .object.sha)
+          test "$commit" = "$GITHUB_SHA"
+
       - name: Push the images
         # skopeo, cosign and the attestation action all read the registry login from ~/.docker/config.json.
         id: push
