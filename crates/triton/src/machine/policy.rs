@@ -81,10 +81,10 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     // `create` names the owner from the scheduler, so the record's owner rebuilds the same claim.
     let owner = (!m.owner.is_empty()).then_some(m.owner.as_str());
     let base = kbs::initdata_toml(&m.id, owner, kbs.as_ref().map(|r| &r.kbs))?;
-    let tpl = client
-        .pod_template()
-        .await
-        .context("get the pod template")?;
+    // The report compares against the CLI's own template, whatever the API serves.
+    if let Err(e) = template::check_api(client).await {
+        eprintln!("note: {e:#}");
+    }
     let tools = args.tools.tools().await?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
     let own = Reference::parse(&m.spec.image)
@@ -100,7 +100,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .await?;
     let local = render::init_data(
         &tools,
-        &tpl.template,
         &template::Values {
             id: &m.id,
             owner: template::OWNER_STAND_IN,
