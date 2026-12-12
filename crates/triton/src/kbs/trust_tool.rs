@@ -190,7 +190,14 @@ fn assemble(a: &AssembleArgs) -> anyhow::Result<String> {
         signed: Some(URL_SAFE_NO_PAD.encode(&canonical)),
         signature: Some(URL_SAFE_NO_PAD.encode(raw)),
     };
-    write(&a.out, &serde_json::to_vec(&document)?)?;
+    let bytes = serde_json::to_vec(&document)?;
+    ensure!(
+        bytes.len() <= super::series::MAX_TRUST_LEN,
+        "the document is {} bytes, more than the {} that a client reads",
+        bytes.len(),
+        super::series::MAX_TRUST_LEN
+    );
+    write(&a.out, &bytes)?;
     let mut text = summary(&signed, &canonical);
     text += &format!("document        {}\n", a.out.display());
     Ok(text)
@@ -319,7 +326,9 @@ fmc = 1
         // A client accepts the document that the tool wrote.
         let body = std::fs::read(bench.path("v1.json")).unwrap();
         assert_eq!(crate::kbs::series::hint_of(&body).unwrap(), "a");
-        let held = trust::settle(Ok(body), &key(), URL, &bench.path("trust"), NOW).unwrap();
+        let held = trust::settle(Ok(body), &key(), URL, &bench.path("trust"), NOW)
+            .unwrap()
+            .0;
         assert_eq!(held.min_generation["a"], 1);
         // A signature over other bytes is not wrapped, and a changed document fails.
         std::fs::write(bench.path("trust.tbs"), b"other").unwrap();

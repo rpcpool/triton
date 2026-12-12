@@ -175,15 +175,13 @@ pub(super) async fn run(
     let mut revocations = Revocations::of(ground.revoked)?;
     let file = config::load(&ground.config)?;
     // A build with a key reads the signed part first. A build without one reads only the hint.
-    let mut document = None;
     let trust_url = ground.trust_url.as_str();
-    let held = match &ground.trust_key {
+    let (held, stored_hint) = match &ground.trust_key {
         Some(key) => {
             let fetched = net.trust_document(trust_url).await;
-            document = fetched.as_ref().ok().cloned();
             trust::settle(fetched, key, trust_url, &ground.trust, ground.now)?
         }
-        None => trust::Held::default(),
+        None => (trust::Held::default(), None),
     };
     let tags: Vec<&str> = held.revoked.iter().map(String::as_str).collect();
     revocations.add(&Revocations::of(&tags)?);
@@ -196,18 +194,15 @@ pub(super) async fn run(
     let target = match local {
         Some(target) => target,
         None => {
-            let body = match (document, &ground.trust_key) {
-                (Some(body), _) => body,
-                (None, Some(_)) => bail!("{}", series::NO_SERIES),
-                (None, None) => net
-                    .trust_document(trust_url)
-                    .await
-                    .context(series::NO_SERIES)?,
+            let label = match (&ground.trust_key, stored_hint) {
+                (Some(_), Some(label)) => label,
+                (Some(_), None) => bail!("{}", series::NO_SERIES),
+                (None, _) => {
+                    let body = net.trust_document(trust_url).await;
+                    series::hint_of(&body.context(series::NO_SERIES)?).context(series::NO_SERIES)?
+                }
             };
-            series::hinted(
-                series::hint_of(&body).context(series::NO_SERIES)?,
-                trust_url,
-            )?
+            series::hinted(label, trust_url)?
         }
     };
     let url = target.url.clone();
@@ -973,6 +968,40 @@ mod tests {
         net.calls.borrow_mut().clear();
         assert!(run_fixture(&series_a(), &net, &ground).await.is_err());
         assert_eq!(net.calls(), ["trust document"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_without_flags_survives_an_outage_on_a_verified_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+        let no_flags = TrustArgs {
+            series: None,
+            ..series_a()
+        };
+        run_fixture(&no_flags, &net, &ground).await.unwrap();
+        // The document is gone, or it is no JSON: the copy and its hint stand in.
+        for document in [None, Some(b"<html>".to_vec())] {
+            *net.document.borrow_mut() = document;
+            let checked = run_fixture(&no_flags, &net, &ground).await.unwrap();
+            assert_eq!(
+                (checked.series.as_str(), checked.pin.as_str()),
+                ("a", "matched")
+            );
+        }
+        // A stored hint for another series still meets the host and pin checks.
+        *net.document.borrow_mut() = Some(br#"{"series":"b"}"#.to_vec());
+        let err = run_fixture(&no_flags, &net, &ground).await.unwrap_err();
+        assert!(err.to_string().contains("kbs-b.ontriton.io"), "{err}");
+        // A client without a copy and without the document still stops at the document.
+        let fresh = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(fresh.path(), &signed_pin(1));
+        *net.document.borrow_mut() = None;
+        let err = run_fixture(&no_flags, &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("cannot read the trust document"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

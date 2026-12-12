@@ -14,7 +14,7 @@ use triton_attest::series::{check_host, check_label, host_name};
 use super::domain::OFFICIAL;
 
 /// The largest trust document that the CLI reads.
-const MAX_TRUST_LEN: usize = 64 * 1024;
+pub(super) const MAX_TRUST_LEN: usize = 64 * 1024;
 const TRUST_TIMEOUT: Duration = Duration::from_secs(10);
 /// The series that a single `kbs_genesis = "<hash>"` line in the config file pins.
 const SINGLE_PIN_SERIES: &str = "a";

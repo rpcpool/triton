@@ -21,13 +21,15 @@ use crate::machine::store;
 
 /// The prefix of the signed bytes. No other message of the approval key starts with it.
 pub const DOMAIN: &[u8] = b"triton-kbs/v1 trust-document";
-/// The longest signed part that a reader accepts.
-pub const MAX_SIGNED_LEN: usize = 48 * 1024;
+/// The longest signed part. The document that carries it stays under the read limit.
+pub const MAX_SIGNED_LEN: usize = 32 * 1024;
 /// How long a verified copy on disk stands in for a document that cannot be read.
 pub const MAX_CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 const FILE: &str = "trust.json";
 const LOCK: &str = "trust.lock";
+/// The folders above the key folder that this client owns: trust, kbs, triton and their parent.
+const OWN_DEPTH: usize = 4;
 
 /// The TCB minimum of one CPU product. `fmc` exists on Turin only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +278,9 @@ struct State {
     signed: String,
     signature: String,
     held: Held,
+    /// The last series hint that a document gave. It is unsigned and only selects a label.
+    #[serde(default)]
+    hint: Option<String>,
 }
 
 /// Why a run has no document to verify. The copy on disk may stand in.
@@ -338,18 +343,23 @@ fn expired(signed: &Signed, now: u64) -> Option<u64> {
 }
 
 /// The signed data that this run stands on. `fetched` is the body of the document at `url`,
-/// or why the read failed. It stores a verified document under `root` and never accepts an earlier sequence.
+/// or why the read failed. It stores a verified document under `root` and never accepts an
+/// earlier sequence. The second value is the series hint: of this body, or else the stored one.
 pub fn settle(
     fetched: anyhow::Result<Vec<u8>>,
     key: &Key,
     url: &str,
     root: &Path,
     now: u64,
-) -> anyhow::Result<Held> {
+) -> anyhow::Result<(Held, Option<String>)> {
     let dir = root.join(key.folder()?);
     let created: Vec<&Path> = dir.ancestors().take_while(|p| !p.exists()).collect();
     store::create_private_dir(&dir)?;
     for parent in created.iter().filter_map(|p| p.parent()) {
+        sync_dir(parent)?;
+    }
+    // Another run may have created the folders just now and not synced them yet.
+    for parent in dir.ancestors().skip(1).take(OWN_DEPTH) {
         sync_dir(parent)?;
     }
     let lock = std::fs::File::create(dir.join(LOCK))
@@ -364,6 +374,11 @@ pub fn settle(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
+    let fresh = fetched
+        .as_ref()
+        .ok()
+        .and_then(|body| super::series::hint_of(body).ok());
+    let hint = fresh.or_else(|| state.as_ref().and_then(|s| s.hint.clone()));
     let read = match fetched {
         Ok(body) => parts(&body),
         Err(e) => Err(Unreadable(format!("{e:#}"))),
@@ -406,6 +421,7 @@ pub fn settle(
                 signed,
                 signature,
                 held: held.clone(),
+                hint: hint.clone(),
             };
             let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
             serde_json::to_writer(&mut tmp, &next)?;
@@ -414,7 +430,7 @@ pub fn settle(
                 .with_context(|| format!("write {}", path.display()))?;
             // The rename is durable before this run trusts the document.
             sync_dir(&dir)?;
-            Ok(held)
+            Ok((held, hint))
         }
         Err(Unreadable(cause)) => {
             let Some(state) = state else {
@@ -445,7 +461,7 @@ pub fn settle(
                         state.seq,
                         age / 3600
                     );
-                    Ok(state.held)
+                    Ok((state.held, hint))
                 }
                 Some(age) => bail!(
                     "cannot read the trust document {url}: {cause}. The copy on this \
@@ -581,7 +597,7 @@ pub(crate) mod tests {
     }
 
     fn settle_at(root: &Path, body: Option<Vec<u8>>, now: u64) -> anyhow::Result<Held> {
-        settle(body.context("connection refused"), &key(), URL, root, now)
+        settle(body.context("connection refused"), &key(), URL, root, now).map(|s| s.0)
     }
 
     #[test]
@@ -812,6 +828,53 @@ pub(crate) mod tests {
         let before = std::fs::read(file(dir.path())).unwrap();
         settle_at(dir.path(), Some(body(&expired)), NOW + DAY + 2).unwrap();
         assert_eq!(std::fs::read(file(dir.path())).unwrap(), before);
+    }
+
+    #[test]
+    fn the_largest_signed_part_fits_the_document_that_a_client_reads() {
+        let mut s = full(1);
+        s.not_after = Some(u64::MAX);
+        let tag = |i: u32| format!("kbs-v9.{i:05}.0");
+        let mut i = 10000;
+        while s.canonical_json().is_ok() {
+            s.revoked.push(tag(i));
+            i += 1;
+        }
+        // One tag less is the largest signed part that the tool writes.
+        s.revoked.pop();
+        let canonical = s.canonical_json().unwrap();
+        assert!(canonical.len() > MAX_SIGNED_LEN - 20, "{}", canonical.len());
+        let mut doc: Document = serde_json::from_slice(&body(&s)).unwrap();
+        doc.series = Some("abcdefgh".into());
+        let document = serde_json::to_vec(&doc).unwrap();
+        assert!(
+            document.len() <= crate::kbs::series::MAX_TRUST_LEN,
+            "{}",
+            document.len()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        settle_at(dir.path(), Some(document), NOW).unwrap();
+    }
+
+    #[test]
+    fn the_last_hint_stands_in_when_a_body_gives_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |body: Option<Vec<u8>>| {
+            settle(body.context("down"), &key(), URL, dir.path(), NOW).map(|s| s.1)
+        };
+        assert_eq!(run(Some(body(&full(1)))).unwrap().as_deref(), Some("a"));
+        // No body and a body that is no JSON give the stored hint.
+        assert_eq!(run(None).unwrap().as_deref(), Some("a"));
+        assert_eq!(run(Some(b"<html>".to_vec())).unwrap().as_deref(), Some("a"));
+        // A body with a hint wins, also when it carries no signed part.
+        let other = br#"{"series":"b"}"#.to_vec();
+        assert_eq!(run(Some(other)).unwrap().as_deref(), Some("b"));
+        assert_eq!(run(None).unwrap().as_deref(), Some("a"));
+        // A verified document without a valid hint keeps the stored one.
+        let mut doc: Document = serde_json::from_slice(&body(&full(2))).unwrap();
+        doc.series = Some("NOT A LABEL".into());
+        let unhinted = serde_json::to_vec(&doc).unwrap();
+        assert_eq!(run(Some(unhinted)).unwrap().as_deref(), Some("a"));
     }
 
     #[test]
