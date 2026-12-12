@@ -30,6 +30,10 @@ pub struct BuildArgs {
     /// The trust document that is live now. The new one must keep everything it holds.
     #[arg(long)]
     previous: Option<PathBuf>,
+    /// The approval public key that signed `--previous`, PEM. The default is the key of this
+    /// triton build.
+    #[arg(long, requires = "previous")]
+    public_key: Option<PathBuf>,
     /// Where to write `trust.json` and `trust.tbs`.
     #[arg(long, default_value = ".")]
     out: PathBuf,
@@ -157,7 +161,10 @@ fn build(a: &BuildArgs) -> anyhow::Result<String> {
     signed.revoked.dedup();
     let canonical = signed.canonical_json()?;
     if let Some(previous) = &a.previous {
-        let (_, previous, _) = signed_of(previous)?;
+        let key = key(&a.public_key)?;
+        let (bytes, previous, raw) = signed_of(previous)?;
+        key.verify(&bytes, &raw)
+            .with_context(|| format!("--previous and the approval key {}", key.id))?;
         trust::check_successor(&previous, &signed).context("against --previous")?;
     }
     let (json, tbs) = (a.out.join("trust.json"), a.out.join("trust.tbs"));
@@ -266,6 +273,7 @@ fmc = 1
             build(&BuildArgs {
                 input: self.path("in.toml"),
                 previous: previous.map(|p| self.path(p)),
+                public_key: previous.map(|_| self.pem.clone()),
                 out: self.dir.path().to_owned(),
             })
         }
@@ -367,6 +375,69 @@ fmc = 1
         ] {
             let err = bench.build(&input, Some("live.json")).unwrap_err();
             assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+        }
+        // A previous document that the approval key did not sign hides nothing.
+        let live: Document =
+            serde_json::from_slice(&std::fs::read(bench.path("live.json")).unwrap()).unwrap();
+        let mut loose = Signed::from_canonical_json(
+            &URL_SAFE_NO_PAD
+                .decode(live.signed.as_ref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        loose.revoked.clear();
+        let loose = loose.canonical_json().unwrap();
+        let sign = |prefix: &[u8], key: &p384::ecdsa::SigningKey| {
+            let signature: p384::ecdsa::Signature = key.sign(&[prefix, &loose[..]].concat());
+            Some(URL_SAFE_NO_PAD.encode(signature.normalize_s().to_bytes()))
+        };
+        let other = p384::ecdsa::SigningKey::from_slice(&[9; 48]).unwrap();
+        let handoff = triton_attest::handoff::APPROVAL_DOMAIN;
+        let dropped = next.replace("\"kbs-v0.2.0\", ", "");
+        for (name, signature) in [
+            ("tampered", live.signature.clone()),
+            ("other key", sign(trust::DOMAIN, &other)),
+            ("handoff prefix", sign(handoff, &signer())),
+        ] {
+            let document = Document {
+                series: live.series.clone(),
+                signed: Some(URL_SAFE_NO_PAD.encode(&loose)),
+                signature,
+            };
+            std::fs::write(
+                bench.path("bad.json"),
+                serde_json::to_vec(&document).unwrap(),
+            )
+            .unwrap();
+            let err = bench.build(&dropped, Some("bad.json")).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--previous and the approval key"),
+                "{name}: {err:#}"
+            );
+        }
+        // The same signed part under the approval key reaches the succession check.
+        let document = Document {
+            series: live.series.clone(),
+            signed: Some(URL_SAFE_NO_PAD.encode(&loose)),
+            signature: sign(trust::DOMAIN, &signer()),
+        };
+        std::fs::write(
+            bench.path("ok.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        bench.build(&dropped, Some("ok.json")).unwrap();
+        // A build without a key refuses `--previous` when no key is named.
+        if crate::kbs::domain::OFFICIAL.approval_key.is_none() {
+            std::fs::write(bench.path("in.toml"), &next).unwrap();
+            let err = build(&BuildArgs {
+                input: bench.path("in.toml"),
+                previous: Some(bench.path("live.json")),
+                public_key: None,
+                out: bench.dir.path().to_owned(),
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("pass --public-key"), "{err:#}");
         }
         // The latest expiry prints, and a later one is refused before any summary.
         let last = INPUT.replace("seq = 2", "seq = 3\nnot_after = 253402300799");
