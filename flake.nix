@@ -150,7 +150,11 @@
       noSigstore = "--exclude triton-kbs-relverify --exclude triton-release";
 
       # Every crate of the lock file. Cargo builds only the ones that the KBS members need.
-      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+      vendor = pkgs.rustPlatform.importCargoLock {
+        lockFile = ./Cargo.lock;
+        # nixpkgs keys git hashes by commit, so this one entry covers every Kata crate.
+        outputHashes."genpolicy-0.1.0" = lib.fakeHash;
+      };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
       # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
@@ -201,6 +205,10 @@
           replace-with = "vendored-sources"
           [source.vendored-sources]
           directory = "${vendor}"
+          [source."git+https://github.com/kata-containers/kata-containers?rev=c7351e797efff8bfc6bd73da0eb1909be12e2cfe"]
+          git = "https://github.com/kata-containers/kata-containers"
+          rev = "c7351e797efff8bfc6bd73da0eb1909be12e2cfe"
+          replace-with = "vendored-sources"
           EOF
           # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.
           export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor${
@@ -329,6 +337,7 @@
           toolchain
           pkgs.goreleaser
           bpfLinker
+          pkgs.protobuf
         ];
         hardeningDisable = [ "all" ];
         CARGO_BUILD_TARGET = musl;

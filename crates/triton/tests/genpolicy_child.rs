@@ -1,0 +1,68 @@
+//! Starts the built CLI under the name `genpolicy`, as `machine create` does, and under other names.
+#![cfg(unix)]
+
+use std::os::unix::process::CommandExt as _;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+const RULES: &str = include_str!("../src/machine/kata/rules.rego");
+const SETTINGS: &str = include_str!("../src/machine/kata/genpolicy-settings.json");
+const CONFIG_MAP: &str = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  k: v\n";
+
+fn start(arg0: &str, args: &[&str], dir: &Path) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_triton"));
+    command.arg0(arg0).args(args).current_dir(dir);
+    command.stdin(Stdio::null()).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn only_the_name_genpolicy_starts_genpolicy() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = |arg0: &str| text(&start(arg0, &["--help"], dir.path()).stdout);
+    let child = help("genpolicy");
+    assert!(child.contains("--rego-rules-path") && !child.contains("machine"));
+    for other in ["triton", "/usr/local/bin/genpolicy", "genpolicy2"] {
+        let cli = help(other);
+        assert!(cli.contains("machine") && !cli.contains("--rego-rules-path"));
+    }
+    // The CLI has no genpolicy command, so the entry takes no arguments of the CLI.
+    assert!(
+        !start("triton", &["genpolicy", "--help"], dir.path())
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn the_child_runs_genpolicy_over_the_files_of_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();
+    write("rules.rego", RULES);
+    write("settings.json", SETTINGS);
+    write("in.yaml", CONFIG_MAP);
+    let flags = ["-p", "rules.rego", "-j", "settings.json", "-y"];
+    let out = start(
+        "genpolicy",
+        &[&flags[..], &["in.yaml"]].concat(),
+        dir.path(),
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let written = std::fs::read_to_string(dir.path().join("in.yaml")).unwrap();
+    assert!(written.contains("kind: ConfigMap") && written.starts_with("---"));
+    // A failure is an error exit with the reason on stderr, as the parent shows it.
+    let out = start(
+        "genpolicy",
+        &[&flags[..], &["none.yaml"]].concat(),
+        dir.path(),
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("genpolicy:"),
+        "{}",
+        text(&out.stderr)
+    );
+}

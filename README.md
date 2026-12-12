@@ -39,7 +39,7 @@ triton registry token | docker login registry.ontriton.io -u <account> --passwor
 
 ## Build
 
-`rust-toolchain.toml` pins the toolchain, and rustup installs it on the first build. `nix develop` provides the pinned `bpf-linker` that the optional `shreds` feature needs.
+`rust-toolchain.toml` pins the toolchain, and rustup installs it on the first build. `nix develop` provides the pinned `bpf-linker` that the optional `shreds` feature needs. The build needs `protoc` on the `PATH`.
 
 ```bash
 cargo install --locked --path crates/triton
@@ -59,3 +59,4 @@ The user guide is at [docs.triton.one/triton-machines](https://docs.triton.one/t
 
 - The KBS under `kbs/` is source available for verification only; see [kbs/LICENSE](kbs/LICENSE). The Trustee patches in `kbs/trustee/` are Apache-2.0.
 - Everything else, including the `triton` CLI and the crates it links: MIT, see [LICENSE-MIT](LICENSE-MIT).
+- `crates/triton/src/machine/kata/` holds two files of Kata Containers under Apache-2.0; see its [README](crates/triton/src/machine/kata/README.md).

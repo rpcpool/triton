@@ -23,6 +23,9 @@ mod template;
 mod verify;
 
 use api::{Client, Machine};
+pub(crate) use genpolicy::{
+    child_main as genpolicy_main, invoked_as_child as invoked_as_genpolicy,
+};
 
 #[derive(clap::Args)]
 pub struct Args {
