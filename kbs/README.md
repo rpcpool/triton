@@ -49,3 +49,12 @@ The host picks the boot mode with the fw_cfg file `opt/one.triton/boot-mode`.
 The driver relays four messages: the sender's nonce, the receiver's offer, the sender's grant and the receiver's acceptance. It then boots the receiver on a copy of the identity's data disk with `opt/one.triton/adopt-seal`: `TKBSADPT`, the seal length as u32 LE, the seal, and the chain JSON with the new record. The boot adopts the seal when it opens on this chip and build and holds a later generation than every slot. It checks the chain from genesis, stores it as `chain.json` and serves it at `/.well-known/triton-kbs/chain`. Its leaf names the series of the genesis record on that disk.
 
 The host supplies the sender address and the genesis id. The receiver trusts neither: it checks the sender's report, chip, TCB floor and build, and it checks that the received TMK derives the keys of the genesis record.
+
+## Release tag
+
+`kbs/RELEASE` holds the tag of the next release. The Nix build compiles it into every binary that has no test or diagnostic feature, so the MEASUREMENT binds the tag. A build outside Nix calls itself `kbs-v0.0.0-dev`.
+
+- A release candidate and its stable release are two builds with two MEASUREMENTs. Each one needs its own tag in `kbs/RELEASE`.
+- To release, merge a change that sets `kbs/RELEASE` to the tag. Then push a signed annotated tag of that name on the tip of main.
+- The release workflow stops when the pushed tag differs from `kbs/RELEASE`.
+- The build stops when a release binary holds `kbs-v0.0.0-dev`. A build with a test or diagnostic feature stops when `TRITON_KBS_RELEASE` is set.

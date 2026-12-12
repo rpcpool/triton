@@ -18,6 +18,8 @@ pub const REPORT_LEN: usize = 0x4a0;
 pub const SIGNED_LEN: usize = 0x2a0;
 /// Offset of COMMITTED_TCB.
 const COMMITTED_TCB: usize = 0x1e0;
+/// Offset of LAUNCH_TCB.
+pub const LAUNCH_TCB: usize = 0x1f0;
 /// SIGNATURE_ALGO value for ECDSA P-384 with SHA-384.
 const SIG_ALGO_ECDSA_P384_SHA384: u32 = 1;
 
@@ -131,6 +133,17 @@ impl Report {
         tcb_of(&self.parsed.reported_tcb, "REPORTED_TCB")
     }
 
+    /// LAUNCH_TCB, the TCB of the firmware that launched the guest.
+    pub fn launch_tcb(&self) -> Result<Tcb> {
+        tcb_of(&self.parsed.launch_tcb, "LAUNCH_TCB")
+    }
+
+    /// The lower of REPORTED_TCB and LAUNCH_TCB in each component: the TCB that a minimum
+    /// must hold for.
+    pub fn lowest_tcb(&self) -> Result<Tcb> {
+        Ok(self.reported_tcb()?.lowest(&self.launch_tcb()?))
+    }
+
     /// Checks the ECDSA P-384 signature over the raw bytes 0x0..0x2a0 with the VCEK's key.
     /// It hashes the input bytes, not a re-encoding, so no signed byte escapes the check.
     pub fn verify_signature(&self, vcek: &Vcek) -> Result<()> {
@@ -164,13 +177,13 @@ impl Report {
                 vcek: vcek.tcb().to_string(),
             });
         }
-        let hw_id = vcek.hw_id();
+        // The whole field must match: the hwID, and zeros after it where the hwID is shorter.
         let chip_id = self.chip_id();
-        if hw_id.is_empty() || hw_id.len() > chip_id.len() || chip_id[..hw_id.len()] != *hw_id {
+        if *chip_id != vcek.chip_id(product)? {
             return Err(Error::VcekMismatch {
                 field: "CHIP_ID",
                 report: hex::encode(chip_id),
-                vcek: hex::encode(hw_id),
+                vcek: hex::encode(vcek.hw_id()),
             });
         }
         Ok(())

@@ -48,6 +48,8 @@ pub struct ReportFields {
     pub host_data: [u8; 32],
     pub reported_tcb: Tcb,
     pub committed_tcb: Tcb,
+    /// LAUNCH_TCB. `None` writes the reported TCB.
+    pub launch_tcb: Option<Tcb>,
 }
 
 impl Default for ReportFields {
@@ -60,12 +62,71 @@ impl Default for ReportFields {
             host_data: [0; 32],
             reported_tcb: TCB,
             committed_tcb: TCB,
+            launch_tcb: None,
         }
+    }
+}
+
+/// The Turin test chain. Its VCEK has the key of the Milan one and an 8-byte hwID.
+pub mod turin {
+    use super::*;
+
+    pub const VCEK_DER: &[u8] = include_bytes!("../tests/data/test-turin-vcek.der");
+    const ARK_PEM: &[u8] = include_bytes!("../tests/data/test-turin-ark.pem");
+    const ASK_PEM: &[u8] = include_bytes!("../tests/data/test-turin-ask.pem");
+
+    /// The TCB in the Turin test VCEK.
+    pub const TCB: Tcb = Tcb {
+        bootloader: 3,
+        tee: 2,
+        snp: 8,
+        microcode: 0x7b,
+        fmc: Some(1),
+    };
+
+    /// Roots that hold only the Turin test chain.
+    pub fn roots() -> Roots {
+        Roots::unpinned(Product::Turin, ARK_PEM, ASK_PEM).expect("test chain")
+    }
+
+    /// The CHIP_ID of a report from the Turin test chip: the 8-byte hwID, then zeros.
+    pub fn chip_id() -> [u8; 64] {
+        let mut chip = [0u8; 64];
+        chip[..8].copy_from_slice(&super::chip_id()[..8]);
+        chip
+    }
+
+    /// Report fields with [`TCB`] in every TCB field.
+    pub fn fields() -> ReportFields {
+        ReportFields {
+            reported_tcb: TCB,
+            committed_tcb: TCB,
+            ..ReportFields::default()
+        }
+    }
+
+    /// A raw Turin report with `fields` and [`chip_id`], signed by the test VCEK.
+    pub fn signed_report(fields: &ReportFields) -> Vec<u8> {
+        signed_report_on(fields, &chip_id())
+    }
+
+    /// A version 3 report with `fields` and the CHIP_ID `chip`: CPUID family 0x1a, model 2.
+    pub fn signed_report_on(fields: &ReportFields, chip: &[u8; 64]) -> Vec<u8> {
+        let mut raw = super::signed_report_on(fields, chip);
+        raw[0] = 3;
+        raw[0x188..0x18b].copy_from_slice(&[0x1a, 0x02, 0x01]);
+        resign(&mut raw);
+        raw
     }
 }
 
 /// A raw report with `fields`, signed by the test VCEK over bytes 0x0..0x2a0.
 pub fn signed_report(fields: &ReportFields) -> Vec<u8> {
+    signed_report_on(fields, &chip_id())
+}
+
+/// A raw report with `fields` and the CHIP_ID `chip`, signed by the test VCEK.
+pub fn signed_report_on(fields: &ReportFields, chip: &[u8; 64]) -> Vec<u8> {
     let mut raw = hex::decode(TEMPLATE_HEX.trim()).expect("template hex");
     assert_eq!(raw.len(), REPORT_LEN);
     raw[0x08..0x10].copy_from_slice(&fields.policy.to_le_bytes());
@@ -75,8 +136,10 @@ pub fn signed_report(fields: &ReportFields) -> Vec<u8> {
     raw[0x90..0xc0].copy_from_slice(&fields.measurement);
     raw[0xc0..0xe0].copy_from_slice(&fields.host_data);
     raw[0x180..0x188].copy_from_slice(&fields.reported_tcb.to_raw());
-    raw[0x1a0..0x1e0].copy_from_slice(&chip_id());
+    raw[0x1a0..0x1e0].copy_from_slice(chip);
     raw[0x1e0..0x1e8].copy_from_slice(&fields.committed_tcb.to_raw());
+    let launch = fields.launch_tcb.unwrap_or(fields.reported_tcb);
+    raw[crate::report::LAUNCH_TCB..crate::report::LAUNCH_TCB + 8].copy_from_slice(&launch.to_raw());
     resign(&mut raw);
     raw
 }

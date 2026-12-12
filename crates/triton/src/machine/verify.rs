@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::api::Client;
 use super::attest::{self, BrokerKeys, Check, Expect, Outcome, Summary};
+use super::registry::read_capped;
 use super::{initdata, store};
 
 const MAX_BODY: usize = 256 * 1024;
@@ -115,20 +116,13 @@ async fn fetch(src: &str, key: bool) -> anyhow::Result<Vec<u8>> {
         if key && !https {
             bail!("the broker key URL must be https://");
         }
-        let resp = reqwest::Client::builder()
-            .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(30))
-            .build()?
+        let resp = fetcher(key)?
             .get(src)
             .send()
             .await
             .and_then(|r| r.error_for_status())
             .with_context(|| format!("get {src}"))?;
-        let body = resp.bytes().await.with_context(|| format!("get {src}"))?;
-        if body.len() > MAX_BODY {
-            bail!("{src} is larger than {MAX_BODY} bytes");
-        }
-        return Ok(body.to_vec());
+        return read_capped(resp, MAX_BODY, src).await;
     }
     let mut out = Vec::new();
     if src == "-" && !key {
@@ -145,6 +139,15 @@ async fn fetch(src: &str, key: bool) -> anyhow::Result<Vec<u8>> {
         bail!("{src} is larger than {MAX_BODY} bytes");
     }
     Ok(out)
+}
+
+/// The client for a key or a token URL. No request and no redirect for a key leaves HTTPS.
+fn fetcher(key: bool) -> anyhow::Result<reqwest::Client> {
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(30))
+        .https_only(key);
+    Ok(client.build()?)
 }
 
 /// The JWT from a raw token or the attestation agent's JSON. Warns when the JSON leaks the TEE key.
@@ -336,5 +339,50 @@ mod tests {
     async fn key_url_must_be_https() {
         let err = fetch("http://127.0.0.1:1/key", true).await.unwrap_err();
         assert!(err.to_string().contains("https"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_fetch_stays_on_https_for_a_key_and_reads_a_bounded_answer() {
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let hits = std::sync::Arc::new(AtomicU32::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new()
+            .route(
+                "/token",
+                get(move || {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    async { "a.b.c" }
+                }),
+            )
+            .route("/exact", get(|| async { vec![b'x'; MAX_BODY] }))
+            .route("/big", get(|| async { vec![b'x'; MAX_BODY + 1] }))
+            .route(
+                "/endless",
+                get(|| async {
+                    let chunk = || Ok::<_, std::io::Error>(vec![b'x'; 64 * 1024]);
+                    axum::body::Body::from_stream(futures_util::stream::repeat_with(chunk))
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        // The key client sends nothing over plain HTTP, which is also what a redirect would ask.
+        let plain = fetcher(true).unwrap().get(format!("{base}/token"));
+        assert!(plain.send().await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fetch(&format!("{base}/token"), false).await.unwrap(),
+            b"a.b.c"
+        );
+        let exact = fetch(&format!("{base}/exact"), false).await.unwrap();
+        assert_eq!(exact.len(), MAX_BODY);
+        // An answer over the limit stops the read: an endless one ends at once, not at a timeout.
+        for path in ["/big", "/endless"] {
+            let url = format!("{base}{path}");
+            let got = tokio::time::timeout(Duration::from_secs(10), fetch(&url, false)).await;
+            let err = got.expect("the read must stop").unwrap_err().to_string();
+            assert!(err.contains("is larger than 262144 bytes"), "{path}: {err}");
+        }
     }
 }
