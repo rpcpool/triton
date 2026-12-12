@@ -8,10 +8,13 @@ use triton_attest::{Product, Tcb};
 use crate::ratls::ServerNames;
 use crate::{Error, Result};
 
-/// This build's release tag. The release build sets `TRITON_KBS_RELEASE`.
+/// The release tag of a build without `TRITON_KBS_RELEASE`. No release binary holds it.
+pub const DEV_RELEASE: &str = "kbs-v0.0.0-dev";
+
+/// This build's release tag. The Nix release build sets `TRITON_KBS_RELEASE` to the tag in `kbs/RELEASE`.
 pub const RELEASE: &str = match option_env!("TRITON_KBS_RELEASE") {
     Some(tag) => tag,
-    None => "kbs-v0.0.0-dev",
+    None => DEV_RELEASE,
 };
 
 /// The mount of the encrypted data area. The host sees only ciphertext and tags.
