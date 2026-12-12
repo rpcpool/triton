@@ -33,6 +33,10 @@ jobs:
       prerelease: ${{ steps.tag.outputs.prerelease }}
       publish: ${{ steps.tag.outputs.publish }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
       - name: Check the tag
         id: tag
         env:
@@ -62,6 +66,12 @@ jobs:
               name=${v%%:*}
               if [ -z "${!name}" ]; then echo "::error::the repository variable ${v#*:} is not set"; exit 1; fi
             done
+            # The image names the tag in kbs/RELEASE, so the pushed tag must be that tag.
+            tree=$(cat kbs/RELEASE)
+            if [ "$tree" != "$tag" ]; then
+              echo "::error::$tag does not match the release tag $tree in kbs/RELEASE"
+              exit 1
+            fi
             # A release tag is an annotated tag with a signature that GitHub verifies, on the commit at the tip of main.
             ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
             if [ "$(jq -r .object.type <<<"$ref")" != tag ]; then

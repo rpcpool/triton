@@ -125,6 +125,8 @@
       serverNameTemplates = "kbs-{series}.ontriton.io";
       # The series label of the scratch genesis in the SNP hardware check.
       snpCheckSeries = "a";
+      # The release tag of this tree. Each build without a test feature compiles it in, so the MEASUREMENT binds it.
+      releaseTag = lib.fileContents ./kbs/RELEASE;
 
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
 
@@ -188,7 +190,8 @@
           # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
           TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer; /sbin/triton-kbs-front";
           TRITON_KBS_SERVER_NAME_TEMPLATES = serverNameTemplates;
-        };
+        }
+        // lib.optionalAttrs release { TRITON_KBS_RELEASE = releaseTag; };
         configurePhase = ''
           runHook preConfigure
           export CARGO_HOME=$NIX_BUILD_TOP/cargo-home
