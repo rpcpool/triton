@@ -261,8 +261,20 @@ fn table(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
         .collect()
 }
 
-/// The init-data TOML before genpolicy adds the policy. `owner` must be the machine's owner.
+/// The init-data of a machine that names no pod template, as an earlier triton made it.
+#[cfg(test)]
 pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow::Result<String> {
+    initdata_for(id, owner, kbs, None)
+}
+
+/// The init-data TOML before genpolicy adds the policy. `owner` must be the machine's owner.
+/// `pod_template` is the hash of the template that the machine is made from.
+pub fn initdata_for(
+    id: &str,
+    owner: Option<&str>,
+    kbs: Option<&Kbs>,
+    pod_template: Option<&str>,
+) -> anyhow::Result<String> {
     if !super::api::valid_id(id) {
         bail!("machine ID {id:?} must be 16 lowercase hex characters");
     }
@@ -272,6 +284,12 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
             bail!("owner {o:?} is not a valid account ID");
         }
         data.insert(OWNER_KEY.into(), o.into());
+    }
+    if let Some(hash) = pod_template {
+        if !crate::kbs::trust::is_sha384_hex(hash) {
+            bail!("the pod template hash {hash:?} is not 96 lowercase hex characters");
+        }
+        data.insert(super::template::KEY.into(), hash.into());
     }
     if let Some(k) = kbs {
         let mut token = table([("url", k.url.clone().into())]);
@@ -377,6 +395,13 @@ mod tests {
         let d = data(&initdata_toml(ID, Some("acct-1"), None).unwrap());
         assert_eq!(d.len(), 2);
         assert!(initdata_toml("../x", None, None).is_err());
+        // The pod template hash is its own key, and only a SHA-384 in lowercase hex goes in.
+        let hash = "0a".repeat(48);
+        let d = data(&initdata_for(ID, None, None, Some(&hash)).unwrap());
+        assert_eq!(d["triton.pod-template"].as_str(), Some(hash.as_str()));
+        for bad in ["", "0a", &"0A".repeat(48), &"0a".repeat(49)] {
+            assert!(initdata_for(ID, None, None, Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ pub(crate) mod registry;
 mod render;
 mod start;
 pub mod store;
-mod template;
+pub(crate) mod template;
 mod verify;
 
 use api::{Client, Machine};

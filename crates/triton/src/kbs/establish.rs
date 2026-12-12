@@ -128,6 +128,9 @@ fn named_releases(session: &Session) -> anyhow::Result<Vec<String>> {
     Ok(tags)
 }
 
+/// The most releases that one series may name. Each one costs reads before any signature check.
+const MAX_RELEASES: usize = 16;
+
 /// The releases that this run accepts: the ones the KBS names, each with verified signed files.
 /// `only` is `--release`. When it lists tags, a named release outside it stops the run.
 async fn accepted(
@@ -142,6 +145,12 @@ async fn accepted(
             only.join(", ")
         );
     }
+    anyhow::ensure!(
+        tags.len() <= MAX_RELEASES,
+        "this KBS names {} releases in its genesis record and handoff chain, and this triton \
+         reads at most {MAX_RELEASES}. Nothing was fetched",
+        tags.len()
+    );
     let mut loaded = Vec::new();
     for tag in tags {
         let one = net
@@ -162,7 +171,11 @@ pub(super) async fn run(
     net: &impl Net,
     ground: &Ground,
 ) -> anyhow::Result<Checked> {
-    let args = &wanted.flags(args)?;
+    let mut args = wanted.flags(args)?;
+    // An empty flag or environment value is an unset one.
+    args.url = args.url.filter(|u| !u.is_empty());
+    args.releases.retain(|tag| !tag.is_empty());
+    let args = &args;
     if let Some(url) = &args.url {
         verify::check_url(url)?;
     }
@@ -172,7 +185,7 @@ pub(super) async fn run(
     if let Some(pin) = args.genesis.as_deref().filter(|g| !g.is_empty()) {
         triton_attest::genesis::parse_pin(pin).context("--genesis")?;
     }
-    let mut revocations = Revocations::of(ground.revoked)?;
+    let compiled = Revocations::of(ground.revoked)?;
     let file = config::load(&ground.config)?;
     // A build with a key reads the signed part first. A build without one reads only the hint.
     let trust_url = ground.trust_url.as_str();
@@ -183,9 +196,6 @@ pub(super) async fn run(
         }
         None => (trust::Held::default(), None),
     };
-    let tags: Vec<&str> = held.revoked.iter().map(String::as_str).collect();
-    revocations.add(&Revocations::of(&tags)?);
-    let minimums = held.minimums()?;
     let local = series::local(
         args.series.as_deref(),
         args.url.as_deref(),
@@ -209,43 +219,72 @@ pub(super) async fn run(
     let mut session = net.session(&url).await?;
     verify::check_host(&url, &session.leaves)?;
     let releases = accepted(&mut session, &args.releases, net).await?;
-    let policy = Policy {
-        releases: &releases,
-        revocations: &revocations,
-        floor: ground.floor,
-        signed: &minimums,
-        raise: args.min_tcb.unwrap_or_default(),
-    };
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
     let kds = match record.vcek {
         Some(_) => None,
         None => Some(net.kds_vcek(&record.report).await?),
     };
-    let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
-    checked.url = url;
-    series::check_target(&target, &checked.series)?;
-    let pin = series::resolve_pin(
-        args.genesis.as_deref(),
-        file.kbs_genesis.as_ref(),
-        &ground.config,
-        &checked.series,
-        &[ground.pins, &held.pins()].concat(),
-    )?;
-    verify::check_pin(
-        &checked.series,
-        &checked.genesis,
-        pin.as_ref(),
-        &ground.config,
-    )?;
-    if let Some(min) = held.min_generation.get(&checked.series) {
-        anyhow::ensure!(
-            checked.generation >= *min,
-            "the KBS of series {} is at generation {}, below the minimum generation {min} of \
-             the trust document",
-            checked.series,
-            checked.generation
-        );
+    // Every rule that reads the signed data, with no network read.
+    let judge = |held: &trust::Held| -> anyhow::Result<Checked> {
+        let mut revocations = compiled.clone();
+        let tags: Vec<&str> = held.revoked.iter().map(String::as_str).collect();
+        revocations.add(&Revocations::of(&tags)?);
+        let minimums = held.minimums()?;
+        let policy = Policy {
+            releases: &releases,
+            revocations: &revocations,
+            floor: ground.floor,
+            signed: &minimums,
+            raise: args.min_tcb.unwrap_or_default(),
+        };
+        let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
+        checked.url = url.clone();
+        series::check_target(&target, &checked.series)?;
+        if let Some(named) = held.genesis_release_sums.get(&checked.series) {
+            let tag = &checked.genesis_release;
+            let have = session.signed.get(tag).map(|s| hex::encode(s.sums_sha256));
+            anyhow::ensure!(
+                have.as_ref() == Some(named),
+                "the signed trust document names the SHA256SUMS hash {named} for {tag}, the \
+                 genesis release of KBS series {}, and the verified SHA256SUMS of {tag} has the \
+                 hash {}: the release files are not the ones that the approval key holder named",
+                checked.series,
+                have.as_deref().unwrap_or("none")
+            );
+        }
+        let pin = series::resolve_pin(
+            args.genesis.as_deref(),
+            file.kbs_genesis.as_ref(),
+            &ground.config,
+            &checked.series,
+            &[ground.pins, &held.pins()].concat(),
+        )?;
+        verify::check_pin(
+            &checked.series,
+            &checked.genesis,
+            pin.as_ref(),
+            &ground.config,
+        )?;
+        if let Some(min) = held.min_generation.get(&checked.series) {
+            anyhow::ensure!(
+                checked.generation >= *min,
+                "the KBS of series {} is at generation {}, below the minimum generation {min} of \
+                 the trust document",
+                checked.series,
+                checked.generation
+            );
+        }
+        Ok(checked)
+    };
+    let mut checked = judge(&held)?;
+    // Another run may have stored a newer document since this run read its own.
+    if let Some(key) = &ground.trust_key {
+        let now = trust::reread(key, trust_url, &ground.trust, &held)?;
+        if now != held {
+            checked = judge(&now)?;
+        }
     }
+    checked.approval_key = ground.trust_key.as_ref().map(|key| key.id.clone());
     verify::commit(&mut checked, &ground.floors, wanted)?;
     Ok(checked)
 }
@@ -301,6 +340,8 @@ mod tests {
         /// The body of the trust document. None: the read fails.
         document: RefCell<Option<Vec<u8>>>,
         calls: RefCell<Vec<String>>,
+        /// What another process does while this run talks to the KBS.
+        meanwhile: RefCell<Option<Box<dyn FnOnce()>>>,
     }
 
     impl Fake {
@@ -318,6 +359,7 @@ mod tests {
                     .collect(),
                 document: RefCell::new(Some(br#"{"series":"a"}"#.to_vec())),
                 calls: RefCell::new(Vec::new()),
+                meanwhile: RefCell::new(None),
             }
         }
 
@@ -335,6 +377,9 @@ mod tests {
 
         async fn session(&self, url: &str) -> anyhow::Result<Session> {
             self.calls.borrow_mut().push(format!("session {url}"));
+            if let Some(act) = self.meanwhile.borrow_mut().take() {
+                act();
+            }
             Ok(self.session.clone())
         }
 
@@ -650,6 +695,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_flag_or_environment_value_is_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        let mut args = series_a();
+        args.url = Some(String::new());
+        args.releases = vec![String::new()];
+        args.genesis = Some(String::new());
+        let net = Fake::fixture();
+        let checked = run_fixture(&args, &net, &ground).await.unwrap();
+        // The run reaches the KBS of the series and reads the release that the KBS names.
+        assert_eq!(checked.url, KBS_A);
+        assert_eq!(
+            net.calls(),
+            [format!("session {KBS_A}"), format!("release {V1}")]
+        );
+        // An empty tag beside a real one leaves the real one.
+        args.releases = vec![String::new(), V2.into()];
+        let err = run_fixture(&args, &net, &ground).await.unwrap_err();
+        let want = "--release accepts only kbs-v0.2.0";
+        assert!(format!("{err:#}").contains(want), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn a_kbs_at_another_host_gets_no_release_read() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
@@ -868,6 +937,93 @@ mod tests {
         assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
     }
 
+    /// The session of [`upgraded`] with a chain whose entries name `count` successor releases.
+    fn naming(count: usize) -> Session {
+        let mut session = upgraded().session;
+        let mut chain = Chain::from_json(&session.handoffs).unwrap();
+        let link = chain.records[0].clone();
+        let entry = SuccessorEntry::from_canonical_json(&link.entry).unwrap();
+        chain.records = (0..count)
+            .map(|i| {
+                let mut entry = entry.clone();
+                entry.release = ReleaseTag::parse(&format!("kbs-v0.2.{i}")).unwrap();
+                Link {
+                    entry: entry.canonical_json().unwrap(),
+                    ..link.clone()
+                }
+            })
+            .collect();
+        session.handoffs = chain.to_json().unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_names_too_many_releases_gets_no_release_read() {
+        // The genesis release and 15 successors are read.
+        let mut session = naming(MAX_RELEASES - 1);
+        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
+        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
+        assert_eq!(
+            net.calls(),
+            [format!("release {V1}"), "release kbs-v0.2.0".to_owned()]
+        );
+        // One more stops the run before any read.
+        let mut session = naming(MAX_RELEASES);
+        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
+        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "this KBS names 17 releases in its genesis record and handoff chain, and this \
+             triton reads at most 16. Nothing was fetched"
+        );
+        assert!(net.calls().is_empty());
+    }
+
+    #[test]
+    fn the_chain_fixes_a_head_for_each_generation_and_the_last_grant_count() {
+        let u = upgraded();
+        let marks = verify::Marks::of(&u.session.handoffs).unwrap();
+        let chain = Chain::from_json(&u.session.handoffs).unwrap();
+        let record = chain.records[0].record().unwrap();
+        assert_eq!(
+            marks.heads,
+            [
+                hex::encode(chain.genesis),
+                hex::encode(record.hash().unwrap())
+            ]
+        );
+        assert_eq!(marks.grants, record.grants);
+    }
+
+    #[tokio::test]
+    async fn a_verified_chain_must_hold_the_head_that_this_client_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        let net = Fake::fixture();
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // The floor holds the generation and the chain head: the genesis hash at generation 0.
+        let file = ground.floors.join(&checked.genesis).join("generation.json");
+        let genesis = fixture_genesis();
+        let stored = format!(r#"{{"generation":0,"chain_head":"{genesis}"}}"#);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), stored);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // A client that recorded another head at this generation saw another branch.
+        let other = stored.replace(&genesis, OTHER);
+        std::fs::write(&file, &other).unwrap();
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string().contains("another branch of the state"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), other);
+        // A floor of an earlier triton holds the generation alone, and gains the head once.
+        std::fs::write(&file, r#"{"generation":0}"#).unwrap();
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), stored);
+    }
+
     #[tokio::test]
     async fn a_chain_release_outside_the_release_flag_fails() {
         let both = [(V1, 0x11), (V2, 0x22)];
@@ -918,6 +1074,7 @@ mod tests {
         };
         let checked = run_fixture(&no_flags, &net, &ground).await.unwrap();
         assert_eq!(checked.pin, "matched");
+        assert_eq!(checked.approval_key.as_deref(), Some("test-only:v1"));
         // One read of the document gives the signed part and the hint.
         assert_eq!(
             net.calls(),
@@ -1020,8 +1177,10 @@ mod tests {
         // With a series flag it never reads the document, and a config pin still works.
         pin_in_config(&ground, &fixture_genesis());
         net.calls.borrow_mut().clear();
-        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(checked.approval_key, None);
         assert!(!net.calls().contains(&"trust document".to_owned()));
+        assert!(!ground.trust.exists());
     }
 
     #[tokio::test]
@@ -1071,6 +1230,166 @@ mod tests {
         signed.min_tcb.insert("milan".into(), low);
         let (ground, net) = with_trust(dir.path(), &signed);
         run_fixture(&series_a(), &net, &ground).await.unwrap();
+    }
+
+    /// Another process stores `signed` as a newer trust document during the next run.
+    fn store_meanwhile(net: &Fake, ground: &Ground, signed: &trust::Signed) {
+        let (body, root) = (trust::tests::body(signed), ground.trust.clone());
+        let url = ground.trust_url.clone();
+        *net.meanwhile.borrow_mut() = Some(Box::new(move || {
+            trust::settle(Ok(body), &trust::tests::key(), &url, &root, NOW).unwrap();
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_document_that_another_run_stores_meanwhile_binds_this_run() {
+        let stops = async |edit: fn(&mut trust::Signed), want: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+            let mut newer = signed_pin(2);
+            edit(&mut newer);
+            store_meanwhile(&net, &ground, &newer);
+            let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+            // Nothing is committed, and the run makes no call after its verification.
+            assert!(!ground.floors.exists(), "{want}");
+            assert_eq!(net.calls().last().unwrap(), &format!("release {V1}"));
+        };
+        stops(|s| s.revoked = vec![V1.into()], "kbs-v0.1.0 is revoked").await;
+        stops(
+            |s| _ = s.min_generation.insert("a".into(), 1),
+            "the KBS of series a is at generation 0, below the minimum generation 1 of the trust document",
+        )
+        .await;
+        stops(
+            |s| {
+                let min = trust::Min {
+                    bl: 0,
+                    fmc: None,
+                    snp: 0,
+                    tee: 0,
+                    ucode: testing::TCB.microcode + 1,
+                };
+                _ = s.min_tcb.insert("milan".into(), min);
+            },
+            "is below the minimum",
+        )
+        .await;
+        // A signed pin of another genesis arrives while the run stands on the config pin.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1));
+        pin_in_config(&ground, &fixture_genesis());
+        let mut newer = trust::tests::signed(2);
+        newer.genesis.insert("a".into(), OTHER.into());
+        store_meanwhile(&net, &ground, &newer);
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string().contains("the signed trust document pins"),
+            "{err}"
+        );
+        assert!(!ground.floors.exists());
+        // The same document, and a newer one that forbids nothing here, change nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+        store_meanwhile(&net, &ground, &signed_pin(1));
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        let mut newer = signed_pin(2);
+        newer.revoked = vec![V2.into()];
+        newer.min_generation.insert("b".into(), 9);
+        store_meanwhile(&net, &ground, &newer);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert!(ground.floors.exists());
+    }
+
+    /// The copy of the one trust root under `root`.
+    fn copy_in(root: &Path) -> std::path::PathBuf {
+        let folder = std::fs::read_dir(root).unwrap().next().unwrap();
+        folder.unwrap().path().join("trust.json")
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_is_gone_or_damaged_at_the_end_stops_the_run() {
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 3] = [
+            ("removed", |path| std::fs::remove_file(path).unwrap()),
+            ("cut", |path| std::fs::write(path, b"{").unwrap()),
+            // Another signed part under the signature of the stored one.
+            ("unsigned", |path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let other = trust::tests::body(&trust::tests::signed(9));
+                let other: serde_json::Value = serde_json::from_slice(&other).unwrap();
+                state["signed"] = other["signed"].clone();
+                std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+            }),
+        ];
+        for (name, damage) in damages {
+            let dir = tempfile::tempdir().unwrap();
+            let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+            let root = ground.trust.clone();
+            *net.meanwhile.borrow_mut() = Some(Box::new(move || damage(&copy_in(&root))));
+            let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+            let want = format!("cannot read {} again", copy_in(&ground.trust).display());
+            assert!(err.to_string().starts_with(&want), "{name}: {err:#}");
+            assert!(!ground.floors.exists(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_hash_of_the_genesis_release_files_binds_the_release() {
+        // The fixture release kbs-v0.1.0 has the SHA256SUMS hash 11..11.
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = signed_pin(1);
+        signed
+            .genesis_release_sums
+            .insert("a".into(), "11".repeat(32));
+        let (ground, net) = with_trust(dir.path(), &signed);
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(checked.pin, "matched");
+        // Other signed files under the same tag stop the run before the pin is accepted.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, mut net) = with_trust(dir.path(), &signed);
+        net.releases.insert(V1.into(), {
+            let mut other = loaded(V1, 0x11);
+            other.signed.sums_sha256 = [0x33; 32];
+            other
+        });
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the signed trust document names the SHA256SUMS hash {} for kbs-v0.1.0, the \
+                 genesis release of KBS series a, and the verified SHA256SUMS of kbs-v0.1.0 has \
+                 the hash {}: the release files are not the ones that the approval key holder \
+                 named",
+                "11".repeat(32),
+                "33".repeat(32)
+            )
+        );
+        assert!(!ground.floors.exists());
+        // A hash for another series changes nothing for this one.
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = signed_pin(1);
+        signed.genesis.insert("b".into(), OTHER.into());
+        signed
+            .genesis_release_sums
+            .insert("b".into(), "44".repeat(32));
+        let (ground, net) = with_trust(dir.path(), &signed);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // A hash that another run stores meanwhile binds this run too.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+        let mut newer = signed_pin(2);
+        newer
+            .genesis_release_sums
+            .insert("a".into(), "33".repeat(32));
+        store_meanwhile(&net, &ground, &newer);
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string().contains("names the SHA256SUMS hash"),
+            "{err}"
+        );
+        assert!(!ground.floors.exists());
     }
 
     #[tokio::test]

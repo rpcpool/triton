@@ -24,7 +24,8 @@ pub enum Command {
 #[derive(clap::Args)]
 pub struct BuildArgs {
     /// The input, as TOML: `seq`, optional `not_after`, `revoked`, and the tables `genesis`,
-    /// `min_generation` and `min_tcb.<product>` with bl, tee, snp, ucode and fmc on Turin.
+    /// `genesis_release_sums`, `min_generation` and `min_tcb.<product>` with bl, tee, snp,
+    /// ucode and fmc on Turin, and the list `pod_templates` of accepted template hashes.
     #[arg(long, verbatim_doc_comment)]
     input: PathBuf,
     /// The trust document that is live now. The new one must keep everything it holds.
@@ -34,6 +35,10 @@ pub struct BuildArgs {
     /// triton build.
     #[arg(long, requires = "previous")]
     public_key: Option<PathBuf>,
+    /// A pod template file to accept. Its SHA-384 goes to the end of `pod_templates`, so the
+    /// last file given is the current template. A copy goes to `pod-templates/` under `--out`.
+    #[arg(long = "pod-template", value_name = "FILE", verbatim_doc_comment)]
+    pod_templates: Vec<PathBuf>,
     /// Where to write `trust.json` and `trust.tbs`.
     #[arg(long, default_value = ".")]
     out: PathBuf,
@@ -136,11 +141,19 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
     for (series, hash) in &signed.genesis {
         text += &format!("genesis         series {series} {hash}\n");
     }
+    for (series, sums) in &signed.genesis_release_sums {
+        text += &format!("genesis sums    series {series} {sums}\n");
+    }
     for (series, min) in &signed.min_generation {
         text += &format!("min generation  series {series} {min}\n");
     }
     for (product, min) in &signed.min_tcb {
         text += &format!("min tcb         {product} {}\n", min.tcb());
+    }
+    for (i, hash) in signed.pod_templates.iter().enumerate() {
+        let current = i + 1 == signed.pod_templates.len();
+        let mark = if current { " (current)" } else { "" };
+        text += &format!("pod template    {hash}{mark}\n");
     }
     for tag in &signed.revoked {
         text += &format!("revoked         {tag}\n");
@@ -153,24 +166,79 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
     text
 }
 
+/// A template file that this CLI can fill: text within the size limit with the known placeholders.
+fn check_template(bytes: &[u8]) -> anyhow::Result<()> {
+    use crate::machine::template::{self, Values};
+    ensure!(
+        bytes.len() <= template::MAX_LEN,
+        "the file is {} bytes, more than {}",
+        bytes.len(),
+        template::MAX_LEN
+    );
+    let text = std::str::from_utf8(bytes).context("the file is not UTF-8 text")?;
+    let values = Values {
+        id: "0000000000000000",
+        owner: template::OWNER_STAND_IN,
+        image: "example.com/a@sha256:00",
+        vcpus: 1,
+        memory_mb: 1,
+    };
+    let filled = template::fill(text, &values)?;
+    serde_json::from_str::<serde_json::Value>(&filled)
+        .context("the filled template is not JSON")?;
+    Ok(())
+}
+
 fn build(a: &BuildArgs) -> anyhow::Result<String> {
     let input = String::from_utf8(read(&a.input)?).context("the input is not text")?;
     let mut signed: Signed =
         toml::from_str(&input).with_context(|| format!("parse {}", a.input.display()))?;
     signed.revoked.sort();
     signed.revoked.dedup();
+    // Each file is checked as a template, hashed, and named last on the list.
+    let mut files = Vec::new();
+    for path in &a.pod_templates {
+        let bytes = read(path)?;
+        check_template(&bytes).with_context(|| format!("{}", path.display()))?;
+        let hash = crate::machine::template::hash_of(&bytes);
+        signed.pod_templates.retain(|h| *h != hash);
+        signed.pod_templates.push(hash.clone());
+        files.push((hash, bytes));
+    }
     let canonical = signed.canonical_json()?;
+    let mut changes = String::new();
     if let Some(previous) = &a.previous {
         let key = key(&a.public_key)?;
         let (bytes, previous, raw) = signed_of(previous)?;
         key.verify(&bytes, &raw)
             .with_context(|| format!("--previous and the approval key {}", key.id))?;
         trust::check_successor(&previous, &signed).context("against --previous")?;
+        let (old, new) = (&previous.pod_templates, &signed.pod_templates);
+        for hash in new.iter().filter(|h| !old.contains(h)) {
+            changes += &format!("ADDED           pod template {hash}\n");
+        }
+        for hash in old.iter().filter(|h| !new.contains(h)) {
+            changes += &format!(
+                "REMOVED         pod template {hash}: machines made from it no longer verify\n"
+            );
+        }
+    }
+    if !files.is_empty() {
+        let dir = a.out.join("pod-templates");
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        for (hash, bytes) in &files {
+            write(&dir.join(format!("{hash}.json")), bytes)?;
+        }
     }
     let (json, tbs) = (a.out.join("trust.json"), a.out.join("trust.tbs"));
     write(&json, &canonical)?;
     write(&tbs, &trust::message(&canonical))?;
     let mut text = summary(&signed, &canonical);
+    text += &changes;
+    for (hash, _) in &files {
+        let file = a.out.join("pod-templates").join(format!("{hash}.json"));
+        text += &format!("to publish      {}\n", file.display());
+    }
     text += &format!("to sign         {}\n", tbs.display());
     text += &format!(
         "Sign {} with the offline approval key: ECDSA P-384 with SHA-384.\n\
@@ -253,6 +321,8 @@ fmc = 1
     struct Bench {
         dir: tempfile::TempDir,
         pem: PathBuf,
+        /// The `--pod-template` files of the next builds.
+        templates: std::cell::RefCell<Vec<PathBuf>>,
     }
 
     impl Bench {
@@ -261,7 +331,12 @@ fmc = 1
             let pem = dir.path().join("key.pem");
             let text = key().key.to_public_key_pem(Default::default()).unwrap();
             std::fs::write(&pem, text).unwrap();
-            Self { dir, pem }
+            let templates = Default::default();
+            Self {
+                dir,
+                pem,
+                templates,
+            }
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -274,6 +349,7 @@ fmc = 1
                 input: self.path("in.toml"),
                 previous: previous.map(|p| self.path(p)),
                 public_key: previous.map(|_| self.pem.clone()),
+                pod_templates: self.templates.borrow().clone(),
                 out: self.dir.path().to_owned(),
             })
         }
@@ -349,6 +425,95 @@ fmc = 1
         )
         .unwrap();
         assert!(bench.verify("cut.json").is_err());
+    }
+
+    #[test]
+    fn the_tool_hashes_template_files_and_shows_what_a_new_document_adds_and_removes() {
+        use crate::machine::template::{TEMPLATE, hash_of};
+        let bench = Bench::new();
+        let file = |name: &str, text: &str| {
+            std::fs::write(bench.path(name), text).unwrap();
+            bench.path(name)
+        };
+        let (first, second) = (TEMPLATE.to_owned(), format!("{TEMPLATE}\n"));
+        let (h1, h2) = (hash_of(first.as_bytes()), hash_of(second.as_bytes()));
+        // A file is hashed, named last, and written under its hash for publication.
+        *bench.templates.borrow_mut() = vec![file("one.json", &first)];
+        let text = bench.build(INPUT, None).unwrap();
+        assert!(
+            text.contains(&format!("pod template    {h1} (current)\n")),
+            "{text}"
+        );
+        let copy = bench.path("pod-templates").join(format!("{h1}.json"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), first);
+        assert!(
+            text.contains(&format!("to publish      {}\n", copy.display())),
+            "{text}"
+        );
+        let signed = std::fs::read(bench.path("trust.json")).unwrap();
+        let signed = Signed::from_canonical_json(&signed).unwrap();
+        assert_eq!(signed.pod_templates, std::slice::from_ref(&h1));
+        bench.assemble("live.json").unwrap();
+        // A second file becomes the current one. The summary names what the document adds.
+        let next = INPUT.replace("seq = 2", &format!("seq = 3\npod_templates = [\"{h1}\"]"));
+        *bench.templates.borrow_mut() = vec![file("two.json", &second)];
+        let text = bench.build(&next, Some("live.json")).unwrap();
+        assert!(text.contains(&format!("pod template    {h1}\n")), "{text}");
+        assert!(
+            text.contains(&format!("pod template    {h2} (current)\n")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("ADDED           pod template {h2}\n")),
+            "{text}"
+        );
+        assert!(!text.contains("REMOVED"), "{text}");
+        bench.assemble("both.json").unwrap();
+        // A file that the input names already moves to the end: it is the current one again.
+        let both = next.replace(&format!("[\"{h1}\"]"), &format!("[\"{h1}\", \"{h2}\"]"));
+        *bench.templates.borrow_mut() = vec![bench.path("two.json")];
+        bench
+            .build(&both.replace("seq = 3", "seq = 4"), Some("both.json"))
+            .unwrap();
+        // A removal is allowed and shown.
+        bench.templates.borrow_mut().clear();
+        let only = next.replace(&h1, &h2).replace("seq = 3", "seq = 4");
+        let text = bench.build(&only, Some("both.json")).unwrap();
+        assert!(
+            text.contains(&format!("REMOVED         pod template {h1}: ")),
+            "{text}"
+        );
+        // The order of the kept templates, a new one before them, and an empty list are refused.
+        let h3 = "0c".repeat(48);
+        for (want, list) in [
+            ("changes the order", format!("[\"{h2}\", \"{h1}\"]")),
+            (
+                "changes the order",
+                format!("[\"{h3}\", \"{h1}\", \"{h2}\"]"),
+            ),
+            (
+                "changes the order",
+                format!("[\"{h1}\", \"{h3}\", \"{h2}\"]"),
+            ),
+            ("pod_templates is empty", "[]".to_owned()),
+        ] {
+            let input = both
+                .replace(&format!("[\"{h1}\", \"{h2}\"]"), &list)
+                .replace("seq = 3", "seq = 4");
+            let err = bench.build(&input, Some("both.json")).unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{list}: {err:#}");
+        }
+        // A file that is no template of this CLI is refused, and nothing is written for it.
+        for bad in [
+            "{}",
+            "${ID} ${IMAGE} ${VCPUS} ${MEMORY_MB} ${INIT_DATA} ${NEW}",
+            "not json ${ID} ${IMAGE} ${VCPUS} ${MEMORY_MB} ${INIT_DATA}",
+        ] {
+            *bench.templates.borrow_mut() = vec![file("bad.json", bad)];
+            assert!(bench.build(INPUT, None).is_err(), "{bad}");
+            let name = format!("{}.json", hash_of(bad.as_bytes()));
+            assert!(!bench.path("pod-templates").join(name).exists());
+        }
     }
 
     #[test]
@@ -434,10 +599,30 @@ fmc = 1
                 input: bench.path("in.toml"),
                 previous: Some(bench.path("live.json")),
                 public_key: None,
+                pod_templates: Vec::new(),
                 out: bench.dir.path().to_owned(),
             })
             .unwrap_err();
             assert!(format!("{err:#}").contains("pass --public-key"), "{err:#}");
+        }
+        // The hash of the genesis release files may be added, and then never changes.
+        let sums = |hex: &str| {
+            format!(
+                "{next}\n[genesis_release_sums]\na = \"{}\"\n",
+                hex.repeat(32)
+            )
+        };
+        let text = bench.build(&sums("0a"), Some("live.json")).unwrap();
+        let line = format!("genesis sums    series a {}\n", "0a".repeat(32));
+        assert!(text.contains(&line), "{text}");
+        bench.assemble("bound.json").unwrap();
+        let later =
+            |input: String| bench.build(&input.replace("seq = 3", "seq = 4"), Some("bound.json"));
+        later(sums("0a")).unwrap();
+        for input in [sums("0b"), next.clone()] {
+            let err = later(input).unwrap_err();
+            let want = "genesis_release_sums of series a is changed or missing";
+            assert!(format!("{err:#}").contains(want), "{err:#}");
         }
         // The latest expiry prints, and a later one is refused before any summary.
         let last = INPUT.replace("seq = 2", "seq = 3\nnot_after = 253402300799");

@@ -378,7 +378,7 @@ mod tests {
             ..template::tests::values()
         };
         let run = |v: template::Values| {
-            let pod = template::fill(&v).unwrap();
+            let pod = template::fill(template::TEMPLATE, &v).unwrap();
             let tools = &tools;
             let id = v.id.to_owned();
             async move {

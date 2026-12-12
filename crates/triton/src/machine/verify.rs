@@ -75,6 +75,11 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
             read_init_data(&raw)?
         }
     };
+    // A machine that names its pod template must name an accepted one.
+    let ground = super::template::Ground::compiled()?;
+    super::template::check_machine(&init.toml, &super::template::Web, &ground)
+        .await
+        .with_context(|| format!("the pod template of machine {}", args.id))?;
     let vcpus = match args.vcpus {
         Some(v) => v,
         None => client.get(&args.id).await?.spec.vcpus,
