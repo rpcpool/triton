@@ -150,7 +150,12 @@
       noSigstore = "--exclude triton-kbs-relverify --exclude triton-release";
 
       # Every crate of the lock file. Cargo builds only the ones that the KBS members need.
-      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+      vendor = pkgs.rustPlatform.importCargoLock {
+        lockFile = ./Cargo.lock;
+        # nixpkgs keys git hashes by commit, so this one entry covers every guest-components crate.
+        # PLACEHOLDER: lib.fakeHash until the "got: sha256-..." value from the CI Nix build replaces it.
+        outputHashes."ocicrypt-rs-0.1.0" = lib.fakeHash;
+      };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
       # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
@@ -201,6 +206,10 @@
           replace-with = "vendored-sources"
           [source.vendored-sources]
           directory = "${vendor}"
+          [source."git+https://github.com/confidential-containers/guest-components?rev=eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"]
+          git = "https://github.com/confidential-containers/guest-components"
+          rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"
+          replace-with = "vendored-sources"
           EOF
           # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.
           export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor${
