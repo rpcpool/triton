@@ -24,7 +24,10 @@ pub const MAX_VALUE: usize = 64 * 1024;
 /// The most resources that one owner may store. A put of a new name beyond it gets 409.
 pub const MAX_RESOURCES_PER_OWNER: usize = 1000;
 /// The resource types that the writer accepts.
-pub const TYPES: [&str; 2] = ["registry", "secret"];
+pub const TYPES: [&str; 3] = [IMAGE_KEY, "registry", "secret"];
+/// The type of an image key. Its value is exactly [`IMAGE_KEY_LEN`] raw bytes.
+pub const IMAGE_KEY: &str = "image-key";
+pub const IMAGE_KEY_LEN: usize = 32;
 
 /// One resource: `kbs:///<owner>/<type>/<tag>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +45,11 @@ impl Resource {
             kind: kind.into(),
             tag: tag.into(),
         })
+    }
+
+    /// True when a value of `len` bytes may be stored under this name.
+    pub fn value_len_ok(&self, len: usize) -> bool {
+        len > 0 && (self.kind != IMAGE_KEY || len == IMAGE_KEY_LEN)
     }
 
     /// A name from Trustee's list, `<owner>/<type>/<tag>`. `None` for any other name.
@@ -579,9 +587,10 @@ async fn store(
         Err(denied) => return denied.respond("put", &owner, Some(&resource)),
     };
     let value = match to_bytes(body, MAX_VALUE).await {
-        Ok(v) if v.is_empty() => {
+        Ok(v) if !resource.value_len_ok(v.len()) => {
             let s = StatusCode::BAD_REQUEST;
-            audit("put", &owner, Some(&resource), 0, &ticket.jti, None, s);
+            let jti = &ticket.jti;
+            audit("put", &owner, Some(&resource), v.len(), jti, None, s);
             return s.into_response();
         }
         Ok(v) => v,

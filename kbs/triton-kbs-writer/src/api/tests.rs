@@ -392,6 +392,59 @@ impl Harness {
     }
 }
 
+/// An image key is exactly 32 bytes. Any other length stores nothing and marks nothing.
+#[tokio::test]
+async fn an_image_key_is_exactly_32_bytes() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let key = path(TEST_OWNER, "image-key", "default");
+    let name = format!("{TEST_OWNER}/image-key/default");
+    let put = |p: String, value: Vec<u8>| {
+        let auth = auth.clone();
+        let writer = h.writer;
+        async move { call(writer, "PUT", &p, Some(&auth), &value).await.status }
+    };
+    for len in [1, 16, 31, 33, 64, 4096] {
+        assert_eq!(put(key.clone(), vec![7; len]).await, 400, "{len} bytes");
+    }
+    assert_eq!(put(key.clone(), Vec::new()).await, 400);
+    assert!(h.calls().is_empty() && h.stored().is_empty());
+    assert!(!h.index.join(TEST_OWNER).exists());
+    assert_eq!(put(key.clone(), vec![7; 32]).await, 204);
+    assert_eq!(h.stored()[&name], [7; 32]);
+    // A stored key keeps its value when a put of another length comes.
+    for len in [31, 33] {
+        assert_eq!(put(key.clone(), vec![9; len]).await, 400, "{len} bytes");
+    }
+    assert_eq!(h.stored()[&name], [7; 32]);
+    assert_eq!(put(key.clone(), vec![9; 32]).await, 204);
+    assert_eq!(h.stored()[&name], [9; 32]);
+    // The ticket of another owner writes no key of this one.
+    let other = bearer(OTHER_OWNER);
+    let a = call(h.writer, "PUT", &key, Some(&other), &[1; 32]).await;
+    assert_eq!(a.status, 403);
+    // The other types take any length from one byte, as before.
+    for (kind, len) in [
+        ("secret", 31),
+        ("secret", 32),
+        ("secret", 33),
+        ("registry", 32),
+    ] {
+        let p = path(TEST_OWNER, kind, &format!("n{len}"));
+        assert_eq!(put(p, vec![1; len]).await, 204, "{kind} {len}");
+    }
+    // The list names the key under the rules of every type, and a delete removes it.
+    let list = h.list(TEST_OWNER).await;
+    assert_eq!(
+        list.body,
+        r#"{"resources":[{"type":"image-key","tag":"default"},{"type":"registry","tag":"n32"},{"type":"secret","tag":"n31"},{"type":"secret","tag":"n32"},{"type":"secret","tag":"n33"}]}"#
+    );
+    let a = call(h.writer, "DELETE", &key, Some(&auth), b"").await;
+    assert_eq!(a.status, 204);
+    assert!(!h.stored().contains_key(&name));
+    assert!(!h.index.join(TEST_OWNER).join("image-key").exists());
+}
+
 #[tokio::test]
 async fn write_list_delete() {
     let h = harness().await;
