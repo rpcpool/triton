@@ -162,7 +162,11 @@ pub(super) async fn run(
     net: &impl Net,
     ground: &Ground,
 ) -> anyhow::Result<Checked> {
-    let args = &wanted.flags(args)?;
+    let mut args = wanted.flags(args)?;
+    // An empty flag or environment value is an unset one.
+    args.url = args.url.filter(|u| !u.is_empty());
+    args.releases.retain(|tag| !tag.is_empty());
+    let args = &args;
     if let Some(url) = &args.url {
         verify::check_url(url)?;
     }
@@ -666,6 +670,30 @@ mod tests {
             assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
             assert!(net.calls().is_empty(), "{want}: {:?}", net.calls());
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_flag_or_environment_value_is_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        let mut args = series_a();
+        args.url = Some(String::new());
+        args.releases = vec![String::new()];
+        args.genesis = Some(String::new());
+        let net = Fake::fixture();
+        let checked = run_fixture(&args, &net, &ground).await.unwrap();
+        // The run reaches the KBS of the series and reads the release that the KBS names.
+        assert_eq!(checked.url, KBS_A);
+        assert_eq!(
+            net.calls(),
+            [format!("session {KBS_A}"), format!("release {V1}")]
+        );
+        // An empty tag beside a real one leaves the real one.
+        args.releases = vec![String::new(), V2.into()];
+        let err = run_fixture(&args, &net, &ground).await.unwrap_err();
+        let want = "--release accepts only kbs-v0.2.0";
+        assert!(format!("{err:#}").contains(want), "{err:#}");
     }
 
     #[tokio::test]

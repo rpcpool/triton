@@ -303,7 +303,11 @@ fn sync_dir(dir: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("sync {}", dir.display()))
 }
 
+/// The date of a time, or the number for a time after the year 9999.
 fn date(unix: u64) -> String {
+    if unix > MAX_NOT_AFTER {
+        return format!("unix time {unix}");
+    }
     humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(unix)).to_string()
 }
 
@@ -828,7 +832,17 @@ pub(crate) mod tests {
             assert!(err.contains("has a time in the future"), "{err}");
             assert_eq!(std::fs::read(file(dir.path())).unwrap(), before);
         }
-        // A stripped document names the cause.
+        // A damaged copy with a time that no date holds stops with a message.
+        let text = std::fs::read_to_string(file(dir.path())).unwrap();
+        for late in [MAX_NOT_AFTER + 1, u64::MAX] {
+            let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+            state["fetched_at"] = late.into();
+            std::fs::write(file(dir.path()), serde_json::to_vec(&state).unwrap()).unwrap();
+            let err = settle_at(dir.path(), None, NOW).unwrap_err().to_string();
+            let want = format!("has a time in the future, unix time {late}, so");
+            assert!(err.contains(&want), "{err}");
+        }
+        std::fs::write(file(dir.path()), &before).unwrap();
         let err = settle_at(
             dir.path(),
             Some(br#"{"series":"a"}"#.to_vec()),
