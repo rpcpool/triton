@@ -6,6 +6,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::config::Token;
+use super::registry::is_local;
+use super::registry::read_capped;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spec {
@@ -90,6 +92,9 @@ pub const MAX_PULL_TTL_SECONDS: u64 = 30 * 24 * 3600;
 /// The longest push token the API issues: 12 hours.
 pub const MAX_PUSH_TTL_SECONDS: u64 = 12 * 3600;
 
+/// The largest answer the client reads. A machine record carries up to 240 KiB of init-data.
+const MAX_ANSWER: usize = 32 * 1024 * 1024;
+
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
 
@@ -102,9 +107,17 @@ pub struct Client {
 impl Client {
     pub fn new(base: &str, token: Token) -> anyhow::Result<Self> {
         let base = base.trim_end_matches('/');
-        let origin = reqwest::Url::parse(base)
-            .with_context(|| format!("the API URL {base:?}"))?
-            .origin();
+        let url = reqwest::Url::parse(base).with_context(|| format!("the API URL {base:?}"))?;
+        // Every request carries the token, so plain HTTP serves a loopback host only.
+        let https = url.scheme() == "https";
+        let local = super::apicred::authority(&url).is_some_and(|host| is_local(&host));
+        if !https && !(url.scheme() == "http" && local) {
+            bail!(
+                "the API URL {base:?} must be https://, because the API token is sent to it; \
+                 plain http:// serves a loopback host only"
+            );
+        }
+        let origin = url.origin();
         // Every request carries the token, so a redirect never leaves the origin of the API.
         let inside = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.url().origin() != origin {
@@ -118,6 +131,8 @@ impl Client {
         let http = reqwest::Client::builder()
             .user_agent(concat!("triton/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .https_only(https)
             .redirect(inside)
             .build()?;
         Ok(Self {
@@ -199,7 +214,9 @@ impl Client {
         if status == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let bytes = resp.bytes().await.context("read response")?;
+        let bytes = read_capped(resp, MAX_ANSWER, "the API answer")
+            .await
+            .with_context(|| format!("{method} {path}"))?;
         if !status.is_success() {
             bail!("{method} {path}: {}", api_error(status, &bytes));
         }
@@ -233,18 +250,18 @@ impl Client {
     }
 
     pub async fn get(&self, id: &str) -> anyhow::Result<Machine> {
-        self.must(Method::GET, &machine_path(id)?, None::<&()>)
-            .await
+        let path = machine_path(id)?;
+        same_machine(id, self.must(Method::GET, &path, None::<&()>).await?)
     }
 
     pub async fn start(&self, id: &str) -> anyhow::Result<Machine> {
         let path = format!("{}/start", machine_path(id)?);
-        self.must(Method::POST, &path, None::<&()>).await
+        same_machine(id, self.must(Method::POST, &path, None::<&()>).await?)
     }
 
     pub async fn stop(&self, id: &str) -> anyhow::Result<Machine> {
         let path = format!("{}/stop", machine_path(id)?);
-        self.must(Method::POST, &path, None::<&()>).await
+        same_machine(id, self.must(Method::POST, &path, None::<&()>).await?)
     }
 
     pub async fn delete(&self, id: &str) -> anyhow::Result<()> {
@@ -259,14 +276,17 @@ pub fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Account IDs: lowercase label values of at most 63 characters, so each is one path component.
+/// Account IDs: a lowercase UUID, the one form that the scheduler and the KBS accept.
 pub fn valid_account(o: &str) -> bool {
-    let b = o.as_bytes();
-    let inner = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
-    (1..=63).contains(&b.len())
-        && b.iter().all(|c| inner(c) || *c == b'-')
-        && inner(&b[0])
-        && inner(&b[b.len() - 1])
+    crate::kbs::write::valid_owner(o)
+}
+
+/// Refuses the record of another machine than `id`, the one that was asked for.
+fn same_machine(id: &str, m: Machine) -> anyhow::Result<Machine> {
+    if m.id != id {
+        bail!("the scheduler answered machine {:?} for machine {id}", m.id);
+    }
+    Ok(m)
 }
 
 fn machine_path(id: &str) -> anyhow::Result<String> {
@@ -674,20 +694,125 @@ mod tests {
     }
 
     #[test]
-    fn account_ids_are_label_values() {
-        assert!(valid_account(OWNER) && valid_account(&"a".repeat(63)));
+    fn account_ids_are_lowercase_uuids() {
+        assert!(valid_account(OWNER));
+        // The KBS releases secrets to a lowercase UUID only, so no other form names an owner.
         for bad in [
             "",
-            "-a",
-            "a-",
-            "Acct",
-            "a_b",
-            "a.b",
-            "a b",
-            "a/b",
-            &"a".repeat(64),
+            "acct-1",
+            &"a".repeat(36),
+            &"a".repeat(63),
+            &OWNER.to_uppercase(),
+            &OWNER.replace('-', ""),
+            &format!("{{{OWNER}}}"),
+            &format!("{OWNER}0"),
+            &OWNER[1..],
+            &OWNER.replace('-', "_"),
+            "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a1g",
+            "../other",
         ] {
             assert!(!valid_account(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_account_answer_must_be_a_lowercase_uuid() {
+        // A label that is no UUID would name an owner that the KBS never releases secrets to.
+        for owner in ["acct-1", "6F1C2A4E-9B3D-4C8E-A1F0-2D7E5B9C3A10"] {
+            let app = axum::Router::new().route(
+                "/v1/account",
+                get(move || async move { Json(json!({ "owner": owner })) }),
+            );
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            let err = client(&format!("http://{addr}")).account().await;
+            let err = err.unwrap_err().to_string();
+            assert!(err.contains("invalid account ID"), "{owner}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_api_url_must_be_https_or_loopback() {
+        let new = |base: &str| Client::new(base, Token::new("tok-1").unwrap());
+        for ok in [
+            "https://api.example",
+            "https://api.example:8443/",
+            "http://127.0.0.1:8080",
+            "http://127.9.9.9",
+            "http://localhost:8080/",
+            "http://LOCALHOST",
+            "http://[::1]:8080",
+        ] {
+            new(ok).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
+        for bad in [
+            "http://api.example",
+            "http://api.example:443",
+            "http://localhost.example",
+            "http://127.0.0.1.example",
+            "http://10.0.0.1",
+            "http://0.0.0.0",
+            "http://[::2]",
+            "http://user@api.example",
+            "ftp://127.0.0.1",
+            "ws://localhost",
+        ] {
+            let err = new(bad).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(err.contains("must be https://"), "{bad}: {err}");
+        }
+        // The HTTPS client makes no plain request, also where a redirect would ask for one.
+        let (plain, seen) = serve().await;
+        let c = new("https://api.example").unwrap();
+        let sent = c.http.get(format!("{plain}v1/account")).send().await;
+        assert!(sent.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_another_machine_is_refused() {
+        let other = "fedcba9876543210";
+        let (base, _) = serve().await;
+        let c = client(&base);
+        // The mock answers the record of `ID` for every start and stop.
+        for got in [c.start(other).await, c.stop(other).await] {
+            let err = got.unwrap_err().to_string();
+            assert!(err.contains("for machine fedcba9876543210"), "{err}");
+        }
+        let app = axum::Router::new().route(
+            "/v1/machines/{id}",
+            get(|| async { Json(machine("running")) }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let c = client(&format!("http://{addr}"));
+        assert!(c.get(other).await.is_err());
+        assert_eq!(c.get(ID).await.unwrap().id, ID);
+    }
+
+    #[tokio::test]
+    async fn an_answer_larger_than_the_limit_is_not_read() {
+        use crate::machine::registry::read_capped;
+        let app = axum::Router::new()
+            .route("/known", get(|| async { vec![b'x'; 100] }))
+            .route(
+                "/stream",
+                get(|| async {
+                    let chunks = (0..10).map(|_| Ok::<_, std::io::Error>(vec![b'x'; 10]));
+                    axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        for path in ["/known", "/stream"] {
+            let get = || reqwest::get(format!("{base}{path}"));
+            let body = read_capped(get().await.unwrap(), 100, "the answer").await;
+            assert_eq!(body.unwrap().len(), 100);
+            let err = read_capped(get().await.unwrap(), 99, "the answer").await;
+            let err = err.unwrap_err().to_string();
+            assert_eq!(err, "the answer is larger than 99 bytes", "{path}");
         }
     }
 
