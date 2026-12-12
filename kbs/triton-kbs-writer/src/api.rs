@@ -47,6 +47,22 @@ impl Resource {
         })
     }
 
+    /// The longest value of the type: [`IMAGE_KEY_LEN`] for an image key, [`MAX_VALUE`] for the rest.
+    pub fn max_value(&self) -> usize {
+        match self.kind.as_str() {
+            IMAGE_KEY => IMAGE_KEY_LEN,
+            _ => MAX_VALUE,
+        }
+    }
+
+    /// The answer to a longer value: 400 for an image key, whose length is fixed, 413 for the rest.
+    fn too_long(&self) -> StatusCode {
+        match self.kind.as_str() {
+            IMAGE_KEY => StatusCode::BAD_REQUEST,
+            _ => StatusCode::PAYLOAD_TOO_LARGE,
+        }
+    }
+
     /// True when a value of `len` bytes may be stored under this name.
     pub fn value_len_ok(&self, len: usize) -> bool {
         len > 0 && (self.kind != IMAGE_KEY || len == IMAGE_KEY_LEN)
@@ -586,25 +602,27 @@ async fn store(
         Ok(t) => t,
         Err(denied) => return denied.respond("put", &owner, Some(&resource)),
     };
-    let value = match to_bytes(body, MAX_VALUE).await {
-        Ok(v) if !resource.value_len_ok(v.len()) => {
+    // A body that declares more than the cap of its type is refused unread. Any other body is
+    // read up to the cap.
+    let cap = resource.max_value();
+    let declared = headers.get(header::CONTENT_LENGTH);
+    let declared = declared.and_then(|n| n.to_str().ok()?.parse::<u64>().ok());
+    let read = match declared {
+        Some(n) if n > cap as u64 => None,
+        _ => to_bytes(body, cap).await.ok(),
+    };
+    let value = match read {
+        Some(v) if !resource.value_len_ok(v.len()) => {
             let s = StatusCode::BAD_REQUEST;
             let jti = &ticket.jti;
             audit("put", &owner, Some(&resource), v.len(), jti, None, s);
             return s.into_response();
         }
-        Ok(v) => v,
-        Err(_) => {
-            let s = StatusCode::PAYLOAD_TOO_LARGE;
-            audit(
-                "put",
-                &owner,
-                Some(&resource),
-                MAX_VALUE + 1,
-                &ticket.jti,
-                None,
-                s,
-            );
+        Some(v) => v,
+        None => {
+            let s = resource.too_long();
+            let jti = &ticket.jti;
+            audit("put", &owner, Some(&resource), cap + 1, jti, None, s);
             return s.into_response();
         }
     };
