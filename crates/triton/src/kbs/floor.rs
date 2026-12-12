@@ -92,9 +92,8 @@ pub fn hold(root: &Path, genesis: &str, generation: u64) -> anyhow::Result<Hold>
     }
 }
 
-/// Stores the generation and the chain head of a verified chain. `heads` holds the chain head
-/// at each generation from 0. It fails when the chain is shorter than the stored generation
-/// or lacks the stored head. The exclusive lock keeps concurrent runs from lowering the floor.
+/// Stores the last generation and head of `heads`, the chain head at each generation from 0.
+/// It fails, under an exclusive lock, when the chain is shorter than the floor or lacks its head.
 pub fn advance(root: &Path, genesis: &str, heads: &[String]) -> anyhow::Result<()> {
     let (Some(head), Some(generation)) = (heads.last(), heads.len().checked_sub(1)) else {
         bail!("the verified chain has no head");
