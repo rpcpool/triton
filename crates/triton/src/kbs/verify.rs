@@ -89,8 +89,8 @@ pub struct TrustArgs {
     /// fmc. It never lowers a floor; `fmc` applies to products that report it (Turin).
     #[arg(long, value_parser = parse_tcb_raise, verbatim_doc_comment)]
     pub min_tcb: Option<TcbRaise>,
-    /// The genesis hash of the series, 128 hex characters, for a series that this triton build
-    /// does not pin. For a series that it pins, the value must be the pin of the build.
+    /// The genesis hash of the series, 128 hex characters, for a series that the signed trust
+    /// document does not pin. For a series that it pins, the value must be that pin.
     #[arg(long, env = "TRITON_KBS_GENESIS", verbatim_doc_comment)]
     pub genesis: Option<String>,
 }
@@ -174,6 +174,8 @@ pub struct Policy<'a> {
     pub revocations: &'a Revocations,
     /// The per-product floor: `triton_attest::tcb::floor` outside tests.
     pub floor: fn(Product) -> Tcb,
+    /// The minimums of the signed trust document. They only raise the floor.
+    pub signed: &'a [(Product, Tcb)],
     /// `--min-tcb`, which only raises the floor.
     pub raise: TcbRaise,
 }
@@ -197,9 +199,21 @@ impl Policy<'_> {
         }
     }
 
-    /// The TCB minimum for `product`: the shared floor, raised by `--min-tcb`.
+    /// The TCB minimum for `product`: the shared floor, raised by the signed minimum of the
+    /// product and by `--min-tcb`.
     fn min_for(&self, product: Product) -> Tcb {
-        self.raise.apply((self.floor)(product), product)
+        let mut min = (self.floor)(product);
+        for (_, signed) in self.signed.iter().filter(|(p, _)| *p == product) {
+            let raise = TcbRaise {
+                bootloader: Some(signed.bootloader),
+                tee: Some(signed.tee),
+                snp: Some(signed.snp),
+                microcode: Some(signed.microcode),
+                fmc: signed.fmc,
+            };
+            min = raise.apply(min, product);
+        }
+        self.raise.apply(min, product)
     }
 
     /// Checks the product binding of the MEASUREMENT and the product's TCB minimum.
@@ -697,8 +711,8 @@ pub fn check_pin(
             hex::encode(p)
         ),
         None => bail!(
-            "no genesis pin for KBS series {series}: this triton build pins none for it, and \
-             {} holds none. The verified KBS genesis is {genesis}. Compare it with the published \
+            "no genesis pin for KBS series {series}: neither the signed trust document nor \
+             {} holds one. The verified KBS genesis is {genesis}. Compare it with the published \
              genesis hash of series {series} first. If the two are equal, put these lines in \
              {}:\n{}",
             config.display(),
@@ -1058,6 +1072,7 @@ pub(crate) mod tests {
             releases: r,
             revocations: &none,
             floor,
+            signed: &[],
             raise: TcbRaise::default(),
         };
         check(s, None, &policy, &testing::roots())
@@ -1243,6 +1258,7 @@ pub(crate) mod tests {
             releases: &r,
             revocations: &none,
             floor: test_floor,
+            signed: &[],
             raise: TcbRaise::default(),
         };
         check(&s, None, &policy, &testing::roots()).unwrap();
@@ -1270,6 +1286,7 @@ pub(crate) mod tests {
             releases: &r,
             revocations: &none,
             floor: test_floor,
+            signed: &[],
             raise: TcbRaise::default(),
         };
         policy.check_holder(&holder).unwrap();
@@ -1391,6 +1408,7 @@ pub(crate) mod tests {
             releases: &r,
             revocations: &none,
             floor: test_floor,
+            signed: &[],
             raise: TcbRaise::default(),
         };
         let err = check(
@@ -1424,6 +1442,7 @@ pub(crate) mod tests {
             releases: &r,
             revocations: &revoked,
             floor: test_floor,
+            signed: &[],
             raise: TcbRaise::default(),
         };
         let s = session(GENESIS, &[LEAF]);
@@ -1490,8 +1509,8 @@ pub(crate) mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "no genesis pin for KBS series a: this triton build pins none for it, and \
-                 /home/u/.config/triton/config.toml holds none. The verified KBS genesis is {g}. \
+                "no genesis pin for KBS series a: neither the signed trust document nor \
+                 /home/u/.config/triton/config.toml holds one. The verified KBS genesis is {g}. \
                  Compare it with the published genesis hash of series a first. If the two are \
                  equal, put these lines in /home/u/.config/triton/config.toml:\n\
                  [kbs_genesis]\na = \"{g}\""
@@ -1510,6 +1529,7 @@ pub(crate) mod tests {
             releases: &r,
             revocations: &none,
             floor: test_floor,
+            signed: &[],
             raise: TcbRaise::default(),
         };
         let roots = testing::roots();
