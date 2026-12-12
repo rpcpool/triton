@@ -127,6 +127,27 @@ pub fn descriptor_with(approval_key: Option<(&str, &str)>) -> Descriptor {
     }
 }
 
+/// The canonical JSON of each earlier descriptor that a verifier still knows. A series keeps
+/// the authority of the build that ran its genesis until a handoff moves it to another build.
+pub const EARLIER: &[&str] = &[];
+
+/// The descriptors that a verifier of this build knows: its own, then each of [`EARLIER`].
+pub fn known() -> Result<Vec<Descriptor>> {
+    known_with(EARLIER)
+}
+
+/// [`known`] with the given earlier descriptors, each in canonical JSON.
+pub fn known_with(earlier: &[&str]) -> Result<Vec<Descriptor>> {
+    let mut known = vec![descriptor()];
+    for json in earlier {
+        let descriptor = Descriptor::from_canonical_json(json.as_bytes())?;
+        if !known.contains(&descriptor) {
+            known.push(descriptor);
+        }
+    }
+    Ok(known)
+}
+
 fn bad<T>(m: impl Into<String>) -> Result<T> {
     Err(Error::Authority(m.into()))
 }
@@ -381,6 +402,21 @@ mod tests {
             v: VERSION,
             require: vec![Authority::SigstoreGithubRelease(p)],
         }
+    }
+
+    #[test]
+    fn a_verifier_knows_its_own_descriptor_and_each_earlier_one() {
+        assert_eq!(known().unwrap(), known_with(EARLIER).unwrap());
+        assert_eq!(known_with(&[]).unwrap(), [descriptor()]);
+        let earlier = with_key(|_| {});
+        let json = String::from_utf8(earlier.canonical_json().unwrap()).unwrap();
+        // The own descriptor comes first, and a repeat adds nothing.
+        let own = String::from_utf8(descriptor().canonical_json().unwrap()).unwrap();
+        let list = known_with(&[&json, &own, &json]).unwrap();
+        assert_eq!(list, [descriptor(), earlier]);
+        // An entry that is not a canonical descriptor is an error, not a skipped line.
+        assert!(known_with(&[&json.replace("\"v\":1", "\"v\":2")]).is_err());
+        assert!(known_with(&[&format!(" {json}")]).is_err());
     }
 
     #[test]

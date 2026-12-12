@@ -86,7 +86,39 @@ impl Allowlist {
     }
 }
 
+/// The release tags that this build always revokes. A verifier adds tags and removes none.
+pub const REVOKED: &[&str] = &[];
+
 impl Revocations {
+    /// The revocations of this build: [`REVOKED`].
+    pub fn compiled() -> Result<Self> {
+        Self::of(REVOKED)
+    }
+
+    /// The list that revokes `tags`. Each one must be a release tag.
+    pub fn of(tags: &[&str]) -> Result<Self> {
+        let mut list = Self {
+            version: FORMAT_VERSION,
+            revoked: Vec::new(),
+        };
+        for tag in tags {
+            check_release_tag(tag)?;
+            if !list.revoked.iter().any(|r| r == tag) {
+                list.revoked.push((*tag).to_owned());
+            }
+        }
+        Ok(list)
+    }
+
+    /// Adds every tag of `more` that this list does not hold. No tag leaves the list.
+    pub fn add(&mut self, more: &Self) {
+        for tag in &more.revoked {
+            if !self.revoked.contains(tag) {
+                self.revoked.push(tag.clone());
+            }
+        }
+    }
+
     pub fn from_json(json: &[u8]) -> Result<Self> {
         let list: Self =
             serde_json::from_slice(json).map_err(|e| Error::Allowlist(e.to_string()))?;
@@ -175,6 +207,23 @@ mod tests {
             Err(Error::Revoked(_))
         ));
         assert!(allow.lookup(&[2; 48], &revoked).is_ok());
+    }
+
+    #[test]
+    fn a_revocation_list_only_grows() {
+        assert_eq!(Revocations::compiled().unwrap().revoked, REVOKED);
+        let mut revoked = Revocations::of(&["kbs-v0.1.0", "kbs-v0.1.0"]).unwrap();
+        assert_eq!((revoked.version, revoked.revoked.len()), (1, 1));
+        assert!(Revocations::of(&["v0.1.0"]).is_err());
+        // A second list adds its tags. An empty one, or a repeat, takes nothing away.
+        revoked.add(&Revocations::default());
+        revoked.add(&Revocations::of(&["kbs-v0.2.0", "kbs-v0.1.0"]).unwrap());
+        assert_eq!(revoked.revoked, ["kbs-v0.1.0", "kbs-v0.2.0"]);
+        let allow = Allowlist::from_json(&list(&[("kbs-v0.2.0", m(2), "0x30000")])).unwrap();
+        assert!(matches!(
+            allow.lookup(&[2; 48], &revoked),
+            Err(Error::Revoked(_))
+        ));
     }
 
     #[test]

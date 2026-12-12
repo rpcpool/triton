@@ -114,33 +114,49 @@ pub fn verify_assets(
     parse_measurements(tag, measurements)
 }
 
-/// Reads and verifies the assets of every tag from `dir/<tag>/`. It never trusts an earlier check.
-pub fn load(dir: &Path, tags: &[String]) -> anyhow::Result<Releases> {
-    ensure!(
-        !tags.is_empty(),
-        "name the KBS releases to accept with --release, such as --release kbs-v0.1.0"
-    );
-    let root = sigstore::trusted_root()?;
-    let mut releases = Vec::new();
-    let mut measured = Vec::new();
-    for tag in tags {
-        check_release_tag(tag)?;
-        let [sums, bundle, json] = read_assets(dir, tag)?;
-        for (m, policy) in verify_assets(tag, &sums, &bundle, &json, &root)? {
-            releases.push(AllowlistEntry {
-                release: tag.clone(),
-                measurement: m.measurement,
-                policy,
-            });
-            measured.push(m);
+/// The verified signed files of one release: its MEASUREMENTs, and the form that a chain walk reads.
+#[derive(Debug, Clone)]
+pub struct Loaded {
+    pub measured: Vec<(Measured, GuestPolicy)>,
+    pub signed: triton_attest::handoff::chain::SignedRelease,
+}
+
+impl Releases {
+    /// The releases that a run accepts: each tag with its verified files, in order.
+    pub fn of(loaded: &[(String, Loaded)]) -> Self {
+        let mut releases = Vec::new();
+        let mut measured = Vec::new();
+        for (tag, one) in loaded {
+            for (m, policy) in &one.measured {
+                releases.push(AllowlistEntry {
+                    release: tag.clone(),
+                    measurement: m.measurement,
+                    policy: *policy,
+                });
+                measured.push(m.clone());
+            }
+        }
+        Self {
+            allowlist: Allowlist {
+                version: 1,
+                releases,
+            },
+            measured,
         }
     }
-    Ok(Releases {
-        allowlist: Allowlist {
-            version: 1,
-            releases,
-        },
+}
+
+/// Reads and verifies the assets of `tag` from `dir/<tag>/`. It never trusts an earlier check.
+pub fn load(dir: &Path, tag: &str, root: &TrustedRoot) -> anyhow::Result<Loaded> {
+    check_release_tag(tag)?;
+    let [sums, bundle, json] = read_assets(dir, tag)?;
+    let measured = verify_assets(tag, &sums, &bundle, &json, root)?;
+    Ok(Loaded {
         measured,
+        signed: triton_attest::handoff::chain::SignedRelease {
+            sums_sha256: sha2::Sha256::digest(&sums).into(),
+            measurements: listed_measurements(&sums, &json)?,
+        },
     })
 }
 
@@ -222,7 +238,6 @@ fn open_lock(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("open {}", path.display()))
 }
 
-/// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.
 /// Reads and verifies the assets of `tag` from `dir/<tag>/`, for the check of a successor
 /// entry: the hash of the signed `SHA256SUMS` and the `measurements.json` that it lists.
 pub fn signed(
@@ -230,15 +245,10 @@ pub fn signed(
     tag: &str,
     root: &TrustedRoot,
 ) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
-    check_release_tag(tag)?;
-    let [sums, bundle, json] = read_assets(dir, tag)?;
-    verify_assets(tag, &sums, &bundle, &json, root)?;
-    Ok(triton_attest::handoff::chain::SignedRelease {
-        sums_sha256: sha2::Sha256::digest(&sums).into(),
-        measurements: listed_measurements(&sums, &json)?,
-    })
+    Ok(load(dir, tag, root)?.signed)
 }
 
+/// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.
 fn read_assets(dir: &Path, tag: &str) -> anyhow::Result<[Vec<u8>; 3]> {
     let path = lock_path(dir, tag);
     // A cache this user cannot write is read unlocked. A mixed read then fails verification.
@@ -453,12 +463,12 @@ mod tests {
     }
 
     #[test]
-    fn load_needs_a_release_and_its_files() {
+    fn load_needs_the_files_of_a_release_tag() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path(), &[]).is_err());
-        let err = load(dir.path(), &[TAG.into()]).unwrap_err();
+        let root = sigstore::trusted_root().unwrap();
+        let err = load(dir.path(), TAG, &root).unwrap_err();
         assert!(format!("{err:#}").contains("fetch-release"), "{err:#}");
-        assert!(load(dir.path(), &["../x".into()]).is_err());
+        assert!(load(dir.path(), "../x", &root).is_err());
     }
 
     #[test]
