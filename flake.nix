@@ -153,8 +153,7 @@
       vendor = pkgs.rustPlatform.importCargoLock {
         lockFile = ./Cargo.lock;
         # nixpkgs keys git hashes by commit, so this one entry covers every guest-components crate.
-        # PLACEHOLDER: lib.fakeHash until the "got: sha256-..." value from the CI Nix build replaces it.
-        outputHashes."ocicrypt-rs-0.1.0" = lib.fakeHash;
+        outputHashes."ocicrypt-rs-0.1.0" = "sha256-SHp3Tu9Kh3OD5aPRuRBX5aGstOJZOVW1Uv302eo5b/8=";
       };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
