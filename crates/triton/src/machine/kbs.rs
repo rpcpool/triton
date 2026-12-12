@@ -261,12 +261,14 @@ fn table(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
         .collect()
 }
 
-/// The init-data TOML before genpolicy adds the policy. `owner` must be the machine's owner.
+/// The init-data of a machine that names no pod template, as an earlier triton made it.
+#[cfg(test)]
 pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow::Result<String> {
     initdata_for(id, owner, kbs, None)
 }
 
-/// [`initdata_toml`], with the hash of the pod template that the machine is made from.
+/// The init-data TOML before genpolicy adds the policy. `owner` must be the machine's owner.
+/// `pod_template` is the hash of the template that the machine is made from.
 pub fn initdata_for(
     id: &str,
     owner: Option<&str>,
