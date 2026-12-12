@@ -608,22 +608,15 @@ async fn docker_creds(host: &str) -> anyhow::Result<Option<Creds>> {
     creds_from_config(&cfg, host).await
 }
 
-/// The credential for `host`. With no entry for its exact spelling, the lower-case host without
-/// `:443` is tried, as `triton registry login` writes it. Other ports and loopback hosts,
-/// reached over plain HTTP, are other registries.
+/// The credential for `host`, by its exact spelling. The default registry in another spelling
+/// with no entry of its own falls back to the entry `triton registry login` writes.
 async fn creds_from_config(cfg: &DockerConfig, host: &str) -> anyhow::Result<Option<Creds>> {
-    let listed = |h: &str| {
-        let keys = config_keys(h);
-        keys.iter()
-            .any(|k| cfg.cred_helpers.contains_key(k) || cfg.auths.contains_key(k))
-    };
-    let canonical = host
-        .strip_suffix(":443")
-        .unwrap_or(host)
-        .to_ascii_lowercase();
-    match listed(host) {
-        false if canonical != host && !is_local(&canonical) => creds_exact(cfg, &canonical).await,
-        _ => creds_exact(cfg, host).await,
+    let listed = config_keys(host)
+        .iter()
+        .any(|k| cfg.cred_helpers.contains_key(k) || cfg.auths.contains_key(k));
+    match listed || !same_host(host, DEFAULT_REGISTRY) {
+        true => creds_exact(cfg, host).await,
+        false => creds_exact(cfg, DEFAULT_REGISTRY).await,
     }
 }
 
@@ -1220,6 +1213,30 @@ mod tests {
             creds_from_config(&cfg, "other.example").await.unwrap(),
             None
         );
+        // Only the default registry falls back: another host keeps its exact spelling.
+        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({"auths": {
+            "other.example": {"auth": STANDARD.encode("x:y")},
+        }}))
+        .unwrap();
+        for host in ["other.example:443", "Other.Example", "OTHER.EXAMPLE:443"] {
+            assert_eq!(creds_from_config(&cfg, host).await.unwrap(), None, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_triton_credential_never_goes_over_plain_http() {
+        // `push --plain-http` to the default registry: the bound credential refuses HTTP URLs.
+        let r = Reference::parse("registry.ontriton.io/acct/app:v1").unwrap();
+        let base = reqwest::Url::parse(&r.url(true)).unwrap();
+        assert_eq!(base.scheme(), "http");
+        let res = resolver(up());
+        let access = res.access(&r, &base, "Basic realm=\"r\"", None, None).await;
+        let access = access.unwrap();
+        assert!(matches!(access, Access::Bound(..)));
+        let url = base.join("/v2/acct/app/manifests/v1").unwrap();
+        assert!(res.request(&access, reqwest::Method::GET, url).is_err());
+        let bearer = r#"Bearer realm="http://registry.ontriton.io/token",service="r""#;
+        assert!(res.access(&r, &base, bearer, None, None).await.is_err());
     }
 
     #[tokio::test]
