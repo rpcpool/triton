@@ -6,8 +6,17 @@ use std::fmt::Arguments;
 use std::io::Write;
 
 /// Formats `line` and a newline into one buffer and writes it to `out` in one `write_all`.
+/// A control character in the text leaves as its `\u{..}` escape, so input never starts a line.
 pub fn write_line(out: &mut dyn Write, line: Arguments<'_>) -> std::io::Result<()> {
-    let mut text = line.to_string();
+    let formatted = line.to_string();
+    let mut text = String::with_capacity(formatted.len() + 1);
+    for c in formatted.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            text.extend(c.escape_unicode());
+        } else {
+            text.push(c);
+        }
+    }
     text.push('\n');
     out.write_all(text.as_bytes())
 }
@@ -119,6 +128,30 @@ mod tests {
         assert_eq!(
             out.writes.concat(),
             b"triton-kbs-writer: listening on a with 1 keys\n"
+        );
+    }
+
+    /// Text from a client, such as a field name in a parse error, never starts a console line.
+    #[test]
+    fn a_control_character_leaves_as_its_escape() {
+        let mut out = Calls::new();
+        let hostile = "unknown field `a\nfake: line\r\u{1b}[2J\t\u{7f}\u{85}\u{2028}\u{2029}\0`";
+        write_line(
+            &mut out,
+            format_args!("triton-kbs-keyd: handoff: no offer: {hostile}"),
+        )
+        .unwrap();
+        assert_eq!(out.writes.len(), 1);
+        assert_eq!(
+            String::from_utf8(out.writes[0].clone()).unwrap(),
+            "triton-kbs-keyd: handoff: no offer: unknown field `a\\u{a}fake: line\\u{d}\\u{1b}[2J\\u{9}\\u{7f}\\u{85}\\u{2028}\\u{2029}\\u{0}`\n"
+        );
+        // Printable text passes as it is, outside ASCII too.
+        let mut out = Calls::new();
+        write_line(&mut out, format_args!("{}", "a b \\ \"q\" \u{e9} \u{2192}")).unwrap();
+        assert_eq!(
+            out.writes,
+            ["a b \\ \"q\" \u{e9} \u{2192}\n".as_bytes().to_vec()]
         );
     }
 
