@@ -122,11 +122,11 @@ pub fn read_floor(dir: &Path, me: &Identity) -> Result<Option<Floor>> {
 }
 
 /// Refuses `state` when its generation or its grant count is below the floor. It writes
-/// nothing. Returns whether `state` is the floor.
-pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<bool> {
+/// nothing.
+pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
     let at = (state.generation, state.grants);
     let Some(floor) = read_floor(dir, me)? else {
-        return Ok(false);
+        return Ok(());
     };
     let held = (floor.generation, floor.grants);
     // The grant count carries over each handoff, so neither value ever falls.
@@ -137,16 +137,14 @@ pub fn check_floor(dir: &Path, me: &Identity, state: &State) -> Result<bool> {
             at.0, at.1, held.0, held.1
         )));
     }
-    Ok(at == held)
+    Ok(())
 }
 
-/// [`check_floor`], and then raises the floor to `state` when it is above. A header slot
-/// that fell back to an older count or generation stops here.
+/// [`check_floor`], and then writes `state` as the floor and syncs it, also when the floor
+/// file holds it already: an earlier write may have failed after its rename.
 pub fn hold_floor(dir: &Path, me: &Identity, state: &State) -> Result<()> {
     let at = (state.generation, state.grants);
-    if check_floor(dir, me, state)? {
-        return Ok(());
-    }
+    check_floor(dir, me, state)?;
     let floor = Floor {
         generation: at.0,
         grants: at.1,
@@ -429,7 +427,7 @@ pub fn count_grant(
 }
 
 /// Makes a count that landed with a failure durable. The newest slot that opens must hold
-/// `landed`. It is written again as it reads, and the floor rises to it after that write.
+/// `landed`. Its checked bytes are written again, and the floor rises to it after that write.
 pub fn hold_landed(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
@@ -442,8 +440,14 @@ pub fn hold_landed(
     };
     let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb)?;
     landed.check(&unsealed.state)?;
-    // The first write may be in memory alone. The floor must never pass the durable slot.
-    disk.write_slot(slot, &disk.read_slot(slot)?)?;
+    // The first write may be in memory alone, and the floor must never pass the durable slot.
+    // The sector is built from the blob that opened: the host can change the disk meanwhile.
+    let blob = slots.0.iter().find_map(|s| match &s.parsed {
+        Ok(Some((_, blob))) if s.slot == slot => Some(blob),
+        _ => None,
+    });
+    let sector = header::encode(unsealed.generation, blob.ok_or(Error::NoUsableSlot)?)?;
+    disk.write_slot(slot, &sector)?;
     hold_floor(disk.state_dir(), me, &unsealed.state)
 }
 
@@ -798,8 +802,23 @@ fn tmp_name(name: &str) -> String {
     format!("{name}.tmp")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The directory syncs that this thread still fails, and the ones that it made.
+    pub(crate) static FAIL_DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    fs::File::open(dir).and_then(|d| d.sync_all())
+    #[cfg(test)]
+    if FAIL_DIR_SYNCS.get() > 0 {
+        FAIL_DIR_SYNCS.set(FAIL_DIR_SYNCS.get() - 1);
+        return Err(std::io::Error::from_raw_os_error(5));
+    }
+    fs::File::open(dir).and_then(|d| d.sync_all())?;
+    #[cfg(test)]
+    DIR_SYNCS.set(DIR_SYNCS.get() + 1);
+    Ok(())
 }
 
 /// Writes through a synced temporary file and a rename. Without `replace`, an existing file

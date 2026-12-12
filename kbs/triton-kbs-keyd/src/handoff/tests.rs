@@ -44,6 +44,10 @@ struct Disk {
     unsynced: std::sync::atomic::AtomicBool,
     /// The next write of a landed slot lands in full and then reports a flush failure.
     landed_unsynced: std::sync::atomic::AtomicBool,
+    /// In the next recovery of a landed count, the directory sync of the floor write fails.
+    landed_floor_unsynced: std::sync::atomic::AtomicBool,
+    /// In the next recovery, the host puts these bytes into the slot after the header read.
+    landed_replaced: Mutex<Option<(crate::header::Slot, [u8; crate::header::SECTOR])>>,
 }
 
 impl Sealed for Disk {
@@ -61,6 +65,11 @@ impl Sealed for Disk {
         let inner = self.inner.lock().unwrap();
         let unsynced = self.landed_unsynced.swap(false, Ordering::SeqCst);
         inner.0.unsynced.set(unsynced);
+        let replaced = self.landed_replaced.lock().unwrap().take();
+        inner.0.replaced_after_read.set(replaced);
+        if self.landed_floor_unsynced.swap(false, Ordering::SeqCst) {
+            boot::FAIL_DIR_SYNCS.set(1);
+        }
         boot::hold_landed(&inner.0, &inner.1, &self.me, &ZERO_TCB, landed)
     }
 }
@@ -305,6 +314,8 @@ fn fixture(setup: Setup) -> Fixture {
         torn: false.into(),
         unsynced: false.into(),
         landed_unsynced: false.into(),
+        landed_floor_unsynced: false.into(),
+        landed_replaced: Mutex::new(None),
     });
     let verifier = Arc::new(FakeVerifier {
         mode: Mutex::new(Verifier::Signed),
@@ -1647,6 +1658,105 @@ fn a_torn_count_is_not_adopted() {
     // The header does not hold the count, so no slot is written again and the floor stays.
     assert_eq!(f.disk.writes(), writes + 1);
     assert_eq!(f.disk.floor(), (0, 0));
+}
+
+/// The host replaces the landed slot between the header read and the second write. The
+/// recovery writes the bytes that it checked, so the disk still boots at the named count.
+#[test]
+fn a_slot_replaced_during_the_recovery_gets_the_checked_bytes() {
+    for stale in ["blank", "older"] {
+        let f = fixture(Setup::default());
+        if stale == "older" {
+            // Two grants first, so the slot of the third count holds the first count.
+            for i in 0..2 {
+                let peer = f.same_build();
+                let at = f.start + GRANT_INTERVAL * (2 * i + 2);
+                f.sender.grant(&peer.request, at).unwrap();
+            }
+        }
+        let before = f.chain.grants.load(Ordering::SeqCst);
+        // The slot that the next count goes to, as it reads now.
+        let target = f.disk.last_written().other();
+        let old = f.disk.inner.lock().unwrap().0.slots.borrow()[target as usize];
+        *f.disk.landed_replaced.lock().unwrap() = Some((target, old));
+        f.disk.unsynced.store(true, Ordering::SeqCst);
+        let peer = f.same_build();
+        assert!(matches!(
+            f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 8),
+            Err(Refused::Failed(_))
+        ));
+        assert_eq!(f.chain.grants.load(Ordering::SeqCst), before + 1, "{stale}");
+        assert_eq!(f.disk.floor(), (0, before + 1), "{stale}");
+        assert_eq!(f.disk.last_written(), target);
+        // The other slot is lost, and the slot of the named count opens.
+        let state = f.disk.boot_without(target.other()).unwrap();
+        assert_eq!(state.grants, before + 1, "{stale}");
+    }
+}
+
+/// A floor write whose directory sync failed is visible and may not be durable. The next
+/// recovery writes the floor again before the sender names the count.
+#[test]
+fn a_floor_whose_sync_failed_is_written_again_before_the_count_is_named() {
+    let f = fixture(Setup::default());
+    f.disk.unsynced.store(true, Ordering::SeqCst);
+    f.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        f.grant(&f.same_build().request),
+        Err(Refused::Failed(_))
+    ));
+    // The floor file names the count, its rename is not synced, and the sender names nothing.
+    assert_eq!(f.disk.floor(), (0, 1));
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
+    let synced = boot::DIR_SYNCS.get();
+    let peer = f.same_build();
+    assert!(matches!(
+        f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 2),
+        Err(Refused::Failed(_))
+    ));
+    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    assert!(
+        boot::DIR_SYNCS.get() > synced,
+        "the sender named a count whose floor was never synced"
+    );
+    // A recovery whose floor sync keeps failing names nothing.
+    let g = fixture(Setup::default());
+    g.disk.unsynced.store(true, Ordering::SeqCst);
+    g.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
+    assert!(g.grant(&g.same_build().request).is_err());
+    g.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
+    let peer = g.same_build();
+    assert!(
+        g.sender
+            .grant(&peer.request, g.start + GRANT_INTERVAL * 2)
+            .is_err()
+    );
+    assert_eq!(g.chain.grants.load(Ordering::SeqCst), 0);
+}
+
+/// A floor that already holds the state is written and synced again: the earlier write may
+/// have failed after its rename.
+#[test]
+fn hold_floor_syncs_a_floor_that_already_holds_the_state() {
+    let f = fixture(Setup::default());
+    let me = f.disk.me.clone();
+    let mut state = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
+    state.grants = 4;
+    boot::FAIL_DIR_SYNCS.set(1);
+    assert!(boot::hold_floor(&f.dir, &me, &state).is_err());
+    assert_eq!(f.disk.floor(), (0, 4));
+    let synced = boot::DIR_SYNCS.get();
+    boot::hold_floor(&f.dir, &me, &state).unwrap();
+    assert!(boot::DIR_SYNCS.get() > synced);
+    // A sync that fails again is an error again, and a state below the floor is still refused.
+    boot::FAIL_DIR_SYNCS.set(1);
+    assert!(boot::hold_floor(&f.dir, &me, &state).is_err());
+    state.grants = 3;
+    let synced = boot::DIR_SYNCS.get();
+    let err = boot::hold_floor(&f.dir, &me, &state).unwrap_err();
+    assert!(matches!(err, Error::Rollback(_)), "{err}");
+    assert_eq!(boot::DIR_SYNCS.get(), synced);
+    assert_eq!(f.disk.floor(), (0, 4));
 }
 
 /// A header at another position than the landed count gets no write and no floor.
