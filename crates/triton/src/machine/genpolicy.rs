@@ -6,7 +6,7 @@ use std::io::{BufReader, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, anyhow, bail};
 use sha2::{Digest as _, Sha256};
 
 use super::initdata::{self, InitData};
@@ -214,16 +214,7 @@ async fn install(cache: &Path, url: &str, release: Release) -> anyhow::Result<Pa
     }
     std::fs::create_dir_all(cache).with_context(|| format!("create {}", cache.display()))?;
     let lock = cache.join(".install.lock");
-    let lock = tokio::task::spawn_blocking(move || -> anyhow::Result<File> {
-        // The lock file keeps its content: a link in its place must not empty the target.
-        let mut open = std::fs::OpenOptions::new();
-        let file = open.create(true).truncate(false).write(true).open(&lock);
-        let file = file.with_context(|| format!("create {}", lock.display()))?;
-        file.lock()
-            .with_context(|| format!("lock {}", lock.display()))?;
-        Ok(file)
-    });
-    let _lock = lock.await??;
+    let _lock = tokio::task::spawn_blocking(move || open_lock(&lock)).await??;
     // Another process may have installed the tools while this one waited for the lock.
     if check().await? {
         return Ok(dir);
@@ -236,6 +227,29 @@ async fn install(cache: &Path, url: &str, release: Release) -> anyhow::Result<Pa
     let unpack = move || extract(&tar_path, &cache, tarball_sha256, files);
     tokio::task::spawn_blocking(unpack).await??;
     Ok(dir)
+}
+
+/// Opens the install lock at `path` and takes it. A link, a pipe or a device in its place is
+/// an error before the open, so the open never waits and never reaches another file.
+fn open_lock(path: &Path) -> anyhow::Result<File> {
+    let refused = || anyhow!("{} is not a regular file; remove it", path.display());
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(refused()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("check {}", path.display()));
+        }
+        _ => {}
+    }
+    // The lock file keeps its content from an earlier run.
+    let mut open = std::fs::OpenOptions::new();
+    let file = open.create(true).truncate(false).write(true).open(path);
+    let file = file.with_context(|| format!("create {}", path.display()))?;
+    if !file.metadata()?.is_file() {
+        return Err(refused());
+    }
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
 }
 
 /// Downloads `url` to `to` and checks its sha256. It reads at most `max` bytes, and it fails
@@ -507,25 +521,68 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_link_in_place_of_the_lock_keeps_its_target() {
+    async fn a_link_in_place_of_the_lock_is_refused_and_keeps_its_target() {
         let (bytes, release) = tarball(b"#!/bin/sh\n");
-        let (url, _) = serve_tarball(bytes).await;
+        let (url, hits) = serve_tarball(bytes).await;
         let (cache, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let lock = cache.path().join(".install.lock");
         let target = outside.path().join("notes");
         std::fs::write(&target, b"keep").unwrap();
-        std::os::unix::fs::symlink(&target, cache.path().join(".install.lock")).unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        let err = install(cache.path(), &url, release).await.unwrap_err();
+        let want = format!("{} is not a regular file; remove it", lock.display());
+        assert_eq!(err.to_string(), want);
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        assert_eq!(count(&hits), 0);
+        // A lock file from an earlier run works and keeps its content.
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::write(&lock, b"old").unwrap();
         let dir = install(cache.path(), &url, release).await.unwrap();
         assert!(verified(&dir, release.1));
-        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
-        // A lock file from an earlier run keeps its content too.
-        std::fs::remove_file(cache.path().join(".install.lock")).unwrap();
-        std::fs::write(cache.path().join(".install.lock"), b"old").unwrap();
-        std::fs::remove_file(dir.join("rules.rego")).unwrap();
-        install(cache.path(), &url, release).await.unwrap();
-        assert_eq!(
-            std::fs::read(cache.path().join(".install.lock")).unwrap(),
-            b"old"
-        );
+        assert_eq!(std::fs::read(&lock).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_is_no_regular_file_is_an_error_without_a_hang() {
+        use std::os::unix::fs::symlink;
+        let (cache, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let lock = cache.path().join(".install.lock");
+        let fifo = outside.path().join("fifo");
+        let mkfifo = |at: &Path| {
+            let made = std::process::Command::new("mkfifo").arg(at).status();
+            assert!(made.unwrap().success());
+        };
+        mkfifo(&fifo);
+        // The open runs on its own thread, so an open that never ends fails the test.
+        let open = |lock: PathBuf| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(open_lock(&lock)));
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("the open must end")
+        };
+        let swaps: [&dyn Fn(); 4] = [
+            &|| mkfifo(&lock),
+            &|| symlink(&fifo, &lock).unwrap(),
+            &|| symlink(outside.path().join("absent"), &lock).unwrap(),
+            &|| std::fs::create_dir(&lock).unwrap(),
+        ];
+        for (n, swap) in swaps.iter().enumerate() {
+            swap();
+            let err = open(lock.clone()).expect_err("refused").to_string();
+            let want = format!("{} is not a regular file; remove it", lock.display());
+            assert_eq!(err, want, "swap {n}");
+            if lock.is_dir() {
+                std::fs::remove_dir(&lock).unwrap();
+            } else {
+                std::fs::remove_file(&lock).unwrap();
+            }
+        }
+        assert!(!outside.path().join("absent").exists());
+        // No lock file, and then the file that the first open made, both work.
+        open(lock.clone()).unwrap();
+        open(lock.clone()).unwrap();
+        assert!(std::fs::symlink_metadata(&lock).unwrap().is_file());
     }
 
     #[tokio::test]
