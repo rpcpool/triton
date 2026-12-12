@@ -1,5 +1,5 @@
 //! The writer API against a fake Trustee that checks admin tokens as Trustee's `bearer_jwt`
-//! and `regex_acl` do, and records every call and whether the name had a marker at that call.
+//! and `regex_acl` do, and records every call and the markers that the name had at that call.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -42,12 +42,19 @@ struct Fake {
     list_fails: bool,
     /// Answers every write and delete with 500 and changes nothing.
     writes_fail: bool,
+    /// Answers this many next writes with 500 and changes nothing.
+    fail_next_writes: u32,
+    /// Removes the value at a delete and then answers 500.
+    deletes_land_and_fail: bool,
     /// Sends the name list in pieces of this size, with a short wait before each, as a large
     /// list arrives from Trustee.
     list_pieces: Option<usize>,
-    /// The writer's index directory, and for each write or delete whether the marker was there.
+    /// The writer's index directory, and for each write or delete whether the name had its
+    /// listed marker and its pending marker.
     index: std::path::PathBuf,
-    marked: Vec<(Method, bool)>,
+    marked: Vec<(Method, bool, bool)>,
+    /// For each write or delete, whether the store held the name when the call arrived.
+    stored_before: Vec<bool>,
 }
 
 type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
@@ -151,9 +158,24 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
     fake.calls.push((method.clone(), path.clone(), admin));
     let rest = path.strip_prefix("/kbs/v0/resource");
     if let Some(name) = rest.filter(|r| r.len() > 1) {
-        let marker = fake.index.join(&name[1..]).is_file();
-        fake.marked.push((method.clone(), marker));
+        let listed = fake.index.join(&name[1..]);
+        let pending = listed.with_file_name(format!(
+            ".{}",
+            listed.file_name().unwrap().to_str().unwrap()
+        ));
+        fake.marked
+            .push((method.clone(), listed.is_file(), pending.is_file()));
+        let stored = fake.store.contains_key(&name[1..]);
+        fake.stored_before.push(stored);
         if fake.writes_fail {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new());
+        }
+        if method == Method::POST && fake.fail_next_writes > 0 {
+            fake.fail_next_writes -= 1;
+            return (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new());
+        }
+        if method == Method::DELETE && fake.deletes_land_and_fail {
+            fake.store.remove(&name[1..]);
             return (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new());
         }
     }
@@ -305,6 +327,11 @@ impl Harness {
         self.shared.0.lock().unwrap().calls.clone()
     }
 
+    /// For each write or delete, whether Trustee stored the name when the call arrived.
+    fn stored_at_calls(&self) -> Vec<bool> {
+        self.shared.0.lock().unwrap().stored_before.clone()
+    }
+
     /// The marker files of the index, as `<owner>/<type>/<tag>`, sorted.
     fn markers(&self) -> Vec<String> {
         let all = self.app.index.all().unwrap();
@@ -334,11 +361,22 @@ impl Harness {
     }
 
     /// The writer never asks Trustee for a value or for its list, every call carries a valid
-    /// admin token, a write finds its marker made, and a delete finds its marker still there.
+    /// admin token, and a write or a delete finds one marker. A delete of a stored name finds
+    /// it listed.
     fn check_calls(&self) {
-        for (method, marked) in &self.shared.0.lock().unwrap().marked {
-            assert!(marked, "{method} ran without its marker");
+        let stored = self.stored_at_calls();
+        let fake = self.shared.0.lock().unwrap();
+        for ((method, listed, pending), stored) in fake.marked.iter().zip(stored) {
+            assert!(
+                listed != pending,
+                "{method} ran with listed={listed} pending={pending}"
+            );
+            assert!(
+                *method != Method::DELETE || !stored || *listed,
+                "DELETE of a stored name ran on a name that was not listed"
+            );
         }
+        drop(fake);
         for (method, path, admin) in self.calls() {
             assert!(admin, "{method} {path} without a valid admin token");
             let segments = path
@@ -604,7 +642,7 @@ async fn sizes_and_names_are_checked() {
 }
 
 /// With Trustee down a put and a delete fail with 502. The list still answers from the index,
-/// and it shows the name whose write failed until a delete or the next start removes it.
+/// and it leaves out the name whose write failed.
 #[tokio::test]
 async fn trustee_down_is_502_for_writes_and_the_list_still_answers() {
     let index = index_dir();
@@ -637,12 +675,13 @@ async fn trustee_down_is_502_for_writes_and_the_list_still_answers() {
     assert_eq!(call(writer, "PUT", &p, Some(&auth), b"v").await.status, 502);
     let a = call(writer, "GET", &list, Some(&auth), b"").await;
     assert_eq!(a.status, 200);
-    assert_eq!(a.body, r#"{"resources":[{"type":"secret","tag":"x"}]}"#);
+    assert_eq!(a.body, r#"{"resources":[]}"#);
     assert_eq!(
         call(writer, "DELETE", &p, Some(&auth), b"").await.status,
         502
     );
     assert_eq!(app.index.all().unwrap().len(), 1);
+    assert!(app.index.list(TEST_OWNER).unwrap().is_empty());
     std::fs::remove_dir_all(&index).unwrap();
 }
 
@@ -723,29 +762,164 @@ async fn parallel_puts_do_not_pass_the_limit() {
     assert_eq!(h.stored().len(), 2);
 }
 
-/// The marker is made before the write and removed after the delete. A failure between the
-/// two steps leaves the marker, and the name is listed until a delete or a reconcile.
+/// A failed put of a new name leaves it pending and out of the list. A failed delete leaves
+/// the name listed, because Trustee may still store the value.
 #[tokio::test]
-async fn a_failure_between_the_two_steps_leaves_only_a_marker() {
+async fn a_failed_put_is_not_listed_and_a_failed_delete_stays_listed() {
     let h = harness().await;
     assert_eq!(h.put(TEST_OWNER, "kept").await, 204);
+    assert_eq!(h.put(TEST_OWNER, "old").await, 204);
     h.shared.0.lock().unwrap().writes_fail = true;
-    // A put whose write fails: the marker is there, the value is not.
+    // A put of a new name whose write fails: the marker is there, the value is not.
     assert_eq!(h.put(TEST_OWNER, "lost").await, 502);
-    // A delete whose Trustee call fails: the marker and the value both stay.
+    // A put over a stored name whose write fails: the old value stays, and so does the name.
+    assert_eq!(h.put(TEST_OWNER, "old").await, 502);
+    let listed = r#"{"resources":[{"type":"secret","tag":"kept"},{"type":"secret","tag":"old"}]}"#;
+    assert_eq!(h.list(TEST_OWNER).await.body, listed);
+    // A delete whose Trustee call fails: the value is still stored, and the name stays listed.
     assert_eq!(h.delete(TEST_OWNER, "kept").await, 502);
-    let both = r#"{"resources":[{"type":"secret","tag":"kept"},{"type":"secret","tag":"lost"}]}"#;
-    assert_eq!(h.list(TEST_OWNER).await.body, both);
-    assert_eq!(h.stored().len(), 1);
+    assert_eq!(h.list(TEST_OWNER).await.body, listed);
+    assert_eq!(h.stored().len(), 2);
+    assert_eq!(h.markers().len(), 3);
     h.shared.0.lock().unwrap().writes_fail = false;
-    // The marker without a resource: a put fills it, or a delete removes it.
+    // The pending name: a delete removes it, or a put stores and lists it.
     assert_eq!(h.delete(TEST_OWNER, "lost").await, 204);
     assert_eq!(h.delete(TEST_OWNER, "lost").await, 404);
     assert_eq!(h.put(TEST_OWNER, "lost").await, 204);
-    assert_eq!(h.stored().len(), 2);
-    assert_eq!(h.markers().len(), 2);
-    // The fake saw the marker at every write and every delete, the failed ones too.
-    assert_eq!(h.shared.0.lock().unwrap().marked.len(), 5);
+    let listed = r#"{"resources":[{"type":"secret","tag":"kept"},{"type":"secret","tag":"lost"},{"type":"secret","tag":"old"}]}"#;
+    assert_eq!(h.list(TEST_OWNER).await.body, listed);
+    assert_eq!(h.stored().len(), 3);
+    assert_eq!(h.markers().len(), 3);
+    // The delete that failed runs again and ends the name.
+    assert_eq!(h.delete(TEST_OWNER, "kept").await, 204);
+    assert_eq!(h.delete(TEST_OWNER, "kept").await, 404);
+    let listed = r#"{"resources":[{"type":"secret","tag":"lost"},{"type":"secret","tag":"old"}]}"#;
+    assert_eq!(h.list(TEST_OWNER).await.body, listed);
+    // The fake saw a marker at every write and every delete, the failed ones too.
+    assert_eq!(h.shared.0.lock().unwrap().marked.len(), 8);
+    h.check_calls();
+}
+
+/// A delete that failed after Trustee removed the value leaves the name listed: the writer
+/// has no proof that the value is gone. A second delete or the next start removes the name.
+#[tokio::test]
+async fn a_delete_that_lands_and_fails_stays_listed_until_it_is_confirmed() {
+    let listed = r#"{"resources":[{"type":"secret","tag":"x"}]}"#;
+    for by_restart in [false, true] {
+        let h = harness().await;
+        assert_eq!(h.put(TEST_OWNER, "x").await, 204);
+        // Trustee removes the value, and its answer never arrives.
+        h.shared.0.lock().unwrap().deletes_land_and_fail = true;
+        assert_eq!(h.delete(TEST_OWNER, "x").await, 502);
+        assert!(h.stored().is_empty());
+        assert_eq!(h.list(TEST_OWNER).await.body, listed);
+        h.shared.0.lock().unwrap().deletes_land_and_fail = false;
+        if by_restart {
+            let done = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
+            assert_eq!((done.added, done.removed), (0, 1));
+        } else {
+            assert_eq!(h.delete(TEST_OWNER, "x").await, 204);
+        }
+        assert_eq!(h.list(TEST_OWNER).await.body, r#"{"resources":[]}"#);
+        assert_eq!(h.delete(TEST_OWNER, "x").await, 404);
+        assert!(h.markers().is_empty());
+    }
+}
+
+/// A delete with Trustee down leaves the stored name listed and its marker as it is.
+#[tokio::test]
+async fn a_delete_with_trustee_down_keeps_the_name_listed() {
+    let h = harness().await;
+    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
+    let down = Trustee::new(
+        "127.0.0.1:1".parse().unwrap(),
+        AdminKey::from_signing_key(SigningKey::from_slice(&[0x33; 48]).unwrap()),
+    );
+    let app = App::new(
+        Keys::from_json(testing::TEST_TICKET_KEYS)
+            .and_then(|keys| keys.for_audience(testing::TEST_AUDIENCE))
+            .unwrap(),
+        down,
+        clock,
+        Index::open(&h.index).unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let writer = listener.local_addr().unwrap();
+    let served = Arc::new(app.unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
+    let auth = bearer(TEST_OWNER);
+    let p = path(TEST_OWNER, "secret", "x");
+    assert_eq!(
+        call(writer, "DELETE", &p, Some(&auth), b"").await.status,
+        502
+    );
+    let secrets = h.index.join(TEST_OWNER).join("secret");
+    assert!(secrets.join("x").is_file() && !secrets.join(".x").exists());
+    let listed = r#"{"resources":[{"type":"secret","tag":"x"}]}"#;
+    assert_eq!(h.list(TEST_OWNER).await.body, listed);
+    assert_eq!(h.stored().len(), 1);
+    // With Trustee back the same delete ends the name.
+    assert_eq!(h.delete(TEST_OWNER, "x").await, 204);
+    assert_eq!(h.list(TEST_OWNER).await.body, r#"{"resources":[]}"#);
+    h.check_calls();
+}
+
+/// A pending name keeps its place under the owner limit, so the limit holds when Trustee
+/// stored the value of a failed put. A delete of the pending name frees the place.
+#[tokio::test]
+async fn a_pending_name_counts_toward_the_limit_until_it_is_deleted() {
+    let h = harness().await;
+    for i in 0..MAX_RESOURCES_PER_OWNER - 1 {
+        let r = Resource::parse(TEST_OWNER, "secret", &format!("s{i}")).unwrap();
+        h.app.index.mark(&r).unwrap();
+        h.app.index.confirm(&r).unwrap();
+    }
+    h.shared.0.lock().unwrap().writes_fail = true;
+    assert_eq!(h.put(TEST_OWNER, "lost").await, 502);
+    h.shared.0.lock().unwrap().writes_fail = false;
+    assert_eq!(
+        h.app.index.list(TEST_OWNER).unwrap().len(),
+        MAX_RESOURCES_PER_OWNER - 1
+    );
+    assert_eq!(h.put(TEST_OWNER, "over").await, 409);
+    // The failed put can run again at the limit, and a delete gives its place back.
+    assert_eq!(h.put(TEST_OWNER, "lost").await, 204);
+    assert_eq!(h.put(TEST_OWNER, "over").await, 409);
+    assert_eq!(h.delete(TEST_OWNER, "lost").await, 204);
+    h.shared.0.lock().unwrap().writes_fail = true;
+    assert_eq!(h.put(TEST_OWNER, "again").await, 502);
+    h.shared.0.lock().unwrap().writes_fail = false;
+    assert_eq!(h.delete(TEST_OWNER, "again").await, 204);
+    assert_eq!(h.put(TEST_OWNER, "over").await, 204);
+    assert_eq!(h.markers().len(), MAX_RESOURCES_PER_OWNER);
+    h.check_calls();
+}
+
+/// Two puts of one new name, the first of which fails: the name is listed after the second
+/// alone, in either order of arrival.
+#[tokio::test]
+async fn parallel_puts_of_one_name_list_it_only_once_it_is_stored() {
+    let h = Arc::new(harness().await);
+    h.shared.0.lock().unwrap().fail_next_writes = 1;
+    let puts: Vec<_> = (0..2)
+        .map(|_| {
+            let h = h.clone();
+            tokio::spawn(async move { h.put(TEST_OWNER, "x").await })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for put in puts {
+        statuses.push(put.await.unwrap());
+    }
+    statuses.sort_unstable();
+    assert_eq!(statuses, [204, 502]);
+    assert_eq!(h.stored().len(), 1);
+    let listed = r#"{"resources":[{"type":"secret","tag":"x"}]}"#;
+    assert_eq!(h.list(TEST_OWNER).await.body, listed);
+    // A later put that fails leaves the stored name listed.
+    h.shared.0.lock().unwrap().fail_next_writes = 1;
+    assert_eq!(h.put(TEST_OWNER, "x").await, 502);
+    assert_eq!(h.list(TEST_OWNER).await.body, listed);
     h.check_calls();
 }
 
@@ -754,17 +928,26 @@ async fn a_failure_between_the_two_steps_leaves_only_a_marker() {
 async fn a_start_reconciles_the_index_with_the_store() {
     let index = index_dir();
     let name = |owner: &str, tag: &str| format!("{owner}/secret/{tag}");
-    let mark = |tag: &str| {
+    let mark = |tag: &str, listed: bool| {
         let r = Resource::parse(TEST_OWNER, "secret", tag).unwrap();
-        Index::open(&index).unwrap().mark(&r).unwrap();
+        let index = Index::open(&index).unwrap();
+        index.mark(&r).unwrap();
+        if listed {
+            index.confirm(&r).unwrap();
+        }
     };
-    // Stopped after the marker and before the write, or after the delete and before the
-    // marker removal: a marker with no resource.
-    mark("no-resource");
-    mark("stored");
+    // Stopped after the marker and before the write, or during a delete: a pending marker
+    // with no resource.
+    mark("no-resource", false);
+    // Stopped after the write and before the list entry: a pending marker with a resource.
+    mark("landed", false);
+    mark("stored", true);
+    // A listed marker whose resource Trustee lost.
+    mark("gone", true);
     Index::open(&index).unwrap().set_complete().unwrap();
     let store: BTreeMap<String, Vec<u8>> = [
         (name(TEST_OWNER, "stored"), vec![1]),
+        (name(TEST_OWNER, "landed"), vec![1]),
         // Written by a build without an index: a resource with no marker.
         (name(TEST_OWNER, "old"), vec![1]),
         (name(OTHER_OWNER, "old"), vec![1]),
@@ -774,28 +957,31 @@ async fn a_start_reconciles_the_index_with_the_store() {
     ]
     .into();
     let h = harness_on(index.clone(), store).await;
-    // The index was reconciled in an earlier run, so the writer serves at once.
+    // The index was reconciled in an earlier run, so the writer serves at once. It lists no
+    // pending name.
     let a = h.list(TEST_OWNER).await;
     let before =
-        r#"{"resources":[{"type":"secret","tag":"no-resource"},{"type":"secret","tag":"stored"}]}"#;
+        r#"{"resources":[{"type":"secret","tag":"gone"},{"type":"secret","tag":"stored"}]}"#;
     assert_eq!((a.status, a.body.as_str()), (200, before));
     let done = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
     let want = Reconciled {
-        stored: 3,
+        stored: 4,
         added: 2,
-        removed: 1,
+        removed: 2,
     };
     assert_eq!(done, want);
-    let after = r#"{"resources":[{"type":"secret","tag":"old"},{"type":"secret","tag":"stored"}]}"#;
+    let after = r#"{"resources":[{"type":"secret","tag":"landed"},{"type":"secret","tag":"old"},{"type":"secret","tag":"stored"}]}"#;
     assert_eq!(h.list(TEST_OWNER).await.body, after);
     assert_eq!(
         h.list(OTHER_OWNER).await.body,
         r#"{"resources":[{"type":"secret","tag":"old"}]}"#
     );
-    assert_eq!(h.stored().len(), 5);
+    assert_eq!(h.markers().len(), 4);
+    assert_eq!(h.stored().len(), 6);
     // A second run changes nothing.
     let again = reconcile(&h.app).await.map_err(|e| e.to_string()).unwrap();
     assert_eq!((again.added, again.removed), (0, 0));
+    assert_eq!(h.list(TEST_OWNER).await.body, after);
     // A resource from before the index is deleted like any other.
     assert_eq!(h.delete(TEST_OWNER, "old").await, 204);
 }
@@ -975,7 +1161,7 @@ async fn a_put_after_a_failed_sync_syncs_the_marker_first() {
     h.app.index.fail_syncs(&secrets, 1);
     assert_eq!(h.put(TEST_OWNER, "x").await, 500);
     assert!(h.calls().is_empty(), "a put wrote after a failed sync");
-    assert!(secrets.join("x").is_file());
+    assert!(secrets.join(".x").is_file() && !secrets.join("x").exists());
     let before = h.app.index.syncs();
     assert_eq!(h.put(TEST_OWNER, "x").await, 204);
     assert!(

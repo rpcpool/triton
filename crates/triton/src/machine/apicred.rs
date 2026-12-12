@@ -32,13 +32,25 @@ impl std::fmt::Debug for ApiCredential {
 
 impl ApiCredential {
     /// The credential for the registry host `registry`, reached at `https://<registry>`.
+    /// The host is kept in lower case without `:443`, the form its origin has.
     pub fn new(registry: &str, username: &str, secret: &str) -> anyhow::Result<Self> {
         let registry = registry.trim_end_matches('/');
         let origin = Url::parse(&format!("https://{registry}"))
             .ok()
-            .filter(|u| authority(u).as_deref() == Some(registry) && u.path() == "/")
+            .filter(|u| authority(u).is_some_and(|a| same_host(&a, registry)) && u.path() == "/")
             .with_context(|| format!("{registry:?} is not a registry host"))?;
-        Self::bound(origin, registry, username, secret)
+        let host = authority(&origin).context("the registry has no host")?;
+        Self::bound(origin, &host, username, secret)
+    }
+
+    /// A credential for the HTTPS registry at `origin`.
+    pub(super) fn for_origin(origin: &Url, username: &str, secret: &str) -> anyhow::Result<Self> {
+        ensure!(
+            origin.scheme() == "https",
+            "the registry {origin} is not HTTPS"
+        );
+        let host = authority(origin).context("the registry has no host")?;
+        Self::bound(origin.clone(), &host, username, secret)
     }
 
     /// A credential for a test registry at `origin`, which may be plain HTTP.
@@ -75,9 +87,20 @@ impl ApiCredential {
         })
     }
 
-    /// Whether `r` is in this registry and `base`, its API URL, is the origin of the credential.
+    /// Another credential for the same registry and origin, such as one from the Docker config.
+    pub(super) fn with(&self, username: &str, secret: &str) -> anyhow::Result<Self> {
+        Self::bound(self.origin.clone(), &self.registry, username, secret)
+    }
+
+    /// Whether `r` names this registry in any spelling [`same_host`] accepts, and `base`, its
+    /// API URL, is the origin of the credential.
     pub(super) fn serves(&self, r: &Reference, base: &Url) -> bool {
-        r.registry == self.registry && same_origin(base, &self.origin)
+        same_host(&r.registry, &self.registry) && same_origin(base, &self.origin)
+    }
+
+    /// The registry host, in lower case without `:443`.
+    pub(super) fn registry(&self) -> &str {
+        &self.registry
     }
 
     fn basic(&self) -> String {
@@ -97,8 +120,15 @@ impl ApiCredential {
         Ok(())
     }
 
+    /// The URL of `path` in the registry.
+    pub(crate) fn url(&self, path: &str) -> anyhow::Result<Url> {
+        let url = self.origin.join(path)?;
+        self.inside(&url)?;
+        Ok(url)
+    }
+
     /// A request to `url` in the registry. It carries `bearer`, or the credential as Basic.
-    pub(super) fn request(
+    pub(crate) fn request(
         &self,
         method: Method,
         url: Url,
@@ -182,23 +212,39 @@ impl ApiCredential {
     /// The Docker auth file that names this credential for its registry and nothing else.
     /// The guest reads it from the KBS.
     pub(super) fn docker_auth(&self) -> Vec<u8> {
-        self.docker_auth_with(&[])
+        write_auths(Some((self, &[])), &[])
     }
+}
 
-    /// The Docker auth file for genpolicy: `others`, each a config key and its credential,
-    /// and this credential for its registry. genpolicy reads it from a private folder.
-    pub(super) fn docker_auth_with(&self, others: &[(String, Creds)]) -> Vec<u8> {
-        let entry = |pair: String| serde_json::json!({ "auth": STANDARD.encode(pair) });
-        let mut auths = serde_json::Map::new();
-        for (key, c) in others {
-            auths.insert(key.clone(), entry(format!("{}:{}", c.username, c.secret)));
-        }
-        let own = entry(format!("{}:{}", self.username, self.secret));
-        auths.insert(self.registry.clone(), own);
-        serde_json::json!({ "auths": auths })
-            .to_string()
-            .into_bytes()
+/// A Docker auth file for genpolicy: `others`, each a config key and its credential, and `own`
+/// under its registry and each alias. An alias must name the same registry as `own`.
+pub(super) fn auth_file(
+    own: Option<(&ApiCredential, &[String])>,
+    others: &[(String, Creds)],
+) -> anyhow::Result<Vec<u8>> {
+    if let Some((api, aliases)) = own
+        && let Some(bad) = aliases.iter().find(|a| !same_host(a, &api.registry))
+    {
+        bail!("{bad:?} is not the registry {}", api.registry);
     }
+    Ok(write_auths(own, others))
+}
+
+fn write_auths(own: Option<(&ApiCredential, &[String])>, others: &[(String, Creds)]) -> Vec<u8> {
+    let entry = |pair: String| serde_json::json!({ "auth": STANDARD.encode(pair) });
+    let mut auths = serde_json::Map::new();
+    for (key, c) in others {
+        auths.insert(key.clone(), entry(format!("{}:{}", c.username, c.secret)));
+    }
+    if let Some((api, aliases)) = own {
+        let pair = || format!("{}:{}", api.username, api.secret);
+        for key in aliases.iter().chain([&api.registry]) {
+            auths.insert(key.clone(), entry(pair()));
+        }
+    }
+    serde_json::json!({ "auths": auths })
+        .to_string()
+        .into_bytes()
 }
 
 /// The auth schemes that the probe accepts.
@@ -295,8 +341,14 @@ fn param_value(text: &str) -> anyhow::Result<(String, &str)> {
     bail!("the quoted string does not end")
 }
 
+/// Whether two registry hosts name the same HTTPS origin: ASCII case and `:443` do not count.
+pub(crate) fn same_host(a: &str, b: &str) -> bool {
+    let bare = |s: &str| s.strip_suffix(":443").unwrap_or(s).to_owned();
+    bare(a).eq_ignore_ascii_case(&bare(b))
+}
+
 /// `host` or `host:port` of `url`, as a registry reference writes it.
-fn authority(url: &Url) -> Option<String> {
+pub(crate) fn authority(url: &Url) -> Option<String> {
     let host = url.host_str()?;
     Some(match url.port() {
         Some(port) => format!("{host}:{port}"),
@@ -379,6 +431,57 @@ mod tests {
             assert!(ApiCredential::new(bad, "api", "s").is_err(), "{bad:?}");
         }
         assert!(!format!("{api:?}").contains("\"s\""));
+    }
+
+    #[test]
+    fn a_bound_origin_must_be_https_and_aliases_get_the_same_secret() {
+        let http = Url::parse("http://registry.ontriton.io").unwrap();
+        assert!(ApiCredential::for_origin(&http, "api", "s").is_err());
+        let https = Url::parse("https://registry.ontriton.io").unwrap();
+        let api = ApiCredential::for_origin(&https, "api", "s").unwrap();
+        let aliases = ["Registry.OnTriton.io".to_owned()];
+        let file: serde_json::Value =
+            serde_json::from_slice(&auth_file(Some((&api, &aliases)), &[]).unwrap()).unwrap();
+        let entry = serde_json::json!({"auth": "YXBpOnM="});
+        let want = serde_json::json!({"auths": {"registry.ontriton.io": entry, "Registry.OnTriton.io": entry}});
+        assert_eq!(file, want);
+        assert_eq!(auth_file(None, &[]).unwrap(), br#"{"auths":{}}"#);
+        // The secret is never written under another registry's name.
+        for foreign in [
+            "ghcr.io",
+            "registry.ontriton.io:444",
+            "registry.ontriton.io.evil",
+        ] {
+            let err = auth_file(Some((&api, &[foreign.to_owned()])), &[]).unwrap_err();
+            assert!(err.to_string().contains("is not the registry"), "{foreign}");
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_the_registry_is_served_and_urls_stay_inside() {
+        let base = Url::parse("https://registry.ontriton.io").unwrap();
+        for host in ["REGISTRY.OnTriton.io", "registry.ontriton.io:443"] {
+            let api = ApiCredential::new(host, "api", "s").unwrap();
+            assert_eq!(api.registry(), "registry.ontriton.io");
+            for image in [
+                "Registry.OnTriton.io/acct/app:1",
+                "registry.ontriton.io:443/acct/app:1",
+            ] {
+                assert!(
+                    api.serves(&Reference::parse(image).unwrap(), &base),
+                    "{host} {image}"
+                );
+            }
+            let port = Reference::parse("registry.ontriton.io:444/acct/app:1").unwrap();
+            assert!(!api.serves(&port, &base));
+            assert_eq!(
+                api.url("/v2/").unwrap().as_str(),
+                "https://registry.ontriton.io/v2/"
+            );
+            for out in ["//evil.example/v2/", "http://registry.ontriton.io/v2/"] {
+                assert!(api.url(out).is_err(), "{out}");
+            }
+        }
     }
 
     #[test]

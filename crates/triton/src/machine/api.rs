@@ -51,11 +51,25 @@ struct Account {
 }
 
 /// A registry token from the scheduler. The registry reads `token` as the Basic auth password.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct RegistryToken {
     pub registry: String,
     pub username: String,
     pub token: String,
+    /// RFC 3339 UTC.
+    #[serde(default)]
+    pub expires_at: String,
+    /// `<registry>/<account>/`: the repositories the token reaches.
+    #[serde(default)]
+    pub repository_prefix: String,
+}
+
+/// What a registry token allows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryScope {
+    Push,
+    Pull,
 }
 
 /// A short-lived ticket that lets the KBS accept writes to the caller's resources.
@@ -73,6 +87,8 @@ impl std::fmt::Debug for KbsTicket {
 
 /// The longest pull token the API issues: 30 days.
 pub const MAX_PULL_TTL_SECONDS: u64 = 30 * 24 * 3600;
+/// The longest push token the API issues: 12 hours.
+pub const MAX_PUSH_TTL_SECONDS: u64 = 12 * 3600;
 
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
@@ -122,15 +138,26 @@ impl Client {
 
     /// A push token for the caller's repositories in the machine registry.
     pub async fn registry_push_token(&self) -> anyhow::Result<RegistryToken> {
-        let body = serde_json::json!({ "scope": "push" });
+        self.registry_token(RegistryScope::Push, None).await
+    }
+
+    /// A registry token for the caller's repositories. The API picks the TTL when it is `None`.
+    pub async fn registry_token(
+        &self,
+        scope: RegistryScope,
+        ttl_seconds: Option<u64>,
+    ) -> anyhow::Result<RegistryToken> {
+        let mut body = serde_json::json!({ "scope": scope });
+        if let Some(ttl) = ttl_seconds {
+            body["ttl_seconds"] = ttl.into();
+        }
         self.must(Method::POST, "/v1/registry/token", Some(&body))
             .await
     }
 
     /// A pull-only token for the caller's repositories, valid for `ttl_seconds`.
     pub async fn registry_pull_token(&self, ttl_seconds: u64) -> anyhow::Result<RegistryToken> {
-        let body = serde_json::json!({ "scope": "pull", "ttl_seconds": ttl_seconds });
-        self.must(Method::POST, "/v1/registry/token", Some(&body))
+        self.registry_token(RegistryScope::Pull, Some(ttl_seconds))
             .await
     }
 

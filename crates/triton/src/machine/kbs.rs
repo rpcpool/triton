@@ -6,7 +6,7 @@ use anyhow::{Context as _, bail, ensure};
 use toml::{Table, Value};
 
 use super::api::{Client, MAX_PULL_TTL_SECONDS};
-use super::apicred::ApiCredential;
+use super::apicred::{ApiCredential, same_host};
 use super::push::DEFAULT_REGISTRY;
 use crate::kbs::verify::{self, Checked, Target, TrustArgs};
 use crate::kbs::write::{Kind, Writer};
@@ -106,7 +106,7 @@ async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Result<Ap
         .registry_pull_token(ttl_seconds)
         .await
         .context("get a registry pull token")?;
-    if token.registry.trim_end_matches('/') != DEFAULT_REGISTRY {
+    if !same_host(token.registry.trim_end_matches('/'), DEFAULT_REGISTRY) {
         bail!(
             "the API issues registry tokens for {}, not {DEFAULT_REGISTRY}",
             token.registry
@@ -460,6 +460,16 @@ mod tests {
         // The ticket request names the series that the writer verified.
         assert_eq!(seen[1].0, "kbs-ticket");
         assert_eq!(seen[1].1, serde_json::json!({"series": "a"}));
+    }
+
+    #[tokio::test]
+    async fn a_token_for_the_registry_in_another_spelling_is_kept() {
+        use crate::machine::api::mock;
+        for spelling in ["Registry.OnTriton.io", "registry.ontriton.io:443"] {
+            let (api, _) = mock::serve(spelling).await;
+            let cred = mint_registry_auth(&api).await.unwrap();
+            assert_eq!(cred.registry(), DEFAULT_REGISTRY);
+        }
     }
 
     #[tokio::test]

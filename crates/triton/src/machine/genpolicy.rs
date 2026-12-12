@@ -124,7 +124,13 @@ impl Tools {
             let err = String::from_utf8_lossy(&out.stderr);
             let tail: Vec<_> = err.lines().rev().take(20).collect();
             let tail: Vec<_> = tail.into_iter().rev().collect();
-            bail!("genpolicy failed ({}):\n{}", out.status, tail.join("\n"));
+            let hint = auth.and_then(GenpolicyAuth::hint);
+            let hint = hint.map(|h| format!("\n{h}")).unwrap_or_default();
+            bail!(
+                "genpolicy failed ({}):\n{}{hint}",
+                out.status,
+                tail.join("\n")
+            );
         }
         let pod = std::fs::read_to_string(work.join("pod.yaml"))?;
         initdata::check(&annotation(&pod)?).context("genpolicy wrote bad init-data")
@@ -136,6 +142,7 @@ impl Tools {
 fn docker_config(work: &Path, auth: &GenpolicyAuth<'_>) -> anyhow::Result<PathBuf> {
     use std::io::Write as _;
     let dir = work.join("docker");
+    let config = auth.docker_config()?;
     super::store::create_private_dir(&dir)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -144,7 +151,7 @@ fn docker_config(work: &Path, auth: &GenpolicyAuth<'_>) -> anyhow::Result<PathBu
     let path = dir.join("config.json");
     options
         .open(&path)
-        .and_then(|mut file| file.write_all(&auth.docker_config()))
+        .and_then(|mut file| file.write_all(&config))
         .with_context(|| format!("write {}", path.display()))?;
     Ok(dir)
 }

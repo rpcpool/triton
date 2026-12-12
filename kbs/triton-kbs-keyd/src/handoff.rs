@@ -230,8 +230,9 @@ pub trait Sealed: Send + Sync {
     /// Returns the state with the new count. A disk that holds another identity or position
     /// than `held` is refused.
     fn count_grant(&self, held: &Held) -> Result<State>;
-    /// Reads the sealed state back.
-    fn read(&self) -> Result<State>;
+    /// Checks that the sealed state is `landed`, makes it durable and raises the seal floor to
+    /// it. An error means that the floor may still be below `landed`.
+    fn hold_landed(&self, landed: &Held) -> Result<()>;
 }
 
 /// The sealed state in the header slots of `disk`, under the keys of `psp`.
@@ -251,8 +252,8 @@ where
         crate::boot::count_grant(&*self.disk, &*self.psp, &self.me, &self.min_tcb, held)
     }
 
-    fn read(&self) -> Result<State> {
-        crate::boot::sealed_state(&*self.disk, &*self.psp, &self.me, &self.min_tcb)
+    fn hold_landed(&self, landed: &Held) -> Result<()> {
+        crate::boot::hold_landed(&*self.disk, &*self.psp, &self.me, &self.min_tcb, landed)
     }
 }
 
@@ -514,17 +515,14 @@ impl Sender {
     }
 
     /// A slot write may land and still report a failure. If the header now holds this identity
-    /// at one more grant, the sender names that count, and no leaf names less.
+    /// at one more grant and the seal floor holds that count, the sender names it.
     fn adopt_landed_count(&self, held: Held) {
         let Some(grants) = held.grants.checked_add(1) else {
             return;
         };
         let landed = Held { grants, ..held };
-        if self
-            .sealed
-            .read()
-            .is_ok_and(|state| landed.check(&state).is_ok())
-        {
+        // The floor first: no later boot of this disk may open a state below a named count.
+        if self.sealed.hold_landed(&landed).is_ok() {
             self.chain.grants.store(grants, Ordering::SeqCst);
         }
     }
