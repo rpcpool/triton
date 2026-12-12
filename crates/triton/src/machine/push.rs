@@ -13,7 +13,7 @@ use serde::Deserialize;
 use triton_machine_image::{Digest, Verifier};
 
 use super::api::Client;
-use super::apicred::ApiCredential;
+use super::apicred::{ApiCredential, same_host};
 use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, read_capped};
 
 /// The Triton Machines registry. The scheduler's `--owner-registry` names the same host.
@@ -64,7 +64,7 @@ pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
 /// A scheduler-minted push token for `registry`. Docker credentials still win when they exist.
 async fn registry_creds(client: &Client, registry: &str) -> Option<ApiCredential> {
     match client.registry_push_token().await {
-        Ok(t) if t.registry == registry.trim_end_matches('/') => {
+        Ok(t) if same_host(&t.registry, registry.trim_end_matches('/')) => {
             let bound = ApiCredential::new(&t.registry, &t.username, &t.token);
             bound
                 .inspect_err(|e| {
@@ -246,12 +246,15 @@ fn check_tag(tag: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether the image reference `r` is in `registry`, in any spelling [`same_host`] accepts.
+pub fn in_registry(r: &Reference, registry: &str) -> bool {
+    same_host(&r.registry, registry.trim_end_matches('/'))
+}
+
 /// Returns an error when `image` is in the machine registry but outside the owner's prefix.
 pub fn check_owner_image(image: &str, owner: &str, registry: &str) -> anyhow::Result<()> {
     let r = Reference::parse(image)?;
-    if r.registry == registry.trim_end_matches('/')
-        && !r.repository.starts_with(&format!("{owner}/"))
-    {
+    if in_registry(&r, registry) && !r.repository.starts_with(&format!("{owner}/")) {
         bail!(
             "{image} is not one of your images: images in {registry} must be under {registry}/{owner}/"
         );
@@ -1031,5 +1034,15 @@ mod tests {
         let err = check_owner_image(&format!("{r}/other/app@{d}"), "acct", r).unwrap_err();
         assert!(err.to_string().contains("not one of your images"), "{err}");
         assert!(check_owner_image(&format!("{r}/acct-2/app@{d}"), "acct", r).is_err());
+        // Every spelling of the registry is the registry.
+        for other in ["Registry.OnTriton.io", "registry.ontriton.io:443"] {
+            assert!(check_owner_image(&format!("{other}/other/app@{d}"), "acct", r).is_err());
+            assert!(in_registry(
+                &Reference::parse(&format!("{other}/a/b:1")).unwrap(),
+                r
+            ));
+        }
+        let port = Reference::parse("registry.ontriton.io:444/a/b:1").unwrap();
+        assert!(!in_registry(&port, r));
     }
 }

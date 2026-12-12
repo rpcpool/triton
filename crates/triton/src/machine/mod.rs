@@ -6,7 +6,7 @@ use anyhow::bail;
 use serde_json::json;
 
 pub mod api;
-mod apicred;
+pub(crate) mod apicred;
 pub(crate) mod attest;
 pub mod config;
 mod create;
@@ -15,7 +15,7 @@ pub mod initdata;
 mod kbs;
 mod policy;
 mod push;
-mod registry;
+pub(crate) mod registry;
 mod render;
 mod start;
 pub mod store;
