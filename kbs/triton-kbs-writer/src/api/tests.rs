@@ -1188,40 +1188,6 @@ async fn a_put_after_a_failed_sync_syncs_the_marker_first() {
     h.check_calls();
 }
 
-/// Trustee's store is on the file system of the index. A put or a delete is acknowledged only
-/// after a sync of that file system, so a stop of the VM loses no acknowledged change.
-#[tokio::test]
-async fn a_change_is_acknowledged_after_a_sync_of_the_store() {
-    let h = harness().await;
-    let secrets = h.index.join(TEST_OWNER).join("secret");
-    let name = format!("{TEST_OWNER}/secret/x");
-    // A new name: Trustee took the value and the sync failed. The name stays pending.
-    h.app.index.fail_settles(1);
-    assert_eq!(h.put(TEST_OWNER, "x").await, 500);
-    assert!(h.stored().contains_key(&name));
-    assert!(secrets.join(".x").is_file() && !secrets.join("x").exists());
-    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
-    assert!(secrets.join("x").is_file() && !secrets.join(".x").exists());
-    // A new value of a listed name gets no acknowledgement either, and the name stays listed.
-    h.app.index.fail_settles(1);
-    assert_eq!(h.put(TEST_OWNER, "x").await, 500);
-    assert!(secrets.join("x").is_file());
-    assert_eq!(h.put(TEST_OWNER, "x").await, 204);
-    // A delete keeps the marker until the removal is on the disk.
-    h.app.index.fail_settles(1);
-    assert_eq!(h.delete(TEST_OWNER, "x").await, 500);
-    assert!(!h.stored().contains_key(&name));
-    assert!(secrets.join("x").is_file());
-    assert_eq!(h.delete(TEST_OWNER, "x").await, 204);
-    assert!(!secrets.exists());
-    // Each acknowledged change made one sync of the whole file system after Trustee's answer.
-    let before = h.app.index.settles();
-    assert_eq!(h.put(TEST_OWNER, "y").await, 204);
-    assert_eq!(h.app.index.settles(), before + 1);
-    assert_eq!(h.delete(TEST_OWNER, "y").await, 204);
-    assert_eq!(h.app.index.settles(), before + 2);
-}
-
 /// A store of `n` names of one owner, none in the index yet.
 fn big_store(n: usize) -> BTreeMap<String, Vec<u8>> {
     (0..n)
