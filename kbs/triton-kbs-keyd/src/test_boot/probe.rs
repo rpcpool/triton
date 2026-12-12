@@ -817,6 +817,22 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     expect("put of 64 KiB + 1", &r, 413)?;
     let r = client.tls("PUT", &path("image-kek", "k"), &h, "x").await?;
     expect("put of an unknown type", &r, 404)?;
+    // An image key is exactly 32 bytes. The key goes again, so the lists below stay as they are.
+    let image_key = "k".repeat(32);
+    for (what, value) in [("31", &image_key[1..]), ("33", &*format!("{image_key}k"))] {
+        let r = client
+            .tls("PUT", &path("image-key", "default"), &h, value)
+            .await?;
+        expect(&format!("put of an image key of {what} bytes"), &r, 400)?;
+    }
+    let r = client
+        .tls("PUT", &path("image-key", "default"), &h, &image_key)
+        .await?;
+    expect("put image-key/default", &r, 204)?;
+    let r = client
+        .tls("DELETE", &path("image-key", "default"), &h, "")
+        .await?;
+    expect("delete image-key/default", &r, 204)?;
 
     // The admin token writes and lists, but reads no value and reaches no other admin path.
     let pem = std::fs::read_to_string(Path::new(config::ADMIN_DIR).join("writer.key"))

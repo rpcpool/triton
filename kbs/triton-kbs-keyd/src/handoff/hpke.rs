@@ -43,8 +43,10 @@ fn hpke_suite() -> Vec<u8> {
 
 fn labeled_extract(suite: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> Zeroizing<Vec<u8>> {
     let ikm = Zeroizing::new([b"HPKE-v1".as_slice(), suite, label, ikm].concat());
-    let (prk, _) = Hkdf::<Sha384>::extract(Some(salt), &ikm);
-    Zeroizing::new(prk.to_vec())
+    let (mut prk, _) = Hkdf::<Sha384>::extract(Some(salt), &ikm);
+    let out = Zeroizing::new(prk.to_vec());
+    zeroize::Zeroize::zeroize(prk.as_mut_slice());
+    out
 }
 
 fn labeled_expand(
@@ -175,6 +177,15 @@ mod tests {
 
     fn key(byte: u8) -> SecretKey {
         SecretKey::from_slice(&[byte; 48]).unwrap()
+    }
+
+    /// The AES round keys and the hash states of HKDF wipe themselves when they drop.
+    #[test]
+    fn the_cipher_and_the_hash_states_are_wiped_on_drop() {
+        fn wiped<T: zeroize::ZeroizeOnDrop>() {}
+        wiped::<aes::Aes256>();
+        wiped::<Sha384>();
+        wiped::<sha2::Sha256>();
     }
 
     const INFO: &[u8] = b"triton-kbs/v1 handoff test info";

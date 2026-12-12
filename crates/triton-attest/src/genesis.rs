@@ -399,7 +399,7 @@ pub(crate) fn raw_tbs(cert_der: &[u8]) -> x509_cert::der::Result<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn doc() -> GenesisDoc {

@@ -524,6 +524,10 @@ fn boot_checked(
     })
 }
 
+/// The highest generation that a slot without a valid seal may set for the next commit. Any
+/// host can write such a slot, and every later commit needs a generation above the last.
+pub const UNSEALED_GENERATION_MAX: u64 = u64::MAX / 2;
+
 /// Boots a disk with the transfer seal `adopt` of a receiver. The seal wins when it opens
 /// and holds a later generation than every slot that opens: this boot then checks the chain,
 /// stores it and commits the state to a header slot. Any other seal is ignored with a line.
@@ -537,6 +541,7 @@ pub fn start_adopting(
     min_tcb: &Tcb,
     adopt: &crate::handoff::adopt::Adopt,
     roots: &Roots,
+    known: &[triton_attest::authority::Descriptor],
     series: Option<&str>,
 ) -> Result<Booted> {
     use crate::handoff::receive::TRANSFER_GENERATION;
@@ -592,7 +597,17 @@ pub fn start_adopting(
     let record = load_genesis_record(dir, &state.tmk)?;
     // The adopted series is the one in the record. A host label for another one writes nothing.
     check_series(&record.doc, series)?;
-    let chain = crate::handoff::adopt::check_chain(&adopt.chain, &record.hash()?, &state, roots)?;
+    let approvers = crate::handoff::adopt::Approvers {
+        genesis: record.doc.handoff_authority.clone(),
+        known: known.to_vec(),
+    };
+    let chain = crate::handoff::adopt::check_chain(
+        &adopt.chain,
+        &record.hash()?,
+        &state,
+        roots,
+        &approvers,
+    )?;
     // The stored chain stays until the slot is durable.
     crate::handoff::adopt::stage_chain(dir, &chain)?;
     // The slot that opens stays. Otherwise the slot with the older generation goes.
@@ -618,7 +633,7 @@ pub fn start_adopting(
         None => generations
             .iter()
             .map(|(_, g)| *g)
-            .filter(|g| *g < u64::MAX)
+            .filter(|g| *g <= UNSEALED_GENERATION_MAX)
             .max()
             .unwrap_or(0),
     };

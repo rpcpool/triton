@@ -101,6 +101,8 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
             allow(&c, &[OWNER, "secret", &"a".repeat(63)]),
             "{generation}"
         );
+        assert!(allow(&c, &[OWNER, "image-key", "default"]), "{generation}");
+        assert!(allow(&c, &[OWNER, "image-key", "v2"]), "{generation}");
     }
     let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
     for launch in m.as_object().unwrap().values() {
@@ -127,9 +129,12 @@ fn another_owner_is_denied() {
     let c = genoa();
     let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
     assert!(!allow(&c, &[other, "registry", "auth"]));
+    assert!(!allow(&c, &[other, "image-key", "default"]));
     let mut c = genoa();
     c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = json!(other);
     assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+    assert!(!allow(&c, &[OWNER, "image-key", "default"]));
+    assert!(allow(&c, &[other, "image-key", "default"]));
 }
 
 #[test]
@@ -237,6 +242,12 @@ fn bad_paths_are_denied() {
     let long = "a".repeat(64);
     for path in [
         &[OWNER, "image-kek", "k1"][..],
+        &[OWNER, "image", "k1"],
+        &[OWNER, "image-keys", "k1"],
+        &[OWNER, "Image-key", "k1"],
+        &[OWNER, "image-key", "Upper"],
+        &[OWNER, "image-key"],
+        &[OWNER, "image-key", "default", "x"],
         &[OWNER, "Secret", "k1"],
         &[OWNER, "secret", "Upper"],
         &[OWNER, "secret", ".hidden"],

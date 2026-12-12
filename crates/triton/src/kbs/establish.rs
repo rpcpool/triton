@@ -758,7 +758,7 @@ mod tests {
         let link = Link {
             accept_report: report(handoff.accept_report_data().unwrap(), 0x22),
             accept_vcek: testing::VCEK_DER.to_vec(),
-            approval: signature.to_bytes().to_vec(),
+            approval: signature.normalize_s().to_bytes().to_vec(),
             entry: entry.canonical_json().unwrap(),
             record: handoff.canonical_json().unwrap(),
             report: report(handoff.grant_report_data().unwrap(), 0x11),

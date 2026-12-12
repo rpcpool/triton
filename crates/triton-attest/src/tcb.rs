@@ -70,6 +70,17 @@ impl Tcb {
             && self.microcode >= minimum.microcode
     }
 
+    /// The lower value of each component. `fmc` stays only when both have one.
+    pub fn lowest(&self, other: &Tcb) -> Tcb {
+        Tcb {
+            bootloader: self.bootloader.min(other.bootloader),
+            tee: self.tee.min(other.tee),
+            snp: self.snp.min(other.snp),
+            microcode: self.microcode.min(other.microcode),
+            fmc: self.fmc.zip(other.fmc).map(|(a, b)| a.min(b)),
+        }
+    }
+
     /// Parses a raw 8-byte TCB_VERSION. It rejects nonzero reserved bytes.
     /// Pre-Turin: 0 bootloader, 1 tee, 2..6 reserved, 6 snp, 7 microcode.
     /// Turin: 0 fmc, 1 bootloader, 2 tee, 3 snp, 4..7 reserved, 7 microcode.
