@@ -488,6 +488,38 @@ pub fn settle(
     }
 }
 
+/// Everything held now: the copy under `root` as another run may have left it, joined with
+/// `held` of this run. A copy that is missing, unreadable or unverified stops the run.
+pub fn reread(key: &Key, url: &str, root: &Path, held: &Held) -> anyhow::Result<Held> {
+    let dir = root.join(key.folder()?);
+    let path = dir.join(FILE);
+    let gone = || {
+        format!(
+            "cannot read {} again, the verified copy of the trust document {url} that this \
+             run stands on. Run the command again",
+            path.display()
+        )
+    };
+    let lock = std::fs::File::open(dir.join(LOCK)).with_context(gone)?;
+    lock.lock().with_context(gone)?;
+    let state: State =
+        serde_json::from_slice(&std::fs::read(&path).with_context(gone)?).with_context(gone)?;
+    let (_, copy) = verified(key, &state.signed, &state.signature, url).with_context(gone)?;
+    let mut now = state.held;
+    now.absorb(&copy, &path, url)?;
+    let own = Signed {
+        genesis: held.genesis.clone(),
+        min_generation: held.min_generation.clone(),
+        min_tcb: held.min_tcb.clone(),
+        not_after: None,
+        revoked: held.revoked.iter().cloned().collect(),
+        seq: state.seq,
+        v: 1,
+    };
+    now.absorb(&own, &path, url)?;
+    Ok(now)
+}
+
 /// What a newer signed part must keep from `previous`. The offline tool checks it.
 pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
     ensure!(

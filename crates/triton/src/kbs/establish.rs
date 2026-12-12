@@ -172,7 +172,7 @@ pub(super) async fn run(
     if let Some(pin) = args.genesis.as_deref().filter(|g| !g.is_empty()) {
         triton_attest::genesis::parse_pin(pin).context("--genesis")?;
     }
-    let mut revocations = Revocations::of(ground.revoked)?;
+    let compiled = Revocations::of(ground.revoked)?;
     let file = config::load(&ground.config)?;
     // A build with a key reads the signed part first. A build without one reads only the hint.
     let trust_url = ground.trust_url.as_str();
@@ -183,9 +183,6 @@ pub(super) async fn run(
         }
         None => (trust::Held::default(), None),
     };
-    let tags: Vec<&str> = held.revoked.iter().map(String::as_str).collect();
-    revocations.add(&Revocations::of(&tags)?);
-    let minimums = held.minimums()?;
     let local = series::local(
         args.series.as_deref(),
         args.url.as_deref(),
@@ -209,42 +206,58 @@ pub(super) async fn run(
     let mut session = net.session(&url).await?;
     verify::check_host(&url, &session.leaves)?;
     let releases = accepted(&mut session, &args.releases, net).await?;
-    let policy = Policy {
-        releases: &releases,
-        revocations: &revocations,
-        floor: ground.floor,
-        signed: &minimums,
-        raise: args.min_tcb.unwrap_or_default(),
-    };
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
     let kds = match record.vcek {
         Some(_) => None,
         None => Some(net.kds_vcek(&record.report).await?),
     };
-    let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
-    checked.url = url;
-    series::check_target(&target, &checked.series)?;
-    let pin = series::resolve_pin(
-        args.genesis.as_deref(),
-        file.kbs_genesis.as_ref(),
-        &ground.config,
-        &checked.series,
-        &[ground.pins, &held.pins()].concat(),
-    )?;
-    verify::check_pin(
-        &checked.series,
-        &checked.genesis,
-        pin.as_ref(),
-        &ground.config,
-    )?;
-    if let Some(min) = held.min_generation.get(&checked.series) {
-        anyhow::ensure!(
-            checked.generation >= *min,
-            "the KBS of series {} is at generation {}, below the minimum generation {min} of \
-             the trust document",
-            checked.series,
-            checked.generation
-        );
+    // Every rule that reads the signed data, with no network read.
+    let judge = |held: &trust::Held| -> anyhow::Result<Checked> {
+        let mut revocations = compiled.clone();
+        let tags: Vec<&str> = held.revoked.iter().map(String::as_str).collect();
+        revocations.add(&Revocations::of(&tags)?);
+        let minimums = held.minimums()?;
+        let policy = Policy {
+            releases: &releases,
+            revocations: &revocations,
+            floor: ground.floor,
+            signed: &minimums,
+            raise: args.min_tcb.unwrap_or_default(),
+        };
+        let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
+        checked.url = url.clone();
+        series::check_target(&target, &checked.series)?;
+        let pin = series::resolve_pin(
+            args.genesis.as_deref(),
+            file.kbs_genesis.as_ref(),
+            &ground.config,
+            &checked.series,
+            &[ground.pins, &held.pins()].concat(),
+        )?;
+        verify::check_pin(
+            &checked.series,
+            &checked.genesis,
+            pin.as_ref(),
+            &ground.config,
+        )?;
+        if let Some(min) = held.min_generation.get(&checked.series) {
+            anyhow::ensure!(
+                checked.generation >= *min,
+                "the KBS of series {} is at generation {}, below the minimum generation {min} of \
+                 the trust document",
+                checked.series,
+                checked.generation
+            );
+        }
+        Ok(checked)
+    };
+    let mut checked = judge(&held)?;
+    // Another run may have stored a newer document since this run read its own.
+    if let Some(key) = &ground.trust_key {
+        let now = trust::reread(key, trust_url, &ground.trust, &held)?;
+        if now != held {
+            checked = judge(&now)?;
+        }
     }
     verify::commit(&mut checked, &ground.floors, wanted)?;
     Ok(checked)
@@ -301,6 +314,8 @@ mod tests {
         /// The body of the trust document. None: the read fails.
         document: RefCell<Option<Vec<u8>>>,
         calls: RefCell<Vec<String>>,
+        /// What another process does while this run talks to the KBS.
+        meanwhile: RefCell<Option<Box<dyn FnOnce()>>>,
     }
 
     impl Fake {
@@ -318,6 +333,7 @@ mod tests {
                     .collect(),
                 document: RefCell::new(Some(br#"{"series":"a"}"#.to_vec())),
                 calls: RefCell::new(Vec::new()),
+                meanwhile: RefCell::new(None),
             }
         }
 
@@ -335,6 +351,9 @@ mod tests {
 
         async fn session(&self, url: &str) -> anyhow::Result<Session> {
             self.calls.borrow_mut().push(format!("session {url}"));
+            if let Some(act) = self.meanwhile.borrow_mut().take() {
+                act();
+            }
             Ok(self.session.clone())
         }
 
@@ -1022,6 +1041,7 @@ mod tests {
         net.calls.borrow_mut().clear();
         run_fixture(&series_a(), &net, &ground).await.unwrap();
         assert!(!net.calls().contains(&"trust document".to_owned()));
+        assert!(!ground.trust.exists());
     }
 
     #[tokio::test]
@@ -1071,6 +1091,109 @@ mod tests {
         signed.min_tcb.insert("milan".into(), low);
         let (ground, net) = with_trust(dir.path(), &signed);
         run_fixture(&series_a(), &net, &ground).await.unwrap();
+    }
+
+    /// Another process stores `signed` as a newer trust document during the next run.
+    fn store_meanwhile(net: &Fake, ground: &Ground, signed: &trust::Signed) {
+        let (body, root) = (trust::tests::body(signed), ground.trust.clone());
+        let url = ground.trust_url.clone();
+        *net.meanwhile.borrow_mut() = Some(Box::new(move || {
+            trust::settle(Ok(body), &trust::tests::key(), &url, &root, NOW).unwrap();
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_document_that_another_run_stores_meanwhile_binds_this_run() {
+        let stops = async |edit: fn(&mut trust::Signed), want: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+            let mut newer = signed_pin(2);
+            edit(&mut newer);
+            store_meanwhile(&net, &ground, &newer);
+            let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+            // Nothing is committed, and the run makes no call after its verification.
+            assert!(!ground.floors.exists(), "{want}");
+            assert_eq!(net.calls().last().unwrap(), &format!("release {V1}"));
+        };
+        stops(|s| s.revoked = vec![V1.into()], "kbs-v0.1.0 is revoked").await;
+        stops(
+            |s| _ = s.min_generation.insert("a".into(), 1),
+            "the KBS of series a is at generation 0, below the minimum generation 1 of the trust document",
+        )
+        .await;
+        stops(
+            |s| {
+                let min = trust::Min {
+                    bl: 0,
+                    fmc: None,
+                    snp: 0,
+                    tee: 0,
+                    ucode: testing::TCB.microcode + 1,
+                };
+                _ = s.min_tcb.insert("milan".into(), min);
+            },
+            "is below the minimum",
+        )
+        .await;
+        // A signed pin of another genesis arrives while the run stands on the config pin.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1));
+        pin_in_config(&ground, &fixture_genesis());
+        let mut newer = trust::tests::signed(2);
+        newer.genesis.insert("a".into(), OTHER.into());
+        store_meanwhile(&net, &ground, &newer);
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string().contains("the signed trust document pins"),
+            "{err}"
+        );
+        assert!(!ground.floors.exists());
+        // The same document, and a newer one that forbids nothing here, change nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+        store_meanwhile(&net, &ground, &signed_pin(1));
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        let mut newer = signed_pin(2);
+        newer.revoked = vec![V2.into()];
+        newer.min_generation.insert("b".into(), 9);
+        store_meanwhile(&net, &ground, &newer);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert!(ground.floors.exists());
+    }
+
+    /// The copy of the one trust root under `root`.
+    fn copy_in(root: &Path) -> std::path::PathBuf {
+        let folder = std::fs::read_dir(root).unwrap().next().unwrap();
+        folder.unwrap().path().join("trust.json")
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_is_gone_or_damaged_at_the_end_stops_the_run() {
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 3] = [
+            ("removed", |path| std::fs::remove_file(path).unwrap()),
+            ("cut", |path| std::fs::write(path, b"{").unwrap()),
+            // Another signed part under the signature of the stored one.
+            ("unsigned", |path| {
+                let text = std::fs::read_to_string(path).unwrap();
+                let mut state: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let other = trust::tests::body(&trust::tests::signed(9));
+                let other: serde_json::Value = serde_json::from_slice(&other).unwrap();
+                state["signed"] = other["signed"].clone();
+                std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
+            }),
+        ];
+        for (name, damage) in damages {
+            let dir = tempfile::tempdir().unwrap();
+            let (ground, net) = with_trust(dir.path(), &signed_pin(1));
+            let root = ground.trust.clone();
+            *net.meanwhile.borrow_mut() = Some(Box::new(move || damage(&copy_in(&root))));
+            let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+            let want = format!("cannot read {} again", copy_in(&ground.trust).display());
+            assert!(err.to_string().starts_with(&want), "{name}: {err:#}");
+            assert!(!ground.floors.exists(), "{name}");
+        }
     }
 
     #[tokio::test]
