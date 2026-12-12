@@ -1,14 +1,17 @@
 //! Runs genpolicy of the pinned Kata release over a rendered Pod, so the customer writes the
 //! agent policy on their own machine. genpolicy is part of this binary and runs as a child.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
 
 use super::initdata::{self, InitData};
 use super::registry::GenpolicyAuth;
+
+mod child;
+pub use child::invoked_as_child;
 
 /// The Kata release of the genpolicy crate in `Cargo.toml` and of the files in `kata/`.
 pub const KATA_VERSION: &str = "4.2.0";
@@ -20,10 +23,6 @@ const RULES: &str = include_str!("kata/rules.rego");
 const SETTINGS: &str = include_str!("kata/genpolicy-settings.json");
 /// The genpolicy settings drop-in for the scheduler's k3s cluster.
 const K3S_SETTINGS: &str = include_str!("k3s.json");
-/// The name that this binary runs genpolicy under, as the first word of its arguments.
-const CHILD_NAME: &str = "genpolicy";
-/// The child gets no variable with this prefix: the API token and the other CLI settings.
-const OWN_ENV_PREFIX: &str = "TRITON_";
 
 /// The images that genpolicy pulls besides the machine's: the pause image of the settings.
 pub fn other_images() -> anyhow::Result<Vec<String>> {
@@ -34,15 +33,6 @@ pub fn other_images() -> anyhow::Result<Vec<String>> {
         .and_then(|op| op["value"].as_str())
         .context("the genpolicy settings name no pause image")?;
     Ok(vec![pause.to_owned()])
-}
-
-/// True when this process is the genpolicy child that [`Tools::run`] starts.
-pub fn invoked_as_child() -> bool {
-    is_child_name(std::env::args_os().next().as_deref())
-}
-
-fn is_child_name(arg0: Option<&OsStr>) -> bool {
-    arg0 == Some(OsStr::new(CHILD_NAME))
 }
 
 /// The genpolicy entry point: the upstream program over this process's arguments.
@@ -65,13 +55,6 @@ pub async fn child_main() -> ExitCode {
     }
 }
 
-/// The variables of `parent` that the genpolicy child gets: all but the CLI's own.
-fn child_env(
-    parent: impl Iterator<Item = (OsString, OsString)>,
-) -> impl Iterator<Item = (OsString, OsString)> {
-    parent.filter(|(name, _)| !name.to_string_lossy().starts_with(OWN_ENV_PREFIX))
-}
-
 /// The program that runs as genpolicy.
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -79,13 +62,9 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// This binary. Linux starts the running file itself, whatever its path now holds.
+    /// This binary, which starts as genpolicy under that name.
     pub fn own() -> anyhow::Result<Self> {
-        let program = if cfg!(target_os = "linux") {
-            PathBuf::from("/proc/self/exe")
-        } else {
-            std::env::current_exe().context("find the triton binary")?
-        };
+        let program = child::own_program().context("find the triton binary")?;
         Ok(Self { program })
     }
 
@@ -118,20 +97,16 @@ impl Tools {
         let rules = work.join(RULES_FILE);
         std::fs::write(&rules, RULES)?;
         std::fs::write(work.join(INITDATA_FILE), initdata)?;
-        let mut command = tokio::process::Command::new(&self.program);
+        let command = child::command(&self.program, work, parent_env);
+        let mut command = tokio::process::Command::from(command);
         command
-            .arg0(CHILD_NAME)
-            .current_dir(work)
             .arg(format!("--initdata-path={INITDATA_FILE}"))
             .arg("-y")
             .arg("pod.yaml")
             .arg("-p")
             .arg(&rules)
             .arg("-j")
-            .arg(&settings)
-            .stdin(Stdio::null())
-            .env_clear()
-            .envs(child_env(parent_env));
+            .arg(&settings);
         if let Some(auth) = auth {
             command.env("DOCKER_CONFIG", docker_config(work, auth)?);
         }
@@ -188,6 +163,8 @@ pub fn annotation(yaml: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use sha2::{Digest as _, Sha384};
 
     use super::*;
@@ -223,7 +200,7 @@ mod tests {
 
     #[test]
     fn only_the_exact_name_genpolicy_is_the_child() {
-        let child = |arg0: &str| is_child_name(Some(OsStr::new(arg0)));
+        let child = |arg0: &str| child::is_child_name(Some(OsStr::new(arg0)));
         assert!(child("genpolicy"));
         for other in [
             "triton",
@@ -234,7 +211,14 @@ mod tests {
         ] {
             assert!(!child(other), "{other:?}");
         }
-        assert!(!is_child_name(None));
+        assert!(!child::is_child_name(None));
+    }
+
+    #[test]
+    fn the_program_that_starts_as_genpolicy_is_this_one() {
+        let own = std::fs::canonicalize(Tools::own().unwrap().program).unwrap();
+        let running = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+        assert_eq!(own, running);
     }
 
     fn fallback() -> crate::machine::apicred::ApiCredential {
@@ -281,7 +265,7 @@ mod tests {
         let script = "#!/bin/sh\nprintf '%s' \"${DOCKER_CONFIG-unset}\" > seen-dir\n\
                       cat docker/config.json > seen-config 2>/dev/null\n\
                       /usr/bin/env > seen-env\nprintf '%s\\n' \"$@\" > seen-args\n\
-                      cat <&0 > seen-stdin\nexit 1\n";
+                      [ /dev/stdin -ef /dev/null ] && echo none > seen-stdin\nexit 1\n";
         let bin = tools_dir.path().join("genpolicy");
         write_script(&bin, script);
         let tools = Tools { program: bin };
@@ -315,7 +299,7 @@ mod tests {
             assert_eq!(read("settings/genpolicy-settings.d/k3s.json"), K3S_SETTINGS);
             assert_eq!(
                 (read("initdata.toml"), read("seen-stdin")),
-                ("init".into(), String::new())
+                ("init".into(), "none\n".into())
             );
             (seen, work)
         };

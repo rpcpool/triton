@@ -5,8 +5,14 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// The module that `machine create` starts the child with.
+#[allow(dead_code)]
+#[path = "../src/machine/genpolicy/child.rs"]
+mod child;
+
 const RULES: &str = include_str!("../src/machine/kata/rules.rego");
 const SETTINGS: &str = include_str!("../src/machine/kata/genpolicy-settings.json");
+const FLAGS: [&str; 5] = ["-p", "rules.rego", "-j", "settings.json", "-y"];
 const CONFIG_MAP: &str = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  k: v\n";
 
 fn start(arg0: &str, args: &[&str], dir: &Path) -> Output {
@@ -38,13 +44,27 @@ fn only_the_name_genpolicy_starts_genpolicy() {
 }
 
 #[test]
+fn the_cli_starts_this_binary_as_genpolicy_in_the_work_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("in.yaml"), CONFIG_MAP).unwrap();
+    std::fs::write(dir.path().join("rules.rego"), RULES).unwrap();
+    std::fs::write(dir.path().join("settings.json"), SETTINGS).unwrap();
+    let cli = Path::new(env!("CARGO_BIN_EXE_triton"));
+    let mut command = child::command(cli, dir.path(), std::env::vars_os());
+    let out = command.args(FLAGS).arg("in.yaml").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let written = std::fs::read_to_string(dir.path().join("in.yaml")).unwrap();
+    assert!(written.starts_with("---"), "{written}");
+}
+
+#[test]
 fn the_child_runs_genpolicy_over_the_files_of_its_folder() {
     let dir = tempfile::tempdir().unwrap();
     let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();
     write("rules.rego", RULES);
     write("settings.json", SETTINGS);
     write("in.yaml", CONFIG_MAP);
-    let flags = ["-p", "rules.rego", "-j", "settings.json", "-y"];
+    let flags = FLAGS;
     let out = start(
         "genpolicy",
         &[&flags[..], &["in.yaml"]].concat(),
