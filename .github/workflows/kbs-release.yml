@@ -32,6 +32,7 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
       publish: ${{ steps.tag.outputs.publish }}
+      tag_object: ${{ steps.tag.outputs.tag_object }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -74,6 +75,7 @@ jobs:
             fi
             # A release tag is an annotated tag with a signature that GitHub verifies, on the commit at the tip of main.
             ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
+            echo "tag_object=$(jq -r .object.sha <<<"$ref")" >> "$GITHUB_OUTPUT"
             if [ "$(jq -r .object.type <<<"$ref")" != tag ]; then
               echo "::error::$tag is a lightweight tag; push a signed annotated tag"
               exit 1
@@ -81,6 +83,11 @@ jobs:
             tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$(jq -r .object.sha <<<"$ref")")
             if [ "$(jq -r .verification.verified <<<"$tag_object")" != true ]; then
               echo "::error::GitHub does not verify the signature of $tag: $(jq -r .verification.reason <<<"$tag_object")"
+              exit 1
+            fi
+            # The signature covers the name in the object, so that name must be the ref name.
+            if [ "$(jq -r .tag <<<"$tag_object")" != "$tag" ]; then
+              echo "::error::the tag object of $tag is signed as $(jq -r .tag <<<"$tag_object")"
               exit 1
             fi
             test "$(jq -r .object.sha <<<"$tag_object")" = "$GITHUB_SHA"
@@ -562,6 +569,7 @@ jobs:
     env:
       TAG: ${{ needs.validate.outputs.tag }}
       PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      TAG_OBJECT: ${{ needs.validate.outputs.tag_object }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -574,6 +582,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The tag must still be the signed tag object that the first job checked.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")
+          now=$(jq -r .object.sha <<<"$ref")
+          if [ -z "$TAG_OBJECT" ] || [ "$now" != "$TAG_OBJECT" ]; then
+            echo "::error::$TAG moved during the release: it was $TAG_OBJECT and is $now"
+            exit 1
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$now" --jq .object.sha)
+          test "$commit" = "$GITHUB_SHA"
           flags=(--verify-tag --latest=false --title "$TAG" --notes-file release/notes/release-notes.md)
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" release/assets/*
