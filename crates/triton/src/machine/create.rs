@@ -60,10 +60,10 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     push::check_owner_image(&args.image, &owner, &registry)?;
     let id = template::new_id()?;
     let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref().map(|r| &r.kbs))?;
-    let tpl = client
-        .pod_template()
+    // The scheduler renders the Pod, so its template must be the one the policy is made for.
+    template::check_api(client)
         .await
-        .context("get the pod template")?;
+        .context("check the pod template")?;
     let stores = kbs.as_ref().filter(|r| r.kbs.registry_auth);
     let pull = local_pull(client, stores.is_some()).await?;
     let resolver = Resolver::new()?;
@@ -80,7 +80,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     let tools = args.tools.tools().await?;
     let render::Rendered { init, pod_yaml } = render::init_data(
         &tools,
-        &tpl.template,
         &template::Values {
             id: &id,
             owner: template::OWNER_STAND_IN,

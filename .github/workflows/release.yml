@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/release.yml
+      - .github/zig-requirements.txt
       - .goreleaser.yaml
   workflow_dispatch:
     inputs:
@@ -118,14 +119,23 @@ jobs:
           set -euo pipefail
           rustup show active-toolchain || rustup toolchain install
           rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
-          pip install --user ziglang==0.14.0
+          pip install --user --require-hashes -r .github/zig-requirements.txt
           cargo install --locked cargo-zigbuild@0.24.1
 
-      - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
-        with:
-          install-only: true
-          # The same version as .github/workflows/goreleaser-check.yml.
-          version: v2.20.5
+      - name: Install GoReleaser
+        # The same version as .github/workflows/goreleaser-check.yml. The release's checksums.txt lists
+        # this archive with the SHA-256 ec0820f2...89fa7f; the SHA-384 is of the same bytes.
+        env:
+          GORELEASER_VERSION: v2.20.5
+          GORELEASER_SHA384: f735384935d8e207acb35e878c883561017b44dbf1088d7a0ecebffecd9ad5637c1a3e80529e3b32fa28604413626f95
+        run: |
+          set -euo pipefail
+          asset=goreleaser_Linux_x86_64.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/goreleaser/goreleaser/releases/download/$GORELEASER_VERSION/$asset"
+          echo "$GORELEASER_SHA384  $RUNNER_TEMP/$asset" | sha384sum -c -
+          mkdir "$RUNNER_TEMP/goreleaser"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/goreleaser" goreleaser
+          echo "$RUNNER_TEMP/goreleaser" >> "$GITHUB_PATH"
 
       - name: Build with GoReleaser
         env:

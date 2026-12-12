@@ -81,10 +81,10 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     // `create` names the owner from the scheduler, so the record's owner rebuilds the same claim.
     let owner = (!m.owner.is_empty()).then_some(m.owner.as_str());
     let base = kbs::initdata_toml(&m.id, owner, kbs.as_ref().map(|r| &r.kbs))?;
-    let tpl = client
-        .pod_template()
-        .await
-        .context("get the pod template")?;
+    // The report compares against the CLI's own template, whatever the API serves.
+    if let Err(e) = template::check_api(client).await {
+        eprintln!("note: {e:#}");
+    }
     let tools = args.tools.tools().await?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
     let own = Reference::parse(&m.spec.image)
@@ -100,7 +100,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .await?;
     let local = render::init_data(
         &tools,
-        &tpl.template,
         &template::Values {
             id: &m.id,
             owner: template::OWNER_STAND_IN,
@@ -172,9 +171,24 @@ fn text(v: &Value) -> String {
     }
 }
 
-/// A line diff from the longest common subsequence: `-` running only, `+` local only.
+/// The most table cells of the line diff: 16 MiB. The scheduler chooses the running text.
+const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
+
+/// A line diff: `-` running only, `+` local only. It is the shortest one, from the longest
+/// common subsequence, unless the changed part needs more than [`MAX_DIFF_CELLS`].
 pub fn line_diff(running: &str, local: &str) -> String {
     let (a, b): (Vec<&str>, Vec<&str>) = (running.lines().collect(), local.lines().collect());
+    // The lines that both texts start and end with take no part in the table.
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[head..], &b[head..]);
+    let tail = a.iter().rev().zip(b.iter().rev());
+    let tail = tail.take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
+    let line = |sign: char, l: &&str| format!("{sign}{l}\n");
+    if (a.len() + 1).saturating_mul(b.len() + 1) > MAX_DIFF_CELLS {
+        let gone = a.iter().map(|l| line('-', l));
+        return gone.chain(b.iter().map(|l| line('+', l))).collect();
+    }
     let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
     for i in (0..a.len()).rev() {
         for j in (0..b.len()).rev() {
@@ -190,10 +204,10 @@ pub fn line_diff(running: &str, local: &str) -> String {
         if i < a.len() && j < b.len() && a[i] == b[j] {
             (i, j) = (i + 1, j + 1);
         } else if j == b.len() || (i < a.len() && lcs[i + 1][j] >= lcs[i][j + 1]) {
-            out.push_str(&format!("-{}\n", a[i]));
+            out.push_str(&line('-', &a[i]));
             i += 1;
         } else {
-            out.push_str(&format!("+{}\n", b[j]));
+            out.push_str(&line('+', &b[j]));
             j += 1;
         }
     }
@@ -292,5 +306,32 @@ mod tests {
         assert_eq!(line_diff("a\nb\nc\n", "a\nc\nd\n"), "-b\n+d\n");
         assert_eq!(line_diff("", "x"), "+x\n");
         assert_eq!(line_diff("x\ny", "x\ny"), "");
+        assert_eq!(line_diff("a\nb\nc", "a\nx\nc"), "-b\n+x\n");
+        assert_eq!(line_diff("a\na\na", "a\na"), "-a\n");
+        assert_eq!(line_diff("a\nb", "b\na"), "-a\n+a\n");
+    }
+
+    #[test]
+    fn a_large_diff_takes_bounded_memory() {
+        let lines = |n: usize, prefix: &str| -> String {
+            (0..n).map(|i| format!("{prefix}{i}\n")).collect()
+        };
+        // Equal texts of any size, and a small change inside a large text, keep the short diff.
+        let big = lines(300_000, "l");
+        assert_eq!(line_diff(&big, &big), "");
+        let changed = format!("{big}new\n{big}");
+        assert_eq!(line_diff(&format!("{big}{big}"), &changed), "+new\n");
+        // 3000 common lines between changed ends are more than the table may hold.
+        let common = lines(3000, "l");
+        let (running, local) = (format!("s\n{common}e\n"), format!("S\nnew\n{common}E\n"));
+        let want = format!(
+            "-s\n{}-e\n+S\n+new\n{}+E\n",
+            lines(3000, "-l"),
+            lines(3000, "+l")
+        );
+        assert_eq!(line_diff(&running, &local), want);
+        // Texts as large as init-data may be, with no common line, return at once.
+        let (a, b) = (lines(500_000, "a"), lines(500_000, "b"));
+        assert_eq!(line_diff(&a, &b).lines().count(), 1_000_000);
     }
 }

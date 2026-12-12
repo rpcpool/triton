@@ -125,6 +125,8 @@
       serverNameTemplates = "kbs-{series}.ontriton.io";
       # The series label of the scratch genesis in the SNP hardware check.
       snpCheckSeries = "a";
+      # The release tag of this tree. Each build without a test feature compiles it in, so the MEASUREMENT binds it.
+      releaseTag = lib.fileContents ./kbs/RELEASE;
 
       toolchain = import ./kbs/toolchain.nix { inherit pkgs; };
 
@@ -153,10 +155,12 @@
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
       # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
       # `packages` selects the crates; `only` installs one binary; `noRefs` forbids store references.
+      # `release = false` leaves the release tag out; only the INSECURE and diagnostic builds set it.
       mkKbs =
         {
           pname,
           features ? [ ],
+          release ? true,
           test ? false,
           packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check ${noSigstore}",
           only ? null,
@@ -186,7 +190,8 @@
           # Started after the disk opens, separated by `;`. The initrd holds these binaries and configs.
           TRITON_KBS_CHILD = "/sbin/grpc-as --socket 127.0.0.1:50004 --config-file /etc/trustee/as.json; /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer; /sbin/triton-kbs-front";
           TRITON_KBS_SERVER_NAME_TEMPLATES = serverNameTemplates;
-        };
+        }
+        // lib.optionalAttrs release { TRITON_KBS_RELEASE = releaseTag; };
         configurePhase = ''
           runHook preConfigure
           export CARGO_HOME=$NIX_BUILD_TOP/cargo-home
@@ -223,6 +228,10 @@
             else
               "install -m555 -t $out/bin target/${target}/release/${only}"
           }
+          ${lib.optionalString (release && !test) ''
+            # A release binary names the tag of kbs/RELEASE, never the tag of a build without one.
+            if grep -alF kbs-v0.0.0-dev $out/bin/*; then echo "a release binary holds the development tag"; exit 1; fi
+          ''}
           runHook postInstall
         '';
       }
@@ -253,11 +262,13 @@
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
         features = [ "triton-kbs-keyd/insecure-test-boot" ];
+        release = false;
       };
       # The SNP diagnostic init for the SNP hardware check only. It is never released or part of kbs-image.
       kbs-diag = mkKbs {
         pname = "triton-kbs-diag";
         features = [ "triton-kbs-keyd/snp-diag" ];
+        release = false;
       };
       # triton-kbs-check: the launch measurements, the VM image check and the SNP hardware check. It is never measured.
       kbs-check = mkKbs {
@@ -277,6 +288,7 @@
         pname = "triton-kbs-launch-test";
         packages = "-p triton-kbs-launch";
         features = [ "triton-kbs-launch/insecure-tcg" ];
+        release = false;
         only = "triton-kbs-launch-test";
         noRefs = true;
       };

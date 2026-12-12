@@ -1,0 +1,4 @@
+# The zig linker of the CLI release build, for `pip install --require-hashes` on an x86_64 Linux runner.
+# The wheel with this SHA-384 has the SHA-256 that PyPI lists for ziglang 0.14.0, cd7ae02a...9c0210.
+ziglang==0.14.0 \
+    --hash=sha384:56ea3cd6a6427be06031a6281e41cc931c5194f92199078522c8ee4f883cba307f2970fa248e01e64fa7f15443382427

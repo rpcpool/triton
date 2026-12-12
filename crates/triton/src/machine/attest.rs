@@ -25,7 +25,7 @@ const SKEW_SECS: i64 = 60;
 /// The expected MEASUREMENT of a machine created with `vcpus`. Kata adds one vCPU for the VM.
 pub fn measurement(vcpus: u32) -> Option<String> {
     let table: BTreeMap<String, String> = serde_json::from_str(MEASUREMENTS).ok()?;
-    table.get(&(vcpus + 1).to_string()).cloned()
+    table.get(&vcpus.checked_add(1)?.to_string()).cloned()
 }
 
 /// The minimum of the Turin hosts, as the Trustee attestation policy sets it.
@@ -109,9 +109,12 @@ fn pem_keys(text: &str) -> anyhow::Result<Vec<(Option<String>, VerifyingKey)>> {
         let label = &after[..label_end];
         let body_start = label_end + 5;
         let end_marker = format!("-----END {label}-----");
-        let body_end = after
-            .find(&end_marker)
-            .context("PEM block has no END line")?;
+        // The END line comes after the header, so the body is never a reversed range.
+        let body = after.get(body_start..).context("bad PEM header")?;
+        let body_end = body_start
+            + body
+                .find(&end_marker)
+                .context("PEM block has no END line")?;
         let b64: String = after[body_start..body_end]
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -278,17 +281,24 @@ pub fn verify(
         },
     ));
 
-    let iat = claims["iat"].as_i64().unwrap_or(i64::MIN);
-    let exp = claims["exp"].as_i64().unwrap_or(i64::MIN);
-    let fresh = exp > want.now - SKEW_SECS
-        && iat <= want.now + SKEW_SECS
-        && want.now - iat <= want.max_age_secs;
+    // A token without `iat` or `exp` is not fresh, and no sum here may overflow.
+    let (iat, exp) = (claims["iat"].as_i64(), claims["exp"].as_i64());
+    let fresh = iat.zip(exp).is_some_and(|(iat, exp)| {
+        let age = want.now.checked_sub(iat);
+        exp > want.now.saturating_sub(SKEW_SECS)
+            && iat <= want.now.saturating_add(SKEW_SECS)
+            && age.is_some_and(|age| age <= want.max_age_secs)
+    });
+    let shown = |t: Option<i64>| t.map_or("missing".to_owned(), |t| t.to_string());
     checks.push(check(
         "fresh",
         fresh,
         format!(
-            "iat {iat}, exp {exp}, now {}, max age {}s",
-            want.now, want.max_age_secs
+            "iat {}, exp {}, now {}, max age {}s",
+            shown(iat),
+            shown(exp),
+            want.now,
+            want.max_age_secs
         ),
     ));
 
@@ -414,8 +424,8 @@ pub fn verify(
             .as_str()
             .unwrap_or_default()
             .into(),
-        issued_at: iat,
-        expires_at: exp,
+        issued_at: iat.unwrap_or(i64::MIN),
+        expires_at: exp.unwrap_or(i64::MIN),
     };
     Ok((checks, summary))
 }
@@ -537,12 +547,68 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_token_without_a_usable_time_is_not_fresh() {
+        let without = |name: &str| {
+            let mut c = claims();
+            c.as_object_mut().unwrap().remove(name);
+            c
+        };
+        let stale = [
+            without("iat"),
+            without("exp"),
+            patched(&["iat"], json!("soon")),
+            patched(&["iat"], json!(i64::MIN)),
+            patched(&["iat"], json!(i64::MIN + 1)),
+            patched(&["iat"], json!(NOW - 601)),
+            patched(&["iat"], json!(NOW + 61)),
+            patched(&["iat"], json!(i64::MAX)),
+            patched(&["exp"], json!(i64::MIN)),
+            patched(&["exp"], json!(NOW - 60)),
+        ];
+        for c in &stale {
+            let (checks, _) = verify(&token(c), &keys(), &expect()).unwrap();
+            let fresh = checks.iter().find(|c| c.name == "fresh").unwrap();
+            assert_eq!(fresh.outcome, Outcome::Fail, "{} {}", c["iat"], c["exp"]);
+        }
+        let (checks, _) = verify(&token(&without("iat")), &keys(), &expect()).unwrap();
+        let fresh = checks.iter().find(|c| c.name == "fresh").unwrap();
+        assert!(
+            fresh.detail.starts_with("iat missing, exp "),
+            "{}",
+            fresh.detail
+        );
+        // The clock of the caller may sit at either end of the range.
+        for now in [i64::MIN, i64::MAX] {
+            let want = Expect { now, ..expect() };
+            let failed = failed(&token(&claims()), &keys(), &want);
+            assert!(failed.contains(&"fresh"), "{now}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_pem_key_is_an_error() {
+        for text in [
+            "-----BEGIN -----END -----",
+            "-----BEGIN PUBLIC KEY-----END PUBLIC KEY-----",
+            "-----BEGIN PUBLIC KEY-----",
+            "-----BEGIN PUBLIC KEY",
+            "-----BEGIN PUBLIC KEY-----\n!!\n-----END PUBLIC KEY-----",
+            "-----BEGIN X-----\n-----END X-----",
+            "",
+        ] {
+            assert!(BrokerKeys::parse(text.as_bytes()).is_err(), "{text:?}");
+        }
+        BrokerKeys::parse(public_pem(&signing_key(7)).as_bytes()).unwrap();
+    }
+
+    #[test]
     fn measurement_table_uses_vcpus_plus_one() {
         assert_eq!(
             measurement(0).unwrap(),
             "ca559e2d6f39c669559a91461c0ad1e8cdf4548c3fe6affb892a92cdc1418c5284ff779f40dbbd8d6d1b3f83a5f4e4b0"
         );
         assert!(measurement(15).is_some() && measurement(16).is_none());
+        assert!(measurement(u32::MAX).is_none());
     }
 
     #[test]
