@@ -231,7 +231,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         Command::Login(a) => {
             if !a.static_auth {
-                check_helper_api(args.opts.api.as_deref(), std::env::var("TRITON_API").ok())?;
+                let file = machine::config::load(&machine::config::path()?)?;
+                let helper = helper_api(std::env::var("TRITON_API").ok(), &file);
+                check_helper_api(args.opts.api.as_deref(), &helper)?;
             }
             let client = machine::client(&args.opts)?;
             let path = config_path()?;
@@ -316,12 +318,29 @@ fn check_ttl(scope: RegistryScope, ttl: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Login installs credentials only for the default registry, the one the CLI binds by name.
+fn triton_registry(registry: &str) -> anyhow::Result<()> {
+    registry_host(registry)?;
+    if !same_host(registry, DEFAULT_REGISTRY) {
+        bail!(
+            "the API issues tokens for {registry:?}; triton registry login supports \
+             {DEFAULT_REGISTRY} only. The Docker config is unchanged"
+        );
+    }
+    Ok(())
+}
+
+/// The API the helper uses: `TRITON_API`, then `api` in the config file, then the default.
+fn helper_api(env: Option<String>, file: &machine::config::File) -> String {
+    machine::config::api(env.filter(|a| !a.is_empty()), file)
+}
+
 /// Docker starts the helper without flags, so the helper finds the API only through
 /// `TRITON_API` or the config file. A different `--api` would mint tokens elsewhere.
-fn check_helper_api(api: Option<&str>, env: Option<String>) -> anyhow::Result<()> {
+fn check_helper_api(api: Option<&str>, helper: &str) -> anyhow::Result<()> {
     let norm = |s: &str| s.trim_end_matches('/').to_owned();
     match api {
-        Some(a) if env.as_deref().filter(|e| !e.is_empty()).map(norm) != Some(norm(a)) => bail!(
+        Some(a) if norm(a) != norm(helper) => bail!(
             "{HELPER_BIN} runs without --api; set TRITON_API or `api` in the triton config \
              file instead, or use --static. The Docker config is unchanged"
         ),
@@ -344,7 +363,7 @@ async fn login_helper(
         .registry_push_token()
         .await
         .context("mint a registry token")?;
-    registry_host(&t.registry)?;
+    triton_registry(&t.registry)?;
     if find_in_path(HELPER_BIN, path_env).is_none() {
         let dir = exe.parent().unwrap_or(Path::new("."));
         eprintln!(
@@ -374,7 +393,7 @@ async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
         .registry_token(RegistryScope::Push, Some(MAX_PUSH_TTL))
         .await
         .context("mint a registry token")?;
-    registry_host(&t.registry)?;
+    triton_registry(&t.registry)?;
     let auth = STANDARD.encode(format!("{}:{}", t.username, t.token));
     let mut hosts = Vec::new();
     edit_config(path, &lock, true, |c| {
@@ -383,12 +402,6 @@ async fn login_static(client: &Client, path: &Path) -> anyhow::Result<Value> {
         Ok(())
     })?;
     eprintln!("the token expires at {}", t.expires_at);
-    if t.registry != DEFAULT_REGISTRY {
-        eprintln!(
-            "remove it with: triton registry logout --registry {}",
-            t.registry
-        );
-    }
     Ok(json!({
         "registry": t.registry, "hosts": hosts, "docker_config": path, "expires_at": t.expires_at,
     }))
@@ -690,10 +703,11 @@ async fn helper(
             // A failed mint for a host other than the default registry means "no credentials".
             let t = match async { client()?.registry_push_token().await }.await {
                 Ok(t) => t,
-                Err(_) if host != DEFAULT_REGISTRY => return Err(NOT_FOUND.into()),
+                Err(_) if !same_host(host, DEFAULT_REGISTRY) => return Err(NOT_FOUND.into()),
                 Err(e) => return Err(format!("triton: {e:#}")),
             };
-            if !same_host(&t.registry, host) {
+            // Tokens for another registry are never handed out: only the default one is bound.
+            if !same_host(&t.registry, host) || !same_host(host, DEFAULT_REGISTRY) {
                 return Err(NOT_FOUND.into());
             }
             Ok(
@@ -1151,6 +1165,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_credential_goes_to_a_registry_other_than_the_default() {
+        // The resolver binds Docker credentials by name for the default registry only.
+        let other = "registry.example";
+        let (c, _) = serve(StatusCode::OK, other).await;
+        assert_eq!(helper("get", other, || Ok(c)).await.unwrap_err(), NOT_FOUND);
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.json");
+        let (c, _) = serve(StatusCode::OK, other).await;
+        let on_path = helper_on_path(dir.path());
+        let err = login_helper(&c, &cfg, on_path, Path::new("/x/t"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("supports"), "{err}");
+        let (c, _) = serve(StatusCode::OK, other).await;
+        assert!(login_static(&c, &cfg).await.is_err());
+        assert!(!cfg.exists());
+    }
+
+    #[tokio::test]
     async fn helper_get_reports_mint_errors() {
         let (c, _) = serve(StatusCode::SERVICE_UNAVAILABLE, DEFAULT_REGISTRY).await;
         let err = helper("get", DEFAULT_REGISTRY, || Ok(c)).await.unwrap_err();
@@ -1369,16 +1402,33 @@ mod tests {
 
     #[test]
     fn helper_login_needs_the_api_the_helper_sees() {
+        use crate::machine::config::{DEFAULT_API, File};
         let api = "https://api.example";
-        check_helper_api(None, None).unwrap();
-        check_helper_api(Some(api), Some(api.into())).unwrap();
-        check_helper_api(Some(api), Some(format!("{api}/"))).unwrap();
-        for env in [
-            None,
-            Some(String::new()),
-            Some("https://other.example".into()),
+        let (none, set) = (
+            File::default(),
+            File {
+                api: Some(format!("{api}/")),
+                ..File::default()
+            },
+        );
+        check_helper_api(None, &helper_api(None, &none)).unwrap();
+        // The helper's API: TRITON_API, then the config file, then the default.
+        for (flag, env, file) in [
+            (api, Some(api.to_owned()), &none),
+            (api, Some(format!("{api}/")), &none),
+            (api, None, &set),
+            (api, Some(String::new()), &set),
+            (DEFAULT_API, None, &none),
+            ("https://api.ontriton.io/", None, &none),
         ] {
-            let err = check_helper_api(Some(api), env.clone()).unwrap_err();
+            let helper = helper_api(env.clone(), file);
+            check_helper_api(Some(flag), &helper).unwrap();
+        }
+        for (env, file) in [
+            (None, &none),
+            (Some("https://other.example".to_owned()), &set),
+        ] {
+            let err = check_helper_api(Some(api), &helper_api(env.clone(), file)).unwrap_err();
             assert!(err.to_string().contains("TRITON_API"), "{env:?}: {err}");
         }
     }

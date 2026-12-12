@@ -600,7 +600,25 @@ async fn docker_creds(host: &str) -> anyhow::Result<Option<Creds>> {
     creds_from_config(&cfg, host).await
 }
 
+/// The credential for `host`. With no entry for its exact spelling, the lower-case host without
+/// `:443` is tried, as `triton registry login` writes it. Other ports are other registries.
 async fn creds_from_config(cfg: &DockerConfig, host: &str) -> anyhow::Result<Option<Creds>> {
+    let listed = |h: &str| {
+        let keys = config_keys(h);
+        keys.iter()
+            .any(|k| cfg.cred_helpers.contains_key(k) || cfg.auths.contains_key(k))
+    };
+    let canonical = host
+        .strip_suffix(":443")
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    match listed(host) {
+        false if canonical != host => creds_exact(cfg, &canonical).await,
+        _ => creds_exact(cfg, host).await,
+    }
+}
+
+async fn creds_exact(cfg: &DockerConfig, host: &str) -> anyhow::Result<Option<Creds>> {
     let keys = config_keys(host);
     if let Some(helper) = keys.iter().find_map(|k| cfg.cred_helpers.get(k)) {
         return helper_creds(helper, &keys[0]).await;
@@ -1161,5 +1179,37 @@ mod tests {
         .unwrap();
         assert_eq!(creds_from_config(&cfg, "ghcr.io").await.unwrap(), up());
         assert_eq!(creds_from_config(&cfg, "quay.io").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn the_lookup_falls_back_to_the_canonical_host() {
+        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({"auths": {
+            "registry.ontriton.io": {"auth": STANDARD.encode("u:p")},
+            "Other.Example": {"auth": STANDARD.encode("x:y")},
+        }}))
+        .unwrap();
+        for host in [
+            "Registry.OnTriton.io",
+            "registry.ontriton.io:443",
+            "REGISTRY.ONTRITON.IO:443",
+        ] {
+            assert_eq!(creds_from_config(&cfg, host).await.unwrap(), up(), "{host}");
+        }
+        assert_eq!(
+            creds_from_config(&cfg, "registry.ontriton.io:444")
+                .await
+                .unwrap(),
+            None
+        );
+        // An entry for the exact spelling wins over the canonical one.
+        let x = Some(Creds {
+            username: "x".into(),
+            secret: "y".into(),
+        });
+        assert_eq!(creds_from_config(&cfg, "Other.Example").await.unwrap(), x);
+        assert_eq!(
+            creds_from_config(&cfg, "other.example").await.unwrap(),
+            None
+        );
     }
 }
