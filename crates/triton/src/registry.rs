@@ -35,9 +35,12 @@ const MAX_USAGE_ANSWER: usize = 1024 * 1024;
 
 const EXAMPLES: &str = "\
 Examples:
-  # Let Docker get registry credentials from triton, then push
+  # Let Docker get registry credentials from triton, then pull
   triton registry login
-  docker push registry.ontriton.io/<account>/app:v1
+  docker pull registry.ontriton.io/<account>/app:v1
+
+  # Push an image: triton encrypts it first
+  triton machine image push app:v1
 
   # Print a pull token for CI
   triton registry token --scope pull --ttl 7d

@@ -16,14 +16,15 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 
 ## Registry
 
-`triton registry` gives Docker access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.
+`triton registry` gives Docker and other registry tools access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.
 
 ```bash
 ln -s "$(command -v triton)" "$(dirname "$(command -v triton)")/docker-credential-triton"
 triton registry login
-docker push registry.ontriton.io/<account>/app:v1
+docker pull registry.ontriton.io/<account>/app:v1
 ```
 
+- Push images with `triton machine image push`, which encrypts them first. See [Image push](#image-push). The registry refuses a `docker push` of a plain image.
 - `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key. It replaces the registry's `credHelpers` and `auths` entries under every spelling the config already has, such as `registry.ontriton.io:443` or another letter case. A different port is another registry. Each edit holds a lock on `config.json.lock` next to the real config file.
 - `docker-credential-triton` is the `triton` binary under another name. Docker runs it for each push and pull. It mints a short-lived push token and never writes it to disk.
 - `login` first checks that the API issues a token and that `docker-credential-triton` is on `PATH`. If the helper is missing, it prints the `ln -s` command and leaves the Docker config as it is. It refuses a registry other than `registry.ontriton.io`.
