@@ -5007,6 +5007,7 @@ dependencies = [
 name = "triton"
 version = "0.3.0"
 dependencies = [
+ "aes-gcm 0.10.3",
  "anyhow",
  "axum",
  "base64 0.22.1",
@@ -5020,6 +5021,7 @@ dependencies = [
  "hex",
  "humantime",
  "jsonwebtoken",
+ "ocicrypt-rs",
  "p256 0.14.0",
  "p384 0.14.0",
  "reqwest 0.12.28",
@@ -5041,6 +5043,7 @@ dependencies = [
  "triton-release",
  "triton-shreds",
  "x509-cert 0.3.0",
+ "zeroize",
  "zstd",
 ]
 

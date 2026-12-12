@@ -11,6 +11,7 @@ pub(crate) mod attest;
 pub mod config;
 mod create;
 mod genpolicy;
+mod imagekey;
 pub mod initdata;
 mod kbs;
 mod policy;
@@ -71,8 +72,19 @@ pub enum Command {
 
 #[derive(clap::Subcommand)]
 pub enum ImageCommand {
-    /// Push a local image to your repository in the machine registry and print it by digest.
+    /// Encrypt a local image with your image key, push it to your repository in the machine
+    /// registry and print it by digest.
     Push(push::Args),
+    /// Manage the keys that encrypt your images.
+    #[command(subcommand)]
+    Key(KeyCommand),
+}
+
+#[derive(clap::Subcommand)]
+pub enum KeyCommand {
+    /// List your image key tags: on this computer, in the KBS, or both. Never the keys.
+    #[command(visible_alias = "ls")]
+    List(imagekey::ListArgs),
 }
 
 #[derive(clap::Args)]
@@ -154,6 +166,21 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 print_json(&p)?;
             } else {
                 println!("{}", p.image);
+            }
+        }
+        Command::Image(ImageCommand::Key(KeyCommand::List(a))) => {
+            let (series, keys) = imagekey::run_list(&client, &a).await?;
+            if json {
+                print_json(&json!({ "series": series, "keys": keys }))?;
+            } else if keys.is_empty() {
+                println!("no image keys in KBS series {series} or on this computer");
+            } else {
+                let yes = |b: bool| if b { "yes" } else { "no" };
+                println!("{:<24}  {:<5}  {:<3}  ID", "TAG", "LOCAL", "KBS");
+                for k in &keys {
+                    let (local, kbs) = (yes(k.local), yes(k.kbs));
+                    println!("{:<24}  {local:<5}  {kbs:<3}  {}", k.tag, k.id);
+                }
             }
         }
         Command::Delete(DeleteArgs { id: Id { id }, yes }) => {
