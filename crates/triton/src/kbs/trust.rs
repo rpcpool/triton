@@ -23,6 +23,8 @@ use crate::machine::store;
 pub const DOMAIN: &[u8] = b"triton-kbs/v1 trust-document";
 /// The longest signed part. The document that carries it stays under the read limit.
 pub const MAX_SIGNED_LEN: usize = 32 * 1024;
+/// The latest `not_after`: the last second of the year 9999, which still prints as a date.
+pub const MAX_NOT_AFTER: u64 = 253_402_300_799;
 /// How long a verified copy on disk stands in for a document that cannot be read.
 pub const MAX_CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -110,6 +112,10 @@ impl Signed {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(self.v == 1, "v is {}, and this reader knows 1", self.v);
         ensure!(self.seq >= 1, "seq is 0");
+        ensure!(
+            self.not_after.is_none_or(|end| end <= MAX_NOT_AFTER),
+            "not_after is after the year 9999"
+        );
         for (label, hash) in &self.genesis {
             triton_attest::series::check_label(label).context("genesis")?;
             triton_attest::genesis::parse_pin(hash)
@@ -619,6 +625,10 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(Signed::from_canonical_json(&json).unwrap(), s);
+        // The latest expiry still prints as a date.
+        s.not_after = Some(MAX_NOT_AFTER);
+        s.validate().unwrap();
+        assert_eq!(date(MAX_NOT_AFTER), "9999-12-31T23:59:59Z");
         // Without an expiry the key is absent.
         let plain = signed(1).canonical_json().unwrap();
         assert_eq!(
@@ -632,6 +642,11 @@ pub(crate) mod tests {
             text.replace("\"v\":1", "\"v\":1,\"x\":0"),
             text.replace("\"v\":1", "\"v\":2"),
             text.replace("\"seq\":1", "\"seq\":0"),
+            text.replace("\"revoked\"", "\"not_after\":253402300800,\"revoked\""),
+            text.replace(
+                "\"revoked\"",
+                "\"not_after\":18446744073709551615,\"revoked\"",
+            ),
             text.replace("\"revoked\":[]", "\"revoked\":[\"v1\"]"),
             text.replace(
                 "\"revoked\":[]",
@@ -833,7 +848,7 @@ pub(crate) mod tests {
     #[test]
     fn the_largest_signed_part_fits_the_document_that_a_client_reads() {
         let mut s = full(1);
-        s.not_after = Some(u64::MAX);
+        s.not_after = Some(MAX_NOT_AFTER);
         let tag = |i: u32| format!("kbs-v9.{i:05}.0");
         let mut i = 10000;
         while s.canonical_json().is_ok() {

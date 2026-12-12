@@ -368,6 +368,15 @@ fmc = 1
             let err = bench.build(&input, Some("live.json")).unwrap_err();
             assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
         }
+        // The latest expiry prints, and a later one is refused before any summary.
+        let last = INPUT.replace("seq = 2", "seq = 3\nnot_after = 253402300799");
+        let text = bench.build(&last, None).unwrap();
+        assert!(
+            text.contains("NOT AFTER       9999-12-31T23:59:59Z"),
+            "{text}"
+        );
+        let late = INPUT.replace("seq = 2", "seq = 3\nnot_after = 18446744073709551615");
+        assert!(bench.build(&late, None).is_err());
         // An input with an unknown key or a bad value writes nothing new.
         assert!(bench.build(&format!("{INPUT}\n[extra]\n"), None).is_err());
         assert!(
