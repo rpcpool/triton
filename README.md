@@ -15,6 +15,11 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - The trust document at `https://kbs.ontriton.io/.well-known/triton-kbs/v1.json` names the current series. Its signed part holds the genesis hash of each series and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
 - Each `triton` run reads and verifies the trust document again and uses only what it says. A build with an approval key stops when it cannot read the document. The client keeps no copy of it and no record of the generations it saw. Older builds wrote `trust/` and `<genesis>/generation.json` under `~/.local/share/triton/kbs/`. This build ignores them.
 
+## Machines
+
+- A machine runs its image as root with a fixed list of supplementary groups: 1, 2, 3, 4, 6, 10, 11, 20, 26 and 27. The image `USER` is ignored.
+- `triton machine create` refuses an image whose `/etc/group` puts root in another group.
+
 ## Registry
 
 `triton registry` gives Docker access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.

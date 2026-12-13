@@ -35,7 +35,16 @@
       "runAsGroup": 0,
       "runAsUser": 0,
       "supplementalGroups": [
-        10
+        1,
+        2,
+        3,
+        4,
+        6,
+        10,
+        11,
+        20,
+        26,
+        27
       ]
     }
   }
