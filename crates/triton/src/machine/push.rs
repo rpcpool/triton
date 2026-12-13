@@ -71,7 +71,24 @@ pub struct Pushed {
     pub key_id: Option<String>,
 }
 
+/// Whether this target can publish an encrypted layout. It mirrors `ATOMIC_PUBLISH` in
+/// `triton_machine_image::encrypt`, which refuses `encrypt_image` on other targets.
+const CAN_ENCRYPT: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+));
+
+/// Stops an encrypted push on a target that cannot publish it, before any side effect.
+fn check_platform(no_encrypt: bool, can_encrypt: bool) -> anyhow::Result<()> {
+    if !no_encrypt && !can_encrypt {
+        bail!("encrypted image push is not supported on this platform yet");
+    }
+    Ok(())
+}
+
 pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
+    check_platform(args.no_encrypt, CAN_ENCRYPT)?;
     // Images live under <registry>/<owner>/, and the scheduler finds the owner from the token.
     let owner = client.account().await.context("look up your account")?;
     let source = prepare(&args, &owner).await?;
@@ -844,6 +861,21 @@ async fn reg_error_within(resp: reqwest::Response, limit: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_encrypted_push_needs_a_publishing_platform() {
+        let e = check_platform(false, false).err().unwrap().to_string();
+        assert_eq!(
+            e,
+            "encrypted image push is not supported on this platform yet"
+        );
+        check_platform(true, false).unwrap();
+        check_platform(false, true).unwrap();
+        #[cfg(target_os = "linux")]
+        const {
+            assert!(CAN_ENCRYPT)
+        };
+    }
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderValue, Method as M, StatusCode as S, Uri};
     use axum::response::{IntoResponse, Response};
