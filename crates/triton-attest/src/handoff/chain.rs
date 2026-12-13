@@ -166,6 +166,8 @@ pub struct Walk<'a> {
     pub genesis: &'a GenesisDoc,
     pub genesis_measurement: [u8; 48],
     pub genesis_chip: [u8; 64],
+    /// The guest policy of the genesis report. Holders before the first entry run under it.
+    pub genesis_policy: GuestPolicy,
     pub roots: &'a Roots,
     /// The authority descriptors that the client knows. An upgrade under another one fails.
     pub authorities: &'a [Descriptor],
@@ -217,8 +219,8 @@ impl Walk<'_> {
             handoff_authority: self.genesis.handoff_authority.clone(),
             steps: Vec::new(),
         };
-        // The launch policy of the holder's release, once an entry in the chain names it.
-        let mut release_policy: Option<GuestPolicy> = None;
+        // The launch policy of the holder's release: genesis, then the policy of each entry.
+        let mut release_policy = self.genesis_policy;
         for (i, link) in chain.records.iter().enumerate() {
             let (record, (from_product, from_tcb, from_policy), (to_product, to_tcb, to_policy)) =
                 link.verify_reports_with_platforms(self.roots)
@@ -231,21 +233,21 @@ impl Walk<'_> {
                     "record {i}: the sender is not the instance of the record before it"
                 ));
             }
-            if release_policy.is_some_and(|policy| policy != from_policy) {
+            if from_policy != release_policy {
                 return bad(format!(
                     "record {i}: the sender's guest policy {from_policy} is not the policy of its release"
                 ));
             }
             let upgrade = !record.entry.is_empty();
             if upgrade {
-                release_policy = Some(self.check_upgrade(
+                release_policy = self.check_upgrade(
                     i,
                     link,
                     &record,
                     &end.handoff_authority,
                     from_product,
                     (to_product, to_tcb, to_policy),
-                )?);
+                )?;
             } else if to_policy != from_policy {
                 return bad(format!(
                     "record {i}: the receiver's guest policy {to_policy} is not the sender's {from_policy}"
@@ -652,6 +654,7 @@ mod tests {
         receiver: testing::ReportFields,
         /// The reports of the second record: the Turin build as sender and as receiver.
         second: Option<(testing::ReportFields, testing::ReportFields)>,
+        genesis_policy: u64,
     }
 
     fn parts() -> Parts {
@@ -686,6 +689,7 @@ mod tests {
             },
             receiver: turin.clone(),
             second: Some((turin.clone(), turin)),
+            genesis_policy: POLICY.0,
         }
     }
 
@@ -789,6 +793,7 @@ mod tests {
             genesis: &doc,
             genesis_measurement: OLD,
             genesis_chip: testing::chip_id(),
+            genesis_policy: GuestPolicy(parts.genesis_policy),
             roots: &testing::roots().and(testing::turin::roots()),
             authorities: std::slice::from_ref(&descriptor),
             release: &|tag| (tag == "kbs-v0.2.0").then(|| signed.clone()),
@@ -862,6 +867,77 @@ mod tests {
             .verify_reports_with_platforms(&testing::roots())
             .unwrap();
         assert_eq!((from.2, to.2), (POLICY, GuestPolicy(OTHER_POLICY)));
+    }
+
+    /// Walks a same-build chain from the test genesis, one record per (sender, receiver) policy.
+    fn same_build(genesis_policy: u64, steps: &[(u64, u64)]) -> Result<End> {
+        let doc = crate::genesis::tests::doc();
+        let genesis = doc.hash().unwrap();
+        let report = |policy, report_data| {
+            testing::signed_report(&testing::ReportFields {
+                policy,
+                report_data,
+                ..Default::default()
+            })
+        };
+        let mut head = genesis;
+        let mut records = Vec::new();
+        for (i, (from, to)) in steps.iter().enumerate() {
+            let mut r = record(i as u64 + 1, head, genesis);
+            r.to.handoff_authority = doc.handoff_authority.clone();
+            head = r.hash().unwrap();
+            records.push(Link {
+                accept_report: report(*to, r.accept_report_data().unwrap()),
+                report: report(*from, r.grant_report_data().unwrap()),
+                ..link(&r)
+            });
+        }
+        Walk {
+            genesis: &doc,
+            genesis_measurement: testing::ReportFields::default().measurement,
+            genesis_chip: testing::chip_id(),
+            genesis_policy: GuestPolicy(genesis_policy),
+            roots: &testing::roots(),
+            authorities: &[],
+            release: &|_| None,
+            holder: &|_| Ok(()),
+        }
+        .verify(&Chain { genesis, records })
+    }
+
+    #[test]
+    fn a_holder_before_any_entry_runs_under_the_genesis_policy() {
+        // The first sender runs under a confidential policy other than the genesis one.
+        GuestPolicy(OTHER_POLICY).check_confidential().unwrap();
+        let mut p = parts();
+        p.sender.policy = OTHER_POLICY;
+        refused(
+            &p,
+            "record 0: the sender's guest policy 0x130000 is not the policy of its release",
+        );
+        walk(&parts(), &|_| Ok(())).unwrap();
+        // After an upgrade the policy of the entry holds, not the genesis one.
+        let mut p = parts();
+        p.genesis_policy = OTHER_POLICY;
+        p.sender.policy = OTHER_POLICY;
+        walk(&p, &|_| Ok(())).unwrap();
+        // A same-build move keeps the genesis policy.
+        let (genesis, other) = (POLICY.0, OTHER_POLICY);
+        same_build(genesis, &[(genesis, genesis), (genesis, genesis)]).unwrap();
+        same_build(other, &[(other, other)]).unwrap();
+        for (steps, want) in [
+            (
+                &[(other, other)][..],
+                "record 0: the sender's guest policy 0x130000",
+            ),
+            (
+                &[(genesis, genesis), (other, other)],
+                "record 1: the sender's guest policy 0x130000",
+            ),
+        ] {
+            let err = same_build(genesis, steps).unwrap_err().to_string();
+            assert!(err.contains(want), "{err:?} lacks {want:?}");
+        }
     }
 
     #[test]

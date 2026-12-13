@@ -662,6 +662,7 @@ pub(super) fn walk(
         genesis: doc,
         genesis_measurement: genesis.measurement,
         genesis_chip,
+        genesis_policy: genesis.policy,
         roots,
         authorities,
         release: &release,
