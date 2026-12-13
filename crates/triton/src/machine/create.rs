@@ -38,11 +38,23 @@ pub struct Created {
 
 /// The pull credential for this computer and genpolicy, for an image in the Triton registry.
 /// It is short-lived: genpolicy sends it with its own registry client.
-async fn local_pull(client: &Client, wanted: bool) -> anyhow::Result<Option<ApiCredential>> {
+async fn local_pull(
+    client: &Client,
+    wanted: bool,
+    origin: &reqwest::Url,
+) -> anyhow::Result<Option<ApiCredential>> {
     if !wanted {
         return Ok(None);
     }
-    Ok(Some(kbs::mint_local_pull(client).await?))
+    Ok(Some(kbs::mint_local_pull_at(client, origin).await?))
+}
+
+/// The registries of one `create` run.
+struct Site<'a> {
+    /// The machine registry, where an image must be under the owner's prefix.
+    registry: &'a str,
+    /// The origin of the registry that the API issues pull tokens for.
+    tokens: reqwest::Url,
 }
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
@@ -59,27 +71,31 @@ async fn run_at(
         .ok()
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
-    run_in(client, args, term, genpolicy, &registry).await
+    let site = Site {
+        registry: &registry,
+        tokens: kbs::default_registry_origin()?,
+    };
+    run_in(client, args, term, genpolicy, &site).await
 }
 
-/// `run_at` for the machine registry `registry`.
+/// `run_at` for the registries of `site`.
 async fn run_in(
     client: &Client,
     args: Args,
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
-    registry: &str,
+    site: &Site<'_>,
 ) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = client.account().await.context("look up your account")?;
-    push::check_owner_image(&args.image, &owner, registry)?;
+    push::check_owner_image(&args.image, &owner, site.registry)?;
     let id = template::new_id()?;
     let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?;
-    // The API issues pull tokens for the default registry only.
-    let own =
-        Reference::parse(&args.image).is_ok_and(|r| push::in_registry(&r, push::DEFAULT_REGISTRY));
-    let pull = local_pull(client, own).await?;
+    // The API issues pull tokens for one registry only.
+    let tokens = super::apicred::authority(&site.tokens).context("the registry has no host")?;
+    let own = Reference::parse(&args.image).is_ok_and(|r| push::in_registry(&r, &tokens));
+    let pull = local_pull(client, own, &site.tokens).await?;
     let resolver = Resolver::new()?;
     let (image, _) = resolver
         .resolve(&args.image, pull.as_ref())
@@ -196,6 +212,30 @@ mod tests {
         (format!("{err:#}"), genpolicy.0.into_inner().unwrap())
     }
 
+    /// A registry on loopback that answers 401 with a Basic challenge. It records each request
+    /// as method, path and `auth` or `-`.
+    async fn registry() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{HeaderMap, Method, StatusCode, Uri};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let app = axum::Router::new().fallback(move |m: Method, u: Uri, h: HeaderMap| {
+            let s = s.clone();
+            async move {
+                let auth = match h.contains_key("authorization") {
+                    true => "auth",
+                    false => "-",
+                };
+                s.lock().unwrap().push(format!("{m} {} {auth}", u.path()));
+                let challenge = [("www-authenticate", "Basic realm=\"registry\"")];
+                (StatusCode::UNAUTHORIZED, challenge)
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (host, seen)
+    }
+
     /// Runs create for a pinned public image, which needs no registry read before the review.
     async fn create(flags: &[&str], term: &mut Script) -> (String, Vec<String>) {
         use clap::Parser as _;
@@ -283,17 +323,26 @@ mod tests {
             #[command(flatten)]
             args: Args,
         }
-        let (api, seen) = mock::serve("registry.ontriton.io").await;
+        // A registry on loopback takes the realm probe, so the test reaches no other host.
+        let (host, probes) = registry().await;
+        let (api, seen) = mock::serve(host.clone().leak()).await;
         let digest = "0".repeat(64);
-        let image = format!("registry.ontriton.io/{}/app@sha256:{digest}", mock::OWNER);
+        let image = format!("{host}/{}/app@sha256:{digest}", mock::OWNER);
         let hash = served_hash();
         let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
         let cli = Cli::try_parse_from(flags).unwrap();
+        let site = Site {
+            registry: &host,
+            tokens: reqwest::Url::parse(&format!("http://{host}")).unwrap(),
+        };
         // The run goes past the review and stops at the stand-in for genpolicy.
         let genpolicy = Recorder::default();
-        let run = run_at(&api, cli.args, &mut Script::default(), &genpolicy).await;
-        assert!(run.is_err());
+        let run = run_in(&api, cli.args, &mut Script::default(), &genpolicy, &site).await;
+        let err = format!("{:#}", run.err().unwrap());
+        assert!(err.contains("stand-in"), "{err}");
         assert_eq!(genpolicy.0.lock().unwrap().len(), 1);
+        // The probe ran once before genpolicy, and it carried no credential.
+        assert_eq!(*probes.lock().unwrap(), ["GET /v2/ -"]);
         let seen = seen.lock().unwrap();
         let tokens = seen.iter().filter(|(what, _)| what == "registry-token");
         let tokens: Vec<_> = tokens.map(|(_, body)| body.clone()).collect();
@@ -375,7 +424,11 @@ mod tests {
         let cli = Cli::try_parse_from(flags).unwrap();
         let genpolicy = Recorder::default();
         let mut term = Script::default();
-        let run = run_in(&api, cli.args, &mut term, &genpolicy, "registry.example").await;
+        let site = Site {
+            registry: "registry.example",
+            tokens: kbs::default_registry_origin().unwrap(),
+        };
+        let run = run_in(&api, cli.args, &mut term, &genpolicy, &site).await;
         // Docker credentials serve: the run reaches genpolicy and asks the API for no token.
         let err = format!("{:#}", run.err().unwrap());
         assert!(err.contains("stand-in"), "{err}");
@@ -408,9 +461,10 @@ mod tests {
     #[tokio::test]
     async fn genpolicy_gets_a_short_credential_and_never_the_one_for_the_kbs() {
         let (api, seen) = mock::serve("registry.ontriton.io").await;
-        assert!(local_pull(&api, false).await.unwrap().is_none());
+        let origin = kbs::default_registry_origin().unwrap();
+        assert!(local_pull(&api, false, &origin).await.unwrap().is_none());
         assert!(seen.lock().unwrap().is_empty());
-        assert!(local_pull(&api, true).await.unwrap().is_some());
+        assert!(local_pull(&api, true, &origin).await.unwrap().is_some());
         let want = serde_json::json!({"scope": "pull", "ttl_seconds": 3600});
         let want = [("registry-token".to_owned(), want)];
         assert_eq!(*seen.lock().unwrap(), want);

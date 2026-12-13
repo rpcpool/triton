@@ -79,17 +79,36 @@ const LOCAL_PULL_TTL_SECONDS: u64 = 3600;
 /// Mints the one-hour pull credential for this computer and genpolicy. genpolicy sends it
 /// with its own registry client, so it is short-lived.
 pub async fn mint_local_pull(client: &Client) -> anyhow::Result<ApiCredential> {
+    mint_local_pull_at(client, &default_registry_origin()?).await
+}
+
+/// `https://registry.ontriton.io`, the registry that the API issues pull tokens for.
+pub fn default_registry_origin() -> anyhow::Result<reqwest::Url> {
+    Ok(reqwest::Url::parse(&format!("https://{DEFAULT_REGISTRY}"))?)
+}
+
+/// [`mint_local_pull`] for the registry at `origin`. Only tests use a plain HTTP origin.
+pub async fn mint_local_pull_at(
+    client: &Client,
+    origin: &reqwest::Url,
+) -> anyhow::Result<ApiCredential> {
+    let registry = super::apicred::authority(origin).context("the registry has no host")?;
     let token = client
         .registry_pull_token(LOCAL_PULL_TTL_SECONDS)
         .await
         .context("get a registry pull token")?;
-    if !same_host(token.registry.trim_end_matches('/'), DEFAULT_REGISTRY) {
+    if !same_host(token.registry.trim_end_matches('/'), &registry) {
         bail!(
-            "the API issues registry tokens for {}, not {DEFAULT_REGISTRY}",
+            "the API issues registry tokens for {}, not {registry}",
             token.registry
         );
     }
-    ApiCredential::new(DEFAULT_REGISTRY, &token.username, &token.token)
+    #[cfg(test)]
+    if origin.scheme() == "http" {
+        let (user, secret) = (&token.username, &token.token);
+        return Ok(ApiCredential::at(origin.as_str(), user, secret));
+    }
+    ApiCredential::for_origin(origin, &token.username, &token.token)
 }
 
 /// `kbs:///triton-op/<owner>/registry-auth`, where the guest reads its image pull credentials. The
