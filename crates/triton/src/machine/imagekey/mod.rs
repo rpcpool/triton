@@ -291,25 +291,45 @@ async fn upload(
 ) -> anyhow::Result<()> {
     let name = tag(label, kek);
     let mut pauses = PAUSES.iter();
-    loop {
+    // Set once a try may have stored the key; a later answer never clears it.
+    let mut unsure = false;
+    let failed = loop {
         let value = kek.as_bytes().to_vec();
-        match writer
+        let e = match writer
             .put(ticket, owner, Kind::ImageKey, &name, value)
             .await
         {
             Ok(()) => return Ok(()),
-            Err(e) if e.is::<write::Busy>() => match pauses.next() {
-                Some(pause) => tokio::time::sleep(*pause).await,
-                None => bail!("the KBS is busy and did not store the key; run the push again"),
-            },
-            Err(e) if !e.is::<write::Unconfirmed>() && !e.is::<write::UnknownOutcome>() => {
-                return Err(e);
-            }
-            Err(_) => match pauses.next() {
-                Some(pause) => tokio::time::sleep(*pause).await,
-                None => bail!("the KBS did not confirm that it stored the key; run the push again"),
-            },
+            Err(e) => e,
+        };
+        let busy = e.is::<write::Busy>();
+        let unknown = e.is::<write::Unconfirmed>() || e.is::<write::UnknownOutcome>();
+        unsure |= unknown;
+        if !busy && !unknown {
+            break Some(e);
         }
+        match pauses.next() {
+            Some(pause) => tokio::time::sleep(*pause).await,
+            None if unsure => break None,
+            None => bail!("the KBS is busy and did not store the key; run the push again"),
+        }
+    };
+    let failed = match (failed, unsure) {
+        (Some(e), false) => return Err(e),
+        (f, _) => f,
+    };
+    // One list settles an unknown outcome when the KBS already holds the name.
+    if listed(writer, ticket, owner)
+        .await
+        .is_ok_and(|n| n.contains(&name))
+    {
+        return Ok(());
+    }
+    let unknown = "the KBS did not confirm that it stored the key, and it may still store it; run \
+                   the push again";
+    match failed {
+        Some(e) => Err(e.context(unknown)),
+        None => bail!("{unknown}"),
     }
 }
 
@@ -763,7 +783,10 @@ mod tests {
         let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await;
         let e = format!("{:#}", e.err().unwrap());
         assert!(
-            e.ends_with("the KBS did not confirm that it stored the key; run the push again"),
+            e.ends_with(
+                "the KBS did not confirm that it stored the key, and it may still store it; run \
+                 the push again"
+            ),
             "{e}"
         );
         assert!(e.contains("The key is saved at "), "{e}");
@@ -781,6 +804,47 @@ mod tests {
         let e = ensure(&keys, &w, &t, A, "v2", None).await.err().unwrap();
         assert!(format!("{e:#}").contains("run the push again"), "{e:#}");
         assert_eq!(faults.bad_gateway.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn a_502_before_two_503s_keeps_the_outcome_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        // The 502 lost its write, so one list finds no key and the outcome stays unknown.
+        faults.bad_gateway.store(1, Ordering::Release);
+        faults.busy_after_gateway.store(2, Ordering::Release);
+        let e = ensure(&keys, &w, &t, A, "v1", None).await.err().unwrap();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("it may still store it; run the push again"),
+            "{e}"
+        );
+        assert!(!e.contains("did not store the key"), "{e}");
+        assert!(image_keys(&store).is_empty());
+        // The 502 stored the key, so the list settles the push as stored.
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
+        faults.bad_gateway.store(1, Ordering::Release);
+        faults.busy_after_gateway.store(2, Ordering::Release);
+        faults.lands.store(true, Ordering::Release);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!(outcome, Outcome::Stored(None));
+        assert_eq!(stored(&store, &tag("v2", &kek(2))).unwrap(), vec![2; 32]);
+        assert_eq!(faults.busy.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn three_landed_502s_are_settled_by_one_list() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        faults.bad_gateway.store(3, Ordering::Release);
+        faults.lands.store(true, Ordering::Release);
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        assert!(matches!(outcome, Outcome::Created(_)));
+        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
     }
 
     #[tokio::test]

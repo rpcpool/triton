@@ -563,6 +563,8 @@ pub(crate) mod double {
         /// The names in a list page of the double; 0 puts every name on one page.
         pub(crate) page_size: Arc<AtomicUsize>,
         pub(crate) bad_gateway: Arc<AtomicUsize>,
+        /// The PUTs that answer 503 after the next 502.
+        pub(crate) busy_after_gateway: Arc<AtomicUsize>,
         pub(crate) lands: Arc<AtomicBool>,
         pub(crate) puts: Puts,
     }
@@ -648,6 +650,8 @@ pub(crate) mod double {
                         let fail = f.bad_gateway.load(Ordering::Acquire) > 0;
                         if fail {
                             f.bad_gateway.fetch_sub(1, Ordering::AcqRel);
+                            let after = f.busy_after_gateway.swap(0, Ordering::AcqRel);
+                            f.busy.fetch_add(after, Ordering::AcqRel);
                         }
                         if !fail || f.lands.load(Ordering::Acquire) {
                             store.insert(key, body.to_vec());
