@@ -723,6 +723,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_key_on_the_second_list_page_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        hold(&store, "v1", 1);
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
+        hold(&store, "v2", 2);
+        faults.page_size.store(1, Ordering::Release);
+        let puts = image_key_puts(&faults).len();
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        assert_eq!(image_key_puts(&faults).len(), puts);
+    }
+
+    #[tokio::test]
     async fn three_502s_stop_the_push_and_keep_the_new_key() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, faults) = kbs().await;

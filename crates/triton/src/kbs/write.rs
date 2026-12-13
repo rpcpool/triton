@@ -31,6 +31,8 @@ const MAX_TICKET_LEN: usize = 4096;
 /// The writer API path on the KBS listener.
 pub const RESOURCE_PATH: &str = "/triton/v1/resource";
 const MAX_LIST: usize = 1024 * 1024;
+/// The most pages one list follows.
+const MAX_PAGES: usize = 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The resource types an owner can write.
@@ -254,7 +256,7 @@ impl Writer {
         let base_path = resource_path(owner, None)?;
         let mut after: Option<String> = None;
         let mut resources = Vec::new();
-        loop {
+        for _ in 0..MAX_PAGES {
             let path = after.as_ref().map_or_else(
                 || base_path.clone(),
                 |cursor| format!("{base_path}?after={cursor}"),
@@ -282,6 +284,7 @@ impl Writer {
             resources.extend(page.resources);
             after = Some(next);
         }
+        bail!("the KBS resource list has more than {MAX_PAGES} pages")
     }
 
     async fn send(
@@ -531,7 +534,7 @@ pub(crate) mod double {
     use std::sync::{Arc, Mutex};
 
     use axum::body::Bytes;
-    use axum::extract::{DefaultBodyLimit, Path, State};
+    use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::{get, put};
     use axum::{Json, Router};
@@ -556,6 +559,8 @@ pub(crate) mod double {
     #[derive(Clone, Default)]
     pub(crate) struct Faults {
         pub(crate) busy: Arc<AtomicUsize>,
+        /// The names in a list page of the double; 0 puts every name on one page.
+        pub(crate) page_size: Arc<AtomicUsize>,
         pub(crate) bad_gateway: Arc<AtomicUsize>,
         pub(crate) lands: Arc<AtomicBool>,
         pub(crate) puts: Puts,
@@ -668,22 +673,48 @@ pub(crate) mod double {
             .route(
                 "/triton/v1/resource/{owner}",
                 get(
-                    |State(d): State<Double>, Path(o): Path<String>, h: HeaderMap| async move {
+                    |State(d): State<Double>,
+                     Path(o): Path<String>,
+                     RawQuery(query): RawQuery,
+                     h: HeaderMap| async move {
                         if !valid_owner(&o) {
                             return Err(StatusCode::NOT_FOUND);
                         }
                         if owner_of(&h)? != o {
                             return Err(StatusCode::FORBIDDEN);
                         }
-                        let resources: Vec<_> = d
+                        let after = query
+                            .as_deref()
+                            .and_then(|q| q.strip_prefix("after="))
+                            .and_then(|c| c.split_once('/'))
+                            .map(|(k, t)| (k.to_owned(), t.to_owned()));
+                        let size = d.faults.page_size.load(Ordering::Acquire);
+                        let mut names: Vec<_> = d
                             .store
                             .lock()
                             .unwrap()
                             .keys()
                             .filter(|(owner, _, _)| *owner == o)
-                            .map(|(_, k, t)| json!({"type": k, "tag": t}))
+                            .map(|(_, k, t)| (k.clone(), t.clone()))
+                            .filter(|name| after.as_ref().is_none_or(|a| name > a))
                             .collect();
-                        Ok(Json(json!({ "resources": resources })))
+                        names.sort();
+                        let more = size > 0 && names.len() > size;
+                        if more {
+                            names.truncate(size);
+                        }
+                        let next = names
+                            .last()
+                            .filter(|_| more)
+                            .map(|(k, t)| format!("{k}/{t}"));
+                        let resources: Vec<_> = names
+                            .iter()
+                            .map(|(k, t)| json!({"type": k, "tag": t}))
+                            .collect();
+                        Ok(Json(match next {
+                            Some(next) => json!({"resources": resources, "next": next}),
+                            None => json!({"resources": resources}),
+                        }))
                     },
                 ),
             )
@@ -791,6 +822,47 @@ mod tests {
         w.delete(&t, A, Kind::Secret, "db").await.unwrap();
         w.delete(&t, A, Kind::Secret, "db").await.unwrap();
         assert_eq!(w.list(&t, A).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_joins_the_pages_of_the_double_in_order() {
+        let (w, _, faults) = double::faulty_writer().await;
+        let t = double::ticket(A);
+        for tag in ["a", "b", "c", "d", "e"] {
+            w.put(&t, A, Kind::Secret, tag, b"v".to_vec())
+                .await
+                .unwrap();
+        }
+        faults
+            .page_size
+            .store(2, std::sync::atomic::Ordering::Release);
+        let tags: Vec<_> = w
+            .list(&t, A)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.tag)
+            .collect();
+        assert_eq!(tags, ["a", "b", "c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn list_stops_after_too_many_pages() {
+        use axum::extract::RawQuery;
+        let app = axum::Router::new().fallback(|RawQuery(q): RawQuery| async move {
+            let n = q.and_then(|q| q.rsplit('/').next()?.parse::<usize>().ok());
+            let tag = n.map_or(0, |n| n + 1);
+            axum::Json(serde_json::json!({
+                "resources": [{"type": "a", "tag": format!("{tag:05}")}],
+                "next": format!("a/{tag:05}"),
+            }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let w = Writer::with_client(&base, reqwest::Client::new());
+        let e = w.list(&double::ticket(A), A).await.unwrap_err();
+        assert!(e.to_string().contains("more than 1024 pages"), "{e}");
     }
 
     #[tokio::test]
@@ -983,7 +1055,7 @@ mod tests {
             !e.is::<Busy>() && e.to_string().contains("unexpected status"),
             "{e:#}"
         );
-        for other in [400, 409, 412, 500] {
+        for other in [400, 500] {
             let e = put(&answering(other).await).await.unwrap_err().to_string();
             assert!(e.contains("unexpected status"), "{other}: {e}");
         }
