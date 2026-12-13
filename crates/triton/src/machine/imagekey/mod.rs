@@ -15,7 +15,7 @@ use zeroize::Zeroizing;
 use crate::kbs::verify::TrustArgs;
 use crate::kbs::write::{self, IMAGE_KEY_LEN, Kind, Writer};
 use crate::machine::api::Client;
-pub use store::{Keys, Mode, Place};
+pub use store::{KeyringUnavailable, Keys, Mode, Place};
 
 /// The key generation that a push uses without `--image-key`.
 pub const DEFAULT_TAG: &str = "default";
@@ -75,8 +75,8 @@ pub struct ImageKey {
 pub enum Outcome {
     /// The KBS already listed the key. Nothing was written.
     Present,
-    /// The local key was stored in the KBS.
-    Stored,
+    /// The local key was stored in the KBS. A key file was also saved here, if any.
+    Stored(Option<Place>),
     /// The key file matched the KBS fingerprint and was saved in the OS credential store.
     Saved(Place),
     /// A new key was saved on this computer and stored in the KBS.
@@ -199,9 +199,41 @@ async fn listed(
 }
 
 /// The two ways forward when the key of `tag` cannot be used.
-const WAYS_OUT: &str = "Run one of these:\n  \
-    triton machine image push --image-key-file <file-with-the-key> <image>\n  \
-    triton machine image push --image-key <new-name> <image>";
+fn ways_out(tag: &str) -> String {
+    let name = match tag {
+        DEFAULT_TAG => String::new(),
+        t => format!("--image-key {t} "),
+    };
+    format!(
+        "Run one of these:\n  \
+         triton machine image push {name}--image-key-file <file-with-the-key> <image>\n  \
+         triton machine image push --image-key <new-name> <image>"
+    )
+}
+
+/// Saves a verified `--image-key-file` key in the OS credential store when that store has no
+/// copy. It never replaces a local key, so another local key only gets a warning.
+fn save_file_key(keys: &Keys, owner: &str, tag: &str, kek: &Kek) -> anyhow::Result<Option<Place>> {
+    let later = "Later pushes with this name need --image-key-file again, or use a new name";
+    match keys.get(owner, tag) {
+        Ok(None) => keys.put_keyring(owner, tag, kek),
+        Ok(Some((k, _))) if k.as_bytes() == kek.as_bytes() => Ok(None),
+        Ok(Some((_, place))) => {
+            keys.warn(&format!(
+                "this computer holds a different image key under the name {tag:?} {place}. {later}"
+            ));
+            Ok(None)
+        }
+        Err(e) if e.is::<KeyringUnavailable>() => Err(e),
+        Err(e) => {
+            keys.warn(&format!(
+                "this computer holds an image key under the name {tag:?} that the CLI cannot \
+                 read ({e:#}). {later}"
+            ));
+            Ok(None)
+        }
+    }
+}
 
 /// Finds or creates the key for `tag` and makes sure the KBS holds it. It pushes only with a
 /// key that matches the KBS fingerprint. `file` replaces the local key store.
@@ -226,7 +258,8 @@ pub async fn ensure(
     let taken = |e: anyhow::Error| match e.downcast_ref::<write::ImageKeyTaken>() {
         Some(_) => anyhow::anyhow!(
             "the KBS already holds another key under the name {tag:?}: another computer \
-             created it first. {WAYS_OUT}"
+             created it first. {}",
+            ways_out(tag)
         ),
         None => e,
     };
@@ -242,26 +275,30 @@ pub async fn ensure(
         ),
         (Some(Some(fp)), Some(kek)) if fingerprint(&kek) != fp => bail!(
             "the image key {tag:?} {source} differs from the key that the KBS holds under that \
-             name. {WAYS_OUT}"
+             name. {}",
+            ways_out(tag)
         ),
         (Some(Some(_)), Some(kek)) => match file {
-            Some(_) if keys.get(owner, tag)?.is_none() => {
-                match keys.put_keyring(owner, tag, &kek)? {
-                    Some(place) => Ok((kek, id, Outcome::Saved(place))),
-                    None => Ok((kek, id, Outcome::Present)),
-                }
-            }
-            _ => Ok((kek, id, Outcome::Present)),
+            Some(_) => match save_file_key(keys, owner, tag, &kek)? {
+                Some(place) => Ok((kek, id, Outcome::Saved(place))),
+                None => Ok((kek, id, Outcome::Present)),
+            },
+            None => Ok((kek, id, Outcome::Present)),
         },
         (Some(Some(_)), None) => bail!(
-            "the KBS holds image key {tag:?}, and this computer has no copy of it. {WAYS_OUT}"
+            "the KBS holds image key {tag:?}, and this computer has no copy of it. {}",
+            ways_out(tag)
         ),
         (None, Some(kek)) => {
             put(&kek)
                 .await
                 .map_err(taken)
                 .context("store the image key in the KBS")?;
-            Ok((kek, id, Outcome::Stored))
+            let saved = match file {
+                Some(_) => save_file_key(keys, owner, tag, &kek)?,
+                None => None,
+            };
+            Ok((kek, id, Outcome::Stored(saved)))
         }
         (None, None) => {
             // The local copy comes first, so a failed KBS write is retried with the same key.
@@ -287,6 +324,7 @@ pub async fn ensure(
         }
     }
 }
+
 /// Opens a verified KBS session and resolves the key that a push encrypts with.
 pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey> {
     check_tag(&args.image_key)?;
@@ -303,7 +341,11 @@ pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey
     .await?;
     match outcome {
         Outcome::Present => {}
-        Outcome::Stored => eprintln!("stored image key {id} in KBS series {}", s.series),
+        Outcome::Stored(None) => eprintln!("stored image key {id} in KBS series {}", s.series),
+        Outcome::Stored(Some(place)) => eprintln!(
+            "stored image key {id} in KBS series {} and saved it {place}",
+            s.series
+        ),
         Outcome::Saved(place) => eprintln!("saved image key {id} {place}"),
         Outcome::Created(place) => eprintln!(
             "created image key {id}, saved it {place} and stored it in KBS series {}. Later \
@@ -557,6 +599,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_recovery_commands_keep_the_key_name() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store) = kbs().await;
+        let t = double::ticket(A);
+        hold(&store, "image-key", "v2", 1, true);
+        let e = ensure(&files(root.path()), &w, &t, A, "v2", None).await;
+        let e = e.err().unwrap().to_string();
+        assert!(
+            e.contains("push --image-key v2 --image-key-file <file-with-the-key> <image>"),
+            "{e}"
+        );
+        assert!(e.contains("push --image-key <new-name> <image>"), "{e}");
+        let e = ways_out(DEFAULT_TAG);
+        assert!(
+            e.contains("push --image-key-file <file-with-the-key> <image>"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_verified_key_file_is_never_blocked_by_the_local_store() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store) = kbs().await;
+        let t = double::ticket(A);
+        hold(&store, "image-key", DEFAULT_TAG, 5, true);
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(5)).unwrap();
+        // A malformed local key file gets a warning, and the push goes on.
+        let local = key_path(root.path(), A, DEFAULT_TAG).unwrap();
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"short").unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!((outcome, k.as_bytes()), (Outcome::Present, &[5; 32]));
+        assert!(warnings.lock().unwrap()[0].contains("cannot read"));
+        assert_eq!(std::fs::read(&local).unwrap(), b"short");
+        assert!(fake.keys.lock().unwrap().is_empty());
+        std::fs::remove_file(&local).unwrap();
+        // A different keyring entry stays as it is, with a warning.
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/default"), [7; 32]);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        let w0 = warnings.lock().unwrap()[0].clone();
+        assert!(
+            w0.contains("different image key") && w0.contains("credential store"),
+            "{w0}"
+        );
+        assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/default")], [7; 32]);
+        // An empty keyring gets the key.
+        fake.keys.lock().unwrap().clear();
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Saved(Place::Keyring));
+        assert!(warnings.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_key_file_is_saved_in_the_keyring_after_the_upload() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store) = kbs().await;
+        let t = double::ticket(A);
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(4)).unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v3", Some(&file)).await.unwrap();
+        assert_eq!(outcome, Outcome::Stored(Some(Place::Keyring)));
+        assert_eq!(stored(&store, "v3").unwrap(), vec![4; 32]);
+        assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/v3")], [4; 32]);
+        assert!(!key_path(root.path(), A, "v3").unwrap().exists());
+    }
+
+    #[tokio::test]
     async fn a_kbs_key_without_a_fingerprint_stops_the_push() {
         let root = tempfile::tempdir().unwrap();
         let (w, store) = kbs().await;
@@ -627,7 +753,7 @@ mod tests {
         save_new(&path, &kek(7)).unwrap();
         let keys = files(root.path());
         let (kek, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
-        assert_eq!(outcome, Outcome::Stored);
+        assert_eq!(outcome, Outcome::Stored(None));
         assert_eq!(kek.as_bytes(), &[7; 32]);
         assert_eq!(stored(&store, "v2").unwrap(), vec![7; 32]);
     }
@@ -700,7 +826,7 @@ mod tests {
         save_new(&file, &kek(3)).unwrap();
         let keys = files(root.path());
         let (kek, _, outcome) = ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
-        assert_eq!((outcome, kek.as_bytes()), (Outcome::Stored, &[3; 32]));
+        assert_eq!((outcome, kek.as_bytes()), (Outcome::Stored(None), &[3; 32]));
         assert_eq!(stored(&store, "ci").unwrap(), vec![3; 32]);
         assert!(!root.path().join(A).join("ci.key").exists());
         // A missing key file is an error, never a new key.
@@ -735,7 +861,7 @@ mod tests {
         // A keyring key that the KBS lacks is stored there.
         fake.keys.lock().unwrap().insert(format!("{A}/v2"), [8; 32]);
         let (k, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
-        assert_eq!((outcome, k.as_bytes()), (Outcome::Stored, &[8; 32]));
+        assert_eq!((outcome, k.as_bytes()), (Outcome::Stored(None), &[8; 32]));
         // A KBS key with no local copy stops the push, and nothing is written.
         hold(&store, "image-key", "v3", 5, true);
         assert!(ensure(&keys, &w, &t, A, "v3", None).await.is_err());

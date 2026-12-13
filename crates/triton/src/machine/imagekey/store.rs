@@ -283,6 +283,22 @@ impl std::fmt::Display for Place {
 
 type Warn = dyn Fn(&str) + Send + Sync;
 
+/// `--image-key-store keyring` was selected, and the OS credential store is unavailable.
+#[derive(Debug)]
+pub struct KeyringUnavailable(String);
+
+impl std::fmt::Display for KeyringUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let why = &self.0;
+        write!(
+            f,
+            "the OS credential store is unavailable, and --image-key-store keyring needs it: {why}"
+        )
+    }
+}
+
+impl std::error::Error for KeyringUnavailable {}
+
 /// The stores of one command, chosen by [`Mode`]. Callers hold the owner lock.
 pub struct Keys {
     mode: Mode,
@@ -316,6 +332,11 @@ impl Keys {
         &self.root
     }
 
+    /// Prints a warning for the user.
+    pub fn warn(&self, text: &str) {
+        (self.warn)(text)
+    }
+
     /// Asks the keyring. `None` means use the file store.
     fn keyring_get(&self, owner: &str, tag: &str) -> anyhow::Result<Option<Option<Kek>>> {
         if self.mode == Mode::File || self.no_keyring.load(Ordering::Relaxed) {
@@ -330,9 +351,7 @@ impl Keys {
 
     fn unavailable(&self, why: String) -> anyhow::Result<()> {
         if self.mode == Mode::Keyring {
-            bail!(
-                "the OS credential store is unavailable, and --image-key-store keyring needs it: {why}"
-            );
+            return Err(KeyringUnavailable(why).into());
         }
         self.no_keyring.store(true, Ordering::Relaxed);
         Ok(())

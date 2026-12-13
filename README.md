@@ -58,7 +58,7 @@ triton machine image key list
 - Later pushes reuse the saved key. Before each push, the CLI checks its key against the fingerprint that the KBS lists.
 - A key name holds one key forever. A new key needs a new name.
 - The KBS keeps its copy for your machines only and does not return it. Back up the saved key.
-- A push on a new computer stops when the KBS has the key and the computer has no copy. Then pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`). The file holds the 32 raw bytes with mode 0600. Push checks the key against the KBS fingerprint and saves it in the OS credential store when one is available. It never writes a second key file. CI uses this flag too.
+- A push on a new computer stops when the KBS has the key and the computer has no copy. Then pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`), and add `--image-key <name>` for a key other than `default`. The file holds the 32 raw bytes with mode 0600. Push checks the key against the KBS fingerprint and saves it in the OS credential store when that store has no copy. It never writes a second key file and never replaces another local key. CI uses this flag too.
 - Or choose a new key name with `--image-key <name>`. Push then creates a new key with that name. Images that you pushed with the old key keep using the old key.
 - `triton machine image key list` shows each key name, where your computer stores the key, the KBS fingerprint, and whether your key matches it.
 - The key goes to the KBS series that `--kbs-series` selects. Push again with another series to store the key there too.
