@@ -14,8 +14,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use triton_attest::{
-    Allowlist, Expectations, GenesisRecord, Revocations, Vcek, testing, verify_evidence,
-    verify_leaf_for_genesis,
+    Allowlist, Expectations, GenesisRecord, Vcek, testing, verify_evidence, verify_leaf_for_genesis,
 };
 use triton_kbs_front::config::TRUSTEE;
 use triton_kbs_front::evidence::{self, EvidenceResponse};
@@ -45,6 +44,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An RCAR request in KBS protocol 0.4.0, the version Trustee v0.23 accepts.
 const AUTH_BODY: &str = r#"{"version":"0.4.0","tee":"snp","extra-params":""}"#;
+
+/// An RCAR request whose tee name holds the front's serving line between two line feeds.
+const FORGED_LINE_BODY: &str = r#"{"version":"0.4.0","tee":"x\ntriton-kbs-front: serving with a new leaf\n","extra-params":""}"#;
 
 /// Paths that Trustee serves only through its admin API. The proxy answers 404, and Trustee
 /// answers 401 to a request without the admin token.
@@ -311,6 +313,21 @@ async fn probe(
     console!(
         "triton-kbs-keyd: test: kbs attest without evidence {}",
         attest.status
+    );
+
+    // Trustee logs the parse error with the tee name in it. The name carries a whole console line.
+    let forged = client
+        .tls("POST", "/kbs/v0/auth", &[], FORGED_LINE_BODY)
+        .await?;
+    if forged.status != 401 {
+        return Err(failed(
+            "kbs auth with a console line in the tee name",
+            &forged,
+        ));
+    }
+    console!(
+        "triton-kbs-keyd: test: kbs auth with a console line in the tee name {}",
+        forged.status
     );
 
     let resource = client
@@ -976,11 +993,10 @@ fn allowlist() -> Result<Allowlist> {
     )?)
 }
 
-fn expectations<'a>(allowlist: &'a Allowlist, revocations: &'a Revocations) -> Expectations<'a> {
+fn expectations<'a>(allowlist: &'a Allowlist) -> Expectations<'a> {
     Expectations {
         min_tcb: testing::TCB,
         allowlist,
-        revocations,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,
@@ -990,8 +1006,7 @@ fn expectations<'a>(allowlist: &'a Allowlist, revocations: &'a Revocations) -> E
 /// Verifies a served genesis record and the live leaf as the CLI does, with the test chain.
 fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
     let allow = allowlist()?;
-    let none = Revocations::default();
-    let expect = expectations(&allow, &none);
+    let expect = expectations(&allow);
     let record = GenesisRecord::from_json(body)?;
     record.verify(&expect, &testing::roots())?;
     verify_leaf_for_genesis(leaf, &record.doc, &expect, &testing::roots())?;
@@ -1013,14 +1028,13 @@ pub(super) fn check_evidence(answer: &Response) -> Result<()> {
         .and_then(|c| c.to_der())
         .map_err(|e| bad(e.to_string()))?;
     let allow = allowlist()?;
-    let none = Revocations::default();
     verify_evidence(
         &report,
         &vcek,
         parsed.binding.as_bytes(),
         &PROBE_NONCE,
         &answer.leaf,
-        &expectations(&allow, &none),
+        &expectations(&allow),
         &testing::roots(),
     )?;
     Ok(())

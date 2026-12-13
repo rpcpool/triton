@@ -352,7 +352,7 @@ fn print_json(v: &impl Serialize) -> anyhow::Result<()> {
 
 /// `$XDG_DATA_HOME/triton/kbs`, or `~/.local/share/triton/kbs`.
 fn names_root() -> anyhow::Result<PathBuf> {
-    crate::kbs::floor::root()
+    crate::kbs::data_root()
 }
 
 const LOCK: &str = "secrets.lock";

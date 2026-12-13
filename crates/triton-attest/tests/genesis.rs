@@ -2,7 +2,7 @@
 
 use triton_attest::genesis::{MAX_RECORD_LEN, parse_pin};
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Error, Expectations, GenesisDoc, GenesisRecord, Revocations};
+use triton_attest::{Allowlist, Error, Expectations, GenesisDoc, GenesisRecord};
 
 const MEASUREMENT: [u8; 48] = [0x11; 48];
 
@@ -43,11 +43,10 @@ fn allowlist(measurement: [u8; 48], policy: &str) -> Allowlist {
     Allowlist::from_json(json.as_bytes()).unwrap()
 }
 
-fn expect<'a>(allow: &'a Allowlist, revoked: &'a Revocations) -> Expectations<'a> {
+fn expect<'a>(allow: &'a Allowlist) -> Expectations<'a> {
     Expectations {
         min_tcb: testing::TCB,
         allowlist: allow,
-        revocations: revoked,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,
@@ -55,10 +54,7 @@ fn expect<'a>(allow: &'a Allowlist, revoked: &'a Revocations) -> Expectations<'a
 }
 
 fn check(record: &GenesisRecord, allow: &Allowlist) -> Result<(), Error> {
-    let none = Revocations::default();
-    record
-        .verify(&expect(allow, &none), &testing::roots())
-        .map(|_| ())
+    record.verify(&expect(allow), &testing::roots()).map(|_| ())
 }
 
 #[test]
@@ -69,11 +65,8 @@ fn a_good_record_round_trips_and_verifies() {
     let parsed = GenesisRecord::from_json(&json).unwrap();
     assert_eq!(parsed, r);
     assert_eq!(parsed.to_json().unwrap(), json);
-    let none = Revocations::default();
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let v = parsed
-        .verify(&expect(&allow, &none), &testing::roots())
-        .unwrap();
+    let v = parsed.verify(&expect(&allow), &testing::roots()).unwrap();
     assert_eq!(v.release, "kbs-v0.1.0");
     assert_eq!(v.measurement, MEASUREMENT);
     assert_eq!(
@@ -155,9 +148,8 @@ fn a_debug_policy_or_low_tcb_fails() {
         check(&debug, &allowlist(MEASUREMENT, "0x30000")),
         Err(Error::Policy(_))
     ));
-    let none = Revocations::default();
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let mut want = expect(&allow, &none);
+    let mut want = expect(&allow);
     want.min_tcb.snp += 1;
     assert!(matches!(
         record().verify(&want, &testing::roots()),
@@ -239,14 +231,13 @@ fn a_record_without_a_vcek_verifies_with_one_from_elsewhere() {
     assert_eq!(parsed, r);
     let allow = allowlist(MEASUREMENT, "0x30000");
     assert!(matches!(check(&parsed, &allow), Err(Error::Genesis(_))));
-    let none = Revocations::default();
     parsed
-        .verify_with_vcek(testing::VCEK_DER, &expect(&allow, &none), &testing::roots())
+        .verify_with_vcek(testing::VCEK_DER, &expect(&allow), &testing::roots())
         .unwrap();
     let milan = include_bytes!("data/vcek_milan.der");
     assert!(
         parsed
-            .verify_with_vcek(milan, &expect(&allow, &none), &testing::roots())
+            .verify_with_vcek(milan, &expect(&allow), &testing::roots())
             .is_err()
     );
 }

@@ -345,6 +345,20 @@ fn each_layer_gets_a_fresh_key() {
     );
 }
 
+#[test]
+fn drops_embedded_layer_data() {
+    let plain = b"secret layer bytes";
+    let embedded = STANDARD.encode(plain);
+    let (dir, md) = source(OCI_MANIFEST, OCI_CONFIG, &[(OCI_TAR, plain)], |m| {
+        m["layers"][0]["data"] = json!(embedded);
+    });
+    let image = run(&dir, &md).unwrap();
+    let (bytes, m) = out_manifest(&dir, &image);
+    assert!(!m["layers"][0].as_object().unwrap().contains_key("data"));
+    let needle = embedded.as_bytes();
+    assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+}
+
 #[tokio::test]
 async fn docker_manifest_becomes_an_oci_manifest() {
     let (dir, md) = source(
@@ -572,6 +586,22 @@ fn refuses_an_existing_output() {
     let (dir, md) = source(OCI_MANIFEST, OCI_CONFIG, &[(OCI_TAR, b"layer")], |_| {});
     fs::create_dir(dir.path().join("out")).unwrap();
     assert!(matches!(run(&dir, &md), Err(EncryptError::OutputExists(_))));
+}
+
+#[test]
+fn publish_keeps_an_existing_empty_directory() {
+    let dir = TempDir::new().unwrap();
+    let staging = dir.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("index.json"), b"{}").unwrap();
+    let dst = dir.path().join("out");
+    fs::create_dir(&dst).unwrap();
+    assert!(matches!(
+        publish(&staging, &dst),
+        Err(EncryptError::OutputExists(_))
+    ));
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+    assert!(!staging.exists());
 }
 
 #[test]

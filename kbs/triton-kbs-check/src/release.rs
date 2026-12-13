@@ -8,8 +8,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use triton_attest::{
-    Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Revocations, Roots,
-    check_server_name, verify_evidence, verify_leaf_for_genesis,
+    Allowlist, AllowlistEntry, Expectations, GenesisRecord, GuestPolicy, Roots, check_server_name,
+    verify_evidence, verify_leaf_for_genesis,
 };
 use triton_kbs_front::evidence::EvidenceResponse;
 use triton_kbs_keyd::config::{RELEASE, lowest_seal_tcb, min_seal_tcb, server_names};
@@ -93,11 +93,9 @@ pub fn verify(inputs: &Inputs<'_>) -> Outcome {
 
 fn steps(i: &Inputs<'_>, out: &mut Outcome) -> Result<(), String> {
     let allow = allowlist(&read(i.measurements)?)?;
-    let none = Revocations::default();
     let expect = Expectations {
         min_tcb: lowest_seal_tcb(),
         allowlist: &allow,
-        revocations: &none,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,

@@ -49,6 +49,13 @@ x509-cert = { version = "0.3.0", features = ["pem"] }
 zeroize = "1"
 zstd = "0.13"
 
+# genpolicy builds on Unix only, so other systems get a CLI without it.
+[target.'cfg(unix)'.dependencies]
+# The logger of upstream genpolicy, in the version that it locks.
+env_logger = "0.10"
+# genpolicy of Kata 4.2.0, by the commit of that tag. `src/machine/kata/` holds its data files.
+genpolicy = { git = "https://github.com/kata-containers/kata-containers", rev = "c7351e797efff8bfc6bd73da0eb1909be12e2cfe" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 axum = { version = "0.8", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
@@ -67,5 +74,7 @@ p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 axum = "0.8"
 futures-util = "0.3"
 cmw = "0.1.2"
+# Only the test that unpacks the upstream genpolicy binary.
+zstd = "0.13"
 triton-attest = { path = "../triton-attest", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
