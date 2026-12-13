@@ -429,12 +429,12 @@ pub async fn list(
     let _lock = lock(keys.root(), owner).await?;
     let uri = |tag: &str| write::uri(owner, Kind::ImageKey, tag);
     let mut rows: BTreeMap<(String, Option<String>), Listed> = BTreeMap::new();
-    for (label, store) in keys.tags(owner)? {
-        let fp = match keys.get(owner, &label) {
-            Ok(Some((kek, _))) => Some(fingerprint(&kek)),
-            Ok(None) => continue,
-            Err(e) => {
-                keys.warn(&format!("cannot read image key {label:?} ({e:#})"));
+    for (label, entry) in keys.entries(owner)? {
+        let store = entry.store;
+        let fp = match &entry.key {
+            Ok(kek) => Some(fingerprint(kek)),
+            Err(why) => {
+                keys.warn(&format!("cannot read image key {label:?} ({why})"));
                 None
             }
         };
@@ -753,7 +753,7 @@ mod tests {
             "{e}"
         );
         // Nothing was created anywhere.
-        assert!(keys.tags(A).unwrap().is_empty());
+        assert!(keys.entries(A).unwrap().is_empty());
         assert_eq!(image_keys(&store).len(), 2);
         // Another name, or a KBS name without a fingerprint, is no reason to stop.
         let key = (A.to_owned(), "image-key".to_owned(), "v3".to_owned());
@@ -1096,6 +1096,35 @@ mod tests {
         for k in [&both, &kek(1), &kek(2), &kek(3)] {
             assert!(!table.contains(&hex::encode(k.as_bytes())));
         }
+    }
+
+    #[tokio::test]
+    async fn list_shows_an_unreadable_keyring_key_and_goes_on() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        ensure(&keys, &w, &t, A, "good", None).await.unwrap();
+        ensure(&keys, &w, &t, A, "bad", None).await.unwrap();
+        fake.malformed.lock().unwrap().push(format!("{A}/bad"));
+        hold(&store, "remote", 1);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.name.as_str(), l.fingerprint.is_some(), l.store, l.kbs))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("bad", false, Some("keyring"), false),
+                ("bad", true, None, true),
+                ("good", true, Some("keyring"), true),
+                ("remote", true, None, true),
+            ]
+        );
+        let w0 = warnings.lock().unwrap()[0].clone();
+        assert!(w0.starts_with("cannot read image key \"bad\""), "{w0}");
     }
 
     #[test]

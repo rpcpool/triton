@@ -253,6 +253,12 @@ impl KeyStore for KeyringStore {
     }
 }
 
+/// One local key for a listing: its store, and the key or why it cannot be read.
+pub struct Entry {
+    pub store: &'static str,
+    pub key: Result<Kek, String>,
+}
+
 /// Where a key is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
@@ -414,37 +420,48 @@ impl Keys {
         Ok(Place::Keyring)
     }
 
-    /// The local key tags of `owner` and the store of each. A keyring entry wins over a file.
-    pub fn tags(&self, owner: &str) -> anyhow::Result<BTreeMap<String, &'static str>> {
-        let mut tags: BTreeMap<String, &'static str> = BTreeMap::new();
+    /// The local keys of `owner` by name, with the store of each. A keyring entry wins over a
+    /// file. A key that cannot be read keeps its name and carries the reason.
+    pub fn entries(&self, owner: &str) -> anyhow::Result<BTreeMap<String, Entry>> {
+        let mut found = BTreeMap::new();
         if self.mode != Mode::Keyring {
             for tag in super::local_tags(&self.root, owner)? {
-                tags.insert(tag, self.file.name());
+                let key = match self.file.get(owner, &tag) {
+                    Ok(Some(k)) => Ok(k),
+                    Ok(None) => continue,
+                    Err(e) => Err(format!("{:#}", fatal(e))),
+                };
+                let store = self.file.name();
+                found.insert(tag, Entry { store, key });
             }
         }
-        let name = self.keyring.name();
+        let store = self.keyring.name();
         if self.mode == Mode::File {
-            return Ok(tags);
+            return Ok(found);
         }
         for (tag, _) in index::read(&self.root, owner)?
             .keys
             .into_iter()
-            .filter(|(_, s)| s == name)
+            .filter(|(_, s)| s == store)
         {
-            match self.keyring_get(owner, &tag)? {
-                Some(Some(_)) => {
-                    tags.insert(tag, name);
+            let key = match self.keyring_get(owner, &tag) {
+                Ok(Some(Some(k))) => Ok(k),
+                Ok(Some(None)) => {
+                    index::set(&self.root, owner, &tag, None)?;
+                    continue;
                 }
-                Some(None) => index::set(&self.root, owner, &tag, None)?,
-                None => {
+                Ok(None) => {
                     (self.warn)(
                         "the OS credential store is unavailable, so this list leaves out the keys in it",
                     );
                     break;
                 }
-            }
+                Err(e) if e.is::<KeyringUnavailable>() => return Err(e),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            found.insert(tag, Entry { store, key });
         }
-        Ok(tags)
+        Ok(found)
     }
 }
 
@@ -527,6 +544,8 @@ pub(super) mod tests {
         pub fail_get: Mutex<Option<StoreError>>,
         /// Read back this value instead of the stored one.
         pub read_back: Mutex<Option<[u8; 32]>>,
+        /// Accounts whose entry is malformed: every read fails.
+        pub malformed: Mutex<Vec<String>>,
     }
 
     impl KeyStore for Arc<Fake> {
@@ -540,6 +559,14 @@ pub(super) mod tests {
             }
             if let Some(e) = self.fail_get.lock().unwrap().take() {
                 return Err(e);
+            }
+            if self
+                .malformed
+                .lock()
+                .unwrap()
+                .contains(&format!("{owner}/{tag}"))
+            {
+                return Err(StoreError::Fatal(anyhow!("the entry is no image key")));
             }
             if let Some(b) = self.read_back.lock().unwrap().take() {
                 return Ok(Some(Kek::from_slice(&b).unwrap()));
@@ -572,6 +599,33 @@ pub(super) mod tests {
 
     fn kek(b: u8) -> Kek {
         Kek::from_slice(&[b; 32]).unwrap()
+    }
+
+    fn stores(keys: &Keys) -> Vec<(String, &'static str)> {
+        let entries = keys.entries(A).unwrap().into_iter();
+        entries.map(|(t, e)| (t, e.store)).collect()
+    }
+
+    #[test]
+    fn a_malformed_keyring_entry_keeps_its_name_in_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = keys(root.path(), Mode::Auto, &fake);
+        keys.put(A, "good", &kek(1)).unwrap();
+        keys.put(A, "bad", &kek(2)).unwrap();
+        fake.malformed.lock().unwrap().push(format!("{A}/bad"));
+        let entries = keys.entries(A).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries["good"].key.as_ref().unwrap().as_bytes(), &[1; 32]);
+        let why = entries["bad"].key.as_ref().err().unwrap();
+        assert!(why.contains("no image key"), "{why}");
+        // A forced keyring that is unavailable still stops the list.
+        let down = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        let (forced, _) = super::tests::keys(root.path(), Mode::Keyring, &down);
+        assert!(forced.entries(A).is_err());
     }
 
     #[test]
@@ -659,7 +713,7 @@ pub(super) mod tests {
         assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/v2")], [3; 32]);
         assert!(!key_path(root.path(), A, "v2").unwrap().exists());
         assert!(warnings.lock().unwrap().is_empty());
-        assert_eq!(keys.tags(A).unwrap()["v2"], "keyring");
+        assert_eq!(keys.entries(A).unwrap()["v2"].store, "keyring");
     }
 
     #[test]
@@ -711,7 +765,7 @@ pub(super) mod tests {
         let (keys, warnings) = keys(root.path(), Mode::File, &fake);
         index::set(root.path(), A, "default", Some("keyring")).unwrap();
         assert!(keys.get(A, "default").unwrap().is_none());
-        assert!(keys.tags(A).unwrap().is_empty());
+        assert!(keys.entries(A).unwrap().is_empty());
         let path = key_path(root.path(), A, "default").unwrap();
         assert_eq!(keys.put(A, "default", &kek(6)).unwrap(), Place::File(path));
         assert!(warnings.lock().unwrap().is_empty());
@@ -750,7 +804,7 @@ pub(super) mod tests {
         keys.put(A, "gone", &kek(1)).unwrap();
         keys.put(A, "kept", &kek(2)).unwrap();
         fake.keys.lock().unwrap().remove(&format!("{A}/gone"));
-        let tags: Vec<_> = keys.tags(A).unwrap().into_iter().collect();
+        let tags: Vec<_> = stores(&keys);
         assert_eq!(tags, [("kept".to_owned(), "keyring")]);
         let index = index::read(root.path(), A).unwrap();
         assert_eq!(index.keys.keys().collect::<Vec<_>>(), ["kept"]);
@@ -766,7 +820,7 @@ pub(super) mod tests {
             ..Fake::default()
         });
         let (keys, warnings) = keys(root.path(), Mode::Auto, &fake);
-        let tags: Vec<_> = keys.tags(A).unwrap().into_iter().collect();
+        let tags: Vec<_> = stores(&keys);
         assert_eq!(tags, [("local".to_owned(), "file")]);
         assert_eq!(warnings.lock().unwrap().len(), 1);
         // The index keeps the entry for a later run.
