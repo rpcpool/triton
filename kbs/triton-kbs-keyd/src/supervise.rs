@@ -373,18 +373,20 @@ pub async fn run(service: Service, policy: Policy) -> Error {
     let mut restarts = Restarts::new(policy);
     loop {
         let started = Instant::now();
-        let outcome = match service.start_command(service.command()) {
+        // The run ends at the exit. The wait for the last lines is no part of it.
+        let (outcome, ran_for) = match service.start_command(service.command()) {
             Ok((mut child, drained)) => {
                 let outcome = match child.wait().await {
                     Ok(status) => format!("exited with {status}"),
                     Err(e) => format!("wait failed: {e}"),
                 };
+                let ran_for = started.elapsed();
                 let _ = tokio::time::timeout(DRAIN, drained).await;
-                outcome
+                (outcome, ran_for)
             }
-            Err(e) => format!("did not start: {e}"),
+            Err(e) => (format!("did not start: {e}"), started.elapsed()),
         };
-        match restarts.exited(started.elapsed()) {
+        match restarts.exited(ran_for) {
             Decision::Restart(delay) => {
                 console!("triton-kbs-keyd: {path} {outcome}; restart in {delay:?}");
                 tokio::time::sleep(delay).await;
@@ -655,6 +657,27 @@ mod tests {
         ] {
             assert_eq!(first(&[own]), "x\n");
         }
+    }
+
+    /// The wait for the last lines of a child is no part of its run: a child that fails at once
+    /// and leaves its pipe open still counts as a failure each time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_wait_for_the_last_lines_does_not_make_a_run_healthy() {
+        let policy = Policy {
+            healthy_after: DRAIN / 2,
+            max_failures: 1,
+            ..FAST
+        };
+        // The child exits at once. Its counting loop, shell builtins alone, holds the pipe open.
+        let script = "(i=0; while [ $i -lt 3000000 ]; do i=$((i+1)); done) & exit 3";
+        let service = Service::unconfined(&["/bin/sh", "-c", script]);
+        let gave_up = tokio::time::timeout(DRAIN * 6, run(service, policy)).await;
+        let err = gave_up.expect("every run counted as healthy");
+        assert!(
+            matches!(&err, Error::Supervise(m) if m.contains("2 failures")),
+            "{err}"
+        );
     }
 
     /// A service enters its rules before exec: it reads what they name and nothing else.
