@@ -38,8 +38,7 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Store a secret under a new name. The value comes from --from-file or stdin. Names are
-    /// create-only: to change a value, delete the secret and put it again.
+    /// Store a secret, or replace its value. The value comes from --from-file or stdin.
     #[command(after_help = EXAMPLES)]
     Put(PutArgs),
     /// List the names of your secrets. The KBS never returns a value.
@@ -228,10 +227,7 @@ pub async fn put(
     // The lock covers the write and the record of its name, so runs record in the KBS order.
     let _lock = lock(root).await?;
     let stored = s.writer.put(&s.ticket, &s.owner, Kind::Secret, name, value);
-    stored.await.map_err(|e| match e.is::<write::Exists>() {
-        true => anyhow::anyhow!("{name} exists in the KBS. Delete it first, or use another name."),
-        false => hint_unknown(e),
-    })?;
+    stored.await.map_err(hint_unknown)?;
     // The KBS holds the value now, so a local names error is a warning and never the result.
     let recorded = record_put(s, root, name).await;
     // The reminders of other identities go only after this identity has recorded the name.
@@ -262,9 +258,8 @@ async fn record_put(s: &Session, root: &Path, name: &str) -> anyhow::Result<BTre
 fn hint_unknown(e: anyhow::Error) -> anyhow::Error {
     match e.is::<write::UnknownOutcome>() || e.is::<write::Unconfirmed>() {
         true => e.context(
-            "run this command again: a repeated rm is safe, and a repeated put that finds the \
-             name in the KBS means the first put stored it. `triton secret ls` shows the names \
-             that the KBS holds, not their values",
+            "run this command again: a repeated put or rm is safe. `triton secret ls` shows \
+             the names that the KBS holds, not their values, so it cannot confirm an overwrite",
         ),
         false => e,
     }
@@ -741,7 +736,7 @@ mod tests {
         let unknown = hint_unknown(anyhow::anyhow!("timed out").context(write::UnknownOutcome));
         let text = format!("{unknown:#}");
         assert!(text.contains("run this command again"), "{text}");
-        assert!(text.contains("`triton secret ls`") && text.contains("first put stored it"));
+        assert!(text.contains("`triton secret ls`") && text.contains("not their values"));
 
         assert!(text.contains("outcome is unknown"), "{text}");
         let plain = format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused")));
@@ -764,26 +759,6 @@ mod tests {
         assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
         let e = rm(&s, dir.path(), "db").await.unwrap_err();
         assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
-    }
-
-    #[tokio::test]
-    async fn a_put_never_replaces_a_secret() {
-        let dir = tempfile::tempdir().unwrap();
-        let (s, store) = session(G1).await;
-        put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        let e = put(&s, dir.path(), "db", b"new".to_vec())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            format!("{e:#}"),
-            "db exists in the KBS. Delete it first, or use another name."
-        );
-        let key = (s.owner.clone(), "secret".to_owned(), "db".to_owned());
-        assert_eq!(store.lock().unwrap()[&key], b"pw");
-        // Delete, then put, changes the value.
-        rm(&s, dir.path(), "db").await.unwrap();
-        put(&s, dir.path(), "db", b"new".to_vec()).await.unwrap();
-        assert_eq!(store.lock().unwrap()[&key], b"new");
     }
 
     #[tokio::test]

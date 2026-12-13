@@ -2,7 +2,7 @@
 
 The Triton Machines client and the confidential key broker (KBS). Triton Machines runs OCI images as AMD SEV-SNP guests, and the KBS holds their secrets and image keys.
 
-- `crates/triton`: the `triton` CLI. `triton machine` creates and checks machines, `triton kbs` verifies the KBS, and `triton secret` stores your secrets in it. A secret name is create-only: to change a value, run `triton secret rm` and then `triton secret put`. `triton machine image push` manages image keys. `triton shreds` is an optional build feature.
+- `crates/triton`: the `triton` CLI. `triton machine` creates and checks machines, `triton kbs` verifies the KBS, and `triton secret` stores your secrets in it. `triton shreds` is an optional build feature.
 - `kbs/`: the KBS VM image, its in-VM key holder, its public TLS front, its resource writer and its Trustee configuration, built reproducibly with Nix.
 - `kbs/triton-kbs-launch`: the static host launcher for the KBS VM.
 - `crates/triton-attest`: the SNP report, certificate chain, TCB floor, RA-TLS and genesis record checks that the CLI and the KBS share.
@@ -57,10 +57,10 @@ triton machine image key list
 - `--image-key-store` (or `TRITON_IMAGE_KEY_STORE`) selects `auto`, `keyring` or `file`. `auto` is the default.
 - The first push creates the key and saves it on your computer. Then it stores the key in the KBS under a name that ends in the key's fingerprint, such as `image-key/default.0123456789abcdef`.
 - Each image records the name of its key, such as `kbs:///<account>/image-key/default.0123456789abcdef`. The KBS gives the key to your machines only and never returns it to you. Back up the saved key.
-- Later pushes reuse the saved key. The KBS keeps each name create-only, so a stored key stays as it is.
+- Later pushes reuse the saved key. Push skips the upload when the KBS already lists the key's name.
 - On a new computer, push stops when the KBS holds a key with the name and the computer has no copy. Pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`), and add `--image-key <name>` for a key other than `default`. The file holds the 32 raw bytes with mode 0600. Push saves the key in the OS credential store when that store has no key with the name. It never writes a second key file and never replaces another local key. CI uses this flag too.
 - Or choose a new name with `--image-key <name>`. Push then creates a new key with that name. Images that you pushed with the old key keep using the old key.
-- Two computers can each create a different key with the same name. Both keys work, and each image uses the key it was pushed with. Push prints a note when it finds the other key.
+- Two computers can each create a different key with the same name. The keys get different KBS names, because each name ends in its own fingerprint. Both keys work, and each image uses the key it was pushed with. Push prints a note when it finds the other key.
 - `triton machine image key list` shows each key name and fingerprint, where your computer stores the key, and whether the KBS holds it. It never prints a key.
 - The key goes to the KBS series that `--kbs-series` selects. Push again with another series to store the key there too.
 - Layers must be gzip or uncompressed. Rebuild zstd images with gzip layers.
