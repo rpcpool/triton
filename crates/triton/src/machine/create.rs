@@ -24,8 +24,6 @@ pub struct Args {
     #[arg(long, default_value_t = 1024)]
     memory_mb: u32,
     #[command(flatten)]
-    tools: render::ToolsArgs,
-    #[command(flatten)]
     kbs: kbs::KbsArgs,
 }
 
@@ -77,9 +75,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     let auth = resolver
         .for_genpolicy(&image, pull.as_ref(), &others)
         .await?;
-    let tools = args.tools.tools().await?;
     let render::Rendered { init, pod_yaml } = render::init_data(
-        &tools,
         &template::Values {
             id: &id,
             owner: template::OWNER_STAND_IN,

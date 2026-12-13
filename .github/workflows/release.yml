@@ -122,6 +122,20 @@ jobs:
           pip install --user --require-hashes -r .github/zig-requirements.txt
           cargo install --locked cargo-zigbuild@0.24.1
 
+      - name: Install protoc
+        # The genpolicy crate's gRPC dependencies compile .proto files. GitHub lists this archive with
+        # the SHA-256 af27ea66...8c6904; the SHA-384 is of the same bytes. Keep it in sync with test.yml.
+        env:
+          PROTOC_VERSION: "34.1"
+          PROTOC_SHA384: 633a023d2f1ef6b4eed7c546685840840900b11d8ebcb714f3ed2ee7704bd0016f4fdf4959a82f05bfa5cee1c302dcdc
+        run: |
+          set -euo pipefail
+          asset=protoc-$PROTOC_VERSION-linux-x86_64.zip
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
+          echo "$PROTOC_SHA384  $RUNNER_TEMP/$asset" | sha384sum -c -
+          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
       - name: Install GoReleaser
         # The same version as .github/workflows/goreleaser-check.yml. The release's checksums.txt lists
         # this archive with the SHA-256 ec0820f2...89fa7f; the SHA-384 is of the same bytes.
