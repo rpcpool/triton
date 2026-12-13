@@ -1,0 +1,12 @@
+# Calls the encryption engine that `triton machine image push` uses. It is not a workspace member.
+[package]
+name = "guest-decrypt-seal"
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.0.0"
+
+[workspace]
+
+[dependencies]
+triton-machine-image = { path = "../../../crates/triton-machine-image", features = ["encrypt"] }
