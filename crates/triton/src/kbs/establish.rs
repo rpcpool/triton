@@ -73,8 +73,6 @@ impl Net for Live {
 pub(super) struct Ground {
     pub roots: Roots,
     pub floor: fn(Product) -> Tcb,
-    /// Genesis pins beside the signed ones, as (series, genesis hash). Tests set them.
-    pub pins: &'static [(&'static str, &'static str)],
     /// The URL and the key of the trust document, and the time.
     pub trust_url: String,
     pub trust_key: Option<trust::Key>,
@@ -87,7 +85,6 @@ impl Ground {
         Ok(Self {
             roots: Roots::pinned()?,
             floor: triton_attest::tcb::floor,
-            pins: &[],
             trust_url: domain::OFFICIAL.trust_url()?,
             trust_key: domain::OFFICIAL.key()?,
             now: std::time::SystemTime::now()
@@ -97,6 +94,10 @@ impl Ground {
         })
     }
 }
+
+/// The message of a build that names no approval key.
+pub(super) const NO_KEY: &str = "this triton build names no approval key, so it reads no signed \
+    trust document and cannot verify a KBS: only the signed trust document pins a KBS genesis";
 
 /// The message of a release whose signed files do not verify. The cause follows it.
 fn release_failure(tag: &str) -> String {
@@ -173,35 +174,23 @@ pub(super) async fn run(
     for tag in &args.releases {
         triton_attest::allowlist::check_release_tag(tag).context("--release")?;
     }
-    if let Some(pin) = args.genesis.as_deref().filter(|g| !g.is_empty()) {
-        triton_attest::genesis::parse_pin(pin).context("--genesis")?;
-    }
-    let file = config::load(&ground.config)?;
-    // A build with a key reads the signed part first. A build without one reads only the hint.
-    let trust_url = ground.trust_url.as_str();
-    let (signed, hint) = match &ground.trust_key {
-        Some(key) => {
-            let fetched = net.trust_document(trust_url).await;
-            trust::read(fetched, key, trust_url, ground.now)?
-        }
-        None => (trust::Signed::none(), None),
+    // Only the signed trust document pins a genesis, so a build without its key stops here.
+    let Some(key) = &ground.trust_key else {
+        bail!("{NO_KEY}");
     };
+    let file = config::load(&ground.config)?;
     let local = series::local(
         args.series.as_deref(),
         args.url.as_deref(),
         file.kbs_series.as_deref(),
     )?;
+    let trust_url = ground.trust_url.as_str();
+    let fetched = net.trust_document(trust_url).await;
+    let (signed, hint) = trust::read(fetched, key, trust_url, ground.now)?;
     let target = match local {
         Some(target) => target,
         None => {
-            let label = match (&ground.trust_key, hint) {
-                (Some(_), Some(label)) => label,
-                (Some(_), None) => bail!("{}", series::NO_SERIES),
-                (None, _) => {
-                    let body = net.trust_document(trust_url).await;
-                    series::hint_of(&body.context(series::NO_SERIES)?).context(series::NO_SERIES)?
-                }
-            };
+            let label = hint.with_context(|| series::NO_SERIES)?;
             series::hinted(label, trust_url)?
         }
     };
@@ -236,19 +225,11 @@ pub(super) async fn run(
             have.as_deref().unwrap_or("none")
         );
     }
-    let pin = series::resolve_pin(
-        args.genesis.as_deref(),
-        file.kbs_genesis.as_ref(),
-        &ground.config,
-        &checked.series,
-        &[ground.pins, &signed.pins()].concat(),
-    )?;
-    verify::check_pin(
-        &checked.series,
-        &checked.genesis,
-        pin.as_ref(),
-        &ground.config,
-    )?;
+    let pin = match signed.genesis.get(&checked.series) {
+        Some(hash) => Some(triton_attest::genesis::parse_pin(hash)?),
+        None => None,
+    };
+    verify::check_pin(&checked.series, &checked.genesis, pin.as_ref(), trust_url)?;
     if let Some(min) = signed.min_generation.get(&checked.series) {
         anyhow::ensure!(
             checked.generation >= *min,
@@ -258,7 +239,7 @@ pub(super) async fn run(
             checked.generation
         );
     }
-    checked.approval_key = ground.trust_key.as_ref().map(|key| key.id.clone());
+    checked.approval_key = key.id.clone();
     verify::commit(&mut checked, wanted)?;
     Ok(checked)
 }
@@ -329,7 +310,7 @@ mod tests {
                     .iter()
                     .map(|(tag, byte)| ((*tag).to_owned(), loaded(tag, *byte)))
                     .collect(),
-                document: RefCell::new(Some(br#"{"series":"a"}"#.to_vec())),
+                document: RefCell::new(Some(trust::tests::body(&signed_pin(1)))),
                 calls: RefCell::new(Vec::new()),
             }
         }
@@ -365,14 +346,13 @@ mod tests {
         }
     }
 
-    /// The test AMD chain and its TCB, with the config file in `dir`.
+    /// The test AMD chain and its TCB, the test approval key, and the config file in `dir`.
     fn ground(dir: &Path) -> Ground {
         Ground {
             roots: testing::roots(),
             floor: |_| testing::TCB,
-            pins: &[],
             trust_url: domain::OFFICIAL.trust_url().unwrap(),
-            trust_key: None,
+            trust_key: Some(trust::tests::key()),
             now: NOW,
             config: dir.join("config.toml"),
         }
@@ -391,9 +371,9 @@ mod tests {
         hex::encode(GenesisRecord::from_json(GENESIS).unwrap().hash().unwrap())
     }
 
-    /// Writes a config file that pins `genesis` for series a.
-    fn pin_in_config(ground: &Ground, genesis: &str) {
-        std::fs::write(&ground.config, series::pin_lines("a", genesis)).unwrap();
+    /// Writes `text` as the config file.
+    fn write_config(ground: &Ground, text: &str) {
+        std::fs::write(&ground.config, text).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -410,7 +390,6 @@ mod tests {
             releases: Vec::new(),
             measurements: None,
             min_tcb: None,
-            genesis: None,
         }
     }
 
@@ -422,7 +401,6 @@ mod tests {
     async fn a_pinned_genesis_needs_no_release_flag() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
         let net = Fake::fixture();
         let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
         assert_eq!(checked.pin, "matched");
@@ -431,10 +409,14 @@ mod tests {
             (V1, 0)
         );
         assert_eq!(checked.live[0].release, V1);
-        // The KBS answered first, and its genesis record named the one release to read.
+        // The trust document, then the KBS, whose genesis record named the one release to read.
         assert_eq!(
             net.calls(),
-            [format!("session {KBS_A}"), format!("release {V1}")]
+            [
+                "trust document".to_owned(),
+                format!("session {KBS_A}"),
+                format!("release {V1}")
+            ]
         );
         assert!(no_state(&ground));
         // Without a series flag the trust document is the first read.
@@ -449,7 +431,6 @@ mod tests {
     async fn a_release_without_verified_signed_files_stops_the_run() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
         // The KBS names a release whose signed files this computer cannot get.
         let net = Fake::with(session(GENESIS, &[LEAF]), &[]);
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
@@ -480,13 +461,12 @@ mod tests {
     async fn the_release_flag_only_narrows() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
         let mut args = series_a();
         // A list that holds the release of the KBS passes. A tag beside it is never read.
         args.releases = vec![V2.into(), V1.into()];
         let net = Fake::fixture();
         run_fixture(&args, &net, &ground).await.unwrap();
-        assert_eq!(net.calls()[1..], [format!("release {V1}")]);
+        assert_eq!(net.calls()[2..], [format!("release {V1}")]);
         // A list without it stops the run before any release is read.
         args.releases = vec![V2.into()];
         let net = Fake::with(session(GENESIS, &[LEAF]), &[(V1, 0x11), (V2, 0x11)]);
@@ -495,133 +475,86 @@ mod tests {
             err.to_string(),
             "this KBS names the release kbs-v0.1.0, and --release accepts only kbs-v0.2.0"
         );
-        assert_eq!(net.calls(), [format!("session {KBS_A}")]);
+        assert_eq!(
+            net.calls(),
+            ["trust document".to_owned(), format!("session {KBS_A}")]
+        );
     }
 
     /// A genesis hash that no fixture has.
     const OTHER: &str = "0707070707070707070707070707070707070707070707070707070707070707\
                          0707070707070707070707070707070707070707070707070707070707070707";
-    /// Test-only compiled pins: `genesis` for `series`. No real series is in the list.
-    fn pins(series: &'static str, genesis: &str) -> &'static [(&'static str, &'static str)] {
-        let genesis: &'static str = genesis.to_owned().leak();
-        vec![(series, genesis)].leak()
-    }
 
     #[tokio::test]
-    async fn a_user_pin_must_agree_with_the_compiled_pin() {
+    async fn a_signed_pin_of_another_genesis_stops_the_run() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ground = ground(dir.path());
-        ground.pins = pins("a", &fixture_genesis());
-        // The compiled pin alone is the default path: no flag, no config file.
-        let checked = run_fixture(&series_a(), &Fake::fixture(), &ground)
-            .await
-            .unwrap();
-        assert_eq!(checked.pin, "matched");
-        assert!(!ground.config.exists());
-        // A flag pin and a config pin that agree with it change nothing.
-        let mut same = series_a();
-        same.genesis = Some(fixture_genesis());
-        pin_in_config(&ground, &fixture_genesis());
-        run_fixture(&same, &Fake::fixture(), &ground).await.unwrap();
-        // Another pin from the flag stops the command, and so does one from the config file.
-        let mut flag = series_a();
-        flag.genesis = Some(OTHER.into());
-        let err = run_fixture(&flag, &Fake::fixture(), &ground)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .starts_with("--genesis or TRITON_KBS_GENESIS pins the genesis 0707"),
-            "{err}"
-        );
-        pin_in_config(&ground, OTHER);
-        let err = run_fixture(&series_a(), &Fake::fixture(), &ground)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().starts_with("kbs_genesis in "), "{err}");
-        assert!(
-            err.to_string().contains("the signed trust document pins"),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_user_pin_never_replaces_a_compiled_pin_of_another_genesis() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ground = ground(dir.path());
-        // The build pins another genesis for series a than the one that this KBS presents.
-        ground.pins = pins("a", OTHER);
-        let err = run_fixture(&series_a(), &Fake::fixture(), &ground)
-            .await
-            .unwrap_err();
+        let mut signed = trust::tests::signed(1);
+        signed.genesis.insert("a".into(), OTHER.into());
+        let (ground, net) = with_trust(dir.path(), &signed);
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(
             err.to_string().contains("is not the pinned genesis 0707"),
-            "{err}"
-        );
-        // A flag or a config pin for the presented genesis does not make it the series.
-        let mut flag = series_a();
-        flag.genesis = Some(fixture_genesis());
-        let err = run_fixture(&flag, &Fake::fixture(), &ground)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("the signed trust document pins 0707"),
-            "{err}"
-        );
-        pin_in_config(&ground, &fixture_genesis());
-        let err = run_fixture(&series_a(), &Fake::fixture(), &ground)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("the signed trust document pins 0707"),
             "{err}"
         );
         assert!(no_state(&ground));
     }
 
     #[tokio::test]
-    async fn a_series_without_a_compiled_pin_takes_the_pin_of_the_user() {
+    async fn a_config_file_with_a_genesis_pin_stops_before_any_read() {
         let dir = tempfile::tempdir().unwrap();
-        let mut ground = ground(dir.path());
-        // The build pins series b alone. Series a takes the config pin, then the flag.
-        ground.pins = pins("b", OTHER);
-        pin_in_config(&ground, &fixture_genesis());
-        run_fixture(&series_a(), &Fake::fixture(), &ground)
-            .await
-            .unwrap();
-        std::fs::remove_file(&ground.config).unwrap();
-        let mut flag = series_a();
-        flag.genesis = Some(fixture_genesis());
-        run_fixture(&flag, &Fake::fixture(), &ground).await.unwrap();
-        flag.genesis = Some(OTHER.into());
-        let err = run_fixture(&flag, &Fake::fixture(), &ground)
-            .await
-            .unwrap_err();
+        let ground = ground(dir.path());
+        for text in [
+            format!("[kbs_genesis]\na = \"{}\"\n", fixture_genesis()),
+            format!("kbs_genesis = \"{OTHER}\"\n"),
+        ] {
+            write_config(&ground, &text);
+            let net = Fake::fixture();
+            let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .ends_with("Remove kbs_genesis from the file"),
+                "{err}"
+            );
+            assert!(net.calls().is_empty(), "{:?}", net.calls());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pin_of_another_series_never_stands_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = trust::tests::signed(1);
+        signed.genesis.insert("b".into(), fixture_genesis());
+        let (ground, net) = with_trust(dir.path(), &signed);
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(
-            err.to_string().contains("is not the pinned genesis"),
+            err.to_string().contains("pins no genesis for KBS series a"),
             "{err}"
         );
     }
 
     #[tokio::test]
-    async fn a_series_without_any_pin_stores_nothing() {
+    async fn a_series_without_a_signed_pin_stores_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let ground = ground(dir.path());
-        let net = Fake::fixture();
+        let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1));
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
-        let text = err.to_string();
-        assert!(
-            text.starts_with("no genesis pin for KBS series a: "),
-            "{text}"
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the signed trust document {} pins no genesis for KBS series a, so this triton \
+                 build cannot verify that KBS: only the signed trust document pins a KBS genesis. \
+                 The verified genesis of the KBS is {}",
+                ground.trust_url,
+                fixture_genesis()
+            )
         );
-        let lines = format!("\n[kbs_genesis]\na = \"{}\"", fixture_genesis());
-        assert!(text.ends_with(&lines), "{text}");
         // The hash it prints is verified, so the release was read. Nothing was written.
         assert_eq!(
             net.calls(),
-            [format!("session {KBS_A}"), format!("release {V1}")]
+            [
+                "trust document".to_owned(),
+                format!("session {KBS_A}"),
+                format!("release {V1}")
+            ]
         );
         assert!(!ground.config.exists() && no_state(&ground));
     }
@@ -630,15 +563,13 @@ mod tests {
     async fn a_bad_flag_stops_before_any_network_read() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
         type Edit = fn(&mut TrustArgs);
-        let cases: [(&str, Edit); 4] = [
+        let cases: [(&str, Edit); 3] = [
             ("https://", |a| {
                 a.url = Some("http://kbs-a.ontriton.io".into())
             }),
             ("--release", |a| a.releases = vec!["v0.1.0".into()]),
             ("--series", |a| a.series = Some("A".into())),
-            ("--genesis", |a| a.genesis = Some("short".into())),
         ];
         for (want, edit) in cases {
             let mut args = series_a();
@@ -654,18 +585,20 @@ mod tests {
     async fn an_empty_flag_or_environment_value_is_unset() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
         let mut args = series_a();
         args.url = Some(String::new());
         args.releases = vec![String::new()];
-        args.genesis = Some(String::new());
         let net = Fake::fixture();
         let checked = run_fixture(&args, &net, &ground).await.unwrap();
         // The run reaches the KBS of the series and reads the release that the KBS names.
         assert_eq!(checked.url, KBS_A);
         assert_eq!(
             net.calls(),
-            [format!("session {KBS_A}"), format!("release {V1}")]
+            [
+                "trust document".to_owned(),
+                format!("session {KBS_A}"),
+                format!("release {V1}")
+            ]
         );
         // An empty tag beside a real one leaves the real one.
         args.releases = vec![String::new(), V2.into()];
@@ -678,14 +611,16 @@ mod tests {
     async fn a_kbs_at_another_host_gets_no_release_read() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
         // The leaf of the fixture names the host of series a, and the run selects series b.
         let mut args = series_a();
         args.series = Some("b".into());
         let net = Fake::fixture();
         let err = run_fixture(&args, &net, &ground).await.unwrap_err();
         assert!(format!("{err:#}").contains("does not name"), "{err:#}");
-        assert_eq!(net.calls(), ["session https://kbs-b.ontriton.io"]);
+        assert_eq!(
+            net.calls(),
+            ["trust document", "session https://kbs-b.ontriton.io"]
+        );
         assert!(no_state(&ground));
     }
 
@@ -693,13 +628,13 @@ mod tests {
     async fn a_record_without_a_vcek_reads_kds_after_the_releases() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
         let mut record: serde_json::Value = serde_json::from_slice(GENESIS).unwrap();
         record.as_object_mut().unwrap().remove("vcek");
         let record = serde_json::to_vec(&record).unwrap();
         let net = Fake::with(session(&record, &[LEAF]), &[(V1, 0x11)]);
         run_fixture(&series_a(), &net, &ground).await.unwrap();
         let want = [
+            "trust document".to_owned(),
             format!("session {KBS_A}"),
             format!("release {V1}"),
             "kds".into(),
@@ -992,7 +927,7 @@ mod tests {
         };
         let checked = run_fixture(&no_flags, &net, &ground).await.unwrap();
         assert_eq!(checked.pin, "matched");
-        assert_eq!(checked.approval_key.as_deref(), Some("test-only:v1"));
+        assert_eq!(checked.approval_key, "test-only:v1");
         // One read of the document gives the signed part and the hint.
         assert_eq!(
             net.calls(),
@@ -1003,24 +938,16 @@ mod tests {
             ]
         );
         assert!(!ground.config.exists() && no_state(&ground));
-        // A user pin for the same series must agree with the signed pin.
-        let mut flag = series_a();
-        flag.genesis = Some(OTHER.into());
-        let err = run_fixture(&flag, &net, &ground).await.unwrap_err();
-        assert!(
-            err.to_string().contains("the signed trust document pins"),
-            "{err}"
-        );
-        pin_in_config(&ground, OTHER);
-        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
-        assert!(err.to_string().starts_with("kbs_genesis in "), "{err}");
+        // The series from the config file reads the same signed pin.
+        write_config(&ground, "kbs_series = \"a\"\n");
+        let checked = run_fixture(&no_flags, &net, &ground).await.unwrap();
+        assert_eq!(checked.pin, "matched");
     }
 
     #[tokio::test]
     async fn a_build_with_a_key_reads_the_document_before_any_kbs() {
         let dir = tempfile::tempdir().unwrap();
         let (ground, net) = with_trust(dir.path(), &signed_pin(1));
-        pin_in_config(&ground, &fixture_genesis());
         // A new client without the network: the first thing it sees is the document message.
         for document in [None, Some(br#"{"series":"a"}"#.to_vec())] {
             *net.document.borrow_mut() = document;
@@ -1054,13 +981,11 @@ mod tests {
             ..series_a()
         };
         run_fixture(&no_flags, &net, &ground).await.unwrap();
-        // A user pin and a series flag do not stand in for the document either.
-        pin_in_config(&ground, &fixture_genesis());
-        let mut pinned = series_a();
-        pinned.genesis = Some(fixture_genesis());
+        // A series flag does not stand in for the document either.
+        let with_series = series_a();
         for document in [None, Some(b"<html>".to_vec())] {
             *net.document.borrow_mut() = document;
-            for args in [&no_flags, &pinned] {
+            for args in [&no_flags, &with_series] {
                 net.calls.borrow_mut().clear();
                 let err = run_fixture(args, &net, &ground).await.unwrap_err();
                 assert!(
@@ -1106,24 +1031,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_build_without_a_key_never_reads_the_signed_part() {
+    async fn a_build_without_a_key_cannot_verify_a_kbs() {
         let dir = tempfile::tempdir().unwrap();
         let (mut ground, net) = with_trust(dir.path(), &signed_pin(1));
         ground.trust_key = None;
-        // The signed pin is no pin for this build: the run stops at the missing pin.
         let no_flags = TrustArgs {
             series: None,
             ..series_a()
         };
-        let err = run_fixture(&no_flags, &net, &ground).await.unwrap_err();
-        assert!(err.to_string().starts_with("no genesis pin"), "{err}");
-        assert!(no_state(&ground));
-        // With a series flag it never reads the document, and a config pin still works.
-        pin_in_config(&ground, &fixture_genesis());
-        net.calls.borrow_mut().clear();
-        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
-        assert_eq!(checked.approval_key, None);
-        assert!(!net.calls().contains(&"trust document".to_owned()));
+        // It stops before any read, with or without a series, and a signed pin does not help.
+        for args in [&no_flags, &series_a()] {
+            let err = run_fixture(args, &net, &ground).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "this triton build names no approval key, so it reads no signed trust document \
+                 and cannot verify a KBS: only the signed trust document pins a KBS genesis"
+            );
+            assert!(net.calls().is_empty(), "{:?}", net.calls());
+        }
         assert!(no_state(&ground));
     }
 
@@ -1218,19 +1143,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_series_without_a_signed_pin_still_needs_a_pin() {
+    async fn a_series_without_a_signed_pin_cannot_be_verified() {
         let dir = tempfile::tempdir().unwrap();
         let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1));
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
-        let lines = series::pin_lines("a", &fixture_genesis());
         assert!(
-            err.to_string().starts_with(
-                "no genesis pin for KBS series a: neither the signed trust document nor "
-            ) && err.to_string().ends_with(&lines),
+            err.to_string().starts_with(&format!(
+                "the signed trust document {} pins no genesis for KBS series a, so this triton \
+                 build cannot verify that KBS",
+                ground.trust_url
+            )),
             "{err}"
         );
         assert!(no_state(&ground));
-        pin_in_config(&ground, &fixture_genesis());
-        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // A config file pin does not fill the gap: the file is refused.
+        write_config(
+            &ground,
+            &format!("[kbs_genesis]\na = \"{}\"\n", fixture_genesis()),
+        );
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("Remove kbs_genesis from the file"),
+            "{err}"
+        );
     }
 }
