@@ -438,8 +438,9 @@ pub async fn list(
     ticket: &str,
     owner: &str,
 ) -> anyhow::Result<Vec<Listed>> {
-    let remote = listed(writer, ticket, owner).await?;
+    // The lock comes first, so no local push runs between the two snapshots.
     let _lock = lock(keys.root(), owner).await?;
+    let remote = listed(writer, ticket, owner).await?;
     let uri = |tag: &str| write::uri(owner, Kind::ImageKey, tag);
     let mut rows: BTreeMap<(String, Option<String>), Listed> = BTreeMap::new();
     for (label, entry) in keys.entries(owner)? {
@@ -1199,6 +1200,30 @@ mod tests {
         );
         let w0 = warnings.lock().unwrap()[0].clone();
         assert!(w0.starts_with("cannot read image key \"bad\""), "{w0}");
+    }
+
+    #[tokio::test]
+    async fn list_waits_for_a_push_before_it_asks_the_kbs() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let held = lock(root.path(), A).await.unwrap();
+        // A push that holds the lock saves and uploads a key while the list waits.
+        let push = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            keys.put(A, "new", &kek(5)).unwrap();
+            hold(&store, "new", 5);
+            drop(held);
+        };
+        let (got, ()) = tokio::join!(list(&keys, &w, &t, A), push);
+        let rows: Vec<_> = got
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.name, l.local, l.kbs))
+            .collect();
+        assert_eq!(rows, [("new".to_owned(), true, true)]);
     }
 
     #[test]
