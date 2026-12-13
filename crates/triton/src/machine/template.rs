@@ -260,6 +260,11 @@ pub fn fill(template: &str, v: &Values) -> anyhow::Result<String> {
     if let Some(p) = REQUIRED.iter().find(|p| !found.contains(p)) {
         bail!("the pod template lacks the placeholder {p}; update triton");
     }
+    // Create and policy fill a stand-in owner, so the policy must not cover the owner.
+    ensure!(
+        owner_only_in_label(template),
+        "the pod template puts {OWNER} outside the value of the triton.one/owner label"
+    );
     for (what, s) in [("machine ID", v.id), ("owner", v.owner), ("image", v.image)] {
         // Values go inside JSON strings unescaped, as the scheduler's own render does.
         if s.bytes()
@@ -274,6 +279,37 @@ pub fn fill(template: &str, v: &Values) -> anyhow::Result<String> {
         .replace(IMAGE, v.image)
         .replace(VCPUS, &v.vcpus.to_string())
         .replace(MEMORY_MB, &v.memory_mb.to_string()))
+}
+
+/// Checks that a filled template has the shape of a Pod: v1, a metadata object and a container.
+pub fn check_pod(filled: &str) -> anyhow::Result<()> {
+    let pod: serde_json::Value =
+        serde_json::from_str(filled).context("the filled pod template is not JSON")?;
+    let containers = pod["spec"]["containers"].as_array();
+    let missing = if !pod.is_object() {
+        "is not a JSON object"
+    } else if pod["apiVersion"] != "v1" {
+        "has no apiVersion v1"
+    } else if pod["kind"] != "Pod" {
+        "has no kind Pod"
+    } else if !pod["metadata"].is_object() {
+        "has no metadata object"
+    } else if containers.is_none_or(Vec::is_empty) {
+        "has no container in spec.containers"
+    } else {
+        return Ok(());
+    };
+    bail!("the filled pod template {missing}")
+}
+
+/// Whether every `${OWNER}` is the whole value of the owner label.
+fn owner_only_in_label(template: &str) -> bool {
+    template.match_indices(OWNER).all(|(i, _)| {
+        let before = template[..i].strip_suffix('"').map(str::trim_end);
+        let key = before.and_then(|b| b.strip_suffix(':')).map(str::trim_end);
+        template[i + OWNER.len()..].starts_with('"')
+            && key.is_some_and(|k| k.ends_with("\"triton.one/owner\""))
+    })
 }
 
 /// A random machine ID from the OS secure random source: 16 lowercase hex characters.
@@ -329,6 +365,67 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("${IMAGE}"), "{err}");
         let without = TEMPLATE.replace(",\n      \"triton.one/owner\": \"${OWNER}\"", "");
         assert!(fill(&without, &values()).is_ok());
+    }
+
+    #[test]
+    fn the_owner_fills_only_the_owner_label() {
+        // The label form passes, with any spacing around the colon.
+        fill(TEMPLATE, &values()).unwrap();
+        let tight = TEMPLATE.replace("\"triton.one/owner\": \"", "\"triton.one/owner\":\"");
+        fill(&tight, &values()).unwrap();
+        // The scheduler fills the real owner where create and policy fill a stand-in, so a
+        // field that the policy covers must not carry it.
+        let label = "\"triton.one/owner\": \"${OWNER}\"";
+        for bad in [
+            TEMPLATE.replace(IMAGE, "${IMAGE}\", \"env\": [\"O=${OWNER}"),
+            TEMPLATE.replace(label, "\"triton.one/other\": \"${OWNER}\""),
+            TEMPLATE.replace(label, "\"triton.one/owner\": \"x-${OWNER}\""),
+        ] {
+            let err = fill(&bad, &values()).unwrap_err().to_string();
+            assert_eq!(
+                err,
+                "the pod template puts ${OWNER} outside the value of the triton.one/owner label"
+            );
+        }
+    }
+
+    #[test]
+    fn a_filled_template_must_have_the_shape_of_a_pod() {
+        check_pod(&fill(TEMPLATE, &values()).unwrap()).unwrap();
+        let pod: serde_json::Value =
+            serde_json::from_str(&fill(TEMPLATE, &values()).unwrap()).unwrap();
+        let edited = |edit: fn(&mut serde_json::Value)| {
+            let mut p = pod.clone();
+            edit(&mut p);
+            p.to_string()
+        };
+        for (text, want) in [
+            ("\"${ID}\"".to_owned(), "is not a JSON object"),
+            ("[1]".to_owned(), "is not a JSON object"),
+            (
+                edited(|p| p["apiVersion"] = "v2".into()),
+                "has no apiVersion v1",
+            ),
+            (
+                edited(|p| p["kind"] = "Deployment".into()),
+                "has no kind Pod",
+            ),
+            (
+                edited(|p| p["metadata"] = "x".into()),
+                "has no metadata object",
+            ),
+            (
+                edited(|p| p["spec"]["containers"] = serde_json::json!([])),
+                "has no container in spec.containers",
+            ),
+            (
+                edited(|p| _ = p.as_object_mut().unwrap().remove("spec")),
+                "has no container in spec.containers",
+            ),
+        ] {
+            let err = check_pod(&text).unwrap_err().to_string();
+            assert_eq!(err, format!("the filled pod template {want}"), "{text}");
+        }
     }
 
     use std::cell::RefCell;

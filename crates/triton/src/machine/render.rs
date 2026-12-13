@@ -22,6 +22,7 @@ pub async fn init_data(
     auth: Option<&GenpolicyAuth<'_>>,
 ) -> anyhow::Result<Rendered> {
     let pod = template::fill(pod_template, v)?;
+    template::check_pod(&pod)?;
     let work = tempfile::tempdir()?;
     std::fs::write(work.path().join(store::POD), &pod)?;
     eprintln!("running genpolicy for {}", v.image);
@@ -29,4 +30,20 @@ pub async fn init_data(
     let pod_yaml = std::fs::read_to_string(work.path().join(store::POD))
         .context("read the Pod genpolicy wrote")?;
     Ok(Rendered { init, pod_yaml })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_listed_template_that_is_no_pod_stops_before_genpolicy() {
+        let text = "\"${ID} ${IMAGE} ${VCPUS} ${MEMORY_MB} ${INIT_DATA}\"";
+        let v = template::tests::values();
+        let err = init_data(text, &v, "", None).await.err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "the filled pod template is not a JSON object"
+        );
+    }
 }
