@@ -162,7 +162,7 @@ fn build(a: &BuildArgs, now: u64) -> anyhow::Result<String> {
     let canonical = signed.canonical_json()?;
     ensure!(
         signed.not_after <= now.saturating_add(trust::MAX_VALIDITY),
-        "not_after {} is more than {} days after now, {}: clients refuse it",
+        "not_after {} is more than {} days after now, {}, the longest validity that this tool writes",
         date(signed.not_after),
         trust::MAX_VALIDITY / 86_400,
         date(now)
@@ -493,7 +493,7 @@ fmc = 1
             .build(&end(NOW + trust::MAX_VALIDITY + 1), None)
             .unwrap_err();
         let want = "not_after 2027-04-15T08:00:01Z is more than 90 days after now, \
-                    2027-01-15T08:00:00Z";
-        assert!(format!("{err:#}").contains(want), "{err:#}");
+                    2027-01-15T08:00:00Z, the longest validity that this tool writes";
+        assert!(format!("{err:#}").ends_with(want), "{err:#}");
     }
 }
