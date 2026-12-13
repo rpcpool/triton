@@ -22,7 +22,7 @@ pub mod testing;
 pub mod vcek;
 pub mod verify;
 
-pub use allowlist::{Allowlist, AllowlistEntry, Revocations};
+pub use allowlist::{Allowlist, AllowlistEntry};
 pub use binding::{BindingDoc, evidence_report_data, spki_sha256};
 pub use certtable::CertTable;
 pub use genesis::{GenesisDoc, GenesisRecord, verify_leaf_for_genesis};
@@ -63,8 +63,6 @@ pub enum Error {
     HostData { actual: String, expected: String },
     #[error("MEASUREMENT {0} is not in the allowlist")]
     UnknownMeasurement(String),
-    #[error("release {0} is revoked")]
-    Revoked(String),
     #[error("REPORT_DATA does not match the expected binding")]
     ReportData,
     #[error("binding doc: {0}")]

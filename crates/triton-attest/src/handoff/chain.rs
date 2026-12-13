@@ -173,8 +173,8 @@ pub struct Walk<'a> {
     pub authorities: &'a [Descriptor],
     /// The signed release files of a tag, if the client has them.
     pub release: &'a dyn Fn(&str) -> Option<SignedRelease>,
-    /// The client's policy for the sender and the receiver of each record: revocations and
-    /// the TCB minimum.
+    /// The client's policy for the sender and the receiver of each record, such as the TCB
+    /// minimum.
     pub holder: &'a dyn Fn(&Holder<'_>) -> Result<()>,
 }
 

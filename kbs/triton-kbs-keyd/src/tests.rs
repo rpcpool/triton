@@ -9,7 +9,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_rustls::TlsConnector;
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Expectations, Revocations, Tcb, verify_evidence, verify_leaf};
+use triton_attest::{Allowlist, Expectations, Tcb, verify_evidence, verify_leaf};
 use x509_cert::der::{Decode as _, Encode as _};
 
 use crate::boot::{self, FORMAT_FILE, GENESIS_PENDING_FILE, GENESIS_RECORD_FILE, Header, Origin};
@@ -818,10 +818,7 @@ fn the_genesis_record_verifies_and_names_the_tmk_keys() {
     assert_eq!(record.doc.genesis_id, crate::keys::genesis_id(&tmk));
     assert_eq!(record.doc.release, RELEASE);
     let allow = allowlist(&fields);
-    let none = Revocations::default();
-    let verified = record
-        .verify(&expect(&allow, &none), &testing::roots())
-        .unwrap();
+    let verified = record.verify(&expect(&allow), &testing::roots()).unwrap();
     assert_eq!(verified.measurement, fields.measurement);
     // The doc is a function of TMK, so a rewrite gives the same hash.
     assert_eq!(
@@ -886,7 +883,6 @@ fn a_stored_record_keeps_the_authority_of_the_build_that_ran_genesis() {
     // A verifier refuses a generation 0 leaf whose authority is not the genesis authority.
     let fields = ReportFields::default();
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     let keys = DerivedKeys::derive(&tmk, 0);
     let issuer = Issuer::new(&keys, 0, &doc.hash().unwrap(), RELEASE, &names()).unwrap();
     let inst = instance_from(Arc::new(front::Context::new(
@@ -899,7 +895,7 @@ fn a_stored_record_keeps_the_authority_of_the_build_that_ran_genesis() {
     let err = triton_attest::verify_leaf_for_genesis(
         &inst.leaf_der,
         &doc,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -934,14 +930,13 @@ fn the_live_leaf_must_come_from_the_genesis_ca() {
     let fields = ReportFields::default();
     let reports = FakeReports::new(fields.clone());
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     let tmk = [9u8; 32];
     let doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
     let same = instance(&reports, &tmk);
     let (verified, binding) = triton_attest::verify_leaf_for_genesis(
         &same.leaf_der,
         &doc,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap();
@@ -959,7 +954,7 @@ fn the_live_leaf_must_come_from_the_genesis_ca() {
     let err = triton_attest::verify_leaf_for_genesis(
         &same.leaf_der,
         &moved,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -969,7 +964,7 @@ fn the_live_leaf_must_come_from_the_genesis_ca() {
     let err = triton_attest::verify_leaf_for_genesis(
         &other.leaf_der,
         &doc,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -1017,17 +1012,9 @@ async fn the_genesis_endpoint_serves_the_stored_record() {
     );
     let served = triton_attest::GenesisRecord::from_json(body.as_bytes()).unwrap();
     let allow = allowlist(&fields);
-    let none = Revocations::default();
-    served
-        .verify(&expect(&allow, &none), &testing::roots())
+    served.verify(&expect(&allow), &testing::roots()).unwrap();
+    triton_attest::verify_leaf_for_genesis(&leaf, &served.doc, &expect(&allow), &testing::roots())
         .unwrap();
-    triton_attest::verify_leaf_for_genesis(
-        &leaf,
-        &served.doc,
-        &expect(&allow, &none),
-        &testing::roots(),
-    )
-    .unwrap();
     server.abort();
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1058,7 +1045,6 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
         front::Limits::default(),
     ));
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     let nowhere: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
     let upstreams = proxy::Upstreams {
         trustee: nowhere,
@@ -1083,11 +1069,9 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         assert_eq!(body.as_bytes(), record.to_json().unwrap());
         let genesis = triton_attest::GenesisRecord::from_json(body.as_bytes()).unwrap();
-        genesis
-            .verify(&expect(&allow, &none), &testing::roots())
-            .unwrap();
+        genesis.verify(&expect(&allow), &testing::roots()).unwrap();
         let roots = testing::roots();
-        triton_attest::verify_leaf_for_genesis(&leaf, &genesis.doc, &expect(&allow, &none), &roots)
+        triton_attest::verify_leaf_for_genesis(&leaf, &genesis.doc, &expect(&allow), &roots)
             .unwrap();
 
         let nonce = [0x21; 32];
@@ -1104,7 +1088,7 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
             answer.binding.as_bytes(),
             &nonce,
             &leaf,
-            &expect(&allow, &none),
+            &expect(&allow),
             &roots,
         )
         .unwrap();
@@ -1242,11 +1226,10 @@ fn allowlist(fields: &ReportFields) -> Allowlist {
     Allowlist::from_json(json.as_bytes()).unwrap()
 }
 
-fn expect<'a>(allow: &'a Allowlist, none: &'a Revocations) -> Expectations<'a> {
+fn expect<'a>(allow: &'a Allowlist) -> Expectations<'a> {
     Expectations {
         min_tcb: testing::TCB,
         allowlist: allow,
-        revocations: none,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,
@@ -1280,9 +1263,8 @@ fn leaf_verifies_with_triton_attest() {
     let reports = FakeReports::new(fields.clone());
     let inst = instance(&reports, &[1; 32]);
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     let (verified, binding) =
-        verify_leaf(&inst.leaf_der, &expect(&allow, &none), &testing::roots()).unwrap();
+        verify_leaf(&inst.leaf_der, &expect(&allow), &testing::roots()).unwrap();
     assert_eq!(verified.release, RELEASE);
     assert_eq!(binding, inst.binding);
     // The CMW carries the exact raw report.
@@ -1292,13 +1274,13 @@ fn leaf_verifies_with_triton_attest() {
 
     // The pinned AMD roots reject the test chain.
     let pinned = triton_attest::Roots::pinned().unwrap();
-    assert!(verify_leaf(&inst.leaf_der, &expect(&allow, &none), &pinned).is_err());
+    assert!(verify_leaf(&inst.leaf_der, &expect(&allow), &pinned).is_err());
     // A measurement outside the allowlist fails.
     let other = allowlist(&ReportFields {
         measurement: [0x99; 48],
         ..fields
     });
-    assert!(verify_leaf(&inst.leaf_der, &expect(&other, &none), &testing::roots()).is_err());
+    assert!(verify_leaf(&inst.leaf_der, &expect(&other), &testing::roots()).is_err());
 }
 
 #[test]
@@ -1309,7 +1291,6 @@ fn leaf_with_a_report_for_another_key_fails() {
     let a = instance(&reports, &[1; 32]);
     let b = instance(&reports, &[1; 32]);
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     let evidence = triton_attest::RaTlsEvidence::from_certificate(&a.leaf_der).unwrap();
     let err = verify_evidence(
         &evidence.report,
@@ -1317,7 +1298,7 @@ fn leaf_with_a_report_for_another_key_fails() {
         &evidence.binding,
         &[0; 32],
         &b.leaf_der,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -1331,8 +1312,7 @@ fn binding_for_another_release_fails() {
     let reports = FakeReports::new(fields.clone());
     let inst = instance_for(&reports, &[1; 32], "kbs-v0.2.0");
     let allow = allowlist(&fields);
-    let none = Revocations::default();
-    let err = verify_leaf(&inst.leaf_der, &expect(&allow, &none), &testing::roots()).unwrap_err();
+    let err = verify_leaf(&inst.leaf_der, &expect(&allow), &testing::roots()).unwrap_err();
     assert!(matches!(err, triton_attest::Error::Binding(_)), "{err}");
 
     let nonce = [0x6e; 32];
@@ -1345,7 +1325,7 @@ fn binding_for_another_release_fails() {
         &inst.binding_json,
         &nonce,
         &inst.leaf_der,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -1495,7 +1475,6 @@ async fn evidence_over_tls_round_trips() {
     let (port, server) = start(&inst, 4, tls::Limits::default()).await;
 
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     let nonce = [0x6e; 32];
     for name in [
         ServerName::try_from("kbs-a.ontriton.io").unwrap(),
@@ -1511,14 +1490,14 @@ async fn evidence_over_tls_round_trips() {
         let vcek_der = vcek[0].to_der().unwrap();
 
         // The TLS leaf and the fresh evidence both verify against the same binding doc.
-        let (_, binding) = verify_leaf(&leaf, &expect(&allow, &none), &testing::roots()).unwrap();
+        let (_, binding) = verify_leaf(&leaf, &expect(&allow), &testing::roots()).unwrap();
         let (verified, fresh_binding) = verify_evidence(
             &report,
             &vcek_der,
             answer.binding.as_bytes(),
             &nonce,
             &leaf,
-            &expect(&allow, &none),
+            &expect(&allow),
             &testing::roots(),
         )
         .unwrap();
@@ -1533,7 +1512,7 @@ async fn evidence_over_tls_round_trips() {
                 answer.binding.as_bytes(),
                 &[0; 32],
                 &leaf,
-                &expect(&allow, &none),
+                &expect(&allow),
                 &testing::roots(),
             )
             .is_err()
@@ -1974,11 +1953,10 @@ fn a_p256_ca_and_its_signature_are_refused() {
     let mut doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
     doc.ca_pub = p256_pub;
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     let err = triton_attest::verify_leaf_for_genesis(
         &inst.leaf_der,
         &doc,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap_err()
@@ -2115,18 +2093,13 @@ fn a_p256_leaf_key_is_refused() {
         .unwrap()
         .leaf_der;
     let allow = allowlist(&fields);
-    let none = Revocations::default();
     // The evidence and the binding hold for this leaf. Only its key type is wrong.
-    verify_leaf(&leaf, &expect(&allow, &none), &testing::roots()).unwrap();
+    verify_leaf(&leaf, &expect(&allow), &testing::roots()).unwrap();
     let doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
-    let err = triton_attest::verify_leaf_for_genesis(
-        &leaf,
-        &doc,
-        &expect(&allow, &none),
-        &testing::roots(),
-    )
-    .unwrap_err()
-    .to_string();
+    let err =
+        triton_attest::verify_leaf_for_genesis(&leaf, &doc, &expect(&allow), &testing::roots())
+            .unwrap_err()
+            .to_string();
     assert!(err.contains("the leaf key is not a P-384 key"), "{err}");
 }
 
@@ -2454,14 +2427,11 @@ fn the_genesis_hash_covers_the_series_label() {
     let record = boot::load_genesis_record(&dir, &tmk).unwrap();
     assert_eq!(record.doc, b);
     let allow = allowlist(&fields);
-    let none = Revocations::default();
-    record
-        .verify(&expect(&allow, &none), &testing::roots())
-        .unwrap();
+    record.verify(&expect(&allow), &testing::roots()).unwrap();
     let mut relabelled = record.clone();
     relabelled.doc.series = "a".into();
     let err = relabelled
-        .verify(&expect(&allow, &none), &testing::roots())
+        .verify(&expect(&allow), &testing::roots())
         .unwrap_err();
     assert!(matches!(err, triton_attest::Error::ReportData), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();

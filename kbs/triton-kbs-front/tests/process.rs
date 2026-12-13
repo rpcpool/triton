@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use tokio_rustls::TlsConnector;
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Expectations, GenesisRecord, Revocations};
+use triton_attest::{Allowlist, Expectations, GenesisRecord};
 use triton_kbs_front::evidence::{self, EvidenceResponse};
 use triton_kbs_front::{genesis, tls};
 use triton_kbs_keyd::front::{Context, Limits, Link};
@@ -121,11 +121,9 @@ async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
         .as_bytes(),
     )
     .unwrap();
-    let none = Revocations::default();
     let expect = Expectations {
         min_tcb: testing::TCB,
         allowlist: &allow,
-        revocations: &none,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,

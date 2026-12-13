@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail, ensure};
 use sha2::{Digest as _, Sha384};
 
 use super::store;
-use crate::kbs::{domain, floor, series, trust};
+use crate::kbs::{domain, series, trust};
 
 /// The Pod template compiled into this CLI.
 pub const TEMPLATE: &str = include_str!("pod-template.json");
@@ -81,11 +81,10 @@ impl Source for Web {
     }
 }
 
-/// What the template rules stand on: the approval key, the trust document and the local folders.
+/// What the template rules stand on: the approval key, the trust document and the cache folder.
 pub struct Ground {
     pub key: Option<trust::Key>,
     pub trust_url: String,
-    pub trust: PathBuf,
     /// The folder of the verified template files, one file per hash.
     pub cache: PathBuf,
     pub now: u64,
@@ -96,8 +95,7 @@ impl Ground {
         Ok(Self {
             key: domain::OFFICIAL.key()?,
             trust_url: domain::OFFICIAL.trust_url()?,
-            trust: trust::root()?,
-            cache: floor::root()?.join("pod-templates"),
+            cache: crate::kbs::data_root()?.join("pod-templates"),
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs(),
@@ -119,8 +117,8 @@ impl Accepted {
             return Ok(Self { signed: None });
         };
         let fetched = source.trust_document(&ground.trust_url).await;
-        let (held, _) = trust::settle(fetched, key, &ground.trust_url, &ground.trust, ground.now)?;
-        let signed = Some(held.pod_templates).filter(|list| !list.is_empty());
+        let (read, _) = trust::read(fetched, key, &ground.trust_url, ground.now)?;
+        let signed = Some(read.pod_templates).filter(|list| !list.is_empty());
         Ok(Self { signed })
     }
 
@@ -392,7 +390,6 @@ pub(crate) mod tests {
         Ground {
             key: key.then(signed::key),
             trust_url: signed::URL.into(),
-            trust: dir.join("trust"),
             cache: dir.join("pod-templates"),
             now: signed::NOW,
         }
@@ -438,7 +435,7 @@ pub(crate) mod tests {
         let (hash, text, _) = for_create(&fake, &ground).await.unwrap();
         assert_eq!((hash, text.as_str()), (own(), TEMPLATE));
         // No read happens, and nothing is stored.
-        assert!(fake.calls().is_empty() && !dir.path().join("trust").exists());
+        assert!(fake.calls().is_empty() && std::fs::read_dir(dir.path()).unwrap().next().is_none());
         // A build with a key and a document without the list has the same rule.
         let keyed = self::ground(dir.path(), true);
         let fake = Fake::naming(1, &[]);
