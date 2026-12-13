@@ -52,10 +52,15 @@ async fn local_pull(client: &Client, wanted: bool) -> anyhow::Result<Option<ApiC
 }
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
-    run_at(client, args, &mut accept::Console).await
+    run_at(client, args, &mut accept::Console, &render::Genpolicy).await
 }
 
-async fn run_at(client: &Client, args: Args, term: &mut dyn Terminal) -> anyhow::Result<Created> {
+async fn run_at(
+    client: &Client,
+    args: Args,
+    term: &mut dyn Terminal,
+    genpolicy: &impl render::Render,
+) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = client.account().await.context("look up your account")?;
@@ -99,7 +104,9 @@ async fn run_at(client: &Client, args: Args, term: &mut dyn Terminal) -> anyhow:
     let auth = resolver
         .for_genpolicy(&image, pull.as_ref(), &others)
         .await?;
-    let render::Rendered { init, pod_yaml } = render::init_data(&pod, &base, auth.as_ref()).await?;
+    // The Pod that genpolicy pins is the string that the customer accepted.
+    let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
+    let render::Rendered { init, pod_yaml } = rendered;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
 
     // The 30-day credential goes to the KBS and nowhere else.
@@ -156,6 +163,41 @@ mod tests {
     use crate::machine::accept::tests::Script;
     use crate::machine::api::mock;
 
+    /// A stand-in for genpolicy that records each Pod it gets and makes no init-data.
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<String>>);
+
+    impl render::Render for Recorder {
+        async fn init_data(
+            &self,
+            pod: &str,
+            _: &str,
+            _: Option<&crate::machine::registry::GenpolicyAuth<'_>>,
+        ) -> anyhow::Result<render::Rendered> {
+            self.0.lock().unwrap().push(pod.to_owned());
+            bail!("the stand-in makes no init-data")
+        }
+    }
+
+    /// Runs create as [`create`] does and returns the error and each Pod that genpolicy got.
+    async fn create_recording(flags: &[&str], term: &mut Script) -> (String, Vec<String>) {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let (api, _) = mock::serve("registry.ontriton.io").await;
+        let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
+        let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        let genpolicy = Recorder::default();
+        let Err(err) = run_at(&api, cli.args, term, &genpolicy).await else {
+            panic!("a machine without init-data");
+        };
+        (format!("{err:#}"), genpolicy.0.into_inner().unwrap())
+    }
+
     /// Runs create for a pinned public image, which needs no registry read before the review.
     async fn create(flags: &[&str], term: &mut Script) -> (String, Vec<String>) {
         use clap::Parser as _;
@@ -168,7 +210,7 @@ mod tests {
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
         let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
         let cli = Cli::try_parse_from(args).unwrap();
-        let Err(err) = run_at(&api, cli.args, term).await else {
+        let Err(err) = run_at(&api, cli.args, term, &render::Genpolicy).await else {
             panic!("a machine from an image that does not exist");
         };
         let seen = seen.lock().unwrap();
@@ -233,6 +275,57 @@ mod tests {
         let (err, _) = create(&[], &mut term).await;
         assert!(!err.contains("accept"), "{err}");
         assert_eq!(term.asked, 1);
+    }
+
+    #[tokio::test]
+    async fn genpolicy_gets_exactly_the_pod_that_was_accepted() {
+        // A typed yes: genpolicy gets the string that the terminal showed.
+        let mut term = Script {
+            interactive: true,
+            answer: "y\n",
+            ..Script::default()
+        };
+        let (err, pods) = create_recording(&[], &mut term).await;
+        assert!(err.contains("stand-in"), "{err}");
+        assert_eq!(pods, term.shown);
+        assert_eq!(pods.len(), 1);
+        // It holds what the API put in the template, not only what the CLI filled.
+        let pod: serde_json::Value = serde_json::from_str(&pods[0]).unwrap();
+        let groups = &pod["spec"]["securityContext"]["supplementalGroups"];
+        assert_eq!(*groups, serde_json::json!([10]));
+        assert_eq!(pod["spec"]["restartPolicy"], "Never");
+        assert_eq!(pod["metadata"]["labels"]["example/owner"], mock::OWNER);
+        // The pinned hash: genpolicy gets the string that was printed for the record.
+        let mut term = Script::default();
+        let (err, pods) = create_recording(&["--accept-pod", &served_hash()], &mut term).await;
+        assert!(err.contains("stand-in"), "{err}");
+        assert_eq!(pods, [term.notes[0].clone()]);
+    }
+
+    #[tokio::test]
+    async fn genpolicy_never_runs_over_a_pod_that_was_not_accepted() {
+        let other = "0".repeat(96);
+        let at_terminal = |answer| Script {
+            interactive: true,
+            answer,
+            ..Script::default()
+        };
+        let cases: [(&[&str], Script, &str); 5] = [
+            (&[], at_terminal("n\n"), "not accepted"),
+            (&[], at_terminal("\n"), "not accepted"),
+            (&[], at_terminal("maybe\n"), "not accepted"),
+            (&[], Script::default(), "no terminal"),
+            (
+                &["--accept-pod", &other],
+                at_terminal("y\n"),
+                "not the accepted",
+            ),
+        ];
+        for (flags, mut term, want) in cases {
+            let (err, pods) = create_recording(flags, &mut term).await;
+            assert!(err.contains(want), "{flags:?}: {err}");
+            assert!(pods.is_empty(), "{flags:?}: {pods:?}");
+        }
     }
 
     #[test]

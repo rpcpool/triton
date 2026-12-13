@@ -14,6 +14,30 @@ pub struct Rendered {
     pub pod_yaml: String,
 }
 
+/// The step that makes the init-data of a filled Pod. A test replaces it to see that Pod.
+pub(super) trait Render {
+    async fn init_data(
+        &self,
+        pod: &str,
+        base: &str,
+        auth: Option<&GenpolicyAuth<'_>>,
+    ) -> anyhow::Result<Rendered>;
+}
+
+/// The bundled genpolicy.
+pub(super) struct Genpolicy;
+
+impl Render for Genpolicy {
+    async fn init_data(
+        &self,
+        pod: &str,
+        base: &str,
+        auth: Option<&GenpolicyAuth<'_>>,
+    ) -> anyhow::Result<Rendered> {
+        init_data(pod, base, auth).await
+    }
+}
+
 /// Runs genpolicy over exactly `pod`, with `base` as the init-data to extend.
 pub async fn init_data(
     pod: &str,
