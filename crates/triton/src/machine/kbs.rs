@@ -1,22 +1,18 @@
 //! The init-data that `create` hands to genpolicy: the owner claim, and the verified KBS address
 //! and genesis CA for the guest's attestation agent and CDH. genpolicy adds `policy.rego`.
-//! `create` also stores the registry pull credentials in the KBS.
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, bail};
 use toml::{Table, Value};
 
-use super::api::{Client, MAX_PULL_TTL_SECONDS};
+use super::api::Client;
 use super::apicred::{ApiCredential, same_host};
 use super::push::DEFAULT_REGISTRY;
-use crate::kbs::verify::{self, Checked, Target, TrustArgs};
-use crate::kbs::write::{Kind, Writer};
+use crate::kbs::verify::{self, TrustArgs};
 
 /// The `[data]` key that names the owner. The KBS resource policy reads it.
 pub const OWNER_KEY: &str = "triton.owner";
 /// The `[data]` key that names the machine. It makes HOST_DATA unique to one machine.
 pub const MACHINE_KEY: &str = "triton.machine";
-/// The resource name of the registry credentials under `<owner>/registry/`.
-pub const REGISTRY_AUTH_TAG: &str = "auth";
 /// The guest TEE key type in `aa.toml`. The KBS encrypts each released value to this key.
 const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
@@ -26,8 +22,8 @@ pub struct KbsArgs {
     /// only public images.
     #[arg(long, verbatim_doc_comment)]
     no_kbs: bool,
-    /// Do not store pull credentials for your images or point the machine at them. This is no
-    /// access control: your machines can still read credentials that an earlier run stored.
+    /// Do not point the machine at registry pull credentials in the KBS. It then pulls only
+    /// public images.
     #[arg(long, verbatim_doc_comment)]
     no_registry_auth: bool,
     #[command(flatten)]
@@ -42,30 +38,21 @@ pub struct Kbs {
     pub series: String,
     /// The genesis CA certificate, PEM. The guest trusts the KBS through it alone.
     pub cert: String,
+    /// True when the guest reads its registry pull credentials from this KBS.
     pub registry_auth: bool,
-}
-
-/// The KBS for the init-data, and the verification result that a KBS write connects with.
-pub struct Resolved {
-    pub kbs: Kbs,
-    pub checked: Checked,
 }
 
 impl KbsArgs {
     /// Resolves the series once, runs every `triton kbs verify` check and returns the KBS with
     /// its genesis CA. None with `--no-kbs`.
-    pub async fn resolve(&self) -> anyhow::Result<Option<Resolved>> {
+    pub async fn resolve(&self) -> anyhow::Result<Option<Kbs>> {
         if self.no_kbs {
             return Ok(None);
         }
         let checked = verify::establish(&self.trust).await?;
-        let mut kbs = Kbs::new(
-            &checked.url,
-            checked.ca_certificate.clone(),
-            !self.no_registry_auth,
-        )?;
-        kbs.series = checked.series.clone();
-        Ok(Some(Resolved { kbs, checked }))
+        let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
+        kbs.series = checked.series;
+        Ok(Some(kbs))
     }
 }
 
@@ -86,172 +73,48 @@ impl Kbs {
     }
 }
 
-/// Mints a 30-day pull credential for the machine registry. The API sets the longest lifetime.
-pub async fn mint_registry_auth(client: &Client) -> anyhow::Result<ApiCredential> {
-    mint_pull_token(client, MAX_PULL_TTL_SECONDS).await
-}
-
 /// How long the credential lasts that this computer and genpolicy pull an image with.
 const LOCAL_PULL_TTL_SECONDS: u64 = 3600;
 
 /// Mints the one-hour pull credential for this computer and genpolicy. genpolicy sends it
-/// with its own registry client, so it is short-lived and never the one in the KBS.
+/// with its own registry client, so it is short-lived.
 pub async fn mint_local_pull(client: &Client) -> anyhow::Result<ApiCredential> {
-    mint_pull_token(client, LOCAL_PULL_TTL_SECONDS).await
+    mint_local_pull_at(client, &default_registry_origin()?).await
 }
 
-/// Mints a pull credential for the machine registry that lasts `ttl_seconds`.
-async fn mint_pull_token(client: &Client, ttl_seconds: u64) -> anyhow::Result<ApiCredential> {
+/// `https://registry.ontriton.io`, the registry that the API issues pull tokens for.
+pub fn default_registry_origin() -> anyhow::Result<reqwest::Url> {
+    Ok(reqwest::Url::parse(&format!("https://{DEFAULT_REGISTRY}"))?)
+}
+
+/// [`mint_local_pull`] for the registry at `origin`. Only tests use a plain HTTP origin.
+pub async fn mint_local_pull_at(
+    client: &Client,
+    origin: &reqwest::Url,
+) -> anyhow::Result<ApiCredential> {
+    let registry = super::apicred::authority(origin).context("the registry has no host")?;
     let token = client
-        .registry_pull_token(ttl_seconds)
+        .registry_pull_token(LOCAL_PULL_TTL_SECONDS)
         .await
         .context("get a registry pull token")?;
-    if !same_host(token.registry.trim_end_matches('/'), DEFAULT_REGISTRY) {
+    if !same_host(token.registry.trim_end_matches('/'), &registry) {
         bail!(
-            "the API issues registry tokens for {}, not {DEFAULT_REGISTRY}",
+            "the API issues registry tokens for {}, not {registry}",
             token.registry
         );
     }
-    ApiCredential::new(DEFAULT_REGISTRY, &token.username, &token.token)
-}
-
-/// Stores `credential` in the KBS at `<owner>/registry/auth`, where the machine's CDH reads
-/// it to pull your images.
-pub async fn store_registry_auth(
-    client: &Client,
-    writer: &Writer,
-    owner: &str,
-    credential: &ApiCredential,
-) -> anyhow::Result<()> {
-    let ticket = client
-        .kbs_ticket(writer.series())
-        .await
-        .context("get a KBS write ticket")?;
-    writer
-        .put(
-            &ticket.ticket,
-            owner,
-            Kind::Registry,
-            REGISTRY_AUTH_TAG,
-            credential.docker_auth(),
-        )
-        .await
-}
-
-/// `kbs:///<owner>/registry/auth`, the image pull credentials for CDH.
-pub fn registry_auth_uri(owner: &str) -> String {
-    format!("kbs:///{owner}/registry/auth")
-}
-
-/// What a refresh stored: the resource and the series of the KBS that holds it.
-#[derive(Debug, serde::Serialize)]
-pub struct Refreshed {
-    pub uri: String,
-    pub series: String,
-}
-
-/// The KBS that a machine's init-data names for its registry credentials.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Recorded {
-    pub url: String,
-    /// The genesis CA certificate, PEM, that the guest trusts.
-    pub cert: String,
-    /// The resource that the guest reads its registry credentials from.
-    pub uri: String,
-    /// The registry prefixes that the guest pulls from with those credentials.
-    pub registries: Vec<String>,
-}
-
-/// The KBS in the init-data TOML of a machine that pulls with registry credentials from it.
-/// None for a machine without such credentials.
-pub fn recorded_registry_kbs(init_data: &str) -> anyhow::Result<Option<Recorded>> {
-    let doc: Table = init_data.parse().context("the init-data is not TOML")?;
-    let Some(cdh) = doc.get("data").and_then(|d| d.get("cdh.toml")) else {
-        return Ok(None);
-    };
-    let cdh: Table = cdh
-        .as_str()
-        .and_then(|text| text.parse().ok())
-        .context("cdh.toml in the init-data is not TOML")?;
-    let image = cdh.get("image");
-    let Some(uri) = image.and_then(|i| i.get("authenticated_registry_credentials_uri")) else {
-        return Ok(None);
-    };
-    let uri = uri
-        .as_str()
-        .context("the registry credentials URI in the init-data is not a string")?;
-    let registries = image
-        .and_then(|i| i.get("registry_config")?.get("registry")?.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|r| Some(r.get("prefix")?.as_str()?.to_owned()))
-        .collect();
-    let field = |name: &str| {
-        let value = cdh.get("kbc").and_then(|kbc| kbc.get(name));
-        value
-            .and_then(Value::as_str)
-            .with_context(|| format!("the init-data names registry credentials and no KBS {name}"))
-    };
-    Ok(Some(Recorded {
-        url: verify::check_url(field("url")?)?,
-        cert: field("kbs_cert")?.to_owned(),
-        uri: uri.to_owned(),
-        registries,
-    }))
-}
-
-impl Recorded {
-    /// The KBS that the machine reads, as the target of a write.
-    pub fn target(&self) -> Target {
-        Target::Recorded {
-            url: self.url.clone(),
-            ca: self.cert.clone(),
-        }
+    #[cfg(test)]
+    if origin.scheme() == "http" {
+        let (user, secret) = (&token.username, &token.token);
+        return Ok(ApiCredential::at(origin.as_str(), user, secret));
     }
+    ApiCredential::for_origin(origin, &token.username, &token.token)
 }
 
-/// Requires that the machine reads `<owner>/registry/auth` and pulls with it from the Triton
-/// registry alone: a refresh stores exactly that credential there.
-pub fn check_refreshable(recorded: &Recorded, owner: &str) -> anyhow::Result<()> {
-    let uri = registry_auth_uri(owner);
-    ensure!(
-        recorded.uri == uri,
-        "the machine reads its registry credentials from {}, and a refresh writes {uri}",
-        recorded.uri
-    );
-    ensure!(
-        recorded.registries == [DEFAULT_REGISTRY],
-        "the machine pulls from {:?} with its stored credentials, and a refresh stores \
-         credentials for {DEFAULT_REGISTRY} alone, so nothing was written",
-        recorded.registries
-    );
-    Ok(())
-}
-
-/// Verifies the KBS and stores a new 30-day pull token in it. With `recorded` the KBS is the
-/// one that a machine reads; without it, the KBS of the resolved series.
-pub async fn refresh_registry_auth(
-    client: &Client,
-    trust: &TrustArgs,
-    recorded: Option<&Recorded>,
-) -> anyhow::Result<Refreshed> {
-    let owner = client.account().await.context("look up your account")?;
-    // The record is checked before the KBS is asked, and the KBS before anything is saved.
-    let target = match recorded {
-        Some(r) => {
-            check_refreshable(r, &owner)?;
-            r.target()
-        }
-        None => Target::Resolved,
-    };
-    let checked = verify::establish_at(trust, &target).await?;
-    let writer = Writer::connect(&checked)?;
-    let token = mint_registry_auth(client).await?;
-    store_registry_auth(client, &writer, &owner, &token).await?;
-    Ok(Refreshed {
-        uri: registry_auth_uri(&owner),
-        series: checked.series,
-    })
+/// `kbs:///triton-op/<owner>/registry-auth`, where the guest reads its image pull credentials. The
+/// machine API stores them there when it starts the machine.
+pub fn registry_auth_uri(owner: &str) -> String {
+    format!("kbs:///triton-op/{owner}/registry-auth")
 }
 
 fn table(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
@@ -360,20 +223,23 @@ mod tests {
     }
 
     #[test]
-    fn registry_auth_points_cdh_at_the_owner_resource() {
+    fn the_init_data_names_where_the_guest_reads_the_credential_and_holds_none() {
+        let owner = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
         let kbs = Kbs::new(URL, CERT.into(), true).unwrap();
-        let d = data(
-            &initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), Some(&kbs)).unwrap(),
-        );
+        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
         let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
         assert_eq!(
             image["authenticated_registry_credentials_uri"].as_str(),
-            Some("kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/auth")
+            Some("kbs:///triton-op/6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry-auth")
         );
         let reg = image["registry_config"]["registry"][0].as_table().unwrap();
         assert_eq!(reg["prefix"].as_str(), Some("registry.ontriton.io"));
         assert!(reg.get("insecure").is_none());
         assert!(initdata_toml(ID, None, Some(&kbs)).is_err());
+        // --no-registry-auth leaves the name out, and the guest then reads no credential.
+        let without = Kbs::new(URL, CERT.into(), false).unwrap();
+        let d = data(&initdata_toml(ID, Some(owner), Some(&without)).unwrap());
+        assert_eq!(sub(&d, "cdh.toml").keys().collect::<Vec<_>>(), ["kbc"]);
     }
 
     #[test]
@@ -441,136 +307,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_stores_a_pull_token_in_the_kbs() {
-        use crate::kbs::write::double;
-        use crate::machine::api::mock;
-        use base64::Engine as _;
-        use base64::engine::general_purpose::STANDARD;
-        let (api, seen) = mock::serve("registry.ontriton.io").await;
-        let (writer, store) = double::writer().await;
-        let token = mint_registry_auth(&api).await.unwrap();
-        store_registry_auth(&api, &writer, mock::OWNER, &token)
-            .await
-            .unwrap();
-        let store = store.lock().unwrap();
-        // The credential names the registry user from the API, under the owner's KBS path.
-        let value = &store[&(mock::OWNER.into(), "registry".into(), "auth".into())];
-        let value: serde_json::Value = serde_json::from_slice(value).unwrap();
-        let auth = STANDARD.encode(format!("{}:pull-jwt", mock::REGISTRY_USER));
-        let want = serde_json::json!({"auths": {"registry.ontriton.io": {"auth": auth}}});
-        assert_eq!(value, want);
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].0, "registry-token");
-        assert_eq!(
-            seen[0].1,
-            serde_json::json!({"scope": "pull", "ttl_seconds": 2592000})
-        );
-        // The ticket request names the series that the writer verified.
-        assert_eq!(seen[1].0, "kbs-ticket");
-        assert_eq!(seen[1].1, serde_json::json!({"series": "a"}));
-    }
-
-    #[tokio::test]
     async fn a_token_for_the_registry_in_another_spelling_is_kept() {
         use crate::machine::api::mock;
         for spelling in ["Registry.OnTriton.io", "registry.ontriton.io:443"] {
             let (api, _) = mock::serve(spelling).await;
-            let cred = mint_registry_auth(&api).await.unwrap();
+            let cred = mint_local_pull(&api).await.unwrap();
             assert_eq!(cred.registry(), DEFAULT_REGISTRY);
         }
     }
 
     #[tokio::test]
-    async fn a_token_for_another_registry_is_not_stored() {
+    async fn a_token_for_another_registry_is_refused() {
         use crate::machine::api::mock;
         let (api, seen) = mock::serve("other.example").await;
-        let err = mint_registry_auth(&api).await.err().unwrap();
+        let err = mint_local_pull(&api).await.err().unwrap();
         assert!(err.to_string().contains("other.example"), "{err}");
         assert_eq!(seen.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn init_data_names_the_kbs_of_a_machine_with_registry_credentials() {
-        let with = Kbs::new(URL, CERT.into(), true).unwrap();
-        let without = Kbs::new(URL, CERT.into(), false).unwrap();
-        let owner = Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10");
-        let toml = initdata_toml(ID, owner, Some(&with)).unwrap();
-        let recorded = recorded_registry_kbs(&toml).unwrap().unwrap();
-        assert_eq!(
-            (recorded.url.as_str(), recorded.cert.trim()),
-            (URL, CERT.trim())
-        );
-        let toml = initdata_toml(ID, owner, Some(&without)).unwrap();
-        assert_eq!(recorded_registry_kbs(&toml).unwrap(), None);
-        let toml = initdata_toml(ID, owner, None).unwrap();
-        assert_eq!(recorded_registry_kbs(&toml).unwrap(), None);
-        // Damaged init-data is an error, never "no credentials".
-        assert!(recorded_registry_kbs("not toml [").is_err());
-        let no_kbs = "[data]\n\"cdh.toml\" = \"[image]\\nauthenticated_registry_credentials_uri = 'kbs:///a/registry/auth'\"\n";
-        let err = recorded_registry_kbs(no_kbs).unwrap_err().to_string();
-        assert!(err.contains("no KBS url"), "{err}");
-        assert!(recorded_registry_kbs("[data]\n\"cdh.toml\" = \"[\"\n").is_err());
-    }
-
-    fn recorded() -> Recorded {
-        Recorded {
-            url: URL.into(),
-            cert: format!("{CERT}\n"),
-            uri: registry_auth_uri("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"),
-            registries: vec![DEFAULT_REGISTRY.into()],
-        }
-    }
-
-    #[test]
-    fn a_refresh_needs_the_resource_and_the_registry_that_it_writes() {
-        let with = Kbs::new(URL, CERT.into(), true).unwrap();
-        let toml = initdata_toml(
-            ID,
-            Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"),
-            Some(&with),
-        )
-        .unwrap();
-        let ours = recorded_registry_kbs(&toml).unwrap().unwrap();
-        assert_eq!(ours, recorded_with(&ours.cert));
-        check_refreshable(&ours, "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10").unwrap();
-        // Another owner's resource, another tag and another registry get no write.
-        let err = check_refreshable(&ours, "acct-2").unwrap_err().to_string();
-        assert!(
-            err.contains("kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/auth"),
-            "{err}"
-        );
-        let other = |uri: &str, registries: &[&str]| Recorded {
-            uri: uri.into(),
-            registries: registries.iter().map(|r| (*r).to_owned()).collect(),
-            ..recorded()
-        };
-        let uri = registry_auth_uri("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10");
-        for bad in [
-            other(
-                "kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/other",
-                &[DEFAULT_REGISTRY],
-            ),
-            other(&uri, &["registry.internal:5000"]),
-            other(&uri, &[DEFAULT_REGISTRY, "registry.internal:5000"]),
-            other(&uri, &[]),
-        ] {
-            assert!(
-                check_refreshable(&bad, "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10").is_err(),
-                "{bad:?}"
-            );
-        }
-        // The prefixes come from the init-data of the machine.
-        let legacy = toml.replace(DEFAULT_REGISTRY, "registry.internal:5000");
-        let legacy = recorded_registry_kbs(&legacy).unwrap().unwrap();
-        assert_eq!(legacy.registries, ["registry.internal:5000"]);
-        let err = check_refreshable(&legacy, "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10").unwrap_err();
-        assert!(err.to_string().contains("nothing was written"), "{err}");
-    }
-
-    fn recorded_with(cert: &str) -> Recorded {
-        Recorded {
-            cert: cert.into(),
-            ..recorded()
-        }
     }
 }

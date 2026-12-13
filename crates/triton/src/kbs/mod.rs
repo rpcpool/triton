@@ -11,6 +11,9 @@ mod trust_tool;
 pub mod verify;
 pub mod write;
 
+// The KBS still takes the registry resource type, and no command writes it.
+const _: write::Kind = write::Kind::Registry;
+
 use std::path::PathBuf;
 
 /// `$XDG_DATA_HOME/triton/kbs`, or `~/.local/share/triton/kbs`.
