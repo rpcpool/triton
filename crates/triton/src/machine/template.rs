@@ -63,7 +63,7 @@ impl Template {
     /// Fills and checks the Pod. Genpolicy supplies `${INIT_DATA}` later.
     pub fn fill(&self, v: &Values) -> anyhow::Result<String> {
         for (what, s) in [("machine ID", v.id), ("owner", v.owner), ("image", v.image)] {
-        // Substitution inserts these values directly into JSON strings.
+            // Substitution inserts these values directly into JSON strings.
             if s.bytes()
                 .any(|b| !b.is_ascii_graphic() || b == b'"' || b == b'\\')
             {
