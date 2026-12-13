@@ -16,7 +16,8 @@ use triton_machine_image::encrypt::{Kek, KeyId, encrypt_image};
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
-const POD_TEMPLATE: &str = include_str!("../src/machine/pod-template.json");
+/// A pod in the form the API serves, with stand-in labels.
+const POD_TEMPLATE: &str = include_str!("data/pod-template.json");
 
 fn write_blob(dir: &Path, bytes: &[u8]) -> Digest {
     let d = Digest::of(bytes);
