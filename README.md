@@ -52,6 +52,7 @@ triton machine image key list
 
 - The source is a local Docker image or an OCI layout. Run `docker pull` first to push a public image.
 - Push encrypts the layer contents. The manifest and the image config stay readable, including the entrypoint, the environment and the labels.
+- On Windows, encrypted push stops before it creates or uploads an image key.
 - Your image key is 32 random bytes. Your computer keeps it under a short name, `default` unless you pass `--image-key <name>`. A name has 1 to 46 characters of `a-z`, `0-9`, `.`, `_` and `-`, and starts with a letter or a digit.
 - Your computer keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux.
 - Without a credential store, as on a headless Linux server, push saves the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/default.key`. It prints a warning, because the file holds the key unencrypted.

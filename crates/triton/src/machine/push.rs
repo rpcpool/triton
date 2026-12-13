@@ -12,7 +12,7 @@ use anyhow::{Context as _, bail};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
-use triton_machine_image::encrypt::{EncryptError, Kek, KeyId, encrypt_image};
+use triton_machine_image::encrypt::{ATOMIC_PUBLISH, EncryptError, Kek, KeyId, encrypt_image};
 use triton_machine_image::{Digest, Verifier};
 
 use super::api::Client;
@@ -71,14 +71,6 @@ pub struct Pushed {
     pub key_id: Option<String>,
 }
 
-/// Whether this target can publish an encrypted layout. It mirrors `ATOMIC_PUBLISH` in
-/// `triton_machine_image::encrypt`, which refuses `encrypt_image` on other targets.
-const CAN_ENCRYPT: bool = cfg!(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple"
-));
-
 /// Stops an encrypted push on a target that cannot publish it, before any side effect.
 fn check_platform(no_encrypt: bool, can_encrypt: bool) -> anyhow::Result<()> {
     if !no_encrypt && !can_encrypt {
@@ -88,7 +80,7 @@ fn check_platform(no_encrypt: bool, can_encrypt: bool) -> anyhow::Result<()> {
 }
 
 pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
-    check_platform(args.no_encrypt, CAN_ENCRYPT)?;
+    check_platform(args.no_encrypt, ATOMIC_PUBLISH)?;
     // Images live under <registry>/<owner>/, and the scheduler finds the owner from the token.
     let owner = client.account().await.context("look up your account")?;
     let source = prepare(&args, &owner).await?;
@@ -873,7 +865,11 @@ mod tests {
         check_platform(false, true).unwrap();
         #[cfg(target_os = "linux")]
         const {
-            assert!(CAN_ENCRYPT)
+            assert!(ATOMIC_PUBLISH)
+        };
+        #[cfg(windows)]
+        const {
+            assert!(!ATOMIC_PUBLISH)
         };
     }
     use axum::body::Bytes;
@@ -1058,10 +1054,14 @@ mod tests {
             }
             (M::GET, Some(("manifests", r))) => {
                 match s.tampered.clone().or(s.manifests.get(r).cloned()) {
-                    Some(b) => b.into_response(),
+                    Some(b) => ([(CONTENT_TYPE, OCI_MANIFEST)], b).into_response(),
                     None => S::NOT_FOUND.into_response(),
                 }
             }
+            (M::GET, Some(("blobs", d))) => match s.blobs.get(d).cloned() {
+                Some(b) => b.into_response(),
+                None => S::NOT_FOUND.into_response(),
+            },
             _ => S::METHOD_NOT_ALLOWED.into_response(),
         }
     }
@@ -1096,11 +1096,20 @@ mod tests {
     const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
 
     fn layout_with(dir: &Path, as_index: bool, layer_type: &str) -> (Digest, Digest) {
-        std::fs::create_dir_all(dir.join("blobs/sha256")).unwrap();
-        std::fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
         let config =
             br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#;
-        let layer = LAYER;
+        layout_with_content(dir, as_index, layer_type, config, LAYER)
+    }
+
+    fn layout_with_content(
+        dir: &Path,
+        as_index: bool,
+        layer_type: &str,
+        config: &[u8],
+        layer: &[u8],
+    ) -> (Digest, Digest) {
+        std::fs::create_dir_all(dir.join("blobs/sha256")).unwrap();
+        std::fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
         let cd = write_blob(dir, config);
         let ld = write_blob(dir, layer);
         let manifest = serde_json::to_vec(&serde_json::json!({
@@ -1283,6 +1292,7 @@ mod tests {
     }
 
     /// The layer key options inside a key packet, unwrapped with the KEK as CDH does.
+    #[cfg(unix)]
     fn unwrap_packet(packet: &str, kek: &Kek, kid: &KeyId) -> Vec<u8> {
         use aes_gcm::aead::{Aead as _, KeyInit as _};
         let packet: serde_json::Value =
@@ -1306,6 +1316,106 @@ mod tests {
         (a, kek, id)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_encrypted_named_user_image_uses_the_scheduler_identity_in_policy() {
+        use crate::machine::template;
+        use serde_json::{Value, json};
+        use std::os::unix::process::CommandExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let work = temp.path();
+        let mut layer = tar::Builder::new(Vec::new());
+        for (path, record) in [
+            ("etc/passwd", "app:x:1200:1300::/home/app:/bin/sh\n"),
+            ("etc/group", "app:x:1300:\nextra:x:1400:app\n"),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(record.len() as u64);
+            layer
+                .append_data(&mut header, path, record.as_bytes())
+                .unwrap();
+        }
+        let layer = layer.into_inner().unwrap();
+        let config = json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {"User": "app", "Cmd": ["/bin/app"]},
+            "rootfs": {"type": "layers", "diff_ids": [Digest::of(&layer).to_string()]},
+        });
+        let image = work.join("image");
+        layout_with_content(
+            &image,
+            false,
+            "application/vnd.oci.image.layer.v1.tar",
+            &serde_json::to_vec(&config).unwrap(),
+            &layer,
+        );
+
+        let host = registry(Shared::default()).await;
+        let (args, kek, id) = encrypting(&image, &host);
+        let pushed = push_as(&args, "acct", Some(&creds(&host)), Some((&kek, &id)))
+            .await
+            .unwrap();
+        let pod = template::fill(&template::Values {
+            image: &pushed.image,
+            ..template::tests::values()
+        })
+        .unwrap();
+        let mut settings: Value =
+            serde_json::from_str(include_str!("kata/genpolicy-settings.json")).unwrap();
+        settings["kata_config"]["oci_version"] = json!("1.3.0");
+        settings["cluster_config"]["pause_container_image"] = json!(pushed.image);
+        std::fs::write(work.join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(work.join("pod.yaml"), pod).unwrap();
+        std::fs::write(work.join("rules.rego"), include_str!("kata/rules.rego")).unwrap();
+        let auth = json!({"auths": {host.clone(): {"auth": STANDARD.encode("acct:tok")}}});
+        std::fs::write(work.join("config.json"), auth.to_string()).unwrap();
+
+        let test_bin = std::env::current_exe().unwrap();
+        let cli = test_bin
+            .ancestors()
+            .take(6)
+            .map(|dir| dir.join("triton"))
+            .find(|file| file.is_file())
+            .expect("find the built triton CLI");
+        let mut command = std::process::Command::new(cli);
+        command
+            .arg0("genpolicy")
+            .current_dir(work)
+            .env("DOCKER_CONFIG", work);
+        let output = tokio::process::Command::from(command)
+            .args([
+                "-y",
+                "pod.yaml",
+                "-p",
+                "rules.rego",
+                "-j",
+                "settings.json",
+                "--raw-out",
+                "--insecure-registry",
+                &host,
+            ])
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let rego = String::from_utf8(output.stdout).unwrap();
+        let (_, data) = rego.rsplit_once("\npolicy_data := ").unwrap();
+        let data: Value = serde_json::from_str(data).unwrap();
+        let process = &data["containers"][1]["OCI"]["Process"];
+        assert_eq!(process["Args"], json!(["/bin/app"]));
+        assert_eq!(process["User"]["UID"], 0);
+        assert_eq!(process["User"]["GID"], 0);
+        assert_eq!(process["User"]["AdditionalGids"], json!([0, 10]));
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn push_encrypts_every_layer_for_the_guest() {
         use tokio::io::AsyncReadExt as _;
