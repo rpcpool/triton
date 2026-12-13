@@ -400,9 +400,8 @@ async fn check(
             bail!("the KBS refused {method} {what}: the ticket is for another account")
         }
         StatusCode::NOT_FOUND => bail!(
-            "the KBS answered 404 for {method} {what}: the name is outside what the KBS accepts: \
-             the type and the name must match [a-z0-9][a-z0-9._-]{{0,62}}, and the owner must \
-             be a lowercase UUID"
+            "the KBS answered 404 for {method} {what}: it lacks the resource write endpoint, or \
+             it refuses this resource type or name. Check the KBS URL and the KBS version"
         ),
         StatusCode::PAYLOAD_TOO_LARGE => bail!(
             "the KBS refused {what} with HTTP 413 (Payload Too Large). The maximum value size is {} KiB",
@@ -1030,7 +1029,7 @@ mod tests {
         }
         let w = answering(404).await;
         let e = put(&w).await.unwrap_err().to_string();
-        assert!(e.contains("outside what the KBS accepts"), "{e}");
+        assert!(e.contains("lacks the resource write endpoint"), "{e}");
         // A 502 leaves the outcome open for a change, and is a plain error for a list.
         let w = answering(502).await;
         let e = put(&w).await.unwrap_err();
