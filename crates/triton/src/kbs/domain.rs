@@ -7,6 +7,8 @@ use super::trust;
 
 /// The path of the trust document under the name of a domain.
 pub const TRUST_PATH: &str = "/.well-known/triton-kbs/v1.json";
+/// The folder of the pod template files under the name of a domain.
+pub const TEMPLATES_PATH: &str = "/.well-known/triton-kbs/pod-templates";
 
 pub struct Domain {
     /// The DNS name of the domain. The trust document is at [`TRUST_PATH`] under it.
@@ -44,6 +46,17 @@ impl Domain {
         Ok(format!("https://{}{TRUST_PATH}", self.name))
     }
 
+    /// The URL of the pod template file whose SHA-384 is `hash`.
+    pub fn pod_template_url(&self, hash: &str) -> anyhow::Result<String> {
+        ensure!(
+            trust::is_sha384_hex(hash),
+            "the pod template hash {hash:?} is not 96 lowercase hex characters"
+        );
+        let base = self.trust_url()?;
+        let base = base.strip_suffix(TRUST_PATH).unwrap_or(&base);
+        Ok(format!("{base}{TEMPLATES_PATH}/{hash}.json"))
+    }
+
     /// The key that signs the trust document of the domain.
     pub fn key(&self) -> anyhow::Result<Option<trust::Key>> {
         trust::Key::of(self.approval_key)
@@ -53,6 +66,24 @@ impl Domain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pod_template_url_is_the_name_the_fixed_folder_and_the_hash() {
+        let hash = "0a".repeat(48);
+        assert_eq!(
+            OFFICIAL.pod_template_url(&hash).unwrap(),
+            format!("https://kbs.ontriton.io/.well-known/triton-kbs/pod-templates/{hash}.json")
+        );
+        for bad in [
+            "",
+            "../v1",
+            &"0A".repeat(48),
+            &"0a".repeat(47),
+            &format!("{}/", "0a".repeat(47)),
+        ] {
+            assert!(OFFICIAL.pod_template_url(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_trust_url_is_the_name_and_the_fixed_path() {

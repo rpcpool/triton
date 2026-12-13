@@ -79,6 +79,10 @@ pub struct Signed {
     /// Unix seconds after which the document counts as unreadable. None: no expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_after: Option<u64>,
+    /// The accepted pod templates in the order of their approval: the SHA-384 of each file,
+    /// 96 hex characters. The last one is the current one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pod_templates: Vec<String>,
     /// The sequence number. Each new document has a higher one.
     pub seq: u64,
     #[serde(default = "version")]
@@ -87,6 +91,11 @@ pub struct Signed {
 
 fn version() -> u32 {
     1
+}
+
+/// Whether `hash` has the form of a SHA-384: 96 lowercase hex characters.
+pub fn is_sha384_hex(hash: &str) -> bool {
+    hash.len() == 96 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn product_of(key: &str) -> anyhow::Result<Product> {
@@ -129,6 +138,16 @@ impl Signed {
                 "min_tcb of {key} has fmc, and {key} reports none"
             );
         }
+        for (i, hash) in self.pod_templates.iter().enumerate() {
+            ensure!(
+                is_sha384_hex(hash),
+                "pod_templates entry {hash:?} is not 96 lowercase hex characters"
+            );
+            ensure!(
+                !self.pod_templates[..i].contains(hash),
+                "pod_templates names {hash} twice"
+            );
+        }
         Ok(())
     }
 
@@ -152,6 +171,7 @@ impl Signed {
             min_generation: BTreeMap::new(),
             min_tcb: BTreeMap::new(),
             not_after: None,
+            pod_templates: Vec::new(),
             seq: 0,
             v: 1,
         }
@@ -308,6 +328,21 @@ fn expired(signed: &Signed, now: u64) -> Option<u64> {
     signed.not_after.filter(|end| now > *end)
 }
 
+/// The pod templates of a newer document: the kept ones in their order, then the new ones.
+/// A document that had templates keeps at least one, so no build falls back to its own copy.
+fn check_templates(previous: &[String], next: &[String]) -> anyhow::Result<()> {
+    ensure!(
+        previous.is_empty() || !next.is_empty(),
+        "pod_templates is empty, and the previous document names templates"
+    );
+    let kept: Vec<&String> = previous.iter().filter(|h| next.contains(h)).collect();
+    ensure!(
+        next.iter().take(kept.len()).eq(kept.iter().copied()),
+        "pod_templates changes the order of the previous templates, or puts a new one before them"
+    );
+    Ok(())
+}
+
 /// What a newer signed part must keep from `previous`. The offline tool checks it.
 pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
     ensure!(
@@ -340,7 +375,7 @@ pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
             "min_tcb of {product} is below the previous one, or missing"
         );
     }
-    Ok(())
+    check_templates(&previous.pod_templates, &next.pod_templates)
 }
 
 #[cfg(test)]
@@ -470,6 +505,31 @@ pub(crate) mod tests {
             "\"genesis_release_sums\":{},\"min_generation\"",
         );
         assert!(Signed::from_canonical_json(empty.as_bytes()).is_err());
+        // The pod templates keep their order: the list is no set.
+        let mut listed = signed(1);
+        listed.pod_templates = vec!["0b".repeat(48), "0a".repeat(48)];
+        let json = listed.canonical_json().unwrap();
+        assert_eq!(
+            String::from_utf8(json.clone()).unwrap(),
+            format!(
+                r#"{{"genesis":{{}},"min_generation":{{}},"min_tcb":{{}},"pod_templates":["{}","{}"],"seq":1,"v":1}}"#,
+                "0b".repeat(48),
+                "0a".repeat(48)
+            )
+        );
+        assert_eq!(Signed::from_canonical_json(&json).unwrap(), listed);
+        for bad in [
+            vec!["0a".repeat(48), "0a".repeat(48)],
+            vec!["0A".repeat(48)],
+            vec!["0a".repeat(47)],
+            vec!["0a".repeat(32)],
+        ] {
+            listed.pod_templates = bad;
+            assert!(listed.canonical_json().is_err());
+        }
+        let empty = String::from_utf8(signed(1).canonical_json().unwrap()).unwrap();
+        let empty = empty.replace("\"seq\"", "\"pod_templates\":[],\"seq\"");
+        assert!(Signed::from_canonical_json(empty.as_bytes()).is_err());
         // Without an expiry the key is absent.
         let plain = signed(1).canonical_json().unwrap();
         assert_eq!(
@@ -517,6 +577,7 @@ pub(crate) mod tests {
         next.genesis.insert("b".into(), G2.into());
         next.genesis_release_sums
             .insert("b".into(), "0a".repeat(32));
+        next.pod_templates = vec!["0b".repeat(48)];
         let read = read_at(Some(body(&next)), NOW).unwrap();
         assert_eq!(read, next);
         assert!(read.min_generation.is_empty() && read.minimums().unwrap().is_empty());
@@ -596,14 +657,14 @@ pub(crate) mod tests {
         s.not_after = Some(MAX_NOT_AFTER);
         let mut i = 0u32;
         while s.canonical_json().is_ok() {
-            s.genesis.insert(format!("s{i}"), format!("{i:0128x}"));
+            s.pod_templates.push(format!("{i:096x}"));
             i += 1;
         }
-        // One series less is the largest signed part that the tool writes.
-        s.genesis.remove(&format!("s{}", i - 1));
+        // One template less is the largest signed part that the tool writes.
+        s.pod_templates.pop();
         let canonical = s.canonical_json().unwrap();
         assert!(
-            canonical.len() > MAX_SIGNED_LEN - 200,
+            canonical.len() > MAX_SIGNED_LEN - 100,
             "{}",
             canonical.len()
         );
