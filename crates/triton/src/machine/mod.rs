@@ -258,7 +258,6 @@ mod tests {
             &["registry-auth", id],
             &["refresh"],
             &["start", id, "--no-registry-auth"],
-            &["create", "--image", "a", "--no-registry-auth"],
         ] {
             let args = [&["t"], gone].concat();
             assert!(Cli::try_parse_from(args).is_err(), "{gone:?}");

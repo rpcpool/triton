@@ -18,9 +18,14 @@ const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct KbsArgs {
-    /// Leave the KBS settings out of the init-data. The machine then gets no secrets.
-    #[arg(long)]
+    /// Leave the KBS settings out of the init-data. The machine then gets no secrets and pulls
+    /// only public images.
+    #[arg(long, verbatim_doc_comment)]
     no_kbs: bool,
+    /// Do not point the machine at registry pull credentials in the KBS. It then pulls only
+    /// public images.
+    #[arg(long, verbatim_doc_comment)]
+    no_registry_auth: bool,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -33,6 +38,8 @@ pub struct Kbs {
     pub series: String,
     /// The genesis CA certificate, PEM. The guest trusts the KBS through it alone.
     pub cert: String,
+    /// True when the guest reads its registry pull credentials from this KBS.
+    pub registry_auth: bool,
 }
 
 impl KbsArgs {
@@ -43,7 +50,7 @@ impl KbsArgs {
             return Ok(None);
         }
         let checked = verify::establish(&self.trust).await?;
-        let mut kbs = Kbs::new(&checked.url, checked.ca_certificate)?;
+        let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
         kbs.series = checked.series;
         Ok(Some(kbs))
     }
@@ -51,7 +58,7 @@ impl KbsArgs {
 
 impl Kbs {
     /// `cert` must be the PEM CA from [`verify::establish`]. The series label starts empty.
-    pub fn new(url: &str, cert: String) -> anyhow::Result<Self> {
+    pub fn new(url: &str, cert: String, registry_auth: bool) -> anyhow::Result<Self> {
         let url = verify::check_url(url)?;
         let cert = cert.trim().to_owned() + "\n";
         if !cert.starts_with("-----BEGIN CERTIFICATE-----") {
@@ -61,6 +68,7 @@ impl Kbs {
             url,
             series: String::new(),
             cert,
+            registry_auth,
         })
     }
 }
@@ -82,6 +90,12 @@ pub async fn mint_local_pull(client: &Client) -> anyhow::Result<ApiCredential> {
         );
     }
     ApiCredential::new(DEFAULT_REGISTRY, &token.username, &token.token)
+}
+
+/// `kbs:///<owner>/registry/auth`, where the guest reads its image pull credentials. The
+/// machine API stores them there when it starts the machine.
+pub fn registry_auth_uri(owner: &str) -> String {
+    format!("kbs:///{owner}/registry/auth")
 }
 
 fn table(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
@@ -113,7 +127,27 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
             "token_configs",
             Value::Table(table([("kbs", Value::Table(token))])),
         )]);
-        let cdh = table([("kbc", Value::Table(kbc))]);
+        let mut cdh = table([("kbc", Value::Table(kbc))]);
+        if k.registry_auth {
+            let Some(o) = owner else {
+                bail!("registry credentials need the owner account ID");
+            };
+            let registry = table([("prefix", DEFAULT_REGISTRY.into())]);
+            let image = table([
+                (
+                    "authenticated_registry_credentials_uri",
+                    registry_auth_uri(o).into(),
+                ),
+                (
+                    "registry_config",
+                    Value::Table(table([(
+                        "registry",
+                        Value::Array(vec![Value::Table(registry)]),
+                    )])),
+                ),
+            ]);
+            cdh.insert("image".into(), Value::Table(image));
+        }
         data.insert("aa.toml".into(), toml::to_string(&aa)?.into());
         data.insert("cdh.toml".into(), toml::to_string(&cdh)?.into());
     }
@@ -146,7 +180,7 @@ mod tests {
 
     #[test]
     fn init_data_carries_owner_and_kbs() {
-        let kbs = Kbs::new("https://kbs-a.ontriton.io/", CERT.into()).unwrap();
+        let kbs = Kbs::new("https://kbs-a.ontriton.io/", CERT.into(), false).unwrap();
         let d = data(
             &initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), Some(&kbs)).unwrap(),
         );
@@ -170,15 +204,23 @@ mod tests {
     }
 
     #[test]
-    fn the_init_data_names_no_registry_credential() {
-        let kbs = Kbs::new(URL, CERT.into()).unwrap();
-        let toml =
-            initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), Some(&kbs)).unwrap();
-        let cdh = sub(&data(&toml), "cdh.toml");
-        assert_eq!(cdh.keys().collect::<Vec<_>>(), ["kbc"]);
-        for word in ["credentials_uri", "registry", "kbs:///"] {
-            assert!(!toml.contains(word), "{word}: {toml}");
-        }
+    fn the_init_data_names_where_the_guest_reads_the_credential_and_holds_none() {
+        let owner = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+        let kbs = Kbs::new(URL, CERT.into(), true).unwrap();
+        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
+        let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
+        assert_eq!(
+            image["authenticated_registry_credentials_uri"].as_str(),
+            Some("kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/auth")
+        );
+        let reg = image["registry_config"]["registry"][0].as_table().unwrap();
+        assert_eq!(reg["prefix"].as_str(), Some("registry.ontriton.io"));
+        assert!(reg.get("insecure").is_none());
+        assert!(initdata_toml(ID, None, Some(&kbs)).is_err());
+        // --no-registry-auth leaves the name out, and the guest then reads no credential.
+        let without = Kbs::new(URL, CERT.into(), false).unwrap();
+        let d = data(&initdata_toml(ID, Some(owner), Some(&without)).unwrap());
+        assert_eq!(sub(&d, "cdh.toml").keys().collect::<Vec<_>>(), ["kbc"]);
     }
 
     #[test]
@@ -194,10 +236,10 @@ mod tests {
 
     #[test]
     fn kbs_checks() {
-        assert!(Kbs::new("https://kbs", CERT.into()).is_ok());
-        assert!(Kbs::new("ftp://kbs", CERT.into()).is_err());
-        assert!(Kbs::new("http://kbs:8080", CERT.into()).is_err());
-        assert!(Kbs::new("https://kbs", "not pem".into()).is_err());
+        assert!(Kbs::new("https://kbs", CERT.into(), false).is_ok());
+        assert!(Kbs::new("ftp://kbs", CERT.into(), false).is_err());
+        assert!(Kbs::new("http://kbs:8080", CERT.into(), false).is_err());
+        assert!(Kbs::new("https://kbs", "not pem".into(), false).is_err());
         assert!(initdata_toml(ID, Some("Bad Owner"), None).is_err());
     }
 
@@ -219,8 +261,7 @@ mod tests {
         let cli = Cli::try_parse_from(["t", "--series", "b"]).unwrap();
         assert_eq!(cli.kbs.trust.series.as_deref(), Some("b"));
         assert!(!cli.kbs.no_kbs);
-        // No flag names registry credentials: the CLI stores none.
-        assert!(Cli::try_parse_from(["t", "--no-registry-auth"]).is_err());
+        assert!(!cli.kbs.no_registry_auth);
         assert!(Cli::try_parse_from(["t", "--kbs-registry-auth"]).is_err());
         // A user certificate is no longer a way to trust a KBS.
         assert!(Cli::try_parse_from(["t", "--kbs-cert", "x.pem"]).is_err());
