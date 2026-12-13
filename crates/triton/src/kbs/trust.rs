@@ -1,5 +1,5 @@
 //! The trust document: an unsigned series hint, and data that the offline approval key signs.
-//! The signed data adds genesis pins and minimums. It only tightens a check.
+//! The signed data holds the only genesis pins, and minimums that only tighten a check.
 //! Each run reads and verifies it again. This client keeps no copy.
 
 use std::collections::BTreeMap;
@@ -144,7 +144,8 @@ impl Signed {
         Ok(json)
     }
 
-    /// The signed data of a build without an approval key: nothing.
+    /// Signed data that holds nothing.
+    #[cfg(test)]
     pub fn none() -> Self {
         Self {
             genesis: BTreeMap::new(),
@@ -155,14 +156,6 @@ impl Signed {
             seq: 0,
             v: 1,
         }
-    }
-
-    /// The pins as (series, genesis hash).
-    pub fn pins(&self) -> Vec<(&str, &str)> {
-        self.genesis
-            .iter()
-            .map(|(s, g)| (s.as_str(), g.as_str()))
-            .collect()
     }
 
     /// The TCB minimum of each product.
@@ -509,7 +502,10 @@ pub(crate) mod tests {
     #[test]
     fn a_verified_document_gives_its_own_data() {
         let got = read_at(Some(body(&full(1))), NOW).unwrap();
-        assert_eq!(got.pins(), [("a", G1)]);
+        assert_eq!(
+            got.genesis,
+            BTreeMap::from([("a".to_owned(), G1.to_owned())])
+        );
         assert_eq!(got.min_generation["a"], 3);
         assert_eq!(got.minimums().unwrap(), [(Product::Milan, min(200).tcb())]);
         // Each read stands on its own document: a later one with less replaces the data.

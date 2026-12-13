@@ -171,7 +171,7 @@ fn check_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the value from `file` or stdin. It must hold 1 byte to 256 KiB.
+/// Reads a value of 1 byte to 256 KiB from `file` or stdin.
 fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     let mut value = Vec::new();
     let limit = MAX_VALUE as u64 + 1;

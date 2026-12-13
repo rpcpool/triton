@@ -80,11 +80,8 @@ pub fn service_user(path: &str) -> Result<User> {
         .ok_or_else(|| Error::Config(format!("service {path:?} has no identity")))
 }
 
-/// The writer's name index on the data disk, a directory of the state directory.
-pub const WRITER_INDEX: &str = "writer";
-
 /// The files and TCP ports of the service that runs `program` as `user`. Trustee's two services
-/// get the paths that their configs name. The writer gets its key and its index. The front and
+/// get the paths that their configs name. The writer gets its key and no other file. The front and
 /// the release verifier get no file at all, and the verifier no port.
 #[cfg(target_os = "linux")]
 pub fn rules(user: User, program: &str) -> triton_kbs_sandbox::fence::Rules {
@@ -117,37 +114,12 @@ pub fn rules(user: User, program: &str) -> triton_kbs_sandbox::fence::Rules {
         rules.connect = vec![AS_PORT];
     } else if user == WRITER {
         rules.read = vec![crate::admin::private_path(Path::new(ADMIN_DIR))];
-        rules.write = vec![state.join(WRITER_INDEX)];
         rules.bind = vec![WRITER_PORT];
         rules.connect = vec![TRUSTEE_PORT];
     } else if user == FRONT {
         rules.connect = vec![TRUSTEE_PORT, WRITER_PORT];
     }
     rules
-}
-
-/// The directory that the service of `user` gets as an open descriptor, its last argument.
-/// The writer reaches its index only through it, so it needs no way into the state directory.
-pub fn handoff(user: User) -> Option<PathBuf> {
-    (user == WRITER).then(|| Path::new(crate::config::STATE_DIR).join(WRITER_INDEX))
-}
-
-/// Makes the directory `name` in `parent` for `uid` and `gid` (0700), or takes an existing one.
-/// A link in its place fails.
-#[cfg(target_os = "linux")]
-pub fn own_dir(parent: &Path, name: &str, uid: u32, gid: u32) -> Result<()> {
-    use rustix::fs::{Gid, Mode, OFlags, Uid, fchmod, fchown, mkdirat, open, openat};
-    let path = parent.join(name);
-    let io = |e: rustix::io::Errno| Error::Io(path.display().to_string(), e.into());
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let parent = open(parent, flags, Mode::empty()).map_err(io)?;
-    match mkdirat(&parent, name, Mode::RWXU) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(e) => return Err(io(e)),
-    }
-    let dir = openat(&parent, name, flags, Mode::empty()).map_err(io)?;
-    fchown(&dir, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(io)?;
-    fchmod(&dir, Mode::RWXU).map_err(io)
 }
 
 /// The sysctls that the init sets before any other process starts. Yama scope 3 forbids every
@@ -431,38 +403,14 @@ mod tests {
                 ..Default::default()
             }
         );
-        // No two services write the same tree, and only the AS reads the token key.
-        assert_ne!(of(KBS).write, of(WRITER).write);
+        // The KBS alone writes a tree, and only the AS reads the token key.
+        for (user, rules) in &all {
+            assert_eq!(rules.write.is_empty(), *user != KBS, "{}", user.name);
+        }
         let key = Path::new(crate::config::TOKEN_DIR).join(crate::token::KEY_FILE);
         for (user, rules) in &all {
             assert_eq!(rules.read.contains(&key), *user == AS, "{}", user.name);
         }
-        assert_eq!(handoff(WRITER), Some("/var/lib/triton-kbs/writer".into()));
-        assert!(
-            SERVICES
-                .iter()
-                .all(|(_, u)| handoff(*u).is_some() == (*u == WRITER))
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_owned_directory_is_private_and_never_a_link() {
-        let dir = std::env::temp_dir().join(format!("confine-own-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let meta = fs::metadata(&dir).unwrap();
-        let (uid, gid) = (meta.uid(), meta.gid());
-        own_dir(&dir, "writer", uid, gid).unwrap();
-        fs::set_permissions(dir.join("writer"), fs::Permissions::from_mode(0o755)).unwrap();
-        own_dir(&dir, "writer", uid, gid).unwrap();
-        assert_eq!(
-            fs::metadata(dir.join("writer")).unwrap().mode() & 0o7777,
-            0o700
-        );
-        std::os::unix::fs::symlink(dir.join("writer"), dir.join("link")).unwrap();
-        assert!(own_dir(&dir, "link", uid, gid).is_err());
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

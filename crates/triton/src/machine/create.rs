@@ -58,10 +58,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
     push::check_owner_image(&args.image, &owner, &registry)?;
     let id = template::new_id()?;
     let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref().map(|r| &r.kbs))?;
-    // The scheduler renders the Pod, so its template must be the one the policy is made for.
-    template::check_api(client)
-        .await
-        .context("check the pod template")?;
     let stores = kbs.as_ref().filter(|r| r.kbs.registry_auth);
     let pull = local_pull(client, stores.is_some()).await?;
     let resolver = Resolver::new()?;
@@ -142,6 +138,26 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
 mod tests {
     use super::*;
     use crate::machine::api::mock;
+
+    #[tokio::test]
+    async fn create_never_reads_the_pod_template_of_the_api() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let (api, seen) = mock::serve("registry.ontriton.io").await;
+        // A pinned public image needs no registry read. The run stops at genpolicy at the latest.
+        let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
+        let cli = Cli::try_parse_from(["t", "--image", &image, "--no-kbs"]).unwrap();
+        assert!(run(&api, cli.args).await.is_err());
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|(what, _)| what != "pod-template"),
+            "{seen:?}"
+        );
+    }
 
     #[tokio::test]
     async fn genpolicy_gets_a_short_credential_and_never_the_one_for_the_kbs() {

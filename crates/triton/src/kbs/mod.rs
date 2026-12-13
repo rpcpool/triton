@@ -27,13 +27,8 @@ Examples:
   # Verify the current production KBS, which the trust document names
   triton kbs verify
 
-  # Verify KBS series a against a genesis hash that you pin yourself
-  triton kbs verify --series a --genesis <128 hex>
-
-  # The same, with kbs_series = \"a\" and the pin in ~/.config/triton/config.toml:
-  #   [kbs_genesis]
-  #   a = \"<128 hex>\"
-  triton kbs verify
+  # Verify KBS series a. The signed trust document pins its genesis
+  triton kbs verify --series a
 
   # Download kbs-v0.1.0 and print its signed MEASUREMENTs
   triton kbs fetch-release kbs-v0.1.0";
@@ -41,7 +36,7 @@ Examples:
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Verify the KBS genesis record, the live RA-TLS endpoint and a fresh evidence report,
-    /// and check the genesis pin.
+    /// and check the genesis pin of the signed trust document.
     #[command(after_help = EXAMPLES)]
     Verify(verify::Args),
     /// Download a KBS release's measurements.json, check it against the release's signed
