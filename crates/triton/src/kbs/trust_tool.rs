@@ -23,7 +23,7 @@ pub enum Command {
 
 #[derive(clap::Args)]
 pub struct BuildArgs {
-    /// The input, as TOML: `seq`, optional `not_after`, `revoked`, and the tables `genesis`,
+    /// The input, as TOML: `seq`, optional `not_after`, and the tables `genesis`,
     /// `min_generation` and `min_tcb.<product>` with bl, tee, snp, ucode and fmc on Turin.
     #[arg(long, verbatim_doc_comment)]
     input: PathBuf,
@@ -142,9 +142,6 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
     for (product, min) in &signed.min_tcb {
         text += &format!("min tcb         {product} {}\n", min.tcb());
     }
-    for tag in &signed.revoked {
-        text += &format!("revoked         {tag}\n");
-    }
     text += &format!(
         "sha512          {}\n",
         hex::encode(Sha512::digest(canonical))
@@ -155,10 +152,8 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
 
 fn build(a: &BuildArgs) -> anyhow::Result<String> {
     let input = String::from_utf8(read(&a.input)?).context("the input is not text")?;
-    let mut signed: Signed =
+    let signed: Signed =
         toml::from_str(&input).with_context(|| format!("parse {}", a.input.display()))?;
-    signed.revoked.sort();
-    signed.revoked.dedup();
     let canonical = signed.canonical_json()?;
     if let Some(previous) = &a.previous {
         let key = key(&a.public_key)?;
@@ -234,7 +229,6 @@ mod tests {
 
     const INPUT: &str = r#"
 seq = 2
-revoked = ["kbs-v0.2.0", "kbs-v0.1.0", "kbs-v0.1.0"]
 
 [genesis]
 a = "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
@@ -306,7 +300,7 @@ fmc = 1
         let text = bench.build(INPUT, None).unwrap();
         let canonical = std::fs::read(bench.path("trust.json")).unwrap();
         let signed = Signed::from_canonical_json(&canonical).unwrap();
-        assert_eq!(signed.revoked, ["kbs-v0.1.0", "kbs-v0.2.0"]);
+        assert_eq!(signed.min_generation["a"], 1);
         assert_eq!(
             std::fs::read(bench.path("trust.tbs")).unwrap(),
             [trust::DOMAIN, &canonical].concat()
@@ -314,7 +308,6 @@ fmc = 1
         for want in [
             "sequence        2\n",
             "not after       none: the document never expires\n",
-            "revoked         kbs-v0.1.0\n",
             "min generation  series a 1\n",
             &format!(
                 "sha512          {}\n",
@@ -334,10 +327,8 @@ fmc = 1
         // A client accepts the document that the tool wrote.
         let body = std::fs::read(bench.path("v1.json")).unwrap();
         assert_eq!(crate::kbs::series::hint_of(&body).unwrap(), "a");
-        let held = trust::settle(Ok(body), &key(), URL, &bench.path("trust"), NOW)
-            .unwrap()
-            .0;
-        assert_eq!(held.min_generation["a"], 1);
+        let (read, _) = trust::read(Ok(body), &key(), URL, NOW).unwrap();
+        assert_eq!(read.min_generation["a"], 1);
         // A signature over other bytes is not wrapped, and a changed document fails.
         std::fs::write(bench.path("trust.tbs"), b"other").unwrap();
         assert!(bench.assemble("bad.json").is_err());
@@ -365,10 +356,6 @@ fmc = 1
         );
         for (want, input) in [
             ("seq 2 is not above", INPUT.to_owned()),
-            (
-                "revocation of kbs-v0.2.0",
-                next.replace("\"kbs-v0.2.0\", ", ""),
-            ),
             ("min_generation of series a", next.replace("a = 1", "a = 0")),
             ("min_tcb of turin", next.replace("ucode = 70", "ucode = 69")),
             ("genesis of series a", next.replace("a = \"01", "a = \"02")),
@@ -385,7 +372,7 @@ fmc = 1
                 .unwrap(),
         )
         .unwrap();
-        loose.revoked.clear();
+        loose.min_generation.insert("a".into(), 0);
         let loose = loose.canonical_json().unwrap();
         let sign = |prefix: &[u8], key: &p384::ecdsa::SigningKey| {
             let signature: p384::ecdsa::Signature = key.sign(&[prefix, &loose[..]].concat());
@@ -393,7 +380,7 @@ fmc = 1
         };
         let other = p384::ecdsa::SigningKey::from_slice(&[9; 48]).unwrap();
         let handoff = triton_attest::handoff::APPROVAL_DOMAIN;
-        let dropped = next.replace("\"kbs-v0.2.0\", ", "");
+        let dropped = next.replace("a = 1", "a = 0");
         for (name, signature) in [
             ("tampered", live.signature.clone()),
             ("other key", sign(trust::DOMAIN, &other)),

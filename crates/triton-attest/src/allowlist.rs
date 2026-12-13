@@ -1,5 +1,5 @@
-//! The published KBS release allowlist and revocation list. Callers must check the cosign
-//! signatures on `allowlist.json` and `revocations.json` before they parse them here.
+//! The published KBS release allowlist. Callers must check the cosign signature on
+//! `allowlist.json` before they parse it here.
 
 use std::collections::HashSet;
 
@@ -26,14 +26,6 @@ pub struct AllowlistEntry {
 pub struct Allowlist {
     pub version: u32,
     pub releases: Vec<AllowlistEntry>,
-}
-
-/// `revocations.json`: release tags that must never receive keys again.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Revocations {
-    pub version: u32,
-    pub revoked: Vec<String>,
 }
 
 impl Allowlist {
@@ -68,70 +60,12 @@ impl Allowlist {
         Ok(list)
     }
 
-    /// The entry for a MEASUREMENT, unless it is missing or revoked.
-    pub fn lookup(
-        &self,
-        measurement: &[u8; 48],
-        revocations: &Revocations,
-    ) -> Result<&AllowlistEntry> {
-        let entry = self
-            .releases
+    /// The entry for a MEASUREMENT, unless it is missing.
+    pub fn lookup(&self, measurement: &[u8; 48]) -> Result<&AllowlistEntry> {
+        self.releases
             .iter()
             .find(|e| e.measurement == *measurement)
-            .ok_or_else(|| Error::UnknownMeasurement(hex::encode(measurement)))?;
-        if revocations.revoked.contains(&entry.release) {
-            return Err(Error::Revoked(entry.release.clone()));
-        }
-        Ok(entry)
-    }
-}
-
-/// The release tags that this build always revokes. A verifier adds tags and removes none.
-pub const REVOKED: &[&str] = &[];
-
-impl Revocations {
-    /// The revocations of this build: [`REVOKED`].
-    pub fn compiled() -> Result<Self> {
-        Self::of(REVOKED)
-    }
-
-    /// The list that revokes `tags`. Each one must be a release tag.
-    pub fn of(tags: &[&str]) -> Result<Self> {
-        let mut list = Self {
-            version: FORMAT_VERSION,
-            revoked: Vec::new(),
-        };
-        for tag in tags {
-            check_release_tag(tag)?;
-            if !list.revoked.iter().any(|r| r == tag) {
-                list.revoked.push((*tag).to_owned());
-            }
-        }
-        Ok(list)
-    }
-
-    /// Adds every tag of `more` that this list does not hold. No tag leaves the list.
-    pub fn add(&mut self, more: &Self) {
-        for tag in &more.revoked {
-            if !self.revoked.contains(tag) {
-                self.revoked.push(tag.clone());
-            }
-        }
-    }
-
-    pub fn from_json(json: &[u8]) -> Result<Self> {
-        let list: Self =
-            serde_json::from_slice(json).map_err(|e| Error::Allowlist(e.to_string()))?;
-        if list.version != FORMAT_VERSION {
-            return Err(Error::Allowlist(format!(
-                "unknown revocations version {}",
-                list.version
-            )));
-        }
-        for tag in &list.revoked {
-            check_release_tag(tag)?;
-        }
-        Ok(list)
+            .ok_or_else(|| Error::UnknownMeasurement(hex::encode(measurement)))
     }
 }
 
@@ -189,40 +123,16 @@ mod tests {
     }
 
     #[test]
-    fn lookup_finds_and_revokes() {
+    fn lookup_finds_a_listed_measurement() {
         let allow = Allowlist::from_json(&list(&[
             ("kbs-v0.1.0", m(1), "0x30000"),
             ("kbs-v0.2.0", m(2), "0x30000"),
         ]))
         .unwrap();
-        let none = Revocations::default();
-        assert_eq!(allow.lookup(&[2; 48], &none).unwrap().release, "kbs-v0.2.0");
+        assert_eq!(allow.lookup(&[2; 48]).unwrap().release, "kbs-v0.2.0");
         assert!(matches!(
-            allow.lookup(&[3; 48], &none),
+            allow.lookup(&[3; 48]),
             Err(Error::UnknownMeasurement(_))
-        ));
-        let revoked = Revocations::from_json(br#"{"version":1,"revoked":["kbs-v0.1.0"]}"#).unwrap();
-        assert!(matches!(
-            allow.lookup(&[1; 48], &revoked),
-            Err(Error::Revoked(_))
-        ));
-        assert!(allow.lookup(&[2; 48], &revoked).is_ok());
-    }
-
-    #[test]
-    fn a_revocation_list_only_grows() {
-        assert_eq!(Revocations::compiled().unwrap().revoked, REVOKED);
-        let mut revoked = Revocations::of(&["kbs-v0.1.0", "kbs-v0.1.0"]).unwrap();
-        assert_eq!((revoked.version, revoked.revoked.len()), (1, 1));
-        assert!(Revocations::of(&["v0.1.0"]).is_err());
-        // A second list adds its tags. An empty one, or a repeat, takes nothing away.
-        revoked.add(&Revocations::default());
-        revoked.add(&Revocations::of(&["kbs-v0.2.0", "kbs-v0.1.0"]).unwrap());
-        assert_eq!(revoked.revoked, ["kbs-v0.1.0", "kbs-v0.2.0"]);
-        let allow = Allowlist::from_json(&list(&[("kbs-v0.2.0", m(2), "0x30000")])).unwrap();
-        assert!(matches!(
-            allow.lookup(&[2; 48], &revoked),
-            Err(Error::Revoked(_))
         ));
     }
 
