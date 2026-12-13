@@ -32,8 +32,8 @@ pub struct KeyArgs {
         verbatim_doc_comment
     )]
     pub image_key: String,
-    /// Use the image key in this file: exactly 32 raw bytes, mode 0600. Use it in CI, or on a
-    /// computer that has no copy of the key. A key that matches the KBS is saved locally too.
+    /// Use the image key in this file: exactly 32 raw bytes, mode 0600. For CI, or a computer
+    /// with no copy. A matching key is saved in the OS credential store when one is available.
     #[arg(
         long = "image-key-file",
         env = "TRITON_IMAGE_KEY_FILE",
@@ -77,7 +77,7 @@ pub enum Outcome {
     Present,
     /// The local key was stored in the KBS.
     Stored,
-    /// The key file matched the KBS fingerprint and was saved on this computer.
+    /// The key file matched the KBS fingerprint and was saved in the OS credential store.
     Saved(Place),
     /// A new key was saved on this computer and stored in the KBS.
     Created(Place),
@@ -246,8 +246,10 @@ pub async fn ensure(
         ),
         (Some(Some(_)), Some(kek)) => match file {
             Some(_) if keys.get(owner, tag)?.is_none() => {
-                let place = keys.put(owner, tag, &kek)?;
-                Ok((kek, id, Outcome::Saved(place)))
+                match keys.put_keyring(owner, tag, &kek)? {
+                    Some(place) => Ok((kek, id, Outcome::Saved(place))),
+                    None => Ok((kek, id, Outcome::Present)),
+                }
             }
             _ => Ok((kek, id, Outcome::Present)),
         },
@@ -265,17 +267,26 @@ pub async fn ensure(
             // The local copy comes first, so a failed KBS write is retried with the same key.
             let kek = Kek::generate()?;
             let place = keys.put(owner, tag, &kek)?;
-            put(&kek).await.map_err(taken).with_context(|| {
-                format!(
-                    "store the new image key in the KBS. The key is saved {place}; run the push \
-                     again to store it"
-                )
-            })?;
+            if let Err(e) = put(&kek).await {
+                if !e.is::<write::ImageKeyTaken>() {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "store the new image key in the KBS. The key is saved {place}; run \
+                             the push again to store it"
+                        )
+                    });
+                }
+                // The KBS keeps another computer's key, so the key made here is of no use.
+                let e = taken(e);
+                return Err(match keys.delete(owner, tag, &place) {
+                    Ok(()) => e,
+                    Err(_) => anyhow::anyhow!("{e} The unused new key remains {place}."),
+                });
+            }
             Ok((kek, id, Outcome::Created(place)))
         }
     }
 }
-
 /// Opens a verified KBS session and resolves the key that a push encrypts with.
 pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey> {
     check_tag(&args.image_key)?;
@@ -318,7 +329,8 @@ pub struct Listed {
     pub kbs: bool,
     /// The fingerprint that the KBS lists.
     pub fingerprint: Option<String>,
-    /// `match`, `differs`, `no local key`, or `unknown` without a fingerprint. None outside the KBS.
+    /// `match`, `differs`, `no local key`, or `unknown` without a fingerprint. None outside
+    /// the KBS.
     pub check: Option<&'static str>,
 }
 
@@ -573,7 +585,37 @@ mod tests {
             e.contains("<file-with-the-key>") && e.contains("<new-name>"),
             "{e}"
         );
+        assert!(!e.contains("remains"), "{e}");
         assert_eq!(stored(&store, DEFAULT_TAG).unwrap(), vec![6; 32]);
+        // The key made in this run is removed, so no stale copy stays.
+        assert!(!root.path().join(A).join("default.key").exists());
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        assert!(ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.is_err());
+        assert!(fake.keys.lock().unwrap().is_empty());
+        assert!(keys.tags(A).unwrap().is_empty());
+        // A failed removal keeps the 412 error and names where the key remains.
+        let stuck = Arc::new(Fake {
+            fail_delete: true,
+            ..Fake::default()
+        });
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &stuck);
+        let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await;
+        let e = format!("{:#}", e.err().unwrap());
+        assert!(e.contains("another computer created it first"), "{e}");
+        assert!(
+            e.ends_with("The unused new key remains in the OS credential store."),
+            "{e}"
+        );
+        // A key that this computer held before the run stays.
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
+        hold(&store, "image-key", "v2", 3, true);
+        assert!(
+            ensure(&files(root.path()), &w, &t, A, "v2", None)
+                .await
+                .is_err()
+        );
+        assert!(key_path(root.path(), A, "v2").unwrap().exists());
     }
 
     #[tokio::test]
@@ -610,19 +652,43 @@ mod tests {
         );
         assert_eq!(stored(&store, "default").unwrap(), vec![5; 32]);
         assert!(!root.path().join(A).join("default.key").exists());
-        // The holder of that key passes it as a file. Push saves it locally and writes no KBS.
+        // The holder of that key passes it as a file. File mode saves no second copy.
         let file = root.path().join("ci.key");
         save_new(&file, &kek(5)).unwrap();
         let (kek, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
             .await
             .unwrap();
-        let path = root.path().join(A).join("default.key");
-        assert_eq!(outcome, Outcome::Saved(Place::File(path.clone())));
-        assert_eq!(kek.as_bytes(), &[5; 32]);
-        assert_eq!(std::fs::read(&path).unwrap(), vec![5; 32]);
-        // Later pushes use the saved copy.
+        assert_eq!((outcome, kek.as_bytes()), (Outcome::Present, &[5; 32]));
+        assert!(!root.path().join(A).join("default.key").exists());
+        // With a keyring, push saves the key there, and later pushes use it.
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Saved(Place::Keyring));
         let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
         assert_eq!(outcome, Outcome::Present);
+        assert!(warnings.lock().unwrap().is_empty());
+        // Without a keyring, push uses the file key, saves nothing and warns about nothing.
+        let down = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &down);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        assert!(!root.path().join(A).join("default.key").exists());
+        assert!(warnings.lock().unwrap().is_empty());
+        // A forced keyring that is unavailable is an error.
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &down);
+        assert!(
+            ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
