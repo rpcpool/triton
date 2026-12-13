@@ -74,13 +74,27 @@ impl Template {
                 bail!("{what} {s:?} has characters a pod spec cannot carry");
             }
         }
-        let pod = self
-            .0
-            .replace(ID, v.id)
-            .replace(OWNER, v.owner)
-            .replace(IMAGE, v.image)
-            .replace(VCPUS, &v.vcpus.to_string())
-            .replace(MEMORY_MB, &v.memory_mb.to_string());
+        let (vcpus, memory_mb) = (v.vcpus.to_string(), v.memory_mb.to_string());
+        let values = [
+            (ID, v.id),
+            (OWNER, v.owner),
+            (IMAGE, v.image),
+            (VCPUS, vcpus.as_str()),
+            (MEMORY_MB, memory_mb.as_str()),
+        ];
+        // One pass over the template: a value that holds a placeholder stays as it is.
+        let (mut pod, mut rest) = (String::with_capacity(self.0.len()), self.0.as_str());
+        while let Some(at) = rest.find("${") {
+            pod.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let (taken, put) = match values.iter().find(|(p, _)| rest.starts_with(p)) {
+                Some((placeholder, value)) => (placeholder.len(), *value),
+                None => (2, "${"),
+            };
+            pod.push_str(put);
+            rest = &rest[taken..];
+        }
+        pod.push_str(rest);
         check(&pod, v)
     }
 }
@@ -124,9 +138,11 @@ impl<'de> Deserialize<'de> for StrictJson {
             }
 
             fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
-                // JSON integers outside the parser's integer range arrive as floats.
+                // Integers past the parser's integer range arrive here too, as floats.
                 if v.abs() >= (1u64 << 53) as f64 {
-                    return Err(E::custom("number exceeds the precise JSON integer range"));
+                    return Err(E::custom(
+                        "a number is a float of 2^53 or more or an integer past 64 bits, and the template hash takes neither",
+                    ));
                 }
                 Number::from_f64(v)
                     .map(Value::Number)
@@ -515,6 +531,46 @@ pub(crate) mod tests {
             canonical_json("9007199254740992").unwrap(),
             "9007199254740992"
         );
+    }
+
+    #[test]
+    fn a_number_the_hash_cannot_carry_gets_a_true_message() {
+        // An integer past u64 and an ordinary large float both arrive as floats.
+        for input in ["18446744073709551617", "1e300", "-9.5e20"] {
+            let err = format!("{:#}", canonical_json(input).unwrap_err());
+            assert!(
+                err.contains("a float of 2^53 or more or an integer past 64 bits"),
+                "{input}: {err}"
+            );
+            assert!(!err.contains("integer range"), "{input}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_holds_a_placeholder_is_not_filled_again() {
+        let template = Template::new(&served()).unwrap();
+        for owner in [
+            "${IMAGE}",
+            "x${ID}y",
+            "${VCPUS}",
+            "${MEMORY_MB}",
+            "${INIT_DATA}",
+        ] {
+            let v = Values { owner, ..values() };
+            let pod: Value = serde_json::from_str(&template.fill(&v).unwrap()).unwrap();
+            assert_eq!(pod["metadata"]["labels"]["example/owner"], owner);
+        }
+        // An image that names a later placeholder stays as it is too.
+        let v = Values {
+            image: "a/${VCPUS}@sha256:00",
+            ..values()
+        };
+        let pod: Value = serde_json::from_str(&template.fill(&v).unwrap()).unwrap();
+        assert_eq!(
+            pod["spec"]["containers"][0]["image"],
+            "a/${VCPUS}@sha256:00"
+        );
+        assert_eq!(pod["metadata"]["name"], "m-0123456789abcdef");
     }
 
     #[test]
