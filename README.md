@@ -24,6 +24,7 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - Your review is the check on what the API puts in the Pod besides your image: users, groups, volumes, environment, host access. The CLI itself checks only that the Pod has one container, with your image and your sizes.
 - The policy that `create` writes pins the Pod you accepted. The guest refuses any other Pod.
 - `create` prints the SHA-384 of the template. `--accept-pod <SHA384>` accepts a template with that hash without a prompt. The hash stays the same for every image, size and machine, so a pipeline can pin it. Without a terminal, `create` stops unless the flag is set. There is no flag that accepts any Pod, and the CLI stores no decision.
+- The CLI gives the guest no registry credential. A machine cannot pull a private image until guests authenticate to the registry by attested identity.
 - `triton machine policy <id>` fills the template that the API serves now, and prints its SHA-384. `--accept-pod` makes another template an error.
 
 ## Registry

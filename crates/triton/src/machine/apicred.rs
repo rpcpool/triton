@@ -209,12 +209,6 @@ impl ApiCredential {
         }
         Ok(())
     }
-
-    /// The Docker auth file that names this credential for its registry and nothing else.
-    /// The guest reads it from the KBS.
-    pub(super) fn docker_auth(&self) -> Vec<u8> {
-        write_auths(Some((self, &[])), &[])
-    }
 }
 
 /// A Docker auth file for genpolicy: `others`, each a config key and its credential, and `own`
@@ -505,9 +499,6 @@ mod tests {
             assert!(err.contains("outside the registry"), "{err}");
             assert!(header(other, Some("t")).is_err());
         }
-        let auth: serde_json::Value = serde_json::from_slice(&api.docker_auth()).unwrap();
-        let want = serde_json::json!({"auths": {"registry.ontriton.io": {"auth": "YXBpOnM="}}});
-        assert_eq!(auth, want);
     }
 
     #[tokio::test]

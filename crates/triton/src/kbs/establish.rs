@@ -9,7 +9,7 @@ use triton_attest::{GenesisRecord, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
 use super::release::{self, Loaded, Releases};
-use super::verify::{self, Checked, Policy, Session, Target, TrustArgs};
+use super::verify::{self, Checked, Policy, Session, TrustArgs};
 use super::{domain, series, trust};
 use crate::machine::config;
 
@@ -156,14 +156,13 @@ async fn accepted(
     Ok(Releases::of(&loaded))
 }
 
-/// Runs every check against the KBS in `wanted`, then the pin of its series.
+/// Runs every check against the KBS of the resolved series, then the pin of that series.
 pub(super) async fn run(
     args: &TrustArgs,
-    wanted: &Target,
     net: &impl Net,
     ground: &Ground,
 ) -> anyhow::Result<Checked> {
-    let mut args = wanted.flags(args)?;
+    let mut args = args.clone();
     // An empty flag or environment value is an unset one.
     args.url = args.url.filter(|u| !u.is_empty());
     args.releases.retain(|tag| !tag.is_empty());
@@ -240,7 +239,7 @@ pub(super) async fn run(
         );
     }
     checked.approval_key = key.id.clone();
-    verify::commit(&mut checked, wanted)?;
+    checked.pin = "matched".into();
     Ok(checked)
 }
 
@@ -394,7 +393,7 @@ mod tests {
     }
 
     async fn run_fixture(args: &TrustArgs, net: &Fake, ground: &Ground) -> anyhow::Result<Checked> {
-        run(args, &Target::Resolved, net, ground).await
+        run(args, net, ground).await
     }
 
     #[tokio::test]

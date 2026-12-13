@@ -1,6 +1,5 @@
 //! `triton machine create`: pins the image, fills the Pod template of the API, has the
 //! customer accept the Pod, runs genpolicy locally and sends the init-data to the scheduler.
-//! Before the scheduler call it stores a registry pull token in the KBS for the machine.
 
 use std::path::PathBuf;
 
@@ -9,9 +8,8 @@ use anyhow::{Context as _, bail};
 use super::accept::{self, Terminal};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::apicred::ApiCredential;
-use super::registry::Resolver;
+use super::registry::{Reference, Resolver};
 use super::{genpolicy, kbs, push, render, store, template};
-use crate::kbs::write::Writer;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -38,17 +36,13 @@ pub struct Created {
     pub dir: PathBuf,
 }
 
-const NO_AUTH_HINT: &str = "store the registry pull credentials in the KBS (--no-registry-auth \
-                            creates a machine that pulls public images only)";
-
-/// The pull credential for this computer and genpolicy, for a machine that pulls with
-/// credentials. It is short-lived: genpolicy sends it with its own registry client.
+/// The pull credential for this computer and genpolicy, for an image in the Triton registry.
+/// It is short-lived: genpolicy sends it with its own registry client.
 async fn local_pull(client: &Client, wanted: bool) -> anyhow::Result<Option<ApiCredential>> {
     if !wanted {
         return Ok(None);
     }
-    let minted = kbs::mint_local_pull(client).await;
-    Ok(Some(minted.context(NO_AUTH_HINT)?))
+    Ok(Some(kbs::mint_local_pull(client).await?))
 }
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
@@ -65,9 +59,9 @@ async fn run_at(client: &Client, args: Args, term: &mut dyn Terminal) -> anyhow:
         .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
     push::check_owner_image(&args.image, &owner, &registry)?;
     let id = template::new_id()?;
-    let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref().map(|r| &r.kbs))?;
-    let stores = kbs.as_ref().filter(|r| r.kbs.registry_auth);
-    let pull = local_pull(client, stores.is_some()).await?;
+    let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?;
+    let own = Reference::parse(&args.image).is_ok_and(|r| push::in_registry(&r, &registry));
+    let pull = local_pull(client, own).await?;
     let resolver = Resolver::new()?;
     let (image, _) = resolver
         .resolve(&args.image, pull.as_ref())
@@ -100,15 +94,6 @@ async fn run_at(client: &Client, args: Args, term: &mut dyn Terminal) -> anyhow:
         .await?;
     let render::Rendered { init, pod_yaml } = render::init_data(&pod, &base, auth.as_ref()).await?;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
-
-    // The 30-day credential goes to the KBS and nowhere else.
-    if let Some(r) = stores {
-        let writer = Writer::connect(&r.checked)?;
-        let credential = kbs::mint_registry_auth(client).await;
-        kbs::store_registry_auth(client, &writer, &owner, &credential.context(NO_AUTH_HINT)?)
-            .await
-            .context(NO_AUTH_HINT)?;
-    }
 
     let spec = Spec {
         image,
@@ -225,6 +210,39 @@ mod tests {
         let (err, _) = create(&[], &mut term).await;
         assert!(!err.contains("accept"), "{err}");
         assert_eq!(term.asked, 1);
+    }
+
+    #[tokio::test]
+    async fn create_asks_for_one_short_pull_token_and_writes_nothing_to_a_kbs() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let (api, seen) = mock::serve("registry.ontriton.io").await;
+        let digest = "0".repeat(64);
+        let image = format!("registry.ontriton.io/{}/app@sha256:{digest}", mock::OWNER);
+        let hash = served_hash();
+        let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
+        let cli = Cli::try_parse_from(flags).unwrap();
+        // The run goes past the review and stops at genpolicy, which this test binary is not.
+        assert!(
+            run_at(&api, cli.args, &mut Script::default())
+                .await
+                .is_err()
+        );
+        let seen = seen.lock().unwrap();
+        let tokens = seen.iter().filter(|(what, _)| what == "registry-token");
+        let tokens: Vec<_> = tokens.map(|(_, body)| body.clone()).collect();
+        assert_eq!(
+            tokens,
+            [serde_json::json!({"scope": "pull", "ttl_seconds": 3600})]
+        );
+        assert!(
+            seen.iter().all(|(what, _)| what != "kbs-ticket"),
+            "{seen:?}"
+        );
     }
 
     #[test]

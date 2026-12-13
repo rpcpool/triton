@@ -361,7 +361,7 @@ mod tests {
             ..template::tests::values()
         };
         let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
-        let kbs_at = kbs::Kbs::new("https://kbs-a.ontriton.io", cert.into(), true).unwrap();
+        let kbs_at = kbs::Kbs::new("https://kbs-a.ontriton.io", cert.into()).unwrap();
         let base = kbs::initdata_toml(v.id, Some(OWNER), Some(&kbs_at)).unwrap();
         (
             base,
