@@ -883,6 +883,9 @@ jobs:
               'put of another value to a stored name 204' \
               'put image-key/default.aaaaaaaaaaaaaaaa of 33 bytes 204' 'delete image-key/default.aaaaaaaaaaaaaaaa 204' \
               'put any-type.0_x/0 of 0 bytes 204' 'delete any-type.0_x/0 204' \
+              'operator put of the registry credential 204' 'put of the registry credential with a customer ticket 403' \
+              'delete of the registry credential with a customer ticket 403' 'put of a secret with an operator ticket 403' \
+              'list with an operator ticket 403' 'operator put of another operator name 404' \
               'delete registry/auth 204' 'delete of a missing resource 204'; do
               grep -Fx "triton-kbs-keyd: test: writer $line" console.log
             done
@@ -895,7 +898,7 @@ jobs:
             # The proxy answers the oversized put itself and logs the writer's audit line for it.
             grep -Ex 'triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- rid=[0-9a-f]+ status=413' console.log
             # Every writer request is exactly one audit line that ends in its status.
-            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|list|-) owner=[0-9a-f-]+ type=[a-z0-9._-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+ rid=[0-9a-f]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
+            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|op-put|op-delete|list|-) owner=[0-9a-f-]+ type=[a-z0-9._-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+ rid=[0-9a-f]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
             # Each request has its own ID, and no request failed after the proxy sent it on.
             test -z "$(grep -oE '^triton-kbs-writer: op=.* rid=[0-9a-f]+' console.log | sed 's/.* rid=//' | sort | uniq -d)"
             if grep -F 'failed after dispatch' console.log; then exit 1; fi
@@ -914,6 +917,12 @@ jobs:
               grep -Fx "triton-kbs-keyd: test: stored secret for $line" console.log
             done
             grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner as a JWE' console.log
+            # The operator's registry credential goes to the owner's guest alone, and the audit line names the operator's write.
+            for line in 'its owner: 200' 'another owner: 403' 'a guest without an owner: 403' 'its owner, another operator name: 403'; do
+              grep -Fx "triton-kbs-keyd: test: operator registry credential for $line" console.log
+            done
+            grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=45 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log
+            grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=0 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=403$' console.log
             # The second put of the probe secret replaced the first, and the guest gets that value.
             grep -Fx 'triton-kbs-keyd: test: the released secret is as long as the value of the last put' console.log
             grep -Fx 'triton-kbs-keyd: test: a stored secret of 262144 bytes reached its owner whole' console.log
