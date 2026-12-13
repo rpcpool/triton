@@ -23,11 +23,7 @@ use super::http;
 use super::verify::{Checked, check_url};
 
 /// The largest value the KBS stores.
-pub const MAX_VALUE: usize = 64 * 1024;
-/// The most resources that the KBS stores for one account.
-pub const MAX_RESOURCES: usize = 1000;
-/// The size of an `image-key` value.
-pub const IMAGE_KEY_LEN: usize = 32;
+pub const MAX_VALUE: usize = 256 * 1024;
 /// The issuer that the KBS writer requires in a write ticket.
 pub const TICKET_ISSUER: &str = "https://api.ontriton.io";
 /// The longest write ticket that the KBS writer reads.
@@ -219,7 +215,8 @@ impl Writer {
         }
     }
 
-    /// Stores `value` at `<owner>/<kind>/<name>`. It replaces an existing value.
+    /// Creates `<owner>/<kind>/<name>` with `value`. Names are create-only: [`Exists`] when the
+    /// KBS holds the name already.
     pub async fn put(
         &self,
         ticket: &str,
@@ -230,11 +227,6 @@ impl Writer {
     ) -> anyhow::Result<()> {
         ensure!(!value.is_empty(), "the value is empty");
         ensure!(
-            kind != Kind::ImageKey || value.len() == IMAGE_KEY_LEN,
-            "an image key is exactly {IMAGE_KEY_LEN} bytes, not {}",
-            value.len()
-        );
-        ensure!(
             value.len() <= MAX_VALUE,
             "the value is {} bytes; the KBS stores at most {MAX_VALUE} bytes",
             value.len()
@@ -244,29 +236,17 @@ impl Writer {
         check(resp, Method::PUT, kind, name).await.map(drop)
     }
 
-    /// Deletes `<owner>/<kind>/<name>`. False when the KBS holds no such resource.
+    /// Deletes `<owner>/<kind>/<name>`. Success means the KBS holds no such name.
     pub async fn delete(
         &self,
         ticket: &str,
         owner: &str,
         kind: Kind,
         name: &str,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         let path = resource_path(owner, Some((kind, name)))?;
         let resp = self.send(Method::DELETE, &path, ticket, None).await?;
-        if resp.status() != StatusCode::NOT_FOUND {
-            return check(resp, Method::DELETE, kind, name).await.map(|_| true);
-        }
-        // A KBS without the writer also answers 404. Only its list proves the name is absent.
-        let listed = self.list(ticket, owner).await?;
-        ensure!(
-            !listed
-                .iter()
-                .any(|r| r.kind == kind.as_str() && r.tag == name),
-            "the KBS lists {} {name} and answered 404 for its delete",
-            kind.as_str()
-        );
-        Ok(false)
+        check(resp, Method::DELETE, kind, name).await.map(drop)
     }
 
     /// The names of every resource the owner stored.
@@ -312,6 +292,30 @@ impl Writer {
 fn never_sent(e: &reqwest::Error) -> bool {
     e.is_connect() || e.is_builder()
 }
+
+/// The KBS answered 412: it holds the name, with a complete value, and keeps it.
+#[derive(Debug)]
+pub struct Exists(String);
+
+impl std::fmt::Display for Exists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} exists in the KBS", self.0)
+    }
+}
+
+impl std::error::Error for Exists {}
+
+/// The KBS answered 502 to a change: the value may or may not be stored.
+#[derive(Debug)]
+pub struct Unconfirmed(String);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
 
 /// A change that was sent and got no answer. The KBS can still apply it after this run.
 #[derive(Debug)]
@@ -367,33 +371,29 @@ async fn check(
         StatusCode::FORBIDDEN => {
             bail!("the KBS refused {method} {what}: the ticket is for another account")
         }
-        StatusCode::NOT_FOUND if kind == Kind::ImageKey => bail!(
-            "the KBS answered 404 for {method} {what}: this KBS release does not store image keys yet"
-        ),
         StatusCode::NOT_FOUND => bail!(
-            "the KBS answered 404 for {method} {what}: this KBS release may not accept writes \
-             or this resource type"
+            "the KBS answered 404 for {method} {what}: the name is outside what the KBS accepts: \
+             the type and the name must match [a-z0-9][a-z0-9._-]{{0,62}}, and the owner must \
+             be a lowercase UUID"
         ),
-        StatusCode::BAD_REQUEST if kind == Kind::ImageKey => {
-            bail!("the KBS refused {what}: an image key is exactly {IMAGE_KEY_LEN} bytes")
-        }
-        StatusCode::BAD_REQUEST => bail!("the KBS refused {what}: the value is empty"),
+        StatusCode::PRECONDITION_FAILED if method == Method::PUT => Err(Exists(what).into()),
         StatusCode::PAYLOAD_TOO_LARGE => {
             bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
         }
-        StatusCode::CONFLICT => bail!(
-            "the KBS refused {what}: your account already stores {MAX_RESOURCES} resources, \
-             the most the KBS keeps for one account. Delete one with `triton secret rm` first"
-        ),
-        StatusCode::SERVICE_UNAVAILABLE => bail!(
-            "{method} {what}: the KBS is starting and its resource index is not ready yet. \
-             Nothing changed; try again in a minute"
-        ),
-        StatusCode::BAD_GATEWAY => bail!(
-            "{method} {what}: the KBS could not reach its store, so the change may not be \
-             saved. Run the command again"
-        ),
-        s => bail!("{method} {what}: the KBS answered {s}"),
+        StatusCode::BAD_GATEWAY if method == Method::GET => {
+            bail!("the KBS could not list your resources. Run the command again")
+        }
+        StatusCode::BAD_GATEWAY if method == Method::DELETE => Err(Unconfirmed(format!(
+            "{method} {what}: the KBS did not confirm the delete; the name may still exist; run \
+             the command again"
+        ))
+        .into()),
+        StatusCode::BAD_GATEWAY => Err(Unconfirmed(format!(
+            "{method} {what}: the KBS did not confirm the write; the value may or may not be \
+             stored; run the command again"
+        ))
+        .into()),
+        s => bail!("{method} {what}: the KBS answered with the unexpected status {s}"),
     }
 }
 
@@ -493,7 +493,7 @@ impl ServerCertVerifier for GenesisLeaf {
 #[cfg(test)]
 pub(crate) mod double {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axum::body::Bytes;
@@ -505,7 +505,7 @@ pub(crate) mod double {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Value, json};
 
-    use super::{MAX_RESOURCES, MAX_VALUE, TICKET_ISSUER, valid_name, valid_owner};
+    use super::{MAX_VALUE, TICKET_ISSUER, valid_name, valid_owner};
 
     /// The series of the double and its audience, the host name of that series.
     pub(crate) const SERIES: &str = "a";
@@ -514,11 +514,17 @@ pub(crate) mod double {
     /// What the double stores: `(owner, type, tag)` → value.
     pub(crate) type Store = Arc<Mutex<BTreeMap<(String, String, String), Vec<u8>>>>;
 
+    /// The next PUTs that answer 502, and whether such a PUT stores its value anyway.
+    #[derive(Clone, Default)]
+    pub(crate) struct Faults {
+        pub(crate) bad_gateway: Arc<AtomicUsize>,
+        pub(crate) lands: Arc<AtomicBool>,
+    }
+
     #[derive(Clone)]
     struct Double {
         store: Store,
-        /// False while the double plays a writer whose index is not ready.
-        ready: Arc<AtomicBool>,
+        faults: Faults,
     }
 
     /// A ticket with these claims and no real signature.
@@ -572,13 +578,6 @@ pub(crate) mod double {
         Ok(())
     }
 
-    fn ready(d: &Double) -> Result<(), StatusCode> {
-        d.ready
-            .load(Ordering::Acquire)
-            .then_some(())
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    }
-
     async fn serve_double(double: Double) -> String {
         let app = Router::new()
             .route(
@@ -589,21 +588,26 @@ pub(crate) mod double {
                      h: HeaderMap,
                      body: Bytes| async move {
                         checked(&h, &o, &k, &t)?;
-                        if body.is_empty() {
-                            return Err(StatusCode::BAD_REQUEST);
-                        }
                         if body.len() > MAX_VALUE {
                             return Err(StatusCode::PAYLOAD_TOO_LARGE);
                         }
-                        ready(&d)?;
                         let mut store = d.store.lock().unwrap();
                         let key = (o, k, t);
-                        let held = store.keys().filter(|(owner, _, _)| *owner == key.0).count();
-                        if !store.contains_key(&key) && held >= MAX_RESOURCES {
-                            return Err(StatusCode::CONFLICT);
+                        if store.contains_key(&key) {
+                            return Err(StatusCode::PRECONDITION_FAILED);
                         }
-                        store.insert(key, body.to_vec());
-                        Ok(StatusCode::NO_CONTENT)
+                        let f = &d.faults;
+                        let fail = f.bad_gateway.load(Ordering::Acquire) > 0;
+                        if fail {
+                            f.bad_gateway.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        if !fail || f.lands.load(Ordering::Acquire) {
+                            store.insert(key, body.to_vec());
+                        }
+                        match fail {
+                            true => Err(StatusCode::BAD_GATEWAY),
+                            false => Ok(StatusCode::NO_CONTENT),
+                        }
                     },
                 )
                 .delete(
@@ -611,11 +615,8 @@ pub(crate) mod double {
                      Path((o, k, t)): Path<(String, String, String)>,
                      h: HeaderMap| async move {
                         checked(&h, &o, &k, &t)?;
-                        ready(&d)?;
-                        match d.store.lock().unwrap().remove(&(o, k, t)) {
-                            Some(_) => Ok(StatusCode::NO_CONTENT),
-                            None => Err(StatusCode::NOT_FOUND),
-                        }
+                        d.store.lock().unwrap().remove(&(o, k, t));
+                        Ok::<_, StatusCode>(StatusCode::NO_CONTENT)
                     },
                 ),
             )
@@ -629,7 +630,6 @@ pub(crate) mod double {
                         if owner_of(&h)? != o {
                             return Err(StatusCode::FORBIDDEN);
                         }
-                        ready(&d)?;
                         let resources: Vec<_> = d
                             .store
                             .lock()
@@ -650,30 +650,21 @@ pub(crate) mod double {
         format!("http://{addr}")
     }
 
-    pub(crate) async fn serve() -> (String, Store) {
-        let store = Store::default();
+    pub(crate) async fn writer() -> (super::Writer, Store) {
+        let (w, store, _) = faulty_writer().await;
+        (w, store)
+    }
+
+    /// A writer double whose PUTs fail as [`Faults`] says.
+    pub(crate) async fn faulty_writer() -> (super::Writer, Store, Faults) {
+        let (store, faults) = (Store::default(), Faults::default());
         let double = Double {
             store: store.clone(),
-            ready: Arc::new(AtomicBool::new(true)),
+            faults: faults.clone(),
         };
-        (serve_double(double).await, store)
-    }
-
-    pub(crate) async fn writer() -> (super::Writer, Store) {
-        let (base, store) = serve().await;
-        (
-            super::Writer::with_client(&base, reqwest::Client::new()),
-            store,
-        )
-    }
-
-    /// A writer double whose index is not ready: every authorised request gets 503.
-    pub(crate) async fn starting_writer() -> super::Writer {
-        let double = Double {
-            store: Store::default(),
-            ready: Arc::new(AtomicBool::new(false)),
-        };
-        super::Writer::with_client(&serve_double(double).await, reqwest::Client::new())
+        let base = serve_double(double).await;
+        let w = super::Writer::with_client(&base, reqwest::Client::new());
+        (w, store, faults)
     }
 }
 
@@ -735,50 +726,30 @@ mod tests {
         w.put(&t, A, Kind::Secret, "db", b"v1".to_vec())
             .await
             .unwrap();
-        w.put(&t, A, Kind::Secret, "db", b"v2".to_vec())
-            .await
-            .unwrap();
+        // A name is create-only, also for the same bytes.
+        for again in [&b"v2"[..], b"v1"] {
+            let e = w.put(&t, A, Kind::Secret, "db", again.to_vec()).await;
+            let e = e.unwrap_err();
+            assert!(e.is::<Exists>(), "{e:#}");
+            assert_eq!(e.to_string(), "secret db exists in the KBS");
+        }
         w.put(&t, A, Kind::Registry, "auth", b"{}".to_vec())
             .await
             .unwrap();
         assert_eq!(
             store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
-            b"v2"
+            b"v1"
         );
-        let mut l = w.list(&t, A).await.unwrap();
-        l.sort_by(|a, b| a.tag.cmp(&b.tag));
-        assert_eq!(
-            l,
-            vec![
-                Resource {
-                    kind: "registry".into(),
-                    tag: "auth".into()
-                },
-                Resource {
-                    kind: "secret".into(),
-                    tag: "db".into()
-                }
-            ]
-        );
-        assert!(w.delete(&t, A, Kind::Secret, "db").await.unwrap());
-        assert!(!w.delete(&t, A, Kind::Secret, "db").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn an_image_key_is_32_bytes() {
-        let (w, store) = double::writer().await;
-        let t = double::ticket(A);
-        let e = w.put(&t, A, Kind::ImageKey, "default", vec![1; 31]);
-        assert!(e.await.unwrap_err().to_string().contains("exactly 32"));
-        w.put(&t, A, Kind::ImageKey, "default", vec![1; 32])
-            .await
-            .unwrap();
-        let key = (A.to_owned(), "image-key".to_owned(), "default".to_owned());
-        assert_eq!(store.lock().unwrap()[&key], vec![1; 32]);
-        assert_eq!(
-            uri(A, Kind::ImageKey, "v2"),
-            format!("kbs:///{A}/image-key/v2")
-        );
+        let l = w.list(&t, A).await.unwrap();
+        let resource = |kind: &str, tag: &str| Resource {
+            kind: kind.into(),
+            tag: tag.into(),
+        };
+        assert_eq!(l, [resource("registry", "auth"), resource("secret", "db")]);
+        // A delete succeeds whether or not the name exists.
+        w.delete(&t, A, Kind::Secret, "db").await.unwrap();
+        w.delete(&t, A, Kind::Secret, "db").await.unwrap();
+        assert_eq!(w.list(&t, A).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -883,59 +854,54 @@ mod tests {
         assert!(e.to_string().contains("needs one for kbs-a"), "{e}");
     }
 
-    #[tokio::test]
-    async fn the_owner_limit_and_a_starting_kbs_are_named() {
-        let (w, store) = double::writer().await;
-        let t = double::ticket(A);
-        for i in 0..MAX_RESOURCES {
-            let key = (A.to_owned(), "secret".to_owned(), format!("s{i}"));
-            store.lock().unwrap().insert(key, b"v".to_vec());
-        }
-        let e = w
-            .put(&t, A, Kind::Secret, "one-more", b"v".to_vec())
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("already stores 1000"), "{e}");
-        // A name that is there already is replaced at the limit.
-        w.put(&t, A, Kind::Secret, "s0", b"v2".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(w.list(&t, A).await.unwrap().len(), MAX_RESOURCES);
-
-        let starting = double::starting_writer().await;
-        let e = starting
-            .put(&t, A, Kind::Secret, "db", b"v".to_vec())
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("index is not ready"), "{e}");
-        let e = starting.list(&t, A).await.unwrap_err();
-        assert!(e.to_string().contains("index is not ready"), "{e}");
-        let e = starting
-            .delete(&t, A, Kind::Secret, "db")
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("try again"), "{e}");
+    /// A writer that answers every request with `status`.
+    async fn answering(status: u16) -> Writer {
+        let status = axum::http::StatusCode::from_u16(status).unwrap();
+        let app = axum::Router::new().fallback(move || async move { status });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        Writer::with_client(&format!("http://{addr}"), reqwest::Client::new())
     }
 
     #[tokio::test]
-    async fn a_404_for_a_delete_needs_the_list_to_prove_absence() {
-        // A KBS release without the writer answers 404 for every writer path.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, axum::Router::new()).await.unwrap() });
-        let w = Writer::with_client(&format!("http://{addr}"), reqwest::Client::new());
-        let e = w
-            .delete(&double::ticket(A), A, Kind::Secret, "db")
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("may not accept writes"), "{e}");
-        // With the writer, a 404 and a list without the name mean the secret is absent.
-        let (w, _) = double::writer().await;
-        assert!(
-            !w.delete(&double::ticket(A), A, Kind::Secret, "db")
-                .await
-                .unwrap()
-        );
+    async fn writer_statuses_follow_the_contract() {
+        let t = double::ticket(A);
+        async fn put(w: &Writer) -> anyhow::Result<()> {
+            let t = double::ticket(A);
+            w.put(&t, A, Kind::Secret, "db", b"v".to_vec()).await
+        }
+        let w = answering(404).await;
+        let e = put(&w).await.unwrap_err().to_string();
+        assert!(e.contains("outside what the KBS accepts"), "{e}");
+        let e = answering(413).await;
+        let e = put(&e).await.unwrap_err().to_string();
+        assert!(e.contains("larger than 262144 bytes"), "{e}");
+        // A 502 leaves the outcome open for a change, and is a plain error for a list.
+        let w = answering(502).await;
+        let e = put(&w).await.unwrap_err();
+        assert!(e.is::<Unconfirmed>(), "{e:#}");
+        assert!(e.to_string().contains("may or may not be stored"), "{e}");
+        let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
+        assert!(e.is::<Unconfirmed>(), "{e:#}");
+        assert!(e.to_string().contains("did not confirm the delete"), "{e}");
+        let e = w.list(&t, A).await.unwrap_err();
+        assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
+        for other in [400, 409, 500, 503] {
+            let e = put(&answering(other).await).await.unwrap_err().to_string();
+            assert!(e.contains("unexpected status"), "{other}: {e}");
+        }
+        // The double stores a value behind a 502 when told to, and a retry then gets 412.
+        let (w, store, faults) = double::faulty_writer().await;
+        faults
+            .bad_gateway
+            .store(1, std::sync::atomic::Ordering::Release);
+        faults
+            .lands
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(put(&w).await.unwrap_err().is::<Unconfirmed>());
+        assert!(put(&w).await.unwrap_err().is::<Exists>());
+        assert_eq!(store.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -944,7 +910,7 @@ mod tests {
         let t = double::ticket(A);
         let big = vec![0u8; MAX_VALUE + 1];
         let e = w.put(&t, A, Kind::Secret, "db", big).await.unwrap_err();
-        assert!(e.to_string().contains("at most 65536"), "{e}");
+        assert!(e.to_string().contains("at most 262144"), "{e}");
         let e = w.put(&t, A, Kind::Secret, "db", vec![]).await.unwrap_err();
         assert!(e.to_string().contains("empty"), "{e}");
         let e = w
