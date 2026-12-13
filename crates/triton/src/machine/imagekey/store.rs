@@ -293,13 +293,19 @@ pub struct Keys {
     warn: Box<Warn>,
     /// Set when the keyring was unavailable in `auto` mode.
     no_keyring: AtomicBool,
+    /// The per-user lock file that serialises new keyring entries across configuration roots.
+    keyring_lock: Option<PathBuf>,
 }
 
 impl Keys {
     /// The stores for a command, with warnings on stderr.
     pub fn os(root: PathBuf, mode: Mode) -> Self {
         let warn = Box::new(|w: &str| eprintln!("warning: {w}"));
-        Self::new(root, mode, Box::new(KeyringStore::os()), warn)
+        let keys = Self::new(root, mode, Box::new(KeyringStore::os()), warn);
+        Self {
+            keyring_lock: keyring_lock_path(),
+            ..keys
+        }
     }
 
     pub fn new(root: PathBuf, mode: Mode, keyring: Box<dyn KeyStore>, warn: Box<Warn>) -> Self {
@@ -310,6 +316,7 @@ impl Keys {
             keyring,
             warn,
             no_keyring: AtomicBool::new(false),
+            keyring_lock: None,
         }
     }
 
@@ -369,8 +376,8 @@ impl Keys {
     pub fn put(&self, owner: &str, tag: &str, kek: &Kek) -> anyhow::Result<Place> {
         let use_keyring = self.mode != Mode::File && !self.no_keyring.load(Ordering::Relaxed);
         if use_keyring {
-            match self.keyring.put(owner, tag, kek) {
-                Ok(()) => return self.check_saved(owner, tag, kek),
+            match self.keyring_create(owner, tag, kek) {
+                Ok(place) => return Ok(place),
                 Err(StoreError::Unavailable(why)) => self.unavailable(why)?,
                 Err(StoreError::Fatal(e)) => return Err(e),
             }
@@ -391,11 +398,32 @@ impl Keys {
         if self.mode == Mode::File || self.no_keyring.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        match self.keyring.put(owner, tag, kek) {
-            Ok(()) => self.check_saved(owner, tag, kek).map(Some),
+        match self.keyring_create(owner, tag, kek) {
+            Ok(place) => Ok(Some(place)),
             Err(StoreError::Unavailable(why)) => self.unavailable(why).map(|()| None),
             Err(StoreError::Fatal(e)) => Err(e),
         }
+    }
+
+    /// Gets, puts and reads back a new keyring entry under the per-user lock. The entry of
+    /// another key under the same name stays, and the call fails.
+    fn keyring_create(&self, owner: &str, tag: &str, kek: &Kek) -> Result<Place, StoreError> {
+        let _lock = match &self.keyring_lock {
+            Some(path) => Some(super::lock_file(path)?),
+            None => None,
+        };
+        match self.keyring.get(owner, tag)? {
+            Some(k) if k.as_bytes() == kek.as_bytes() => {}
+            Some(_) => {
+                return Err(anyhow!(
+                    "the OS credential store already holds another image key {owner}/{tag}. Run \
+                     the command again to use it"
+                )
+                .into());
+            }
+            None => self.keyring.put(owner, tag, kek)?,
+        }
+        Ok(self.check_saved(owner, tag, kek)?)
     }
 
     /// Reads a new keyring entry back before anything relies on it.
@@ -462,6 +490,18 @@ impl Keys {
 
 fn listing(found: BTreeMap<(String, Option<String>), Entry>) -> Vec<(String, Entry)> {
     found.into_iter().map(|((tag, _), e)| (tag, e)).collect()
+}
+
+/// `$XDG_RUNTIME_DIR/triton/image-key-store.lock`, or the same name under `~/.local/state/triton`.
+/// Neither path depends on the configuration root.
+fn keyring_lock_path() -> Option<PathBuf> {
+    let name = "image-key-store.lock";
+    let nonempty = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty());
+    if let Some(dir) = nonempty("XDG_RUNTIME_DIR") {
+        return Some(PathBuf::from(dir).join("triton").join(name));
+    }
+    let home = PathBuf::from(nonempty("HOME")?);
+    Some(home.join(".local").join("state").join("triton").join(name))
 }
 
 fn fatal(e: StoreError) -> anyhow::Error {
@@ -542,8 +582,10 @@ pub(super) mod tests {
         pub keys: Mutex<BTreeMap<String, [u8; 32]>>,
         pub unavailable: bool,
         pub fail_get: Mutex<Option<StoreError>>,
-        /// Read back this value instead of the stored one.
+        /// Read back this value instead of an entry that exists.
         pub read_back: Mutex<Option<[u8; 32]>>,
+        /// Fail the next read of an entry that exists.
+        pub fail_read_back: Mutex<Option<StoreError>>,
         /// Accounts whose entry is malformed: every read fails.
         pub malformed: Mutex<Vec<String>>,
     }
@@ -568,13 +610,15 @@ pub(super) mod tests {
             {
                 return Err(StoreError::Fatal(anyhow!("the entry is no image key")));
             }
-            if let Some(b) = self.read_back.lock().unwrap().take() {
-                return Ok(Some(Kek::from_slice(&b).unwrap()));
-            }
             let keys = self.keys.lock().unwrap();
-            Ok(keys
-                .get(&format!("{owner}/{tag}"))
-                .map(|b| Kek::from_slice(b).unwrap()))
+            let Some(stored) = keys.get(&format!("{owner}/{tag}")) else {
+                return Ok(None);
+            };
+            if let Some(e) = self.fail_read_back.lock().unwrap().take() {
+                return Err(e);
+            }
+            let b = self.read_back.lock().unwrap().take().unwrap_or(*stored);
+            Ok(Some(Kek::from_slice(&b).unwrap()))
         }
 
         fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
@@ -830,9 +874,50 @@ pub(super) mod tests {
         assert!(keys.put(A, "default", &kek(7)).is_err());
         assert!(!key_path(root.path(), A, "default").unwrap().exists());
         // A failed read-back is fatal too, never a fallback to a file.
-        *fake.fail_get.lock().unwrap() = Some(StoreError::Unavailable("locked".into()));
+        *fake.fail_read_back.lock().unwrap() = Some(StoreError::Unavailable("locked".into()));
         assert!(keys.put(A, "v2", &kek(7)).is_err());
         assert!(!key_path(root.path(), A, "v2").unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_keyring_entries_share_one_lock_across_roots() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp
+            .path()
+            .join("run")
+            .join("triton")
+            .join("image-key-store.lock");
+        let fake = Arc::new(Fake::default());
+        let (mut one, _) = keys(&tmp.path().join("one"), Mode::Auto, &fake);
+        let (mut two, _) = keys(&tmp.path().join("two"), Mode::Auto, &fake);
+        one.keyring_lock = Some(lock.clone());
+        two.keyring_lock = Some(lock.clone());
+        // A held lock stops the get, put and read-back of a new entry.
+        let held = super::super::lock_file(&lock).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&lock), mode(lock.parent().unwrap())), (0o600, 0o700));
+        let waiting = std::thread::spawn(move || one.put(A, "default", &kek(1)).map(|_| ()));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(fake.keys.lock().unwrap().is_empty());
+        drop(held);
+        waiting.join().unwrap().unwrap();
+        // The other root finds that key and never replaces it.
+        let e = two.put(A, "default", &kek(2)).unwrap_err().to_string();
+        assert!(e.contains("already holds another image key"), "{e}");
+        assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/default")], [1; 32]);
+        assert_eq!(two.put(A, "default", &kek(1)).unwrap(), Place::Keyring);
+    }
+
+    #[test]
+    fn keyring_lock_path_ignores_the_configuration_root() {
+        let path = keyring_lock_path().unwrap();
+        assert!(path.ends_with("triton/image-key-store.lock"), "{path:?}");
+        if let Some(c) = std::env::var_os("XDG_CONFIG_HOME") {
+            assert!(!path.starts_with(c), "{path:?}");
+        }
     }
 
     #[test]

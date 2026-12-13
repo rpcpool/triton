@@ -170,14 +170,23 @@ async fn lock(root: &Path, owner: &str) -> anyhow::Result<std::fs::File> {
     let dir = root.join(owner);
     store::create_synced_dirs(&dir)?;
     let path = dir.join(".lock");
-    tokio::task::spawn_blocking(move || {
-        let file =
-            std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
-        file.lock()
-            .with_context(|| format!("lock {}", path.display()))?;
-        Ok(file)
-    })
-    .await?
+    tokio::task::spawn_blocking(move || lock_file(&path)).await?
+}
+
+/// Creates the lock file `path` with mode 0600 in 0700 folders, and waits for its lock.
+fn lock_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    let dir = path.parent().context("the lock path has no folder")?;
+    store::create_synced_dirs(dir)?;
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let file = open
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
 }
 
 /// The domain prefix of [`fingerprint`].
