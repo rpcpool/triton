@@ -23,7 +23,7 @@ use super::http;
 use super::verify::{Checked, check_url};
 
 /// The largest value the KBS stores.
-pub const MAX_VALUE: usize = 64 * 1024;
+pub const MAX_VALUE: usize = 256 * 1024;
 /// The most resources that the KBS stores for one account.
 pub const MAX_RESOURCES: usize = 1000;
 /// The issuer that the KBS writer requires in a write ticket.
@@ -389,9 +389,10 @@ async fn check(
              or this resource type"
         ),
         StatusCode::BAD_REQUEST => bail!("the KBS refused {what}: the value is empty"),
-        StatusCode::PAYLOAD_TOO_LARGE => {
-            bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
-        }
+        StatusCode::PAYLOAD_TOO_LARGE => bail!(
+            "the KBS refused {what} with HTTP 413 (Payload Too Large). The maximum value size is {} KiB",
+            MAX_VALUE / 1024
+        ),
         StatusCode::CONFLICT => bail!(
             "the KBS refused {what}: your account already stores {MAX_RESOURCES} resources, \
              the most the KBS keeps for one account. Delete one with `triton secret rm` first"
@@ -980,7 +981,7 @@ mod tests {
         let t = double::ticket(A);
         let big = vec![0u8; MAX_VALUE + 1];
         let e = w.put(&t, A, Kind::Secret, "db", big).await.unwrap_err();
-        assert!(e.to_string().contains("at most 65536"), "{e}");
+        assert!(e.to_string().contains("at most 262144"), "{e}");
         let e = w.put(&t, A, Kind::Secret, "db", vec![]).await.unwrap_err();
         assert!(e.to_string().contains("empty"), "{e}");
         let e = w
@@ -992,12 +993,40 @@ mod tests {
             let e = w.list(&t, other).await.unwrap_err();
             assert!(e.to_string().contains("lowercase UUID"), "{e}");
         }
-        // The largest value passes the local check.
-        let e = w
-            .put(&t, A, Kind::Secret, "db", vec![0u8; MAX_VALUE])
+    }
+
+    #[tokio::test]
+    async fn put_sends_a_256_kib_value() {
+        let (writer, store) = double::writer().await;
+        let value = vec![0xAB; 256 * 1024];
+        writer
+            .put(&double::ticket(A), A, Kind::Secret, "db", value.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
+            value
+        );
+    }
+
+    #[tokio::test]
+    async fn put_reports_the_kbs_http_413() {
+        let app = axum::Router::new().route(
+            "/triton/v1/resource/{owner}/secret/db",
+            axum::routing::put(|| async { StatusCode::PAYLOAD_TOO_LARGE }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let error = writer
+            .put(&double::ticket(A), A, Kind::Secret, "db", vec![1])
             .await
             .unwrap_err();
-        assert!(e.to_string().contains("PUT"), "{e}");
+        assert_eq!(
+            error.to_string(),
+            "the KBS refused secret db with HTTP 413 (Payload Too Large). The maximum value size is 256 KiB"
+        );
     }
 
     #[test]
