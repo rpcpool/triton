@@ -157,6 +157,8 @@ type Open = dyn Fn(&str, &str) -> keyring_core::Result<keyring_core::Entry> + Se
 pub struct KeyringStore {
     open: Arc<Open>,
     wait: Duration,
+    /// Set after a call got no answer. Later calls fail at once.
+    stalled: AtomicBool,
 }
 
 impl KeyringStore {
@@ -169,7 +171,11 @@ impl KeyringStore {
     }
 
     fn with(open: Arc<Open>, wait: Duration) -> Self {
-        Self { open, wait }
+        Self {
+            open,
+            wait,
+            stalled: AtomicBool::new(false),
+        }
     }
 
     /// Runs `f` on its own thread: a Secret Service can block without end on an unlock prompt.
@@ -181,6 +187,12 @@ impl KeyringStore {
         write: Option<Hold>,
         f: impl FnOnce(&keyring_core::Entry) -> keyring_core::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
+        if self.stalled.load(Ordering::Relaxed) {
+            return Err(StoreError::Fatal(anyhow!(
+                "the OS credential store gave no answer to an earlier call, so this command asks \
+                 it nothing more. Unlock it and run the command again"
+            )));
+        }
         let (write, hold) = (write.is_some(), write.flatten());
         let (open, account) = (self.open.clone(), format!("{owner}/{tag}"));
         let (tx, rx) = mpsc::channel();
@@ -191,6 +203,7 @@ impl KeyringStore {
         let result = match rx.recv_timeout(self.wait) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.stalled.store(true, Ordering::Relaxed);
                 let secs = self.wait.as_secs();
                 return Err(StoreError::Fatal(if write {
                     anyhow!(
@@ -1159,6 +1172,32 @@ pub(super) mod tests {
         std::thread::sleep(Duration::from_millis(1000));
         other.try_lock().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_silent_keyring_gets_no_more_calls_in_a_list() {
+        let root = tempfile::tempdir().unwrap();
+        let (kr, calls) = slow_keyring(0, Duration::from_millis(500));
+        let keys = Keys::new(
+            root.path().into(),
+            Mode::Auto,
+            Box::new(kr),
+            Box::new(|_| {}),
+        );
+        for tag in ["a", "b", "c"] {
+            index::set(root.path(), A, tag, Some("keyring")).unwrap();
+        }
+        let entries = keys.entries(A, &["d".to_owned()].into()).unwrap();
+        let why: Vec<_> = entries
+            .iter()
+            .map(|(t, e)| (t.as_str(), e.key.as_ref().err().unwrap().clone()))
+            .collect();
+        assert_eq!(why.len(), 3);
+        assert!(why[0].1.contains("no answer in"), "{why:?}");
+        for (_, w) in &why[1..] {
+            assert!(w.contains("no answer to an earlier call"), "{why:?}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
