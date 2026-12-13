@@ -28,7 +28,7 @@ pub struct Values<'a> {
 }
 
 /// Every `${NAME}` in the template, in order of first use.
-fn placeholders(template: &str) -> Vec<&str> {
+fn placeholders(template: &str) -> anyhow::Result<Vec<&str>> {
     let mut out = Vec::new();
     let mut rest = template;
     while let Some(start) = rest.find("${") {
@@ -36,12 +36,15 @@ fn placeholders(template: &str) -> Vec<&str> {
             break;
         };
         let p = &rest[start..start + len + 1];
+        if !KNOWN.contains(&p) {
+            bail!("the pod template has an unknown placeholder {p}; update triton");
+        }
         if !out.contains(&p) {
             out.push(p);
         }
         rest = &rest[start + len + 1..];
     }
-    out
+    Ok(out)
 }
 
 /// The validated canonical JSON of the unfilled Pod template.
@@ -170,12 +173,11 @@ impl<'de> Deserialize<'de> for StrictJson {
 }
 
 fn check_placeholders(template: &str, served: &PodTemplate) -> anyhow::Result<()> {
-    let found = placeholders(template);
-    let listed = served.placeholders.keys().map(String::as_str);
-    if let Some(p) = found
-        .iter()
-        .copied()
-        .chain(listed)
+    let found = placeholders(template)?;
+    if let Some(p) = served
+        .placeholders
+        .keys()
+        .map(String::as_str)
         .find(|p| !KNOWN.contains(p))
     {
         bail!("the pod template has an unknown placeholder {p}; update triton");
@@ -312,7 +314,7 @@ pub(crate) mod tests {
         assert_eq!(c["image"], IMAGE_REF);
         assert_eq!(c["resources"]["limits"]["cpu"], "2");
         assert_eq!(c["resources"]["requests"]["memory"], "1024Mi");
-        assert_eq!(placeholders(&out), [INIT_DATA]);
+        assert_eq!(placeholders(&out).unwrap(), [INIT_DATA]);
     }
 
     #[test]
@@ -330,7 +332,16 @@ pub(crate) mod tests {
 
     #[test]
     fn placeholder_checks() {
-        assert_eq!(placeholders("a ${ID} b ${ID} ${X}"), ["${ID}", "${X}"]);
+        assert_eq!(
+            placeholders("a ${ID} b ${ID} ${OWNER}").unwrap(),
+            [ID, OWNER]
+        );
+        assert!(
+            placeholders("a ${X}")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown placeholder ${X}")
+        );
         let refused = |served: PodTemplate, word: &str| {
             let err = Template::new(&served).unwrap_err().to_string();
             assert!(err.contains(word), "{err}");
