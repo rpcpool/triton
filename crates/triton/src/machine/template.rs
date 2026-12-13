@@ -7,6 +7,7 @@ use serde_json::{Map, Number, Value};
 use sha2::{Digest as _, Sha384};
 
 use super::api::PodTemplate;
+use super::genpolicy::ANNOTATION;
 
 pub const ID: &str = "${ID}";
 pub const OWNER: &str = "${OWNER}";
@@ -194,6 +195,11 @@ fn check_placeholders(template: &str, served: &PodTemplate) -> anyhow::Result<()
     if template.matches(INIT_DATA).count() != 1 {
         bail!("the pod template must hold {INIT_DATA} exactly once");
     }
+    // genpolicy writes the init-data to this annotation and nowhere else.
+    let pod: Value = serde_json::from_str(template).context("read canonical pod template")?;
+    if pod["metadata"]["annotations"][ANNOTATION] != INIT_DATA {
+        bail!("{INIT_DATA} must be the whole value of the pod annotation {ANNOTATION}");
+    }
     Ok(())
 }
 
@@ -328,6 +334,39 @@ pub(crate) mod tests {
         let pod: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(pod["spec"]["hostNetwork"], true);
         assert_eq!(pod["spec"]["containers"][0]["env"][0]["value"], "b");
+    }
+
+    #[test]
+    fn the_init_data_placeholder_is_the_whole_init_data_annotation() {
+        const KEY: &str = "io.katacontainers.config.hypervisor.cc_init_data";
+        let moved = |put: fn(&mut Value)| {
+            served_with(|p| {
+                p["metadata"]["annotations"] = json!({});
+                put(p);
+            })
+        };
+        // genpolicy fills only this annotation, and the scheduler fills every occurrence.
+        let elsewhere: [fn(&mut Value); 5] = [
+            |p| p["spec"]["containers"][0]["env"] = json!([{"name": "A", "value": INIT_DATA}]),
+            |p| p["metadata"]["annotations"]["example/other"] = json!(INIT_DATA),
+            |p| p["metadata"]["annotations"][KEY] = json!("x${INIT_DATA}"),
+            |p| p["metadata"]["annotations"][KEY] = json!([INIT_DATA]),
+            |p| p["metadata"]["labels"][KEY] = json!(INIT_DATA),
+        ];
+        for put in elsewhere {
+            let served = moved(put);
+            let err = Template::new(&served).unwrap_err().to_string();
+            assert!(err.contains("whole value"), "{}: {err}", served.template);
+        }
+        // A key that holds the placeholder is no annotation value either.
+        let in_key = moved(|p| p["metadata"]["annotations"][INIT_DATA] = json!("x"));
+        assert!(Template::new(&in_key).is_err());
+        assert!(
+            Template::new(&moved(
+                |p| p["metadata"]["annotations"][KEY] = json!(INIT_DATA)
+            ))
+            .is_ok()
+        );
     }
 
     #[test]
