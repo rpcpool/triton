@@ -12,7 +12,8 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - A series is one KBS master key and everything descended from it. It starts at a genesis record, and its genesis hash is the value that clients pin. A short label such as `a` names it.
 - A generation is one VM that holds the key of a series. Each handoff raises it by one.
 - Each series is served at `https://kbs-<series>.ontriton.io`. `triton kbs verify --series a` selects one.
-- The trust document at `https://kbs.ontriton.io/.well-known/triton-kbs/v1.json` names the current series. Its signed part holds the genesis hash of each series, the revoked releases and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
+- The trust document at `https://kbs.ontriton.io/.well-known/triton-kbs/v1.json` names the current series. Its signed part holds the genesis hash of each series and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
+- Each `triton` run reads and verifies the trust document again and uses only what it says. A build with an approval key stops when it cannot read the document. The client keeps no copy of it and no record of the generations it saw. Older builds wrote `trust/` and `<genesis>/generation.json` under `~/.local/share/triton/kbs/`. This build ignores them.
 
 ## Registry
 
@@ -60,7 +61,7 @@ triton machine image key list
 
 ## Build
 
-`rust-toolchain.toml` pins the toolchain, and rustup installs it on the first build. `nix develop` provides the pinned `bpf-linker` that the optional `shreds` feature needs.
+`rust-toolchain.toml` pins the toolchain, and rustup installs it on the first build. `nix develop` provides the pinned `bpf-linker` that the optional `shreds` feature needs. The build needs `protoc` on the `PATH`.
 
 ```bash
 cargo install --locked --path crates/triton
@@ -80,3 +81,4 @@ The user guide is at [docs.triton.one/triton-machines](https://docs.triton.one/t
 
 - The KBS under `kbs/` is source available for verification only; see [kbs/LICENSE](kbs/LICENSE). The Trustee patches in `kbs/trustee/` are Apache-2.0.
 - Everything else, including the `triton` CLI and the crates it links: MIT, see [LICENSE-MIT](LICENSE-MIT).
+- `crates/triton/src/machine/kata/` holds two files of Kata Containers under Apache-2.0; see its [README](crates/triton/src/machine/kata/README.md).

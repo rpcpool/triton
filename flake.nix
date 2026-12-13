@@ -152,7 +152,8 @@
       # Every crate of the lock file. Cargo builds only the ones that the KBS members need.
       vendor = pkgs.rustPlatform.importCargoLock {
         lockFile = ./Cargo.lock;
-        # nixpkgs keys git hashes by commit, so this one entry covers every guest-components crate.
+        # nixpkgs keys git hashes by commit, so one entry covers every crate of each git source.
+        outputHashes."genpolicy-0.1.0" = "sha256-afEm5lcXD4qC2Ezhx7wyZXD5pj4uLPoSnJrvFJL+7qU=";
         outputHashes."ocicrypt-rs-0.1.0" = "sha256-SHp3Tu9Kh3OD5aPRuRBX5aGstOJZOVW1Uv302eo5b/8=";
       };
 
@@ -205,6 +206,10 @@
           replace-with = "vendored-sources"
           [source.vendored-sources]
           directory = "${vendor}"
+          [source."git+https://github.com/kata-containers/kata-containers?rev=c7351e797efff8bfc6bd73da0eb1909be12e2cfe"]
+          git = "https://github.com/kata-containers/kata-containers"
+          rev = "c7351e797efff8bfc6bd73da0eb1909be12e2cfe"
+          replace-with = "vendored-sources"
           [source."git+https://github.com/confidential-containers/guest-components?rev=eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"]
           git = "https://github.com/confidential-containers/guest-components"
           rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"
@@ -337,6 +342,7 @@
           toolchain
           pkgs.goreleaser
           bpfLinker
+          pkgs.protobuf
         ];
         hardeningDisable = [ "all" ];
         CARGO_BUILD_TARGET = musl;

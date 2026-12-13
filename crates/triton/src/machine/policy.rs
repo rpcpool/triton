@@ -15,8 +15,6 @@ pub struct Args {
     /// Machine ID, 16 lowercase hex characters.
     id: String,
     #[command(flatten)]
-    tools: render::ToolsArgs,
-    #[command(flatten)]
     kbs: kbs::KbsArgs,
 }
 
@@ -85,7 +83,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     if let Err(e) = template::check_api(client).await {
         eprintln!("note: {e:#}");
     }
-    let tools = args.tools.tools().await?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
     let own = Reference::parse(&m.spec.image)
         .is_ok_and(|r| push::in_registry(&r, push::DEFAULT_REGISTRY));
@@ -99,7 +96,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .for_genpolicy(&m.spec.image, fallback.as_ref(), &others)
         .await?;
     let local = render::init_data(
-        &tools,
         &template::Values {
             id: &m.id,
             owner: template::OWNER_STAND_IN,

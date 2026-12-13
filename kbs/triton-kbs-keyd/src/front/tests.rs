@@ -7,7 +7,7 @@ use p384::elliptic_curve::sec1::ToSec1Point as _;
 use p384::pkcs8::EncodePublicKey as _;
 use sha2::{Digest as _, Sha256};
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Expectations, Revocations, verify_evidence, verify_leaf};
+use triton_attest::{Allowlist, Expectations, verify_evidence, verify_leaf};
 use triton_kbs_ipc::{
     Channel, DecodeError, MAX_FRAME, PUBLIC_KEY_LEN, Refusal, Request, Response, VERSION, kind,
 };
@@ -74,11 +74,10 @@ fn allowlist() -> Allowlist {
     Allowlist::from_json(json.as_bytes()).unwrap()
 }
 
-fn expect<'a>(allow: &'a Allowlist, none: &'a Revocations) -> Expectations<'a> {
+fn expect<'a>(allow: &'a Allowlist) -> Expectations<'a> {
     Expectations {
         min_tcb: testing::TCB,
         allowlist: allow,
-        revocations: none,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,
@@ -93,10 +92,9 @@ fn the_leaf_and_its_report_bind_the_key_that_the_front_sent() {
         panic!("no leaf");
     };
     let allow = allowlist();
-    let none = Revocations::default();
     // The verifier that the CLI uses accepts the leaf: the report binds the binding doc, and
     // the binding doc names the leaf's key.
-    let (verified, doc) = verify_leaf(&leaf, &expect(&allow, &none), &testing::roots()).unwrap();
+    let (verified, doc) = verify_leaf(&leaf, &expect(&allow), &testing::roots()).unwrap();
     assert_eq!(verified.release, RELEASE);
     assert_eq!(doc.canonical_json().unwrap(), binding);
     let spki = key.public_key().to_public_key_der().unwrap();
@@ -134,7 +132,7 @@ fn the_leaf_and_its_report_bind_the_key_that_the_front_sent() {
         &binding,
         &nonce,
         &leaf,
-        &expect(&allow, &none),
+        &expect(&allow),
         &roots,
     )
     .unwrap();
@@ -146,7 +144,7 @@ fn the_leaf_and_its_report_bind_the_key_that_the_front_sent() {
             &binding,
             &other,
             &leaf,
-            &expect(&allow, &none),
+            &expect(&allow),
             &roots
         )
         .is_err()
@@ -189,14 +187,13 @@ fn a_channel_gets_one_leaf_and_evidence_only_for_it() {
         .to_der()
         .unwrap();
     let allow = allowlist();
-    let none = Revocations::default();
     let err = verify_evidence(
         &report,
         &vcek,
         &binding_b,
         &nonce,
         &leaf_a,
-        &expect(&allow, &none),
+        &expect(&allow),
         &testing::roots(),
     )
     .unwrap_err();

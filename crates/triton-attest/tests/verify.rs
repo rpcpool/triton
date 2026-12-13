@@ -1,8 +1,7 @@
 //! End-to-end checks of `verify` with the public Milan sample report and VCEK.
 
 use triton_attest::{
-    Allowlist, Error, Expectations, Product, Report, Revocations, Tcb, testing, verify,
-    verify_with_roots,
+    Allowlist, Error, Expectations, Product, Report, Tcb, testing, verify, verify_with_roots,
 };
 
 const VCEK_MILAN: &[u8] = include_bytes!("data/vcek_milan.der");
@@ -28,13 +27,12 @@ fn allowlist(measurement: &str, policy: &str) -> Allowlist {
     Allowlist::from_json(json.as_bytes()).unwrap()
 }
 
-fn expect<'a>(allow: &'a Allowlist, revoked: &'a Revocations) -> Expectations<'a> {
+fn expect<'a>(allow: &'a Allowlist) -> Expectations<'a> {
     let mut report_data = [0u8; 64];
     hex::decode_to_slice(REPORT_DATA, &mut report_data).unwrap();
     Expectations {
         min_tcb: MIN_TCB,
         allowlist: allow,
-        revocations: revoked,
         report_data,
         host_data: [0; 32],
         vmpl: 0,
@@ -44,8 +42,7 @@ fn expect<'a>(allow: &'a Allowlist, revoked: &'a Revocations) -> Expectations<'a
 #[test]
 fn sample_report_verifies() {
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let none = Revocations::default();
-    let v = verify(&report(), VCEK_MILAN, &expect(&allow, &none)).unwrap();
+    let v = verify(&report(), VCEK_MILAN, &expect(&allow)).unwrap();
     assert_eq!(v.product, Product::Milan);
     assert_eq!(v.release, "kbs-v0.1.0");
     assert_eq!(v.policy.to_string(), "0x30000");
@@ -55,17 +52,15 @@ fn sample_report_verifies() {
 #[test]
 fn tampered_report_fails_signature() {
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let none = Revocations::default();
     let mut raw = report();
     raw[0x50] ^= 1; // first byte of REPORT_DATA
-    let err = verify(&raw, VCEK_MILAN, &expect(&allow, &none)).unwrap_err();
+    let err = verify(&raw, VCEK_MILAN, &expect(&allow)).unwrap_err();
     assert!(matches!(err, Error::BadSignature), "{err}");
 }
 
 #[test]
 fn nonzero_reserved_bytes_are_rejected() {
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let none = Revocations::default();
     // Reserved TCB bytes that `sev` drops on parse (CURRENT, REPORTED, COMMITTED and LAUNCH TCB),
     // a reserved gap, unused CPUID bytes of a v2 report, R and S padding, and the reserved tail.
     for offset in [
@@ -81,7 +76,7 @@ fn nonzero_reserved_bytes_are_rejected() {
     ] {
         let mut raw = report();
         raw[offset] ^= 1;
-        let Err(err) = verify(&raw, VCEK_MILAN, &expect(&allow, &none)) else {
+        let Err(err) = verify(&raw, VCEK_MILAN, &expect(&allow)) else {
             panic!("offset {offset:#x} verified");
         };
         assert!(matches!(err, Error::Report(_)), "offset {offset:#x}: {err}");
@@ -105,10 +100,9 @@ fn test_chain_report_verifies_only_with_test_roots() {
     let fields = testing::ReportFields::default();
     let raw = testing::signed_report(&fields);
     let allow = allowlist(&hex::encode(fields.measurement), "0x30000");
-    let none = Revocations::default();
     let e = Expectations {
         report_data: fields.report_data,
-        ..expect(&allow, &none)
+        ..expect(&allow)
     };
     let v = verify_with_roots(&raw, testing::VCEK_DER, &e, &testing::roots()).unwrap();
     assert_eq!(v.tcb, testing::TCB);
@@ -125,16 +119,14 @@ fn test_chain_report_verifies_only_with_test_roots() {
 #[test]
 fn wrong_vcek_fails() {
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let none = Revocations::default();
-    let err = verify(&report(), VCEK_TURIN, &expect(&allow, &none)).unwrap_err();
+    let err = verify(&report(), VCEK_TURIN, &expect(&allow)).unwrap_err();
     assert!(matches!(err, Error::BadSignature), "{err}");
 }
 
 #[test]
 fn each_expectation_is_enforced() {
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let none = Revocations::default();
-    let base = expect(&allow, &none);
+    let base = expect(&allow);
 
     let higher_tcb = Expectations {
         min_tcb: Tcb { snp: 9, ..MIN_TCB },
@@ -172,33 +164,23 @@ fn each_expectation_is_enforced() {
 
 #[test]
 fn allowlist_is_enforced() {
-    let none = Revocations::default();
-
     let unknown = allowlist(&"00".repeat(48), "0x30000");
     assert!(matches!(
-        verify(&report(), VCEK_MILAN, &expect(&unknown, &none)),
+        verify(&report(), VCEK_MILAN, &expect(&unknown)),
         Err(Error::UnknownMeasurement(_))
     ));
 
     let single_socket = allowlist(MEASUREMENT, "0x130000");
     assert!(matches!(
-        verify(&report(), VCEK_MILAN, &expect(&single_socket, &none)),
+        verify(&report(), VCEK_MILAN, &expect(&single_socket)),
         Err(Error::Policy(_))
-    ));
-
-    let allow = allowlist(MEASUREMENT, "0x30000");
-    let revoked = Revocations::from_json(br#"{"version":1,"revoked":["kbs-v0.1.0"]}"#).unwrap();
-    assert!(matches!(
-        verify(&report(), VCEK_MILAN, &expect(&allow, &revoked)),
-        Err(Error::Revoked(_))
     ));
 }
 
 #[test]
 fn malformed_input_is_rejected() {
     let allow = allowlist(MEASUREMENT, "0x30000");
-    let none = Revocations::default();
-    let e = expect(&allow, &none);
+    let e = expect(&allow);
     assert!(matches!(
         verify(&report()[..100], VCEK_MILAN, &e),
         Err(Error::Report(_))
@@ -213,12 +195,11 @@ fn test_expect<'a>(
     fields: &testing::ReportFields,
     min_tcb: Tcb,
     allow: &'a Allowlist,
-    none: &'a Revocations,
 ) -> Expectations<'a> {
     Expectations {
         min_tcb,
         report_data: fields.report_data,
-        ..expect(allow, none)
+        ..expect(allow)
     }
 }
 
@@ -226,8 +207,7 @@ fn test_expect<'a>(
 fn a_turin_report_verifies_with_its_whole_chip_id() {
     let fields = testing::turin::fields();
     let allow = allowlist(&hex::encode(fields.measurement), "0x30000");
-    let none = Revocations::default();
-    let e = test_expect(&fields, testing::turin::TCB, &allow, &none);
+    let e = test_expect(&fields, testing::turin::TCB, &allow);
     let roots = testing::turin::roots();
     let raw = testing::turin::signed_report(&fields);
     let v = verify_with_roots(&raw, testing::turin::VCEK_DER, &e, &roots).unwrap();
@@ -289,9 +269,8 @@ fn the_launch_tcb_must_meet_the_minimum() {
         ..testing::TCB
     };
     let allow = allowlist(&hex::encode([0x11; 48]), "0x30000");
-    let none = Revocations::default();
     let verify_fields = |fields: &testing::ReportFields| {
-        let e = test_expect(fields, testing::TCB, &allow, &none);
+        let e = test_expect(fields, testing::TCB, &allow);
         let raw = testing::signed_report(fields);
         verify_with_roots(&raw, testing::VCEK_DER, &e, &testing::roots())
     };
@@ -353,13 +332,12 @@ fn the_verified_tcb_is_the_lower_of_the_reported_and_the_launch_tcb() {
         fmc: None,
     };
     let allow = allowlist(&hex::encode([0x11; 48]), "0x30000");
-    let none = Revocations::default();
     let verified = |launch: Option<Tcb>| {
         let fields = testing::ReportFields {
             launch_tcb: launch,
             ..Default::default()
         };
-        let e = test_expect(&fields, zero, &allow, &none);
+        let e = test_expect(&fields, zero, &allow);
         let raw = testing::signed_report(&fields);
         verify_with_roots(&raw, testing::VCEK_DER, &e, &testing::roots()).unwrap()
     };

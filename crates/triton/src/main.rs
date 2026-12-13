@@ -54,6 +54,10 @@ enum Shreds {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(unix)]
+    if machine::invoked_as_genpolicy() {
+        return machine::genpolicy_main().await;
+    }
     if registry::invoked_as_helper() {
         return registry::helper_main().await;
     }
