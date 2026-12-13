@@ -45,6 +45,10 @@ pub fn set_owner(dir: &Path, owner: &str) -> anyhow::Result<()> {
     }
     let path = dir.join(POD);
     let pod = std::fs::read_to_string(&path)?;
+    // A template may leave the label out. Then there is nothing to fill.
+    if !pod.contains(LABEL_OWNER) {
+        return Ok(());
+    }
     let from = format!("{LABEL_OWNER}: {OWNER_STAND_IN}\n");
     if pod.matches(&from).count() != 1 {
         anyhow::bail!("{} has no single owner label to fill", path.display());
@@ -80,7 +84,6 @@ mod tests {
         assert_eq!(read(INIT_DATA), init.encoded);
         assert_eq!(read(HOST_DATA), init.host_data_hex());
         assert_eq!(read(POD), "kind: Pod\n");
-        assert!(set_owner(&dir, "acct-1").is_err());
     }
 
     #[test]
@@ -92,5 +95,18 @@ mod tests {
         set_owner(tmp.path(), "acct-1").unwrap();
         let got = std::fs::read_to_string(tmp.path().join(POD)).unwrap();
         assert_eq!(got, pod.replace("owner: unknown", "owner: acct-1"));
+    }
+
+    #[test]
+    fn a_pod_without_an_owner_label_stays_as_it_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pod = "metadata:\n  labels:\n    triton.one/machine: 0123456789abcdef\n";
+        std::fs::write(tmp.path().join(POD), pod).unwrap();
+        set_owner(tmp.path(), "acct-1").unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join(POD)).unwrap(), pod);
+        // A label in another form is no Pod that this CLI wrote.
+        let other = format!("{pod}    triton.one/owner: other\n");
+        std::fs::write(tmp.path().join(POD), &other).unwrap();
+        assert!(set_owner(tmp.path(), "acct-1").is_err());
     }
 }

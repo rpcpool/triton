@@ -180,10 +180,7 @@ fn check_template(bytes: &[u8]) -> anyhow::Result<()> {
         vcpus: 1,
         memory_mb: 1,
     };
-    let filled = template::fill(text, &values)?;
-    serde_json::from_str::<serde_json::Value>(&filled)
-        .context("the filled template is not JSON")?;
-    Ok(())
+    template::check_pod(&template::fill(text, &values)?)
 }
 
 fn build(a: &BuildArgs) -> anyhow::Result<String> {
@@ -499,6 +496,9 @@ fmc = 1
             "{}",
             "${ID} ${IMAGE} ${VCPUS} ${MEMORY_MB} ${INIT_DATA} ${NEW}",
             "not json ${ID} ${IMAGE} ${VCPUS} ${MEMORY_MB} ${INIT_DATA}",
+            "\"${ID} ${IMAGE} ${VCPUS} ${MEMORY_MB} ${INIT_DATA}\"",
+            "[\"${ID} ${IMAGE}\", ${VCPUS}, ${MEMORY_MB}, \"${INIT_DATA}\"]",
+            &TEMPLATE.replace("\"kind\": \"Pod\"", "\"kind\": \"Job\""),
         ] {
             *bench.templates.borrow_mut() = vec![file("bad.json", bad)];
             assert!(bench.build(INPUT, None).is_err(), "{bad}");
