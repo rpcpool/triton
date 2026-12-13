@@ -288,8 +288,8 @@ pub struct Live {
     pub generation: u64,
     pub chain_head: String,
     pub grants: u64,
-    /// The grants of this instance that no record in the chain shows: handoffs that it
-    /// granted and that did not complete, or that are under way.
+    /// The grants of this instance that no chain record shows, from the fresh evidence when it
+    /// answered through this leaf: handoffs granted and not complete, or under way.
     pub open_grants: u64,
     /// The hash of the handoff authority descriptor of the build that serves.
     pub handoff_authority: String,
@@ -476,8 +476,15 @@ pub fn check(
         let open = check_live(&end, &marks, &v, &binding).context("the live RA-TLS certificate")?;
         live.push(live_leaf(v, binding, &record.doc, &own_authority, open));
     }
-    let evidence = check_evidence(session, &record.doc, policy, roots, &end, &marks)
+    let fresh = check_evidence(session, &record.doc, policy, roots, &end, &marks)
+        .and_then(|fresh| {
+            fresh_grants(live[fresh.at].grants, fresh.grants)?;
+            Ok(fresh)
+        })
         .context("verify the evidence answer to a fresh nonce")?;
+    // The evidence is the fresher attestation of its instance, so its count is the report.
+    live[fresh.at].open_grants = fresh.open_grants;
+    let evidence = fresh.verified;
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
         url: String::new(),
@@ -524,7 +531,7 @@ fn check_evidence(
     roots: &Roots,
     end: &End,
     marks: &Marks,
-) -> anyhow::Result<Verified> {
+) -> anyhow::Result<Fresh> {
     let answer: EvidenceResponse =
         serde_json::from_slice(&session.evidence).context("parse the evidence answer")?;
     let report = STANDARD
@@ -535,7 +542,7 @@ fn check_evidence(
         .to_der()?;
     let expect = policy.expectations();
     let mut last = None;
-    for leaf in &session.leaves {
+    for (at, leaf) in session.leaves.iter().enumerate() {
         match verify_evidence(
             &report,
             &vcek,
@@ -548,8 +555,13 @@ fn check_evidence(
             Ok((v, binding)) => {
                 check_binding_keys(&binding, doc)?;
                 policy.check(&v)?;
-                check_live(end, marks, &v, &binding)?;
-                return Ok(v);
+                let open_grants = check_live(end, marks, &v, &binding)?;
+                return Ok(Fresh {
+                    verified: v,
+                    at,
+                    grants: binding.grants,
+                    open_grants,
+                });
             }
             Err(e) => last = Some(e),
         }
@@ -558,6 +570,25 @@ fn check_evidence(
         || anyhow::anyhow!("the session has no leaf"),
         anyhow::Error::new,
     ))
+}
+
+/// A verified evidence answer: the leaf it answered through, and the grants it names.
+struct Fresh {
+    verified: Verified,
+    at: usize,
+    grants: u64,
+    open_grants: u64,
+}
+
+/// The fresh evidence names at least the grants of the leaf it answered through. Fewer is
+/// rolled-back state.
+fn fresh_grants(leaf: u64, evidence: u64) -> anyhow::Result<()> {
+    ensure!(
+        evidence >= leaf,
+        "the fresh evidence names {evidence} grants, below the {leaf} grants of the RA-TLS \
+         certificate that it answered through: the instance runs rolled-back state"
+    );
+    Ok(())
 }
 
 /// What the linked chain fixes beside its end: the grant count.
@@ -1333,9 +1364,7 @@ pub(crate) mod tests {
         marks.grants = 0;
         assert_eq!(check_live(&end, &marks, &v, &binding).unwrap(), 3);
         // A verified run carries the count, and the report shows it only above 0.
-        let mut open = session(GENESIS, &[LEAF]);
-        open.evidence = evidence_with(LEAF, NONCE, |b| b.grants = 1);
-        let mut c = run_with(&open, &good_releases(), test_floor).unwrap();
+        let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
         assert_eq!(c.live[0].open_grants, 0);
         assert!(!render(&c).contains("\ngrants "));
         c.live[0].open_grants = 3;
@@ -1345,6 +1374,41 @@ pub(crate) mod tests {
         assert_eq!(
             serde_json::to_value(&c).unwrap()["live"][0]["open_grants"],
             3
+        );
+    }
+
+    #[test]
+    fn the_fresh_evidence_gives_the_open_grants_of_its_instance() {
+        // The leaf names 0 grants. Evidence that names as many reports none open.
+        let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        assert_eq!((c.live[0].grants, c.live[0].open_grants), (0, 0));
+        // Evidence with a grant after the leaf was made: the fresher count is the report.
+        let mut open = session(GENESIS, &[LEAF]);
+        open.evidence = evidence_with(LEAF, NONCE, |b| b.grants = 1);
+        let c = run_with(&open, &good_releases(), test_floor).unwrap();
+        assert_eq!(c.live[0].open_grants, 1);
+        assert!(
+            render(&c).contains("\ngrants       1 of this instance without a recorded handoff\n")
+        );
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["live"][0]["open_grants"],
+            1
+        );
+        // Without a verified evidence answer there is no report at all.
+        let mut none = session(GENESIS, &[LEAF]);
+        none.evidence = b"{}".to_vec();
+        assert!(run_with(&none, &good_releases(), test_floor).is_err());
+    }
+
+    #[test]
+    fn evidence_with_fewer_grants_than_its_leaf_is_rolled_back_state() {
+        fresh_grants(2, 2).unwrap();
+        fresh_grants(2, 3).unwrap();
+        let err = fresh_grants(2, 1).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the fresh evidence names 1 grants, below the 2 grants of the RA-TLS certificate \
+             that it answered through: the instance runs rolled-back state"
         );
     }
 
