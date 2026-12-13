@@ -120,6 +120,9 @@ fn named_releases(session: &Session) -> anyhow::Result<Vec<String>> {
     Ok(tags)
 }
 
+/// The most releases that one series may name. Each one costs reads before any signature check.
+const MAX_RELEASES: usize = 16;
+
 /// The releases that this run accepts: the ones the KBS names, each with verified signed files.
 /// `only` is `--release`. When it lists tags, a named release outside it stops the run.
 async fn accepted(
@@ -134,6 +137,12 @@ async fn accepted(
             only.join(", ")
         );
     }
+    anyhow::ensure!(
+        tags.len() <= MAX_RELEASES,
+        "this KBS names {} releases in its genesis record and handoff chain, and this triton \
+         reads at most {MAX_RELEASES}. Nothing was fetched",
+        tags.len()
+    );
     let mut loaded = Vec::new();
     for tag in tags {
         let one = net
@@ -153,7 +162,11 @@ pub(super) async fn run(
     net: &impl Net,
     ground: &Ground,
 ) -> anyhow::Result<Checked> {
-    let args = &wanted.flags(args)?;
+    let mut args = wanted.flags(args)?;
+    // An empty flag or environment value is an unset one.
+    args.url = args.url.filter(|u| !u.is_empty());
+    args.releases.retain(|tag| !tag.is_empty());
+    let args = &args;
     if let Some(url) = &args.url {
         verify::check_url(url)?;
     }
@@ -211,6 +224,18 @@ pub(super) async fn run(
     let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
     checked.url = url.clone();
     series::check_target(&target, &checked.series)?;
+    if let Some(named) = signed.genesis_release_sums.get(&checked.series) {
+        let tag = &checked.genesis_release;
+        let have = session.signed.get(tag).map(|s| hex::encode(s.sums_sha256));
+        anyhow::ensure!(
+            have.as_ref() == Some(named),
+            "the signed trust document names the SHA256SUMS hash {named} for {tag}, the \
+             genesis release of KBS series {}, and the verified SHA256SUMS of {tag} has the \
+             hash {}: the release files are not the ones that the approval key holder named",
+            checked.series,
+            have.as_deref().unwrap_or("none")
+        );
+    }
     let pin = series::resolve_pin(
         args.genesis.as_deref(),
         file.kbs_genesis.as_ref(),
@@ -233,6 +258,7 @@ pub(super) async fn run(
             checked.generation
         );
     }
+    checked.approval_key = ground.trust_key.as_ref().map(|key| key.id.clone());
     verify::commit(&mut checked, wanted)?;
     Ok(checked)
 }
@@ -625,6 +651,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_flag_or_environment_value_is_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        pin_in_config(&ground, &fixture_genesis());
+        let mut args = series_a();
+        args.url = Some(String::new());
+        args.releases = vec![String::new()];
+        args.genesis = Some(String::new());
+        let net = Fake::fixture();
+        let checked = run_fixture(&args, &net, &ground).await.unwrap();
+        // The run reaches the KBS of the series and reads the release that the KBS names.
+        assert_eq!(checked.url, KBS_A);
+        assert_eq!(
+            net.calls(),
+            [format!("session {KBS_A}"), format!("release {V1}")]
+        );
+        // An empty tag beside a real one leaves the real one.
+        args.releases = vec![String::new(), V2.into()];
+        let err = run_fixture(&args, &net, &ground).await.unwrap_err();
+        let want = "--release accepts only kbs-v0.2.0";
+        assert!(format!("{err:#}").contains(want), "{err:#}");
+    }
+
+    #[tokio::test]
     async fn a_kbs_at_another_host_gets_no_release_read() {
         let dir = tempfile::tempdir().unwrap();
         let ground = ground(dir.path());
@@ -840,6 +890,58 @@ mod tests {
         assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
     }
 
+    /// The session of [`upgraded`] with a chain whose entries name `count` successor releases.
+    fn naming(count: usize) -> Session {
+        let mut session = upgraded().session;
+        let mut chain = Chain::from_json(&session.handoffs).unwrap();
+        let link = chain.records[0].clone();
+        let entry = SuccessorEntry::from_canonical_json(&link.entry).unwrap();
+        chain.records = (0..count)
+            .map(|i| {
+                let mut entry = entry.clone();
+                entry.release = ReleaseTag::parse(&format!("kbs-v0.2.{i}")).unwrap();
+                Link {
+                    entry: entry.canonical_json().unwrap(),
+                    ..link.clone()
+                }
+            })
+            .collect();
+        session.handoffs = chain.to_json().unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn a_chain_that_names_too_many_releases_gets_no_release_read() {
+        // The genesis release and 15 successors are read.
+        let mut session = naming(MAX_RELEASES - 1);
+        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
+        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
+        assert_eq!(
+            net.calls(),
+            [format!("release {V1}"), "release kbs-v0.2.0".to_owned()]
+        );
+        // One more stops the run before any read.
+        let mut session = naming(MAX_RELEASES);
+        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
+        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "this KBS names 17 releases in its genesis record and handoff chain, and this \
+             triton reads at most 16. Nothing was fetched"
+        );
+        assert!(net.calls().is_empty());
+    }
+
+    #[test]
+    fn the_chain_fixes_the_last_grant_count() {
+        let u = upgraded();
+        let marks = verify::Marks::of(&u.session.handoffs).unwrap();
+        let chain = Chain::from_json(&u.session.handoffs).unwrap();
+        let record = chain.records[0].record().unwrap();
+        assert_eq!(marks.grants, record.grants);
+    }
+
     #[tokio::test]
     async fn a_chain_release_outside_the_release_flag_fails() {
         let both = [(V1, 0x11), (V2, 0x22)];
@@ -890,6 +992,7 @@ mod tests {
         };
         let checked = run_fixture(&no_flags, &net, &ground).await.unwrap();
         assert_eq!(checked.pin, "matched");
+        assert_eq!(checked.approval_key.as_deref(), Some("test-only:v1"));
         // One read of the document gives the signed part and the hint.
         assert_eq!(
             net.calls(),
@@ -1018,7 +1121,8 @@ mod tests {
         // With a series flag it never reads the document, and a config pin still works.
         pin_in_config(&ground, &fixture_genesis());
         net.calls.borrow_mut().clear();
-        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(checked.approval_key, None);
         assert!(!net.calls().contains(&"trust document".to_owned()));
         assert!(no_state(&ground));
     }
@@ -1066,6 +1170,49 @@ mod tests {
             ucode: 1,
         };
         signed.min_tcb.insert("milan".into(), low);
+        let (ground, net) = with_trust(dir.path(), &signed);
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_signed_hash_of_the_genesis_release_files_binds_the_release() {
+        // The fixture release kbs-v0.1.0 has the SHA256SUMS hash 11..11.
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = signed_pin(1);
+        signed
+            .genesis_release_sums
+            .insert("a".into(), "11".repeat(32));
+        let (ground, net) = with_trust(dir.path(), &signed);
+        let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert_eq!(checked.pin, "matched");
+        // Other signed files under the same tag stop the run before the pin is accepted.
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, mut net) = with_trust(dir.path(), &signed);
+        net.releases.insert(V1.into(), {
+            let mut other = loaded(V1, 0x11);
+            other.signed.sums_sha256 = [0x33; 32];
+            other
+        });
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the signed trust document names the SHA256SUMS hash {} for kbs-v0.1.0, the \
+                 genesis release of KBS series a, and the verified SHA256SUMS of kbs-v0.1.0 has \
+                 the hash {}: the release files are not the ones that the approval key holder \
+                 named",
+                "11".repeat(32),
+                "33".repeat(32)
+            )
+        );
+        assert!(no_state(&ground));
+        // A hash for another series changes nothing for this one.
+        let dir = tempfile::tempdir().unwrap();
+        let mut signed = signed_pin(1);
+        signed.genesis.insert("b".into(), OTHER.into());
+        signed
+            .genesis_release_sums
+            .insert("b".into(), "44".repeat(32));
         let (ground, net) = with_trust(dir.path(), &signed);
         run_fixture(&series_a(), &net, &ground).await.unwrap();
     }
