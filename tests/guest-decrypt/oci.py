@@ -115,7 +115,7 @@ def apply_layer(tree, entries):
         elif kind == "symlink":
             tree[path] = ["symlink", None, data]
         elif kind == "hardlink":
-            tree[path] = list(tree[data])
+            tree[path] = ["hardlink", None, data]
         else:
             tree[path] = ["file", mode, hashlib.sha256(data).hexdigest()]
 
@@ -242,9 +242,10 @@ def cmd_tamper_storage(a):
 
 
 def listing(root):
-    out = {}
+    out, inodes = {}, {}
     for dirpath, dirnames, filenames in os.walk(root):
-        for n in dirnames + filenames:
+        dirnames.sort()
+        for n in sorted(dirnames + filenames):
             p = os.path.join(dirpath, n)
             rel = os.path.relpath(p, root)
             st = os.lstat(p)
@@ -252,7 +253,11 @@ def listing(root):
                 out[rel] = ["symlink", None, os.readlink(p)]
             elif stat.S_ISDIR(st.st_mode):
                 out[rel] = ["dir", stat.S_IMODE(st.st_mode), None]
+            elif stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) in inodes:
+                # A later path on the same device and inode is a hardlink to the first one.
+                out[rel] = ["hardlink", None, inodes[(st.st_dev, st.st_ino)]]
             elif stat.S_ISREG(st.st_mode):
+                inodes[(st.st_dev, st.st_ino)] = rel
                 with open(p, "rb") as f:
                     out[rel] = ["file", stat.S_IMODE(st.st_mode), hashlib.sha256(f.read()).hexdigest()]
             else:
