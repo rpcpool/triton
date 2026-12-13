@@ -170,14 +170,23 @@ async fn lock(root: &Path, owner: &str) -> anyhow::Result<std::fs::File> {
     let dir = root.join(owner);
     store::create_synced_dirs(&dir)?;
     let path = dir.join(".lock");
-    tokio::task::spawn_blocking(move || {
-        let file =
-            std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
-        file.lock()
-            .with_context(|| format!("lock {}", path.display()))?;
-        Ok(file)
-    })
-    .await?
+    tokio::task::spawn_blocking(move || lock_file(&path)).await?
+}
+
+/// Creates the lock file `path` with mode 0600 in 0700 folders, and waits for its lock.
+fn lock_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    let dir = path.parent().context("the lock path has no folder")?;
+    store::create_synced_dirs(dir)?;
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let file = open
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
 }
 
 /// The domain prefix of [`fingerprint`].
@@ -1138,6 +1147,29 @@ mod tests {
         for k in [&both, &kek(1), &kek(2), &kek(3)] {
             assert!(!table.contains(&hex::encode(k.as_bytes())));
         }
+    }
+
+    #[tokio::test]
+    async fn list_shows_a_file_key_and_a_keyring_key_under_one_name() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        keys.put(A, "v1", &kek(1)).unwrap();
+        save_new(&key_path(root.path(), A, "v1").unwrap(), &kek(2)).unwrap();
+        hold(&store, "v1", 2);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.fingerprint.clone().unwrap(), l.local, l.store, l.kbs))
+            .collect();
+        let mut want = [
+            (fingerprint(&kek(1)), true, Some("keyring"), false),
+            (fingerprint(&kek(2)), true, Some("file"), true),
+        ];
+        want.sort();
+        assert_eq!(rows, want);
     }
 
     #[tokio::test]
