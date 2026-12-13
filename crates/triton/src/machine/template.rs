@@ -2,6 +2,8 @@
 //! from that template, and the customer reviews the filled Pod before genpolicy pins it.
 
 use anyhow::{Context as _, bail};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
 use sha2::{Digest as _, Sha384};
 
 use super::api::PodTemplate;
@@ -26,7 +28,7 @@ pub struct Values<'a> {
 }
 
 /// Every `${NAME}` in the template, in order of first use.
-pub fn placeholders(template: &str) -> Vec<&str> {
+fn placeholders(template: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = template;
     while let Some(start) = rest.find("${") {
@@ -42,14 +44,132 @@ pub fn placeholders(template: &str) -> Vec<&str> {
     out
 }
 
-/// The SHA-384 of the template as the API serves it, in hex. `--accept-pod` takes this value.
-pub fn hash(template: &str) -> String {
-    hex::encode(Sha384::digest(template.as_bytes()))
+/// The validated canonical JSON of the unfilled Pod template.
+#[derive(Debug)]
+pub struct Template(String);
+
+impl Template {
+    pub fn new(served: &PodTemplate) -> anyhow::Result<Self> {
+        let template = canonical_json(&served.template)?;
+        check_placeholders(&template, served)?;
+        Ok(Self(template))
+    }
+
+    /// The hex SHA-384 of the canonical template for `--accept-pod`.
+    pub fn sha384(&self) -> String {
+        hex::encode(Sha384::digest(self.0.as_bytes()))
+    }
+
+    /// Fills and checks the Pod. Genpolicy supplies `${INIT_DATA}` later.
+    pub fn fill(&self, v: &Values) -> anyhow::Result<String> {
+        for (what, s) in [("machine ID", v.id), ("owner", v.owner), ("image", v.image)] {
+        // Substitution inserts these values directly into JSON strings.
+            if s.bytes()
+                .any(|b| !b.is_ascii_graphic() || b == b'"' || b == b'\\')
+            {
+                bail!("{what} {s:?} has characters a pod spec cannot carry");
+            }
+        }
+        let pod = self
+            .0
+            .replace(ID, v.id)
+            .replace(OWNER, v.owner)
+            .replace(IMAGE, v.image)
+            .replace(VCPUS, &v.vcpus.to_string())
+            .replace(MEMORY_MB, &v.memory_mb.to_string());
+        check(&pod, v)
+    }
 }
 
-/// Fills the served template: every placeholder except `${INIT_DATA}`, which genpolicy fills.
-pub fn fill(served: &PodTemplate, v: &Values) -> anyhow::Result<String> {
-    let template = served.template.as_str();
+fn canonical_json(input: &str) -> anyhow::Result<String> {
+    let StrictJson(value) = serde_json::from_str(input).context("invalid pod template JSON")?;
+    let canonical =
+        serde_json_canonicalizer::to_string(&value).context("canonicalize the pod template")?;
+    let roundtrip: Value =
+        serde_json::from_str(&canonical).context("read canonical pod template")?;
+    if value != roundtrip {
+        bail!("canonical JSON changes a number in the pod template");
+    }
+    Ok(canonical)
+}
+
+/// A JSON value with unique object keys at every depth.
+struct StrictJson(Value);
+
+impl<'de> Deserialize<'de> for StrictJson {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct JsonVisitor;
+
+        impl<'de> Visitor<'de> for JsonVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON with unique object keys")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+                // JSON integers outside the parser's integer range arrive as floats.
+                if v.abs() >= (1u64 << 53) as f64 {
+                    return Err(E::custom("number exceeds the precise JSON integer range"));
+                }
+                Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("JSON numbers must be finite"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(StrictJson(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut object = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match object.entry(key) {
+                        serde_json::map::Entry::Occupied(entry) => {
+                            return Err(de::Error::custom(format!(
+                                "duplicate JSON object key {:?}",
+                                entry.key()
+                            )));
+                        }
+                        serde_json::map::Entry::Vacant(entry) => {
+                            let StrictJson(value) = map.next_value()?;
+                            entry.insert(value);
+                        }
+                    }
+                }
+                Ok(Value::Object(object))
+            }
+        }
+
+        d.deserialize_any(JsonVisitor).map(Self)
+    }
+}
+
+fn check_placeholders(template: &str, served: &PodTemplate) -> anyhow::Result<()> {
     let found = placeholders(template);
     let listed = served.placeholders.keys().map(String::as_str);
     if let Some(p) = found
@@ -72,26 +192,13 @@ pub fn fill(served: &PodTemplate, v: &Values) -> anyhow::Result<String> {
     if template.matches(INIT_DATA).count() != 1 {
         bail!("the pod template must hold {INIT_DATA} exactly once");
     }
-    for (what, s) in [("machine ID", v.id), ("owner", v.owner), ("image", v.image)] {
-        // Values go inside JSON strings unescaped, as the scheduler's own render does.
-        if s.bytes()
-            .any(|b| !b.is_ascii_graphic() || b == b'"' || b == b'\\')
-        {
-            bail!("{what} {s:?} has characters a pod spec cannot carry");
-        }
-    }
-    Ok(template
-        .replace(ID, v.id)
-        .replace(OWNER, v.owner)
-        .replace(IMAGE, v.image)
-        .replace(VCPUS, &v.vcpus.to_string())
-        .replace(MEMORY_MB, &v.memory_mb.to_string()))
+    Ok(())
 }
 
 /// Checks a filled Pod and returns the checked value as readable JSON. Everything else in the
 /// Pod is for the customer to review.
-pub fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
-    let pod: serde_json::Value = serde_json::from_str(pod).context("the filled pod is no JSON")?;
+fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
+    let StrictJson(pod) = serde_json::from_str(pod).context("invalid filled pod JSON")?;
     if pod["kind"] != "Pod" {
         bail!("the pod template is no Pod");
     }
@@ -182,9 +289,22 @@ pub(crate) mod tests {
         served_with(|_| {})
     }
 
+    pub fn served_reformatted() -> PodTemplate {
+        let mut served = served();
+        let fields: Map<String, Value> = serde_json::from_str(&served.template).unwrap();
+        let mut entries: Vec<_> = fields.iter().collect();
+        entries.reverse();
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(key, value)| format!("{key:?}:{value}"))
+            .collect();
+        served.template = format!("{{{}}}", entries.join(","));
+        served
+    }
+
     #[test]
     fn fills_the_served_template_and_leaves_the_init_data_to_genpolicy() {
-        let out = fill(&served(), &values()).unwrap();
+        let out = Template::new(&served()).unwrap().fill(&values()).unwrap();
         let pod: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(pod["metadata"]["name"], "m-0123456789abcdef");
         assert_eq!(pod["metadata"]["labels"]["example/owner"], "acct-1");
@@ -193,7 +313,6 @@ pub(crate) mod tests {
         assert_eq!(c["resources"]["limits"]["cpu"], "2");
         assert_eq!(c["resources"]["requests"]["memory"], "1024Mi");
         assert_eq!(placeholders(&out), [INIT_DATA]);
-        check(&out, &values()).unwrap();
     }
 
     #[test]
@@ -203,16 +322,17 @@ pub(crate) mod tests {
             p["spec"]["hostNetwork"] = json!(true);
             p["spec"]["containers"][0]["env"] = json!([{"name": "A", "value": "b"}]);
         });
-        let out = fill(&more, &values()).unwrap();
-        assert!(out.contains("hostNetwork") && check(&out, &values()).is_ok());
-        assert_ne!(hash(&more.template), hash(&served().template));
+        let out = Template::new(&more).unwrap().fill(&values()).unwrap();
+        let pod: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(pod["spec"]["hostNetwork"], true);
+        assert_eq!(pod["spec"]["containers"][0]["env"][0]["value"], "b");
     }
 
     #[test]
     fn placeholder_checks() {
         assert_eq!(placeholders("a ${ID} b ${ID} ${X}"), ["${ID}", "${X}"]);
         let refused = |served: PodTemplate, word: &str| {
-            let err = fill(&served, &values()).unwrap_err().to_string();
+            let err = Template::new(&served).unwrap_err().to_string();
             assert!(err.contains(word), "{err}");
         };
         let mut new = served_with(|p| p["metadata"]["labels"]["x"] = json!("${NEW}"));
@@ -233,14 +353,17 @@ pub(crate) mod tests {
         refused(twice, "exactly once");
         let mut no_owner = served_with(|p| drop(p["metadata"]["labels"].take()));
         no_owner.placeholders.remove(OWNER);
-        assert!(fill(&no_owner, &values()).is_ok());
+        assert!(Template::new(&no_owner).unwrap().fill(&values()).is_ok());
     }
 
     #[test]
     fn the_filled_pod_must_be_one_container_with_the_image_and_the_sizes() {
         let refused = |edit: fn(&mut serde_json::Value), word: &str| {
-            let out = fill(&served_with(edit), &values()).unwrap();
-            let err = check(&out, &values()).unwrap_err().to_string();
+            let err = Template::new(&served_with(edit))
+                .unwrap()
+                .fill(&values())
+                .unwrap_err()
+                .to_string();
             assert!(err.contains(word), "{err}");
         };
         let extra = |p: &mut serde_json::Value| {
@@ -272,40 +395,84 @@ pub(crate) mod tests {
             "requests",
         );
         refused(|p| p["kind"] = json!("Deployment"), "no Pod");
-        assert!(check("not json", &values()).is_err());
     }
 
     #[test]
-    fn check_returns_readable_json_for_the_value_it_validates() {
-        let raw = fill(&served(), &values()).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        let compact = serde_json::to_string(&value).unwrap();
-
-        let checked = check(&compact, &values()).unwrap();
-
+    fn fill_returns_readable_json_for_the_value_it_validates() {
+        let checked = Template::new(&served()).unwrap().fill(&values()).unwrap();
+        let value: Value = serde_json::from_str(&checked).unwrap();
         assert_eq!(checked, serde_json::to_string_pretty(&value).unwrap());
         assert!(checked.contains("\n  \"apiVersion\""));
-        assert_ne!(hash(&compact), hash(&checked));
     }
 
     #[test]
-    fn the_hash_is_over_the_template_and_not_over_the_values() {
-        let template = &served().template;
-        assert_eq!(hash(template).len(), 96);
-        assert_eq!(hash(template), hash(&served().template));
-        assert_ne!(hash(template), hash(&format!("{template} ")));
+    fn the_pin_covers_the_canonical_unfilled_template() {
+        let template = Template::new(&served()).unwrap();
+        let reformatted = served_reformatted();
+        assert_ne!(served().template, reformatted.template);
+        let alternative = Template::new(&reformatted).unwrap();
+        assert_eq!(template.sha384().len(), 96);
+        assert_eq!(template.sha384(), alternative.sha384());
         assert_eq!(
-            hash("abc"),
-            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed\
-             8086072ba1e7cc2358baeca134c825a7"
+            template.fill(&values()).unwrap(),
+            alternative.fill(&values()).unwrap()
+        );
+        let other = Values {
+            id: "0123456789abcdee",
+            owner: "acct-2",
+            vcpus: 3,
+            ..values()
+        };
+        assert_ne!(
+            template.fill(&values()).unwrap(),
+            alternative.fill(&other).unwrap()
+        );
+        let change = served_with(|pod| pod["spec"]["restartPolicy"] = json!("Always"));
+        assert_ne!(template.sha384(), Template::new(&change).unwrap().sha384());
+
+        let groups = |list| {
+            served_with(|pod| pod["spec"]["securityContext"]["supplementalGroups"] = json!(list))
+        };
+        assert_ne!(
+            Template::new(&groups([10, 20])).unwrap().sha384(),
+            Template::new(&groups([20, 10])).unwrap().sha384()
+        );
+    }
+
+    #[test]
+    fn canonical_json_uses_utf16_key_order_and_ecmascript_number_format() {
+        assert_eq!(
+            canonical_json(r#"{"\ue000": 4.50, "\ud83d\ude00": 2e-3, "a": "\u0024"}"#).unwrap(),
+            r#"{"a":"$","😀":0.002,"":4.5}"#
+        );
+    }
+
+    #[test]
+    fn invalid_json_and_duplicate_keys_are_rejected() {
+        for input in [r#"{"a":1,"a":2}"#, r#"[{"a":1,"\u0061":2}]"#] {
+            let err = canonical_json(input).unwrap_err();
+            assert!(format!("{err:#}").contains("duplicate JSON object key"));
+        }
+        assert!(canonical_json("{} {}").is_err());
+    }
+
+    #[test]
+    fn numbers_must_remain_the_same_after_canonicalization() {
+        for input in ["9007199254740993", "18446744073709551617", "1.0"] {
+            assert!(canonical_json(input).is_err(), "{input}");
+        }
+        assert_eq!(
+            canonical_json("9007199254740992").unwrap(),
+            "9007199254740992"
         );
     }
 
     #[test]
     fn rejects_values_that_break_json() {
+        let template = Template::new(&served()).unwrap();
         for image in ["a\"b", "a\\b", "a b", "a\nb"] {
             let v = Values { image, ..values() };
-            assert!(fill(&served(), &v).is_err(), "{image:?}");
+            assert!(template.fill(&v).is_err(), "{image:?}");
         }
     }
 

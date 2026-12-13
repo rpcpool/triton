@@ -23,8 +23,8 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - `create` fills the template for your image and sizes and shows you the Pod in `$PAGER`, or in `less`. It asks `Create the machine from this pod? [y/N]`, and only `y` goes on.
 - Your review is the check on what the API puts in the Pod besides your image: users, groups, volumes, environment, host access. The CLI itself checks only that the Pod has one container, with your image and your sizes.
 - The policy that `create` writes pins the Pod you accepted. The guest refuses any other Pod.
-- `create` prints the SHA-384 of the template. `--accept-pod <SHA384>` accepts a template with that hash without a prompt. The hash stays the same for every image, size and machine, so a pipeline can pin it. Without a terminal, `create` stops unless the flag is set. There is no flag that accepts any Pod, and the CLI stores no decision.
-- `triton machine policy <id>` fills the template that the API serves now, and prints its SHA-384. `--accept-pod` makes another template an error.
+- `create` prints the SHA-384 digest of the unfilled template, before it substitutes your image, sizes and machine values. RFC 8785 JSON Canonicalization Scheme (JCS) makes the pin stable across whitespace, object key order and machine values. `--accept-pod <SHA384>` accepts a template with that digest without a prompt. Supply 96 lowercase hexadecimal characters. Without a terminal, `create` stops unless the flag is set. There is no flag that accepts any Pod, and the CLI stores no decision.
+- `triton machine policy <id>` fills the template that the API serves now, and prints its canonical SHA-384. `--accept-pod` makes another template an error.
 
 ## Registry
 

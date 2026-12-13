@@ -365,7 +365,10 @@ mod tests {
         let base = kbs::initdata_toml(v.id, Some(OWNER), Some(&kbs_at)).unwrap();
         (
             base,
-            template::fill(&template::tests::served(), &v).unwrap(),
+            template::Template::new(&template::tests::served())
+                .unwrap()
+                .fill(&v)
+                .unwrap(),
         )
     }
 

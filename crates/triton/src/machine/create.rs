@@ -24,7 +24,7 @@ pub struct Args {
     /// Memory in MiB.
     #[arg(long, default_value_t = 1024)]
     memory_mb: u32,
-    /// Accept the pod without a prompt when the pod template of the API has this SHA-384.
+    /// Accept the pod without a prompt when the canonical JSON of the API template has this SHA-384.
     #[arg(long, value_name = "SHA384", value_parser = accept::parse_hash)]
     accept_pod: Option<String>,
     #[command(flatten)]
@@ -85,11 +85,12 @@ async fn run_at(client: &Client, args: Args, term: &mut dyn Terminal) -> anyhow:
         vcpus: args.vcpus,
         memory_mb: args.memory_mb,
     };
-    let pod = template::fill(&served, &values)?;
-    let pod = template::check(&pod, &values)?;
+    let template = template::Template::new(&served)?;
+    let pod = template.fill(&values)?;
+    let hash = template.sha384();
     let review = accept::Review {
         pod: &pod,
-        template_sha384: &template::hash(&served.template),
+        template_sha384: &hash,
     };
     accept::decide(&review, args.accept_pod.as_deref(), term)?;
     // genpolicy pulls the image too, so it gets the short credential when Docker has none.
@@ -176,7 +177,9 @@ mod tests {
     }
 
     fn served_hash() -> String {
-        template::hash(&template::tests::served().template)
+        template::Template::new(&template::tests::served())
+            .unwrap()
+            .sha384()
     }
 
     #[tokio::test]
@@ -208,10 +211,15 @@ mod tests {
         let other = "0".repeat(96);
         let (err, _) = create(&["--accept-pod", &other], &mut Script::default()).await;
         assert!(err.contains(&format!("not the accepted {other}")), "{err}");
-        // With the hash of the served template the run goes on to genpolicy.
+        // The pin also matches an API response with different formatting and key order.
         let mut term = Script::default();
         let (err, _) = create(&["--accept-pod", &served_hash()], &mut term).await;
         assert!(!err.contains("accept"), "{err}");
+        assert!(
+            term.notes
+                .iter()
+                .any(|n| n.contains("accepted by --accept-pod"))
+        );
         assert_eq!(term.asked, 0);
     }
 

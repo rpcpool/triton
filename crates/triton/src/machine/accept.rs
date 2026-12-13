@@ -5,7 +5,7 @@ use std::io::{IsTerminal as _, Write as _};
 
 use anyhow::bail;
 
-/// What the customer decides on: the filled Pod, and the SHA-384 of the served template.
+/// The filled Pod and the SHA-384 of the canonical template.
 pub struct Review<'a> {
     pub pod: &'a str,
     pub template_sha384: &'a str,
@@ -47,7 +47,7 @@ pub fn decide(r: &Review, pinned: Option<&str>, term: &mut dyn Terminal) -> anyh
         term.note(r.pod);
         bail!(
             "no terminal to review the pod on. Review it above, then pass --accept-pod {hash}, \
-             the SHA-384 of the pod template of the API"
+             the SHA-384 of the canonical pod template of the API"
         );
     }
     term.show(r.pod);
