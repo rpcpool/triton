@@ -18,7 +18,7 @@ pub use child::invoked_as_child;
 /// The Kata release of the genpolicy crate in `Cargo.toml` and of the files in `kata/`.
 #[cfg(unix)]
 pub const KATA_VERSION: &str = "4.2.0";
-const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
+pub(super) const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
 const INITDATA_FILE: &str = "initdata.toml";
 const RULES_FILE: &str = "rules.rego";
 /// The policy rules and the default settings of the pinned Kata release.
@@ -363,7 +363,13 @@ mod tests {
         let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
         let kbs_at = kbs::Kbs::new("https://kbs-a.ontriton.io", cert.into(), true).unwrap();
         let base = kbs::initdata_toml(v.id, Some(OWNER), Some(&kbs_at)).unwrap();
-        (base, template::fill(&v).unwrap())
+        (
+            base,
+            template::Template::new(&template::tests::served())
+                .unwrap()
+                .fill(&v)
+                .unwrap(),
+        )
     }
 
     const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
@@ -386,7 +392,6 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn real_genpolicy_makes_init_data_the_scheduler_accepts() {
-        use crate::machine::template;
         let (tools, image) = (built_cli(), busybox().await);
         let init = run_real(&tools, &machine(&image, "acct-1")).await;
         let doc: toml::Table = init.toml.parse().unwrap();
@@ -395,8 +400,8 @@ mod tests {
         assert_eq!(data["triton.owner"].as_str(), Some(OWNER));
         assert_eq!(data["triton.machine"].as_str(), Some("0123456789abcdef"));
         assert!(data.contains_key("aa.toml") && data.contains_key("cdh.toml"));
-        // The CLI renders a stand-in owner, so the owner label must not reach the policy.
-        let other = run_real(&tools, &machine(&image, template::OWNER_STAND_IN)).await;
+        // The owner label must not reach the policy, so `machine policy` needs no owner.
+        let other = run_real(&tools, &machine(&image, "unknown")).await;
         // genpolicy writes `[data]` keys in hash order, so compare the parsed documents.
         let parse = |t: &str| t.parse::<toml::Table>().unwrap();
         assert_eq!(parse(&init.toml), parse(&other.toml));
