@@ -3237,6 +3237,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "ocicrypt-rs",
+ "ring",
  "rustix",
  "serde",
  "serde_json",
