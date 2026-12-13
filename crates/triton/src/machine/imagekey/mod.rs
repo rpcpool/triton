@@ -438,11 +438,17 @@ pub async fn list(
     ticket: &str,
     owner: &str,
 ) -> anyhow::Result<Vec<Listed>> {
-    let remote = listed(writer, ticket, owner).await?;
+    // The lock comes first, so no local push runs between the two snapshots.
     let _lock = lock(keys.root(), owner).await?;
+    let remote = listed(writer, ticket, owner).await?;
     let uri = |tag: &str| write::uri(owner, Kind::ImageKey, tag);
     let mut rows: BTreeMap<(String, Option<String>), Listed> = BTreeMap::new();
-    for (label, entry) in keys.entries(owner)? {
+    // Keyring entries outlive the index and other configuration roots, so KBS names are probed.
+    let probe = remote
+        .iter()
+        .filter_map(|t| parse_tag(t))
+        .map(|(l, _)| l.to_owned());
+    for (label, entry) in keys.entries(owner, &probe.collect())? {
         let store = entry.store;
         let fp = match &entry.key {
             Ok(kek) => Some(fingerprint(kek)),
@@ -804,7 +810,7 @@ mod tests {
             "{e}"
         );
         // Nothing was created anywhere.
-        assert!(keys.entries(A).unwrap().is_empty());
+        assert!(keys.entries(A, &Default::default()).unwrap().is_empty());
         assert_eq!(image_keys(&store).len(), 2);
         // Another name, or a KBS name without a fingerprint, is no reason to stop.
         let key = (A.to_owned(), "image-key".to_owned(), "v3".to_owned());
@@ -1199,6 +1205,101 @@ mod tests {
         );
         let w0 = warnings.lock().unwrap()[0].clone();
         assert!(w0.starts_with("cannot read image key \"bad\""), "{w0}");
+    }
+
+    #[tokio::test]
+    async fn list_finds_keyring_keys_of_kbs_names_without_the_index() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        // Another configuration root saved these keys, so this root's index has no entry.
+        let (other, _) = store::tests::keys(one.path(), Mode::Auto, &fake);
+        other.put(A, "same", &kek(1)).unwrap();
+        other.put(A, "split", &kek(2)).unwrap();
+        hold(&store, "same", 1);
+        hold(&store, "split", 3);
+        hold(&store, "remote", 4);
+        let (keys, warnings) = store::tests::keys(two.path(), Mode::Auto, &fake);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.name.as_str(), l.fingerprint.clone(), l.store, l.kbs))
+            .collect();
+        let fp = |b| Some(fingerprint(&kek(b)));
+        assert_eq!(
+            rows,
+            [
+                ("remote", fp(4), None, true),
+                ("same", fp(1), Some("keyring"), true),
+                ("split", fp(2), Some("keyring"), false),
+                ("split", fp(3), None, true),
+            ]
+        );
+        assert!(warnings.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_keyring_probe_of_a_kbs_name_never_fails_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        fake.malformed.lock().unwrap().push(format!("{A}/bad"));
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/later"), [2; 32]);
+        hold(&store, "bad", 1);
+        hold(&store, "later", 2);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        // The first failed probe stops the others, so a silent store costs one wait only.
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.name.as_str(), l.local, l.kbs))
+            .collect();
+        assert_eq!(rows, [("bad", false, true), ("later", false, true)]);
+        let warnings = warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("cannot read image key \"bad\""),
+            "{}",
+            warnings[0]
+        );
+        // An unavailable keyring in auto mode leaves the KBS rows and one warning.
+        let down = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &down);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        assert!(got.iter().all(|l| !l.local && l.kbs) && got.len() == 2);
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_waits_for_a_push_before_it_asks_the_kbs() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let held = lock(root.path(), A).await.unwrap();
+        // A push that holds the lock saves and uploads a key while the list waits.
+        let push = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            keys.put(A, "new", &kek(5)).unwrap();
+            hold(&store, "new", 5);
+            drop(held);
+        };
+        let (got, ()) = tokio::join!(list(&keys, &w, &t, A), push);
+        let rows: Vec<_> = got
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.name, l.local, l.kbs))
+            .collect();
+        assert_eq!(rows, [("new".to_owned(), true, true)]);
     }
 
     #[test]

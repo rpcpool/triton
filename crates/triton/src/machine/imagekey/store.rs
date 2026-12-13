@@ -2,7 +2,7 @@
 //! `image-keys/<owner>/<name>.key`. `image-keys/<owner>/index.json` names the keys in the
 //! credential store, because not every credential store can list its entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -439,9 +439,13 @@ impl Keys {
         Ok(Place::Keyring)
     }
 
-    /// The local keys of `owner` by name and fingerprint, with the store of each. The keyring
-    /// wins over a file only for the same key. A key that cannot be read carries the reason.
-    pub fn entries(&self, owner: &str) -> anyhow::Result<Vec<(String, Entry)>> {
+    /// The local keys of `owner` by name and fingerprint, also the keyring keys named in `probe`.
+    /// The keyring wins over a file only for the same key. An unreadable key carries the reason.
+    pub fn entries(
+        &self,
+        owner: &str,
+        probe: &BTreeSet<String>,
+    ) -> anyhow::Result<Vec<(String, Entry)>> {
         let mut found = BTreeMap::new();
         let mut add = |tag: String, entry: Entry| {
             let fp = entry.key.as_ref().ok().map(super::fingerprint);
@@ -462,15 +466,21 @@ impl Keys {
         if self.mode == Mode::File {
             return Ok(listing(found));
         }
-        for (tag, _) in index::read(&self.root, owner)?
+        let indexed: BTreeSet<String> = index::read(&self.root, owner)?
             .keys
             .into_iter()
             .filter(|(_, s)| s == store)
-        {
+            .map(|(t, _)| t)
+            .collect();
+        let unindexed = probe.iter().filter(|t| !indexed.contains(*t)).cloned();
+        let tags = indexed.iter().cloned().map(|t| (t, true));
+        for (tag, in_index) in tags.chain(unindexed.map(|t| (t, false))) {
             let key = match self.keyring_get(owner, &tag) {
                 Ok(Some(Some(k))) => Ok(k),
                 Ok(Some(None)) => {
-                    index::set(&self.root, owner, &tag, None)?;
+                    if in_index {
+                        index::set(&self.root, owner, &tag, None)?;
+                    }
                     continue;
                 }
                 Ok(None) => {
@@ -480,7 +490,15 @@ impl Keys {
                     break;
                 }
                 Err(e) if e.is::<KeyringUnavailable>() => return Err(e),
-                Err(e) => Err(format!("{e:#}")),
+                Err(e) if in_index => Err(format!("{e:#}")),
+                // One failed probe stops the rest, so a silent store costs one wait only.
+                Err(e) => {
+                    (self.warn)(&format!(
+                        "cannot read image key {tag:?} from the OS credential store ({e:#}), so \
+                         this list may show keys in it as not local"
+                    ));
+                    break;
+                }
             };
             add(tag, Entry { store, key });
         }
@@ -492,16 +510,23 @@ fn listing(found: BTreeMap<(String, Option<String>), Entry>) -> Vec<(String, Ent
     found.into_iter().map(|((tag, _), e)| (tag, e)).collect()
 }
 
-/// `$XDG_RUNTIME_DIR/triton/image-key-store.lock`, or the same name under `~/.local/state/triton`.
-/// Neither path depends on the configuration root.
+/// The per-user lock of new keyring entries. It depends only on the home folder, so every
+/// configuration root and environment of one user shares it.
 fn keyring_lock_path() -> Option<PathBuf> {
-    let name = "image-key-store.lock";
-    let nonempty = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty());
-    if let Some(dir) = nonempty("XDG_RUNTIME_DIR") {
-        return Some(PathBuf::from(dir).join("triton").join(name));
-    }
-    let home = PathBuf::from(nonempty("HOME")?);
-    Some(home.join(".local").join("state").join("triton").join(name))
+    let home = std::env::home_dir().filter(|h| !h.as_os_str().is_empty())?;
+    Some(keyring_lock_in(&home))
+}
+
+/// `Library/Application Support` on macOS, `AppData\Local` on Windows, `.local/state` elsewhere.
+fn keyring_lock_in(home: &Path) -> PathBuf {
+    let dir = if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support")
+    } else if cfg!(windows) {
+        home.join("AppData").join("Local")
+    } else {
+        home.join(".local").join("state")
+    };
+    dir.join("triton").join("image-key-store.lock")
 }
 
 fn fatal(e: StoreError) -> anyhow::Error {
@@ -646,7 +671,7 @@ pub(super) mod tests {
     }
 
     fn stores(keys: &Keys) -> Vec<(String, &'static str)> {
-        let entries = keys.entries(A).unwrap().into_iter();
+        let entries = keys.entries(A, &BTreeSet::new()).unwrap().into_iter();
         entries.map(|(t, e)| (t, e.store)).collect()
     }
 
@@ -658,7 +683,7 @@ pub(super) mod tests {
         keys.put(A, "good", &kek(1)).unwrap();
         keys.put(A, "bad", &kek(2)).unwrap();
         fake.malformed.lock().unwrap().push(format!("{A}/bad"));
-        let entries = keys.entries(A).unwrap();
+        let entries = keys.entries(A, &BTreeSet::new()).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(
             (entries[0].0.as_str(), entries[1].0.as_str()),
@@ -673,7 +698,7 @@ pub(super) mod tests {
             ..Fake::default()
         });
         let (forced, _) = super::tests::keys(root.path(), Mode::Keyring, &down);
-        assert!(forced.entries(A).is_err());
+        assert!(forced.entries(A, &BTreeSet::new()).is_err());
     }
 
     #[test]
@@ -741,7 +766,7 @@ pub(super) mod tests {
         save_new(&key_path(root.path(), A, "same").unwrap(), &kek(1)).unwrap();
         save_new(&key_path(root.path(), A, "split").unwrap(), &kek(3)).unwrap();
         let mut got: Vec<_> = keys
-            .entries(A)
+            .entries(A, &BTreeSet::new())
             .unwrap()
             .into_iter()
             .map(|(t, e)| (t, e.store, e.key.unwrap().as_bytes()[0]))
@@ -848,7 +873,7 @@ pub(super) mod tests {
         let (keys, warnings) = keys(root.path(), Mode::File, &fake);
         index::set(root.path(), A, "default", Some("keyring")).unwrap();
         assert!(keys.get(A, "default").unwrap().is_none());
-        assert!(keys.entries(A).unwrap().is_empty());
+        assert!(keys.entries(A, &BTreeSet::new()).unwrap().is_empty());
         let path = key_path(root.path(), A, "default").unwrap();
         assert_eq!(keys.put(A, "default", &kek(6)).unwrap(), Place::File(path));
         assert!(warnings.lock().unwrap().is_empty());
@@ -912,12 +937,18 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn keyring_lock_path_ignores_the_configuration_root() {
-        let path = keyring_lock_path().unwrap();
-        assert!(path.ends_with("triton/image-key-store.lock"), "{path:?}");
-        if let Some(c) = std::env::var_os("XDG_CONFIG_HOME") {
-            assert!(!path.starts_with(c), "{path:?}");
-        }
+    fn keyring_lock_path_depends_only_on_the_home_folder() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(keyring_lock_path().unwrap(), keyring_lock_in(&home));
+        let path = keyring_lock_in(Path::new("/h"));
+        let dir = if cfg!(target_os = "macos") {
+            "/h/Library/Application Support/triton"
+        } else if cfg!(windows) {
+            "/h/AppData/Local/triton"
+        } else {
+            "/h/.local/state/triton"
+        };
+        assert_eq!(path, Path::new(dir).join("image-key-store.lock"));
     }
 
     #[test]
