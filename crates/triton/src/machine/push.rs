@@ -31,6 +31,8 @@ const UPLOAD_LIMIT: Duration = Duration::from_secs(24 * 3600);
 const ERROR_READ: Duration = Duration::from_secs(30);
 /// A registry error answer is a short JSON list.
 const MAX_ERROR: usize = 64 * 1024;
+/// The registry's DENIED message for a manifest whose layers are not all encrypted.
+const ENCRYPTED_ONLY: &str = "accepts encrypted layers only";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
@@ -290,7 +292,7 @@ async fn push(
         .put_manifest(&tag, &image.bytes, &image.media_type)
         .await
         .map_err(|e| match key_id {
-            None if e.to_string().contains("DENIED") => e.context(
+            None if refused_plain(&e) => e.context(
                 "the registry refused the unencrypted image; push it again without --no-encrypt",
             ),
             _ => e,
@@ -318,6 +320,12 @@ async fn push(
         tag,
         key_id,
     })
+}
+
+/// True when the registry refused a manifest because its layers are not encrypted.
+fn refused_plain(e: &anyhow::Error) -> bool {
+    let text = e.to_string();
+    text.contains("DENIED") && text.contains(ENCRYPTED_ONLY)
 }
 
 /// Writes the encrypted copy of `image` to a new temporary layout and selects it there.
@@ -889,6 +897,8 @@ mod tests {
         tampered: Option<Vec<u8>>,
         /// Refuse a manifest with a layer that is not encrypted, as the Triton registry does.
         encrypted_only: bool,
+        /// Refuse every manifest PUT with a plain authorization DENIED.
+        deny_push: bool,
     }
 
     type Shared = Arc<Mutex<Store>>;
@@ -1041,6 +1051,11 @@ mod tests {
                 with_digest(S::CREATED, &actual)
             }
             (M::PUT, Some(("manifests", tag))) => {
+                if s.deny_push {
+                    let msg = "requested access to the resource is denied";
+                    let e = serde_json::json!({"errors": [{"code": "DENIED", "message": msg}]});
+                    return (S::FORBIDDEN, e.to_string()).into_response();
+                }
                 if s.encrypted_only && !encrypted_layers(&body) {
                     let msg = "this account accepts encrypted layers only: media type \
                                application/vnd.oci.image.layer.v1.tar+encrypted";
@@ -1385,6 +1400,20 @@ mod tests {
             "{e}"
         );
         assert!(store.lock().unwrap().manifests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_authorization_refusal_keeps_its_own_message() {
+        let store = Shared::default();
+        store.lock().unwrap().deny_push = true;
+        let host = registry(store.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        layout(dir.path(), false);
+        let a = args(dir.path(), &host);
+        let e = push_as(&a, "acct", Some(&creds(&host)), None).await;
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.contains("DENIED requested access"), "{e}");
+        assert!(!e.contains("--no-encrypt"), "{e}");
     }
 
     #[tokio::test]
