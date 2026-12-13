@@ -129,6 +129,81 @@ fn the_policy_never_reads_the_ear_status() {
     assert!(allow(&c, &[OWNER, "registry", "auth"]));
 }
 
+/// The registry credential that the operator stores for an owner: `triton-op/<owner>/registry-auth`.
+#[test]
+fn the_owner_reads_its_operator_registry_credential() {
+    let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
+    for (generation, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
+        let c = claims(generation, product);
+        assert!(
+            allow(&c, &["triton-op", OWNER, "registry-auth"]),
+            "{generation}"
+        );
+    }
+    let c = genoa();
+    // Another owner's guest, and every other name under `triton-op`.
+    for path in [
+        &["triton-op", other, "registry-auth"][..],
+        &["triton-op", OWNER, "registry"],
+        &["triton-op", OWNER, "auth"],
+        &["triton-op", OWNER, "registry-auth2"],
+        &["triton-op", OWNER, "Registry-auth"],
+        &["triton-op", OWNER, "secret"],
+        &["triton-op", OWNER],
+        &["triton-op", OWNER, "registry-auth", "x"],
+        &["triton-op", "registry-auth", OWNER],
+        &["triton-op", "registry-auth", "registry-auth"],
+        &["triton-op", "triton-op", "registry-auth"],
+        &["triton-op"],
+        &["Triton-op", OWNER, "registry-auth"],
+        &["triton-ops", OWNER, "registry-auth"],
+        &["op", OWNER, "registry-auth"],
+        &[OWNER, "triton-op", OWNER, "registry-auth"],
+    ] {
+        assert!(!allow(&c, path), "{path:?}");
+    }
+    assert!(!allow_path(
+        &c,
+        "other",
+        &["triton-op", OWNER, "registry-auth"]
+    ));
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = json!(other);
+    assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
+    assert!(allow(&c, &["triton-op", other, "registry-auth"]));
+    // A guest with no owner claim, or with one that is not an account, reads nothing there.
+    for bad in [
+        json!(null),
+        json!("triton-op"),
+        json!(""),
+        json!([OWNER]),
+        json!(OWNER.to_uppercase()),
+    ] {
+        let mut c = genoa();
+        let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+        match bad.is_null() {
+            true => drop(init.as_object_mut().unwrap().remove("triton.owner")),
+            false => init["triton.owner"] = bad.clone(),
+        }
+        for id in [OWNER, "triton-op", "", "registry-auth"] {
+            assert!(
+                !allow(&c, &["triton-op", id, "registry-auth"]),
+                "{bad} {id}"
+            );
+        }
+    }
+    // The platform checks are those of every resource.
+    let mut c = genoa();
+    snp(&mut c)["policy_debug_allowed"] = json!(true);
+    assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
+    let mut c = genoa();
+    snp(&mut c)["measurement"] = json!("00".repeat(48));
+    assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_attester_claims"]["tee"] = json!("tdx");
+    assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
+}
+
 #[test]
 fn another_owner_is_denied() {
     let c = genoa();

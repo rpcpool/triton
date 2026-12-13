@@ -66,6 +66,7 @@ fn golden_ticket_is_the_scheduler_format() {
             owner: TEST_OWNER.into(),
             jti: "5f0c1e2d3a4b5c6d7e8f901a2b3c4d5e".into(),
             kid: TEST_KID.into(),
+            role: Role::Customer,
         }
     );
 }
@@ -364,6 +365,52 @@ fn claims_are_checked() {
     ] {
         assert!(verify(&ok).is_ok());
     }
+}
+
+/// A ticket has the customer scope or the operator scope. Other scope values beside it are
+/// ignored, as they always were. A ticket with both scopes, or with a near name, is refused.
+#[test]
+fn a_ticket_has_one_role() {
+    let scope = |scope: serde_json::Value| with(|c| drop(c.insert("scope".into(), scope)));
+    for (value, role) in [
+        (json!("kbs:write"), Role::Customer),
+        (json!("pull kbs:write"), Role::Customer),
+        (json!("kbs:write kbs:op:other"), Role::Customer),
+        (json!(["kbs:write", "unknown"]), Role::Customer),
+        (json!("kbs:op:registry-auth"), Role::Operator),
+        (json!(["kbs:op:registry-auth"]), Role::Operator),
+        (json!("pull kbs:op:registry-auth"), Role::Operator),
+        (
+            json!(["unknown", "kbs:op:registry-auth", "kbs:read"]),
+            Role::Operator,
+        ),
+    ] {
+        let ticket = verify(&scope(value.clone())).unwrap_or_else(|e| panic!("{value}: {e}"));
+        assert_eq!(ticket.role, role, "{value}");
+        assert_eq!(ticket.owner, testing::TEST_OWNER);
+    }
+    for value in [
+        json!("kbs:write kbs:op:registry-auth"),
+        json!("kbs:op:registry-auth kbs:write"),
+        json!(["kbs:write", "kbs:op:registry-auth"]),
+        json!(["kbs:op:registry-auth", "x", "kbs:write"]),
+        json!("kbs:op"),
+        json!("kbs:op:registry"),
+        json!("kbs:op:registry-auth2"),
+        json!("KBS:OP:REGISTRY-AUTH"),
+        json!("kbs:op:registry-auth,kbs:read"),
+        json!(["kbs:op:registry-auth kbs:read"]),
+        json!({"kbs:op:registry-auth": true}),
+        json!(""),
+        json!([]),
+    ] {
+        assert_eq!(
+            verify(&scope(value.clone())),
+            Err(TicketError::Claim("scope")),
+            "{value}"
+        );
+    }
+    assert_eq!(OPERATOR_SCOPE, "kbs:op:registry-auth");
 }
 
 /// A ticket names the series of this writer. The bare name and another series are refused.

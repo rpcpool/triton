@@ -768,6 +768,181 @@ async fn owners_are_isolated() {
     h.check_calls();
 }
 
+/// A ticket with the operator scope for `owner`, with `extra` scope values beside it.
+fn operator(owner: &str, extra: &[&str]) -> String {
+    let mut claims = Claims::new(owner, NOW - 10);
+    let mut scope = vec![crate::ticket::OPERATOR_SCOPE];
+    scope.extend(extra);
+    claims.scope = serde_json::json!(scope);
+    format!("Bearer {}", testing::ticket(&claims))
+}
+
+fn operator_path(owner: &str, name: &str) -> String {
+    format!("/triton/v1/resource/triton-op/{owner}/{name}")
+}
+
+/// The operator's ticket stores and removes `triton-op/<owner>/registry-auth` for its owner.
+#[tokio::test]
+async fn the_operator_stores_the_registry_credential_of_its_owner() {
+    let h = harness().await;
+    let name = format!("triton-op/{TEST_OWNER}/registry-auth");
+    let p = operator_path(TEST_OWNER, "registry-auth");
+    for (ticket, value) in [
+        (operator(TEST_OWNER, &[]), &b"first"[..]),
+        (operator(TEST_OWNER, &["unknown", "kbs:read"]), b"second"),
+    ] {
+        let a = call(h.writer, "PUT", &p, Some(&ticket), value).await;
+        assert_eq!(a.status, 204);
+        assert_eq!(h.stored()[&name], value);
+    }
+    // The owner's list, and the list of every other path, never shows the operator's name.
+    assert_eq!(h.put("x", b"v").await, 204);
+    assert_eq!(h.list(TEST_OWNER).await.body, listed(&[("secret", "x")]));
+    let over = vec![b'a'; MAX_VALUE + 1];
+    let ticket = operator(TEST_OWNER, &[]);
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&ticket), &over).await.status,
+        413
+    );
+    assert_eq!(h.stored()[&name], b"second");
+    for _ in 0..2 {
+        assert_eq!(
+            call(h.writer, "DELETE", &p, Some(&ticket), b"")
+                .await
+                .status,
+            204
+        );
+        assert!(!h.stored().contains_key(&name));
+    }
+    assert!(h.stored().contains_key(&format!("{TEST_OWNER}/secret/x")));
+    h.fake().writes_fail = true;
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&ticket), b"v").await.status,
+        502
+    );
+    h.check_calls();
+}
+
+/// A customer ticket changes and lists nothing under `triton-op`, for its own owner too.
+#[tokio::test]
+async fn a_customer_ticket_is_refused_in_the_operator_namespace() {
+    let h = harness().await;
+    let p = operator_path(TEST_OWNER, "registry-auth");
+    let stored = operator(TEST_OWNER, &[]);
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&stored), b"op").await.status,
+        204
+    );
+    let mut both = Claims::new(TEST_OWNER, NOW - 10);
+    both.scope = serde_json::json!("kbs:write kbs:op:registry-auth");
+    let both = format!("Bearer {}", testing::ticket(&both));
+    let mut extra = Claims::new(TEST_OWNER, NOW - 10);
+    extra.scope = serde_json::json!(["kbs:write", "kbs:op:other", "unknown"]);
+    let extra = format!("Bearer {}", testing::ticket(&extra));
+    for method in ["PUT", "DELETE"] {
+        for (ticket, want) in [
+            (bearer(TEST_OWNER), 403),
+            (extra.clone(), 403),
+            (bearer(OTHER_OWNER), 403),
+            (both.clone(), 401),
+        ] {
+            let a = call(h.writer, method, &p, Some(&ticket), b"mine").await;
+            assert_eq!(a.status, want, "{method}");
+        }
+        assert_eq!(call(h.writer, method, &p, None, b"mine").await.status, 401);
+    }
+    assert_eq!(h.calls().len(), 1, "a refused ticket reached Trustee");
+    assert_eq!(
+        h.stored()[&format!("triton-op/{TEST_OWNER}/registry-auth")],
+        b"op"
+    );
+    // The operator namespace has no list.
+    for ticket in [bearer(TEST_OWNER), stored.clone()] {
+        for p in [
+            "/triton/v1/resource/triton-op".to_string(),
+            format!("/triton/v1/resource/triton-op/{TEST_OWNER}"),
+        ] {
+            let a = call(h.writer, "GET", &p, Some(&ticket), b"").await;
+            assert!(matches!(a.status, 404 | 405), "{p}: {}", a.status);
+        }
+    }
+    // A customer's own name with the operator's words is another name, under its owner.
+    assert_eq!(
+        h.put_as(TEST_OWNER, "triton-op", "registry-auth", b"c")
+            .await,
+        204
+    );
+    assert_eq!(
+        h.stored()[&format!("triton-op/{TEST_OWNER}/registry-auth")],
+        b"op"
+    );
+    assert_eq!(
+        h.stored()[&format!("{TEST_OWNER}/triton-op/registry-auth")],
+        b"c"
+    );
+    h.check_calls();
+}
+
+/// The operator's ticket changes one name. It gets 403 under `<owner>/`, on the list and for
+/// another owner, and any other name under `triton-op` does not exist.
+#[tokio::test]
+async fn an_operator_ticket_is_refused_everywhere_else() {
+    let h = harness().await;
+    assert_eq!(h.put("x", b"mine").await, 204);
+    assert_eq!(h.put_as(OTHER_OWNER, "secret", "x", b"theirs").await, 204);
+    for ticket in [
+        operator(TEST_OWNER, &[]),
+        operator(TEST_OWNER, &["unknown"]),
+    ] {
+        for (method, p, want) in [
+            ("PUT", path(TEST_OWNER, "secret", "x"), 403),
+            ("PUT", path(TEST_OWNER, "secret", "new"), 403),
+            ("PUT", path(TEST_OWNER, "registry", "auth"), 403),
+            ("PUT", path(TEST_OWNER, "triton-op", "registry-auth"), 403),
+            ("DELETE", path(TEST_OWNER, "secret", "x"), 403),
+            ("GET", format!("/triton/v1/resource/{TEST_OWNER}"), 403),
+            ("PUT", path(OTHER_OWNER, "secret", "x"), 403),
+            ("PUT", operator_path(OTHER_OWNER, "registry-auth"), 403),
+            ("DELETE", operator_path(OTHER_OWNER, "registry-auth"), 403),
+            ("PUT", operator_path(TEST_OWNER, "registry"), 404),
+            ("PUT", operator_path(TEST_OWNER, "auth"), 404),
+            ("PUT", operator_path(TEST_OWNER, "registry-auth2"), 404),
+            ("PUT", operator_path(TEST_OWNER, "Registry-auth"), 404),
+            ("PUT", operator_path(TEST_OWNER, "secret"), 404),
+            ("DELETE", operator_path(TEST_OWNER, "secret"), 404),
+            ("PUT", operator_path("triton-op", "registry-auth"), 404),
+            ("PUT", operator_path("registry-auth", TEST_OWNER), 404),
+            (
+                "PUT",
+                operator_path(&TEST_OWNER.replace('0', "A"), "registry-auth"),
+                404,
+            ),
+            (
+                "PUT",
+                format!("/triton/v1/resource/triton-op/{TEST_OWNER}/registry-auth/x"),
+                404,
+            ),
+            (
+                "PUT",
+                format!("/triton/v1/resource/Triton-op/{TEST_OWNER}/registry-auth"),
+                404,
+            ),
+            (
+                "PUT",
+                format!("/triton/v1/resource/triton-ops/{TEST_OWNER}/registry-auth"),
+                404,
+            ),
+        ] {
+            let a = call(h.writer, method, &p, Some(&ticket), b"op").await;
+            assert_eq!(a.status, want, "{method} {p}");
+        }
+    }
+    assert_eq!(h.calls().len(), 2, "a refused ticket reached Trustee");
+    assert_eq!(h.stored().len(), 2);
+    assert_eq!(h.stored()[&name("x")], b"mine");
+    h.check_calls();
+}
+
 #[tokio::test]
 async fn bad_tickets_get_401() {
     let h = harness().await;

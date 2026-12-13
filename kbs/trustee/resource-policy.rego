@@ -1,4 +1,5 @@
-# The KBS resource policy: a guest reads `<owner>/<type>/<tag>` only for the owner in its init-data.
+# The KBS resource policy: a guest reads `<owner>/<type>/<tag>` and `triton-op/<owner>/registry-auth`
+# only for the owner in its init-data.
 # It checks signed SNP claims and AS-checked init-data directly, never the EAR status.
 # triton-kbs-keyd appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
 package policy
@@ -39,13 +40,22 @@ platform_ok if {
 owner_ok if {
 	is_string(owner)
 	regex.match(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, owner)
-	path[0] == owner
 }
 
+# The owner's own resources: `<owner>/<type>/<tag>`.
 path_ok if {
 	count(path) == 3
+	path[0] == owner
 	is_string(path[1])
 	is_string(path[2])
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[1])
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
+}
+
+# The registry credential that the operator stores for the owner, and no other operator name.
+path_ok if {
+	count(path) == 3
+	path[0] == "triton-op"
+	path[1] == owner
+	path[2] == "registry-auth"
 }
