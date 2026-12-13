@@ -23,7 +23,7 @@ pub const SERVICE: &str = "triton-image-key";
 /// The longest wait for one credential store call, unlock prompt included.
 const WAIT: Duration = Duration::from_secs(60);
 
-/// A failed store call. `Unavailable` means the store cannot work on this computer.
+/// A failed store call. `Unavailable` means this computer has no credential store.
 #[derive(Debug)]
 pub enum StoreError {
     Unavailable(String),
@@ -153,8 +153,6 @@ type Open = dyn Fn(&str, &str) -> keyring_core::Result<keyring_core::Entry> + Se
 /// The OS credential store through the `keyring` crate. The key is stored as padded base64.
 pub struct KeyringStore {
     open: Arc<Open>,
-    /// Set after the first call that reached the store. Later failures are fatal.
-    reached: AtomicBool,
     wait: Duration,
 }
 
@@ -168,11 +166,7 @@ impl KeyringStore {
     }
 
     fn with(open: Arc<Open>, wait: Duration) -> Self {
-        Self {
-            open,
-            reached: AtomicBool::new(false),
-            wait,
-        }
+        Self { open, wait }
     }
 
     /// Runs `f` on its own thread: a Secret Service can block without end on an unlock prompt.
@@ -202,25 +196,22 @@ impl KeyringStore {
                 )));
             }
         };
-        match result {
-            Ok(v) => {
-                self.reached.store(true, Ordering::Relaxed);
-                Ok(v)
-            }
-            Err(e) => Err(self.classify(e)),
-        }
+        result.map_err(classify)
     }
+}
 
-    fn classify(&self, e: keyring_core::Error) -> StoreError {
-        use keyring_core::Error as E;
-        let first = !self.reached.load(Ordering::Relaxed);
-        match e {
-            E::NoDefaultStore | E::PlatformFailure(_) | E::NoStorageAccess(_) if first => {
-                StoreError::Unavailable(e.to_string())
-            }
-            // Display only: the Debug form of some variants holds the stored bytes.
-            e => StoreError::Fatal(anyhow!("the OS credential store failed: {e}")),
-        }
+/// `keyring` returns `NoDefaultStore` when it cannot open the platform store, such as a Secret
+/// Service without a session bus. A store that opened and then fails, locked or not, is fatal.
+fn classify(e: keyring_core::Error) -> StoreError {
+    use keyring_core::Error as E;
+    match e {
+        E::NoDefaultStore => StoreError::Unavailable(e.to_string()),
+        // Display only: the Debug form of some variants holds the stored bytes.
+        E::NoStorageAccess(_) | E::PlatformFailure(_) => StoreError::Fatal(anyhow!(
+            "the OS credential store failed: {e}. Unlock it and run the command again, or pass \
+             --image-key-store file"
+        )),
+        e => StoreError::Fatal(anyhow!("the OS credential store failed: {e}")),
     }
 }
 
@@ -929,14 +920,30 @@ pub(super) mod tests {
 
     #[test]
     fn the_keyring_adapter_maps_errors() {
-        let (kr, store) = mock_keyring();
-        let platform = || keyring_core::Error::PlatformFailure("no bus".into());
-        // Before the store answers once, a platform failure means unavailable.
-        fail_next(&mock_entry(&store, "a"), platform());
+        // A store that never opened is unavailable.
+        let none: Arc<Open> = Arc::new(|_, _| Err(keyring_core::Error::NoDefaultStore));
+        let kr = KeyringStore::with(none, WAIT);
         assert!(matches!(kr.get(A, "a"), Err(StoreError::Unavailable(_))));
-        kr.get(A, "a").unwrap();
-        fail_next(&mock_entry(&store, "a"), platform());
-        assert!(matches!(kr.get(A, "a"), Err(StoreError::Fatal(_))));
+        assert!(matches!(
+            kr.put(A, "a", &kek(1)),
+            Err(StoreError::Unavailable(_))
+        ));
+        // A store that opened and then fails, locked or denied, is fatal from the first call.
+        let (kr, store) = mock_keyring();
+        let locked = || keyring_core::Error::NoStorageAccess("locked".into());
+        let platform = || keyring_core::Error::PlatformFailure("prompt dismissed".into());
+        for e in [locked(), platform()] {
+            fail_next(&mock_entry(&store, "a"), e);
+            match kr.get(A, "a") {
+                Err(StoreError::Fatal(e)) => {
+                    assert!(e.to_string().contains("Unlock it"), "{e}");
+                    assert!(e.to_string().contains("--image-key-store file"), "{e}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        fail_next(&mock_entry(&store, "a"), locked());
+        assert!(matches!(kr.put(A, "a", &kek(1)), Err(StoreError::Fatal(_))));
         // Ambiguous and malformed entries are fatal at any time.
         let (kr, store) = mock_keyring();
         fail_next(
@@ -952,6 +959,24 @@ pub(super) mod tests {
             keyring_core::Error::Ambiguous(vec![]),
         );
         assert!(matches!(kr.get(A, "b"), Err(StoreError::Fatal(_))));
+    }
+
+    #[test]
+    fn a_locked_keyring_never_falls_back_to_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (kr, store) = mock_keyring();
+        let warnings = Warnings::default();
+        let w = warnings.clone();
+        let warn = Box::new(move |s: &str| w.lock().unwrap().push(s.to_owned()));
+        let keys = Keys::new(root.path().to_owned(), Mode::Auto, Box::new(kr), warn);
+        let locked = || keyring_core::Error::NoStorageAccess("locked".into());
+        fail_next(&mock_entry(&store, "default"), locked());
+        assert!(keys.get(A, "default").is_err());
+        fail_next(&mock_entry(&store, "default"), locked());
+        let e = keys.put(A, "default", &kek(1)).unwrap_err().to_string();
+        assert!(e.contains("Unlock it"), "{e}");
+        assert!(!key_path(root.path(), A, "default").unwrap().exists());
+        assert!(warnings.lock().unwrap().is_empty());
     }
 
     #[test]
