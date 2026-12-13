@@ -215,8 +215,7 @@ impl Writer {
         }
     }
 
-    /// Creates `<owner>/<kind>/<name>` with `value`. Names are create-only: [`Exists`] when the
-    /// KBS holds the name already.
+    /// Stores `value` at `<owner>/<kind>/<name>`. It replaces an existing value.
     pub async fn put(
         &self,
         ticket: &str,
@@ -293,18 +292,6 @@ fn never_sent(e: &reqwest::Error) -> bool {
     e.is_connect() || e.is_builder()
 }
 
-/// The KBS answered 412: it holds the name, with a complete value, and keeps it.
-#[derive(Debug)]
-pub struct Exists(String);
-
-impl std::fmt::Display for Exists {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} exists in the KBS", self.0)
-    }
-}
-
-impl std::error::Error for Exists {}
-
 /// The KBS answered 502 to a change: the value may or may not be stored.
 #[derive(Debug)]
 pub struct Unconfirmed(String);
@@ -376,7 +363,6 @@ async fn check(
              the type and the name must match [a-z0-9][a-z0-9._-]{{0,62}}, and the owner must \
              be a lowercase UUID"
         ),
-        StatusCode::PRECONDITION_FAILED if method == Method::PUT => Err(Exists(what).into()),
         StatusCode::PAYLOAD_TOO_LARGE => {
             bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
         }
@@ -514,11 +500,15 @@ pub(crate) mod double {
     /// What the double stores: `(owner, type, tag)` → value.
     pub(crate) type Store = Arc<Mutex<BTreeMap<(String, String, String), Vec<u8>>>>;
 
-    /// The next PUTs that answer 502, and whether such a PUT stores its value anyway.
+    /// The PUTs that reached the double, as `(type, tag, value)`.
+    pub(crate) type Puts = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
+
+    /// The next PUTs that answer 502, whether such a PUT stores its value anyway, and every PUT.
     #[derive(Clone, Default)]
     pub(crate) struct Faults {
         pub(crate) bad_gateway: Arc<AtomicUsize>,
         pub(crate) lands: Arc<AtomicBool>,
+        pub(crate) puts: Puts,
     }
 
     #[derive(Clone)]
@@ -591,12 +581,11 @@ pub(crate) mod double {
                         if body.len() > MAX_VALUE {
                             return Err(StatusCode::PAYLOAD_TOO_LARGE);
                         }
+                        let f = &d.faults;
+                        let put = (k.clone(), t.clone(), body.to_vec());
+                        f.puts.lock().unwrap().push(put);
                         let mut store = d.store.lock().unwrap();
                         let key = (o, k, t);
-                        if store.contains_key(&key) {
-                            return Err(StatusCode::PRECONDITION_FAILED);
-                        }
-                        let f = &d.faults;
                         let fail = f.bad_gateway.load(Ordering::Acquire) > 0;
                         if fail {
                             f.bad_gateway.fetch_sub(1, Ordering::AcqRel);
@@ -726,19 +715,15 @@ mod tests {
         w.put(&t, A, Kind::Secret, "db", b"v1".to_vec())
             .await
             .unwrap();
-        // A name is create-only, also for the same bytes.
-        for again in [&b"v2"[..], b"v1"] {
-            let e = w.put(&t, A, Kind::Secret, "db", again.to_vec()).await;
-            let e = e.unwrap_err();
-            assert!(e.is::<Exists>(), "{e:#}");
-            assert_eq!(e.to_string(), "secret db exists in the KBS");
-        }
+        w.put(&t, A, Kind::Secret, "db", b"v2".to_vec())
+            .await
+            .unwrap();
         w.put(&t, A, Kind::Registry, "auth", b"{}".to_vec())
             .await
             .unwrap();
         assert_eq!(
             store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
-            b"v1"
+            b"v2"
         );
         let l = w.list(&t, A).await.unwrap();
         let resource = |kind: &str, tag: &str| Resource {
@@ -887,11 +872,11 @@ mod tests {
         assert!(e.to_string().contains("did not confirm the delete"), "{e}");
         let e = w.list(&t, A).await.unwrap_err();
         assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
-        for other in [400, 409, 500, 503] {
+        for other in [400, 409, 412, 500, 503] {
             let e = put(&answering(other).await).await.unwrap_err().to_string();
             assert!(e.contains("unexpected status"), "{other}: {e}");
         }
-        // The double stores a value behind a 502 when told to, and a retry then gets 412.
+        // The double stores a value behind a 502 when told to, and a retry then gets 204.
         let (w, store, faults) = double::faulty_writer().await;
         faults
             .bad_gateway
@@ -900,8 +885,9 @@ mod tests {
             .lands
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(put(&w).await.unwrap_err().is::<Unconfirmed>());
-        assert!(put(&w).await.unwrap_err().is::<Exists>());
+        put(&w).await.unwrap();
         assert_eq!(store.lock().unwrap().len(), 1);
+        assert_eq!(faults.puts.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

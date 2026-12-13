@@ -271,21 +271,24 @@ fn save_file_key(
     }
 }
 
-/// Stores the key at `image-key/<tag>`. A 412 means the KBS holds it. A 502 or a lost answer
-/// is retried, because a repeated create gets 204 or 412.
+/// The only PUT of an image key. The name comes from the key's own fingerprint, so a PUT never
+/// replaces another key, and `ensure` skips it when the KBS lists that name.
 async fn upload(
     writer: &Writer,
     ticket: &str,
     owner: &str,
-    tag: &str,
+    label: &str,
     kek: &Kek,
 ) -> anyhow::Result<()> {
+    let name = tag(label, kek);
     let mut pauses = PAUSES.iter();
     loop {
         let value = kek.as_bytes().to_vec();
-        match writer.put(ticket, owner, Kind::ImageKey, tag, value).await {
+        match writer
+            .put(ticket, owner, Kind::ImageKey, &name, value)
+            .await
+        {
             Ok(()) => return Ok(()),
-            Err(e) if e.is::<write::Exists>() => return Ok(()),
             Err(e) if !e.is::<write::Unconfirmed>() && !e.is::<write::UnknownOutcome>() => {
                 return Err(e);
             }
@@ -327,7 +330,7 @@ pub async fn ensure(
         // The local copy comes first, so a failed upload is retried with the same key.
         let kek = Kek::generate()?;
         let place = keys.put(owner, label, &kek)?;
-        upload(writer, ticket, owner, &tag(label, &kek), &kek)
+        upload(writer, ticket, owner, label, &kek)
             .await
             .with_context(|| {
                 format!("store the new image key in the KBS. The key is saved {place}")
@@ -349,7 +352,7 @@ pub async fn ensure(
                  computer); this push uses {source}; images pushed with either key keep working"
             ));
         }
-        upload(writer, ticket, owner, &ours, &kek)
+        upload(writer, ticket, owner, label, &kek)
             .await
             .context("store the image key in the KBS")?;
     }
@@ -543,7 +546,7 @@ mod tests {
         Kek::from_slice(&[b; 32]).unwrap()
     }
 
-    /// The writer double: create-only names, a names-only list, and 502s on demand.
+    /// The writer double: a PUT stores or replaces, the list holds names, and 502s on demand.
     async fn kbs() -> (Writer, double::Store, double::Faults) {
         double::faulty_writer().await
     }
@@ -673,15 +676,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_412_means_the_kbs_holds_the_key() {
-        let (w, store, _) = kbs().await;
-        let t = double::ticket(A);
-        let name = hold(&store, "v2", 7);
-        upload(&w, &t, A, &name, &kek(7)).await.unwrap();
-        assert_eq!(stored(&store, &name).unwrap(), vec![7; 32]);
-    }
-
-    #[tokio::test]
     async fn a_502_is_retried_until_the_kbs_confirms() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, faults) = kbs().await;
@@ -693,7 +687,7 @@ mod tests {
         assert!(matches!(outcome, Outcome::Created(_)));
         assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
         assert_eq!(faults.bad_gateway.load(Ordering::Acquire), 0);
-        // A 502 whose value landed, then a 412 for the retry.
+        // A 502 whose value landed, then a 204 for the retry.
         save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
         faults.bad_gateway.store(1, Ordering::Release);
         faults.lands.store(true, Ordering::Release);
@@ -1004,6 +998,48 @@ mod tests {
         let kept = save_new(&p, &kek(2)).unwrap();
         assert_eq!(kept.as_bytes(), &[1; 32]);
         assert_eq!(std::fs::read(&p).unwrap(), vec![1; 32]);
+    }
+
+    /// The image-key PUTs that reached the double, as `(tag, value)`.
+    fn image_key_puts(faults: &double::Faults) -> Vec<(String, Vec<u8>)> {
+        let puts = faults.puts.lock().unwrap();
+        let keys = puts.iter().filter(|(k, _, _)| k == "image-key");
+        keys.map(|(_, t, v)| (t.clone(), v.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn every_put_is_named_by_the_fingerprint_of_its_own_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        // A new key, a local key the KBS lacks, another computer's key and a key file.
+        ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        fake.keys.lock().unwrap().insert(format!("{A}/v2"), [8; 32]);
+        ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        hold(&store, "v3", 9);
+        fake.keys.lock().unwrap().insert(format!("{A}/v3"), [3; 32]);
+        ensure(&keys, &w, &t, A, "v3", None).await.unwrap();
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(4)).unwrap();
+        faults.bad_gateway.store(2, Ordering::Release);
+        ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
+        let puts = image_key_puts(&faults);
+        assert_eq!(puts.len(), 6);
+        for (name, value) in &puts {
+            let k = Kek::from_slice(value).unwrap();
+            let (_, fp) = parse_tag(name).unwrap();
+            assert_eq!(fp, fingerprint(&k), "{name}");
+        }
+        // A listed name gets no PUT, with or without a key file.
+        for (label, file) in [(DEFAULT_TAG, None), ("v2", None), ("ci", Some(&file))] {
+            let (_, _, outcome) = ensure(&keys, &w, &t, A, label, file.map(|f| f.as_path()))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, Outcome::Present | Outcome::Saved(_)));
+        }
+        assert_eq!(image_key_puts(&faults).len(), 6);
     }
 
     #[tokio::test]
