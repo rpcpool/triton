@@ -420,10 +420,14 @@ impl Keys {
         Ok(Place::Keyring)
     }
 
-    /// The local keys of `owner` by name, with the store of each. A keyring entry wins over a
-    /// file. A key that cannot be read keeps its name and carries the reason.
-    pub fn entries(&self, owner: &str) -> anyhow::Result<BTreeMap<String, Entry>> {
+    /// The local keys of `owner` by name and fingerprint, with the store of each. The keyring
+    /// wins over a file only for the same key. A key that cannot be read carries the reason.
+    pub fn entries(&self, owner: &str) -> anyhow::Result<Vec<(String, Entry)>> {
         let mut found = BTreeMap::new();
+        let mut add = |tag: String, entry: Entry| {
+            let fp = entry.key.as_ref().ok().map(super::fingerprint);
+            found.insert((tag, fp), entry);
+        };
         if self.mode != Mode::Keyring {
             for tag in super::local_tags(&self.root, owner)? {
                 let key = match self.file.get(owner, &tag) {
@@ -432,12 +436,12 @@ impl Keys {
                     Err(e) => Err(format!("{:#}", fatal(e))),
                 };
                 let store = self.file.name();
-                found.insert(tag, Entry { store, key });
+                add(tag, Entry { store, key });
             }
         }
         let store = self.keyring.name();
         if self.mode == Mode::File {
-            return Ok(found);
+            return Ok(listing(found));
         }
         for (tag, _) in index::read(&self.root, owner)?
             .keys
@@ -459,10 +463,14 @@ impl Keys {
                 Err(e) if e.is::<KeyringUnavailable>() => return Err(e),
                 Err(e) => Err(format!("{e:#}")),
             };
-            found.insert(tag, Entry { store, key });
+            add(tag, Entry { store, key });
         }
-        Ok(found)
+        Ok(listing(found))
     }
+}
+
+fn listing(found: BTreeMap<(String, Option<String>), Entry>) -> Vec<(String, Entry)> {
+    found.into_iter().map(|((tag, _), e)| (tag, e)).collect()
 }
 
 fn fatal(e: StoreError) -> anyhow::Error {
@@ -617,8 +625,12 @@ pub(super) mod tests {
         fake.malformed.lock().unwrap().push(format!("{A}/bad"));
         let entries = keys.entries(A).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries["good"].key.as_ref().unwrap().as_bytes(), &[1; 32]);
-        let why = entries["bad"].key.as_ref().err().unwrap();
+        assert_eq!(
+            (entries[0].0.as_str(), entries[1].0.as_str()),
+            ("bad", "good")
+        );
+        assert_eq!(entries[1].1.key.as_ref().unwrap().as_bytes(), &[1; 32]);
+        let why = entries[0].1.key.as_ref().err().unwrap();
         assert!(why.contains("no image key"), "{why}");
         // A forced keyring that is unavailable still stops the list.
         let down = Arc::new(Fake {
@@ -685,6 +697,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_file_and_a_keyring_key_under_one_name_are_both_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = keys(root.path(), Mode::Auto, &fake);
+        keys.put(A, "same", &kek(1)).unwrap();
+        keys.put(A, "split", &kek(2)).unwrap();
+        save_new(&key_path(root.path(), A, "same").unwrap(), &kek(1)).unwrap();
+        save_new(&key_path(root.path(), A, "split").unwrap(), &kek(3)).unwrap();
+        let mut got: Vec<_> = keys
+            .entries(A)
+            .unwrap()
+            .into_iter()
+            .map(|(t, e)| (t, e.store, e.key.unwrap().as_bytes()[0]))
+            .collect();
+        got.sort();
+        let want = [
+            ("same".to_owned(), "keyring", 1),
+            ("split".to_owned(), "file", 3),
+            ("split".to_owned(), "keyring", 2),
+        ];
+        assert_eq!(got, want);
+    }
+
+    #[test]
     fn the_keyring_comes_first() {
         let root = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
@@ -725,7 +761,7 @@ pub(super) mod tests {
         assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/v2")], [3; 32]);
         assert!(!key_path(root.path(), A, "v2").unwrap().exists());
         assert!(warnings.lock().unwrap().is_empty());
-        assert_eq!(keys.entries(A).unwrap()["v2"].store, "keyring");
+        assert_eq!(stores(&keys), [("v2".to_owned(), "keyring")]);
     }
 
     #[test]

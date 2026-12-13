@@ -1141,6 +1141,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_shows_a_file_key_and_a_keyring_key_under_one_name() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        keys.put(A, "v1", &kek(1)).unwrap();
+        save_new(&key_path(root.path(), A, "v1").unwrap(), &kek(2)).unwrap();
+        hold(&store, "v1", 2);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.fingerprint.clone().unwrap(), l.local, l.store, l.kbs))
+            .collect();
+        let mut want = [
+            (fingerprint(&kek(1)), true, Some("keyring"), false),
+            (fingerprint(&kek(2)), true, Some("file"), true),
+        ];
+        want.sort();
+        assert_eq!(rows, want);
+    }
+
+    #[tokio::test]
     async fn list_shows_an_unreadable_keyring_key_and_goes_on() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, _) = kbs().await;
