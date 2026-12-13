@@ -23,7 +23,7 @@ pub enum Command {
 
 #[derive(clap::Args)]
 pub struct BuildArgs {
-    /// The input, as TOML: `seq`, optional `not_after`, and the tables `genesis`,
+    /// The input, as TOML: `seq`, `not_after` at most 90 days ahead, and the tables `genesis`,
     /// `genesis_release_sums`, `min_generation` and `min_tcb.<product>` with bl, tee, snp,
     /// ucode and fmc on Turin.
     #[arg(long, verbatim_doc_comment)]
@@ -70,8 +70,11 @@ pub struct VerifyArgs {
 }
 
 pub fn run(command: Command) -> anyhow::Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
     let text = match command {
-        Command::Build(a) => build(&a)?,
+        Command::Build(a) => build(&a, now)?,
         Command::Assemble(a) => assemble(&a)?,
         Command::Verify(a) => verify(&a)?,
     };
@@ -127,13 +130,11 @@ fn date(unix: u64) -> String {
 /// A summary of the signed part for the human who approves it.
 fn summary(signed: &Signed, canonical: &[u8]) -> String {
     let mut text = format!("sequence        {}\n", signed.seq);
-    text += &match signed.not_after {
-        Some(end) => format!(
-            "NOT AFTER       {} (unix {end}). Clients refuse the document after this time\n",
-            date(end)
-        ),
-        None => "not after       none: the document never expires\n".to_owned(),
-    };
+    text += &format!(
+        "NOT AFTER       {} (unix {}). Clients refuse the document after this time\n",
+        date(signed.not_after),
+        signed.not_after
+    );
     for (series, hash) in &signed.genesis {
         text += &format!("genesis         series {series} {hash}\n");
     }
@@ -154,11 +155,18 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
     text
 }
 
-fn build(a: &BuildArgs) -> anyhow::Result<String> {
+fn build(a: &BuildArgs, now: u64) -> anyhow::Result<String> {
     let input = String::from_utf8(read(&a.input)?).context("the input is not text")?;
     let signed: Signed =
         toml::from_str(&input).with_context(|| format!("parse {}", a.input.display()))?;
     let canonical = signed.canonical_json()?;
+    ensure!(
+        signed.not_after <= now.saturating_add(trust::MAX_VALIDITY),
+        "not_after {} is more than {} days after now, {}: clients refuse it",
+        date(signed.not_after),
+        trust::MAX_VALIDITY / 86_400,
+        date(now)
+    );
     if let Some(previous) = &a.previous {
         let key = key(&a.public_key)?;
         let (bytes, previous, raw) = signed_of(previous)?;
@@ -233,6 +241,7 @@ mod tests {
 
     const INPUT: &str = r#"
 seq = 2
+not_after = 1800086400
 
 [genesis]
 a = "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
@@ -268,12 +277,15 @@ fmc = 1
 
         fn build(&self, input: &str, previous: Option<&str>) -> anyhow::Result<String> {
             std::fs::write(self.path("in.toml"), input).unwrap();
-            build(&BuildArgs {
-                input: self.path("in.toml"),
-                previous: previous.map(|p| self.path(p)),
-                public_key: previous.map(|_| self.pem.clone()),
-                out: self.dir.path().to_owned(),
-            })
+            build(
+                &BuildArgs {
+                    input: self.path("in.toml"),
+                    previous: previous.map(|p| self.path(p)),
+                    public_key: previous.map(|_| self.pem.clone()),
+                    out: self.dir.path().to_owned(),
+                },
+                NOW,
+            )
         }
 
         /// Signs `trust.tbs` as the key holder does, in DER, and assembles `out`.
@@ -311,7 +323,7 @@ fmc = 1
         );
         for want in [
             "sequence        2\n",
-            "not after       none: the document never expires\n",
+            "NOT AFTER       2027-01-16T08:00:00Z (unix 1800086400)",
             "min generation  series a 1\n",
             &format!(
                 "sha512          {}\n",
@@ -351,8 +363,10 @@ fmc = 1
         let bench = Bench::new();
         bench.build(INPUT, None).unwrap();
         bench.assemble("live.json").unwrap();
-        // A higher sequence that keeps everything passes, with any expiry.
-        let next = INPUT.replace("seq = 2", "seq = 3\nnot_after = 1800000000");
+        // A higher sequence that keeps everything passes, with any expiry in the window.
+        let next = INPUT
+            .replace("seq = 2", "seq = 3")
+            .replace("1800086400", "1800000000");
         let text = bench.build(&next, Some("live.json")).unwrap();
         assert!(
             text.contains("NOT AFTER       2027-01-15T08:00:00Z (unix 1800000000)"),
@@ -421,12 +435,15 @@ fmc = 1
         // A build without a key refuses `--previous` when no key is named.
         if crate::kbs::domain::OFFICIAL.approval_key.is_none() {
             std::fs::write(bench.path("in.toml"), &next).unwrap();
-            let err = build(&BuildArgs {
-                input: bench.path("in.toml"),
-                previous: Some(bench.path("live.json")),
-                public_key: None,
-                out: bench.dir.path().to_owned(),
-            })
+            let err = build(
+                &BuildArgs {
+                    input: bench.path("in.toml"),
+                    previous: Some(bench.path("live.json")),
+                    public_key: None,
+                    out: bench.dir.path().to_owned(),
+                },
+                NOW,
+            )
             .unwrap_err();
             assert!(format!("{err:#}").contains("pass --public-key"), "{err:#}");
         }
@@ -449,14 +466,8 @@ fmc = 1
             let want = "genesis_release_sums of series a is changed or missing";
             assert!(format!("{err:#}").contains(want), "{err:#}");
         }
-        // The latest expiry prints, and a later one is refused before any summary.
-        let last = INPUT.replace("seq = 2", "seq = 3\nnot_after = 253402300799");
-        let text = bench.build(&last, None).unwrap();
-        assert!(
-            text.contains("NOT AFTER       9999-12-31T23:59:59Z"),
-            "{text}"
-        );
-        let late = INPUT.replace("seq = 2", "seq = 3\nnot_after = 18446744073709551615");
+        // An expiry past the year 9999 is refused before any summary.
+        let late = INPUT.replace("1800086400", "18446744073709551615");
         assert!(bench.build(&late, None).is_err());
         // An input with an unknown key or a bad value writes nothing new.
         assert!(bench.build(&format!("{INPUT}\n[extra]\n"), None).is_err());
@@ -465,5 +476,24 @@ fmc = 1
                 .build(&INPUT.replace("seq = 2", "seq = 0"), None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn the_tool_writes_an_end_within_the_window_only() {
+        let bench = Bench::new();
+        let open = INPUT.replace("not_after = 1800086400\n", "");
+        let err = bench.build(&open, None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("missing field `not_after`"),
+            "{err:#}"
+        );
+        let end = |at: u64| INPUT.replace("1800086400", &at.to_string());
+        bench.build(&end(NOW + trust::MAX_VALIDITY), None).unwrap();
+        let err = bench
+            .build(&end(NOW + trust::MAX_VALIDITY + 1), None)
+            .unwrap_err();
+        let want = "not_after 2027-04-15T08:00:01Z is more than 90 days after now, \
+                    2027-01-15T08:00:00Z";
+        assert!(format!("{err:#}").contains(want), "{err:#}");
     }
 }
