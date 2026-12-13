@@ -374,6 +374,9 @@ async fn check(
             "the KBS answered 404 for {method} {what}: this KBS release may not accept writes \
              or this resource type"
         ),
+        StatusCode::BAD_REQUEST if kind == Kind::ImageKey => {
+            bail!("the KBS refused {what}: an image key is exactly {IMAGE_KEY_LEN} bytes")
+        }
         StatusCode::BAD_REQUEST => bail!("the KBS refused {what}: the value is empty"),
         StatusCode::PAYLOAD_TOO_LARGE => {
             bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
