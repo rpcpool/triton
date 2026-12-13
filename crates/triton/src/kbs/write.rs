@@ -62,6 +62,7 @@ pub struct Resource {
 #[derive(Deserialize)]
 struct List {
     resources: Vec<Resource>,
+    next: Option<String>,
 }
 
 /// Resource names: `[a-z0-9][a-z0-9._-]{0,62}`.
@@ -261,11 +262,37 @@ impl Writer {
 
     /// The names of every resource the owner stored.
     pub async fn list(&self, ticket: &str, owner: &str) -> anyhow::Result<Vec<Resource>> {
-        let path = resource_path(owner, None)?;
-        let resp = self.send(Method::GET, &path, ticket, None).await?;
-        let body = check(resp, Method::GET, Kind::Secret, "").await?;
-        let list: List = serde_json::from_slice(&body).context("decode the KBS resource list")?;
-        Ok(list.resources)
+        let base_path = resource_path(owner, None)?;
+        let mut after: Option<String> = None;
+        let mut resources = Vec::new();
+        loop {
+            let path = after.as_ref().map_or_else(
+                || base_path.clone(),
+                |cursor| format!("{base_path}?after={cursor}"),
+            );
+            let resp = self.send(Method::GET, &path, ticket, None).await?;
+            let body = check(resp, Method::GET, Kind::Secret, "").await?;
+            let page: List =
+                serde_json::from_slice(&body).context("decode the KBS resource list")?;
+            let Some(next) = page.next else {
+                resources.extend(page.resources);
+                return Ok(resources);
+            };
+            let cursor = next
+                .split_once('/')
+                .filter(|(kind, tag)| valid_name(kind) && valid_name(tag));
+            let last = page
+                .resources
+                .last()
+                .map(|r| (r.kind.as_str(), r.tag.as_str()));
+            let previous = after.as_deref().and_then(|s| s.split_once('/'));
+            ensure!(
+                cursor.is_some() && cursor == last && cursor > previous,
+                "the KBS returned an invalid resource list cursor"
+            );
+            resources.extend(page.resources);
+            after = Some(next);
+        }
     }
 
     async fn send(
@@ -743,6 +770,51 @@ mod tests {
         );
         assert!(w.delete(&t, A, Kind::Secret, "db").await.unwrap());
         assert!(!w.delete(&t, A, Kind::Secret, "db").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn list_follows_pages_and_rejects_a_repeated_cursor() {
+        use axum::extract::RawQuery;
+        use serde_json::json;
+
+        let first = json!({"resources": [{"type": "a", "tag": "db"}], "next": "a/db"});
+        let second = json!({"resources": [{"type": "a.b", "tag": "db"}], "next": "a.b/db"});
+        let last = json!({"resources": [{"type": "secret", "tag": "x"}]});
+        let app = axum::Router::new().fallback(move |RawQuery(query): RawQuery| {
+            let page = match query.as_deref() {
+                None => first.clone(),
+                Some("after=a/db") => second.clone(),
+                Some("after=a.b/db") => last.clone(),
+                _ => panic!("unexpected query {query:?}"),
+            };
+            async move { axum::Json(page) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let ticket = double::ticket(A);
+        let resources = writer.list(&ticket, A).await.unwrap();
+        assert_eq!(
+            resources
+                .iter()
+                .map(|r| r.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "a.b", "secret"]
+        );
+
+        let app = axum::Router::new().fallback(|| async {
+            axum::Json(json!({"resources": [{"type": "a", "tag": "db"}], "next": "a/db"}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let error = tokio::time::timeout(Duration::from_secs(5), writer.list(&ticket, A))
+            .await
+            .expect("the list kept following the repeated cursor")
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid resource list cursor"));
     }
 
     #[tokio::test]

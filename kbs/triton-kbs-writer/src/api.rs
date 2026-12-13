@@ -9,7 +9,7 @@ use triton_kbs_sandbox::console;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
@@ -71,15 +71,36 @@ pub fn tag_ok(tag: &str) -> bool {
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct Name {
     #[serde(rename = "type")]
     pub kind: String,
     pub tag: String,
 }
 
+impl Name {
+    fn from_cursor(cursor: &str) -> Option<Self> {
+        let (kind, tag) = cursor
+            .split_once('/')
+            .or_else(|| cursor.split_once("%2F"))
+            .or_else(|| cursor.split_once("%2f"))?;
+        (tag_ok(kind) && tag_ok(tag)).then(|| Self {
+            kind: kind.into(),
+            tag: tag.into(),
+        })
+    }
+
+    pub(crate) fn cursor(&self) -> String {
+        format!("{}/{}", self.kind, self.tag)
+    }
+}
+
 #[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct List {
     pub resources: Vec<Name>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 pub struct App {
@@ -266,6 +287,7 @@ type Failure = Box<dyn std::fmt::Display + Send>;
 async fn list(
     State(app): State<Arc<App>>,
     owner: Result<Path<String>, PathRejection>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let Ok(Path(owner)) = owner else {
@@ -278,15 +300,21 @@ async fn list(
         Ok(t) => t,
         Err(denied) => return denied.respond("list", &owner, None),
     };
-    // Trustee lists the names of every owner. The client reads them as a stream and keeps
-    // the names of this owner.
-    match app.trustee.names(&owner, (app.clock)()).await {
-        Ok(mut resources) => {
-            resources.sort();
-            resources.dedup();
-            let (n, s) = (resources.len(), StatusCode::OK);
+    let after = if let Some(query) = query {
+        let Some(after) = query.strip_prefix("after=").and_then(Name::from_cursor) else {
+            let s = StatusCode::BAD_REQUEST;
+            audit("list", &owner, None, 0, &ticket.jti, None, s);
+            return s.into_response();
+        };
+        Some(after)
+    } else {
+        None
+    };
+    match app.trustee.names(&owner, after, (app.clock)()).await {
+        Ok(page) => {
+            let (n, s) = (page.resources.len(), StatusCode::OK);
             audit("list", &owner, None, n, &ticket.jti, None, s);
-            axum::Json(List { resources }).into_response()
+            axum::Json(page).into_response()
         }
         Err(e) => {
             let s = StatusCode::BAD_GATEWAY;

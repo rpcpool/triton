@@ -39,6 +39,7 @@ struct Fake {
     calls: Vec<(Method, String, bool)>,
     /// Answers the name list with 500, as Trustee does when its store cannot list.
     list_fails: bool,
+    list_reverse: bool,
     /// Answers every write and delete with 500 and changes nothing.
     writes_fail: bool,
     /// Answers every write and delete with this status and changes nothing.
@@ -180,7 +181,10 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
         (_, _) if !admin => (StatusCode::UNAUTHORIZED, Bytes::new()),
         (Method::GET, None) if rest == Some("") && fake.list_fails => failed,
         (Method::GET, None) if rest == Some("") => {
-            let names: Vec<&String> = fake.store.keys().collect();
+            let mut names: Vec<&String> = fake.store.keys().collect();
+            if fake.list_reverse {
+                names.reverse();
+            }
             (StatusCode::OK, serde_json::to_vec(&names).unwrap().into())
         }
         (Method::POST | Method::DELETE, Some(_)) if fake.writes_fail => failed,
@@ -325,8 +329,16 @@ impl Harness {
     }
 
     async fn list(&self, owner: &str) -> Answer {
+        self.list_after(owner, None).await
+    }
+
+    async fn list_after(&self, owner: &str, after: Option<&str>) -> Answer {
         let auth = bearer(owner);
-        let p = format!("/triton/v1/resource/{owner}");
+        let mut p = format!("/triton/v1/resource/{owner}");
+        if let Some(after) = after {
+            p.push_str("?after=");
+            p.push_str(after);
+        }
         call(self.writer, "GET", &p, Some(&auth), b"").await
     }
 
@@ -549,42 +561,71 @@ async fn a_change_over_the_bound_gets_503() {
     h.check_calls();
 }
 
-/// The list holds at most `MAX_LIST` bytes, which is the largest answer that the proxy
-/// passes. An owner with more names gets 502 for the list, and the puts still get 204.
 #[tokio::test]
-async fn a_list_over_the_bound_is_502() {
+async fn a_large_list_fits_in_bounded_pages() {
     let h = harness().await;
     let long = "t".repeat(59);
+    let want: Vec<_> = (0..8000)
+        .map(|i| Name {
+            kind: format!("{i:04}{long}"),
+            tag: format!("{i:04}{long}"),
+        })
+        .collect();
     {
         let mut fake = h.fake();
         // 7133 names of the longest type and tag make a list of 1,048,566 bytes.
-        for i in 0..7133 {
-            let name = format!("{TEST_OWNER}/{i:04}{long}/{i:04}{long}");
-            fake.store.insert(name, vec![1]);
+        for name in &want[..7133] {
+            fake.store
+                .insert(format!("{TEST_OWNER}/{}", name.cursor()), vec![1]);
         }
-        // The names of another owner take no part.
         for i in 0..2000 {
             fake.store
                 .insert(format!("{OTHER_OWNER}/secret/{i:04}{long}"), vec![1]);
         }
     }
-    let a = h.list(TEST_OWNER).await;
-    assert_eq!((a.status, a.body.len()), (200, 1_048_566));
+    let answer = h.list(TEST_OWNER).await;
+    assert_eq!((answer.status, answer.body.len()), (200, 1_048_566));
+    let page: List = serde_json::from_str(&answer.body).unwrap();
+    assert_eq!(page.resources, want[..7133]);
+    assert!(page.next.is_none());
+
     assert_eq!(
-        h.put_as(
-            TEST_OWNER,
-            &format!("7133{long}"),
-            &format!("7133{long}"),
-            b"v"
-        )
-        .await,
+        h.put_as(TEST_OWNER, &want[7133].kind, &want[7133].tag, b"v")
+            .await,
         204
     );
-    let a = h.list(TEST_OWNER).await;
-    assert_eq!((a.status, a.body.len()), (502, 0));
-    assert_eq!(h.put("more", b"v").await, 204);
-    assert_eq!(h.list(OTHER_OWNER).await.status, 200);
-    assert_eq!(MAX_LIST, 1024 * 1024);
+    {
+        let mut fake = h.fake();
+        for name in &want[7134..] {
+            fake.store
+                .insert(format!("{TEST_OWNER}/{}", name.cursor()), vec![1]);
+        }
+        fake.list_reverse = true;
+    }
+    let answer = h.list(TEST_OWNER).await;
+    assert_eq!(answer.status, 200);
+    assert!(answer.body.len() <= MAX_LIST);
+    let first: List = serde_json::from_str(&answer.body).unwrap();
+    let next = first.next.unwrap();
+    assert_eq!(next, first.resources.last().unwrap().cursor());
+    h.fake().list_reverse = false;
+    assert_eq!(answer.body, h.list(TEST_OWNER).await.body);
+    let encoded_next = next.replace('/', "%2F");
+    let answer = h.list_after(TEST_OWNER, Some(&encoded_next)).await;
+    assert_eq!(answer.status, 200);
+    assert!(answer.body.len() <= MAX_LIST);
+    let second: List = serde_json::from_str(&answer.body).unwrap();
+    assert!(second.next.is_none());
+    let actual: Vec<_> = first
+        .resources
+        .into_iter()
+        .chain(second.resources)
+        .collect();
+    assert_eq!(actual, want);
+    assert_eq!(
+        h.list_after(TEST_OWNER, Some("secret/../x")).await.status,
+        400
+    );
     h.check_calls();
 }
 
@@ -821,6 +862,11 @@ async fn the_list_is_the_owners_part_of_trustees_list() {
         }
         for odd in ["Secret/x", "secret/X", "secret/a/b", "secret"] {
             fake.store.insert(format!("{TEST_OWNER}/{odd}"), vec![1]);
+        }
+        for i in 0..8000 {
+            let long = "t".repeat(58);
+            fake.store
+                .insert(format!("{TEST_OWNER}/X{i:04}{long}/x{i:04}{long}"), vec![1]);
         }
         fake.list_pieces = Some(4096);
     }

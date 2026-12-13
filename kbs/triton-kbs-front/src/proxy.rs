@@ -44,7 +44,7 @@ pub struct Limits {
     pub max_request_body: usize,
     /// The largest request body for the writer: one resource value.
     pub max_writer_body: usize,
-    /// The largest Trustee response body. Larger bodies get 502.
+    /// The largest upstream response body. Larger bodies get 502.
     pub max_response_body: usize,
     /// Requests in flight to Trustee. The rest get 503. A request takes a slot only after its
     /// body has arrived.
@@ -135,12 +135,8 @@ pub fn allowed(method: &Method, uri: &Uri) -> bool {
     false
 }
 
-/// The writer API: `GET /triton/v1/resource/<owner>` and `PUT` or `DELETE`
-/// `/triton/v1/resource/<owner>/<type>/<tag>`. The writer checks the names itself.
+/// Allows the writer list, put and delete paths. Only the list takes a cursor.
 pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
-    if uri.query().is_some() {
-        return false;
-    }
     let Some(rest) = uri.path().strip_prefix("/triton/v1/resource/") else {
         return false;
     };
@@ -149,10 +145,21 @@ pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
         return false;
     }
     match parts.len() {
-        1 => *method == Method::GET,
-        3 => *method == Method::PUT || *method == Method::DELETE,
+        1 => *method == Method::GET && uri.query().is_none_or(list_query_allowed),
+        3 => uri.query().is_none() && (*method == Method::PUT || *method == Method::DELETE),
         _ => false,
     }
+}
+
+fn list_query_allowed(query: &str) -> bool {
+    let Some(cursor) = query.strip_prefix("after=") else {
+        return false;
+    };
+    cursor
+        .split_once('/')
+        .or_else(|| cursor.split_once("%2F"))
+        .or_else(|| cursor.split_once("%2f"))
+        .is_some_and(|(kind, tag)| [kind, tag].iter().all(|s| s.len() <= 63 && segment_ok(s)))
 }
 
 fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[header::HeaderName]) {
@@ -276,12 +283,12 @@ async fn relay(
     let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
         return Err(refused(StatusCode::SERVICE_UNAVAILABLE));
     };
-    let Ok(uri) = Uri::builder().path_and_query(parts.uri.path()).build() else {
+    let Some(path_and_query) = parts.uri.path_and_query().cloned() else {
         return Err(refused(StatusCode::BAD_REQUEST));
     };
     let mut request = Request::new(Body::from(body));
     *request.method_mut() = parts.method;
-    *request.uri_mut() = uri;
+    *request.uri_mut() = path_and_query.into();
     copy_headers(&parts.headers, request.headers_mut(), &REQUEST_HEADERS);
     if let Some(Ok(id)) = writer_request.map(HeaderValue::from_str) {
         request.headers_mut().insert(WRITER_REQUEST_ID, id);
@@ -387,6 +394,10 @@ mod tests {
     fn only_the_writer_api_reaches_the_writer() {
         assert!(writer(Method::GET, &format!("/triton/v1/resource/{OWNER}")));
         assert!(writer(
+            Method::GET,
+            &format!("/triton/v1/resource/{OWNER}?after=secret%2Fa.b")
+        ));
+        assert!(writer(
             Method::PUT,
             &format!("/triton/v1/resource/{OWNER}/secret/a.b")
         ));
@@ -407,6 +418,29 @@ mod tests {
                 format!("/triton/v1/resource/{OWNER}/secret/a?x=1"),
             ),
             (Method::GET, format!("/triton/v1/resource/{OWNER}?x=1")),
+            (
+                Method::GET,
+                format!("/triton/v1/resource/{OWNER}?after=secret/"),
+            ),
+            (
+                Method::GET,
+                format!("/triton/v1/resource/{OWNER}?after=secret/a&x=1"),
+            ),
+            (
+                Method::GET,
+                format!("/triton/v1/resource/{OWNER}?after=secret/a/b"),
+            ),
+            (
+                Method::GET,
+                format!(
+                    "/triton/v1/resource/{OWNER}?after=secret/{}",
+                    "a".repeat(64)
+                ),
+            ),
+            (
+                Method::DELETE,
+                format!("/triton/v1/resource/{OWNER}/secret/a?after=secret/a"),
+            ),
             (Method::PUT, format!("/triton/v1/resource/{OWNER}/secret")),
             (
                 Method::PUT,
@@ -569,6 +603,9 @@ mod tests {
     async fn the_writer_api_goes_to_the_writer() {
         use axum::extract::Request as Req;
         async fn named(name: &'static str, req: Req) -> String {
+            if let Some(query) = req.uri().query() {
+                return format!("{name} {query}");
+            }
             let len = to_bytes(req.into_body(), 1 << 20).await.unwrap().len();
             format!("{name} {len}")
         }
@@ -610,6 +647,13 @@ mod tests {
         assert!(r.starts_with("HTTP/1.1 413"), "{r}");
         let r = call("GET", format!("/triton/v1/resource/{OWNER}"), 0).await;
         assert!(r.ends_with("writer 0"), "{r}");
+        let r = call(
+            "GET",
+            format!("/triton/v1/resource/{OWNER}?after=secret/a.b"),
+            0,
+        )
+        .await;
+        assert!(r.ends_with("writer after=secret/a.b"), "{r}");
         let r = call("POST", "/kbs/v0/auth".into(), 10).await;
         assert!(r.ends_with("trustee 10"), "{r}");
         // The reserved handoff and chain paths get 404 here and reach neither upstream.
