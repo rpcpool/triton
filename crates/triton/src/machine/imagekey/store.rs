@@ -531,6 +531,7 @@ pub(super) mod tests {
 
     pub const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
 
+    #[cfg(unix)]
     thread_local! {
         /// The folders that `sync_dirs` synced on this thread.
         pub static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -643,8 +644,11 @@ pub(super) mod tests {
         sync_dirs(&dir, &[dir.clone(), root.path().join("a")]).unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_lock_syncs_the_folders_that_it_creates() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("r").join("s");
         SYNCED.with(|s| s.borrow_mut().clear());
@@ -654,15 +658,11 @@ pub(super) mod tests {
         for parent in [tmp.path().to_owned(), tmp.path().join("r"), root.clone()] {
             assert!(synced.contains(&parent), "{parent:?} in {synced:?}");
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(root.join(A))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o700);
-        }
+        let mode = std::fs::metadata(root.join(A))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
         // The save path then finds the folders and syncs the one that holds the key.
         SYNCED.with(|s| s.borrow_mut().clear());
         let path = key_path(&root, A, "default").unwrap();

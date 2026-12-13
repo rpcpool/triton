@@ -1,14 +1,12 @@
 //! The writer's own sandbox, on top of the one that the key holder starts it in. After its
-//! start the writer reaches its index directory and Trustee's port and nothing else, and it
-//! makes only the system calls of [`calls`].
-
-use std::os::fd::BorrowedFd;
+//! start the writer reaches Trustee's port and no file, and it makes only the system calls of
+//! [`calls`].
 
 use triton_kbs_sandbox::fence::Rules;
-use triton_kbs_sandbox::filter::{self, Call, Filter, call};
+use triton_kbs_sandbox::filter::{self, Call, Filter};
 
-/// The Landlock rules after the start: the index directory and a TCP connection to Trustee.
-/// The admin key is read and the listener is bound before, so neither is here.
+/// The Landlock rules after the start: a TCP connection to Trustee and no path. The admin key
+/// is read and the listener is bound before, so neither is here.
 pub fn rules() -> Rules {
     Rules {
         connect: vec![crate::TRUSTEE.port()],
@@ -16,33 +14,14 @@ pub fn rules() -> Rules {
     }
 }
 
-/// Enters [`rules`] with `index` as the one directory. Call it before any other thread starts.
-pub fn fence(index: BorrowedFd<'_>) -> std::io::Result<()> {
-    rules()
-        .build_with(&[index])
-        .map_err(std::io::Error::other)?
-        .enter()
+/// Enters [`rules`]. Call it before any other thread starts.
+pub fn fence() -> std::io::Result<()> {
+    rules().build().map_err(std::io::Error::other)?.enter()
 }
 
-/// The system calls of the running writer: [`filter::runtime`] and the calls of the index,
-/// which opens, lists, makes and removes entries under directory descriptors.
+/// The system calls of the running writer: [`filter::runtime`] and no file call.
 pub fn calls() -> Vec<Call> {
-    let mut calls = filter::runtime();
-    calls.extend(
-        [
-            libc::SYS_openat,
-            libc::SYS_mkdirat,
-            libc::SYS_unlinkat,
-            libc::SYS_getdents64,
-            libc::SYS_fsync,
-            libc::SYS_syncfs,
-            libc::SYS_fstat,
-            libc::SYS_newfstatat,
-            libc::SYS_statx,
-        ]
-        .map(call),
-    );
-    calls
+    filter::runtime()
 }
 
 /// Puts every thread under the allow filter of [`calls`]. Any other call kills the writer.

@@ -1,5 +1,5 @@
-//! The API address, the token, the KBS series and the KBS genesis pins. The token comes from `TRITON_TOKEN` or
-//! the config file.
+//! The API address, the token and the KBS series. The token comes from `TRITON_TOKEN` or the
+//! config file. A KBS genesis pin comes only from the signed trust document.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -43,9 +43,11 @@ pub struct File {
     pub token: Option<String>,
     /// The KBS series label that commands use without `--series`.
     pub kbs_series: Option<String>,
-    /// The pinned KBS genesis hashes that `triton kbs verify` requires, by series label.
-    pub kbs_genesis: Option<crate::kbs::series::Pins>,
 }
+
+/// The message after the path of a config file that still holds a genesis pin.
+const OLD_PIN: &str = " holds kbs_genesis, and triton takes a KBS genesis pin only from the signed \
+    trust document. Remove kbs_genesis from the file";
 
 /// `$XDG_CONFIG_HOME/triton/config.toml`, or `~/.config/triton/config.toml`.
 pub fn path() -> anyhow::Result<PathBuf> {
@@ -63,7 +65,14 @@ pub fn load(path: &Path) -> anyhow::Result<File> {
     };
     check_mode(path)?;
     // The message leaves out the source line, so a malformed token never reaches the terminal.
-    toml::from_str(&text).map_err(|e| anyhow::anyhow!("parse {}: {}", path.display(), e.message()))
+    toml::from_str(&text).map_err(|e| {
+        let old = toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("kbs_genesis"));
+        if old {
+            anyhow::anyhow!("{}{OLD_PIN}", path.display())
+        } else {
+            anyhow::anyhow!("parse {}: {}", path.display(), e.message())
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -140,6 +149,33 @@ mod tests {
         assert_eq!(token(None, &file, p).unwrap().expose(), "from-file");
         let err = token(None, &File::default(), p).unwrap_err().to_string();
         assert!(err.contains("TRITON_TOKEN"), "{err}");
+    }
+
+    #[test]
+    fn a_file_with_a_genesis_pin_is_refused_with_the_key_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let pin = "aa".repeat(64);
+        for text in [
+            format!("token = \"s3cret\"\n[kbs_genesis]\na = \"{pin}\"\n"),
+            format!("token = \"s3cret\"\nkbs_genesis = \"{pin}\"\n"),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(&path, mode).unwrap();
+            }
+            let err = load(&path).unwrap_err().to_string();
+            assert_eq!(err, format!("{}{OLD_PIN}", path.display()));
+            assert!(!err.contains("s3cret"), "{err}");
+        }
+        // Another unknown key keeps the parse message.
+        std::fs::write(&path, "kbs_pin = \"x\"\n").unwrap();
+        let err = load(&path).unwrap_err().to_string();
+        assert!(err.starts_with("parse "), "{err}");
+        assert!(err.contains("unknown field `kbs_pin`"), "{err}");
     }
 
     #[test]

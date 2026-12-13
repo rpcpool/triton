@@ -63,6 +63,7 @@ pub struct Resource {
 #[derive(Deserialize)]
 struct List {
     resources: Vec<Resource>,
+    next: Option<String>,
 }
 
 /// Resource names: `[a-z0-9][a-z0-9._-]{0,62}`.
@@ -250,11 +251,37 @@ impl Writer {
 
     /// The names of every resource the owner stored.
     pub async fn list(&self, ticket: &str, owner: &str) -> anyhow::Result<Vec<Resource>> {
-        let path = resource_path(owner, None)?;
-        let resp = self.send(Method::GET, &path, ticket, None).await?;
-        let body = check(resp, Method::GET, Kind::Secret, "").await?;
-        let list: List = serde_json::from_slice(&body).context("decode the KBS resource list")?;
-        Ok(list.resources)
+        let base_path = resource_path(owner, None)?;
+        let mut after: Option<String> = None;
+        let mut resources = Vec::new();
+        loop {
+            let path = after.as_ref().map_or_else(
+                || base_path.clone(),
+                |cursor| format!("{base_path}?after={cursor}"),
+            );
+            let resp = self.send(Method::GET, &path, ticket, None).await?;
+            let body = check(resp, Method::GET, Kind::Secret, "").await?;
+            let page: List =
+                serde_json::from_slice(&body).context("decode the KBS resource list")?;
+            let Some(next) = page.next else {
+                resources.extend(page.resources);
+                return Ok(resources);
+            };
+            let cursor = next
+                .split_once('/')
+                .filter(|(kind, tag)| valid_name(kind) && valid_name(tag));
+            let last = page
+                .resources
+                .last()
+                .map(|r| (r.kind.as_str(), r.tag.as_str()));
+            let previous = after.as_deref().and_then(|s| s.split_once('/'));
+            ensure!(
+                cursor.is_some() && cursor == last && cursor > previous,
+                "the KBS returned an invalid resource list cursor"
+            );
+            resources.extend(page.resources);
+            after = Some(next);
+        }
     }
 
     async fn send(
@@ -303,6 +330,18 @@ impl std::fmt::Display for Unconfirmed {
 }
 
 impl std::error::Error for Unconfirmed {}
+
+/// The KBS answered 503 to a change: it had too many changes in flight and did nothing.
+#[derive(Debug)]
+pub struct Busy(String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// A change that was sent and got no answer. The KBS can still apply it after this run.
 #[derive(Debug)]
@@ -363,9 +402,10 @@ async fn check(
              the type and the name must match [a-z0-9][a-z0-9._-]{{0,62}}, and the owner must \
              be a lowercase UUID"
         ),
-        StatusCode::PAYLOAD_TOO_LARGE => {
-            bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
-        }
+        StatusCode::PAYLOAD_TOO_LARGE => bail!(
+            "the KBS refused {what} with HTTP 413 (Payload Too Large). The maximum value size is {} KiB",
+            MAX_VALUE / 1024
+        ),
         StatusCode::BAD_GATEWAY if method == Method::GET => {
             bail!("the KBS could not list your resources. Run the command again")
         }
@@ -377,6 +417,14 @@ async fn check(
         StatusCode::BAD_GATEWAY => Err(Unconfirmed(format!(
             "{method} {what}: the KBS did not confirm the write; the value may or may not be \
              stored; run the command again"
+        ))
+        .into()),
+        StatusCode::SERVICE_UNAVAILABLE if method == Method::DELETE => Err(Busy(format!(
+            "{method} {what}: the KBS is busy and deleted nothing; run the command again"
+        ))
+        .into()),
+        StatusCode::SERVICE_UNAVAILABLE if method == Method::PUT => Err(Busy(format!(
+            "{method} {what}: the KBS is busy and stored nothing; run the command again"
         ))
         .into()),
         s => bail!("{method} {what}: the KBS answered with the unexpected status {s}"),
@@ -503,9 +551,11 @@ pub(crate) mod double {
     /// The PUTs that reached the double, as `(type, tag, value)`.
     pub(crate) type Puts = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 
-    /// The next PUTs that answer 502, whether such a PUT stores its value anyway, and every PUT.
+    /// The next PUTs that answer 502, whether such a PUT stores its value anyway, the next PUTs
+    /// that answer 503 and store nothing, and every PUT.
     #[derive(Clone, Default)]
     pub(crate) struct Faults {
+        pub(crate) busy: Arc<AtomicUsize>,
         pub(crate) bad_gateway: Arc<AtomicUsize>,
         pub(crate) lands: Arc<AtomicBool>,
         pub(crate) puts: Puts,
@@ -582,6 +632,12 @@ pub(crate) mod double {
                             return Err(StatusCode::PAYLOAD_TOO_LARGE);
                         }
                         let f = &d.faults;
+                        let busy = f
+                            .busy
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+                        if busy.is_ok() {
+                            return Err(StatusCode::SERVICE_UNAVAILABLE);
+                        }
                         let put = (k.clone(), t.clone(), body.to_vec());
                         f.puts.lock().unwrap().push(put);
                         let mut store = d.store.lock().unwrap();
@@ -738,6 +794,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_follows_pages_and_rejects_a_repeated_cursor() {
+        use axum::extract::RawQuery;
+        use serde_json::json;
+
+        let first = json!({"resources": [{"type": "a", "tag": "db"}], "next": "a/db"});
+        let second = json!({"resources": [{"type": "a.b", "tag": "db"}], "next": "a.b/db"});
+        let last = json!({"resources": [{"type": "secret", "tag": "x"}]});
+        let app = axum::Router::new().fallback(move |RawQuery(query): RawQuery| {
+            let page = match query.as_deref() {
+                None => first.clone(),
+                Some("after=a/db") => second.clone(),
+                Some("after=a.b/db") => last.clone(),
+                _ => panic!("unexpected query {query:?}"),
+            };
+            async move { axum::Json(page) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let ticket = double::ticket(A);
+        let resources = writer.list(&ticket, A).await.unwrap();
+        assert_eq!(
+            resources
+                .iter()
+                .map(|r| r.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "a.b", "secret"]
+        );
+
+        let app = axum::Router::new().fallback(|| async {
+            axum::Json(json!({"resources": [{"type": "a", "tag": "db"}], "next": "a/db"}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let error = tokio::time::timeout(Duration::from_secs(5), writer.list(&ticket, A))
+            .await
+            .expect("the list kept following the repeated cursor")
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid resource list cursor"));
+    }
+
+    #[tokio::test]
     async fn writer_errors_are_plain() {
         let (w, _) = double::writer().await;
         let e = w
@@ -859,9 +960,6 @@ mod tests {
         let w = answering(404).await;
         let e = put(&w).await.unwrap_err().to_string();
         assert!(e.contains("outside what the KBS accepts"), "{e}");
-        let e = answering(413).await;
-        let e = put(&e).await.unwrap_err().to_string();
-        assert!(e.contains("larger than 262144 bytes"), "{e}");
         // A 502 leaves the outcome open for a change, and is a plain error for a list.
         let w = answering(502).await;
         let e = put(&w).await.unwrap_err();
@@ -872,7 +970,20 @@ mod tests {
         assert!(e.to_string().contains("did not confirm the delete"), "{e}");
         let e = w.list(&t, A).await.unwrap_err();
         assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
-        for other in [400, 409, 412, 500, 503] {
+        // A 503 means nothing happened, for a PUT and for a DELETE.
+        let w = answering(503).await;
+        let e = put(&w).await.unwrap_err();
+        assert!(e.is::<Busy>() && !e.is::<Unconfirmed>(), "{e:#}");
+        assert!(e.to_string().contains("busy and stored nothing"), "{e}");
+        let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
+        assert!(e.is::<Busy>(), "{e:#}");
+        assert!(e.to_string().contains("busy and deleted nothing"), "{e}");
+        let e = w.list(&t, A).await.unwrap_err();
+        assert!(
+            !e.is::<Busy>() && e.to_string().contains("unexpected status"),
+            "{e:#}"
+        );
+        for other in [400, 409, 412, 500] {
             let e = put(&answering(other).await).await.unwrap_err().to_string();
             assert!(e.contains("unexpected status"), "{other}: {e}");
         }
@@ -908,12 +1019,40 @@ mod tests {
             let e = w.list(&t, other).await.unwrap_err();
             assert!(e.to_string().contains("lowercase UUID"), "{e}");
         }
-        // The largest value passes the local check.
-        let e = w
-            .put(&t, A, Kind::Secret, "db", vec![0u8; MAX_VALUE])
+    }
+
+    #[tokio::test]
+    async fn put_sends_a_256_kib_value() {
+        let (writer, store) = double::writer().await;
+        let value = vec![0xAB; 256 * 1024];
+        writer
+            .put(&double::ticket(A), A, Kind::Secret, "db", value.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
+            value
+        );
+    }
+
+    #[tokio::test]
+    async fn put_reports_the_kbs_http_413() {
+        let app = axum::Router::new().route(
+            "/triton/v1/resource/{owner}/secret/db",
+            axum::routing::put(|| async { StatusCode::PAYLOAD_TOO_LARGE }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let error = writer
+            .put(&double::ticket(A), A, Kind::Secret, "db", vec![1])
             .await
             .unwrap_err();
-        assert!(e.to_string().contains("PUT"), "{e}");
+        assert_eq!(
+            error.to_string(),
+            "the KBS refused secret db with HTTP 413 (Payload Too Large). The maximum value size is 256 KiB"
+        );
     }
 
     #[test]

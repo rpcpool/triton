@@ -13,6 +13,7 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - A generation is one VM that holds the key of a series. Each handoff raises it by one.
 - Each series is served at `https://kbs-<series>.ontriton.io`. `triton kbs verify --series a` selects one.
 - The trust document at `https://kbs.ontriton.io/.well-known/triton-kbs/v1.json` names the current series. Its signed part holds the genesis hash of each series and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
+- The signed part of the trust document is the only source of a genesis pin. A `triton` build without an approval key cannot verify a KBS. A config file that still holds `kbs_genesis` is refused.
 - Each `triton` run reads and verifies the trust document again and uses only what it says. A build with an approval key stops when it cannot read the document. The client keeps no copy of it and no record of the generations it saw. Older builds wrote `trust/` and `<genesis>/generation.json` under `~/.local/share/triton/kbs/`. This build ignores them.
 
 ## Registry
@@ -51,6 +52,7 @@ triton machine image key list
 
 - The source is a local Docker image or an OCI layout. Run `docker pull` first to push a public image.
 - Push encrypts the layer contents. The manifest and the image config stay readable, including the entrypoint, the environment and the labels.
+- On Windows, encrypted push stops before it creates or uploads an image key.
 - Your image key is 32 random bytes. Your computer keeps it under a short name, `default` unless you pass `--image-key <name>`. A name has 1 to 46 characters of `a-z`, `0-9`, `.`, `_` and `-`, and starts with a letter or a digit.
 - Your computer keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux.
 - Without a credential store, as on a headless Linux server, push saves the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/default.key`. It prints a warning, because the file holds the key unencrypted.

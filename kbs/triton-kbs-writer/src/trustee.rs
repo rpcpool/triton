@@ -1,6 +1,7 @@
 //! The client for Trustee's admin resource API on loopback. It writes, deletes and lists names.
 //! It has no call that reads a resource value: Trustee serves values only to attested guests.
 
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -14,12 +15,15 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::admin::AdminKey;
-use crate::api::Resource;
+use crate::api::{List, MAX_LIST, Name, Resource};
 
 /// The largest answer to a write or a delete. Trustee answers both with an empty body.
 const MAX_REPLY: usize = 64 * 1024;
 /// The longest stored name that can be a writer resource: owner, type and tag with two `/`.
-const MAX_NAME: usize = 36 + 1 + 8 + 1 + 63;
+const MAX_NAME: usize = 36 + 1 + 63 + 1 + 63;
+// Entry sizes include a comma, so subtract the last comma from the envelope.
+const LIST_OVERHEAD: usize = r#"{"resources":[]}"#.len() - 1;
+const MAX_CURSOR_OVERHEAD: usize = r#","next":"""#.len() + 63 + 1 + 63;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -29,8 +33,6 @@ pub enum StoreError {
     Status(StatusCode),
     #[error("Trustee answered a bad name list")]
     BadList,
-    #[error("the index stopped taking names")]
-    Stopped,
 }
 
 pub struct Trustee {
@@ -55,7 +57,8 @@ impl Trustee {
         self
     }
 
-    /// Stores `value` under `resource`, replacing any stored value.
+    /// Stores `value` under `resource`, replacing any stored value. Trustee answers after
+    /// the value is on the disk.
     pub async fn put(&self, resource: &Resource, value: Bytes, now: i64) -> Result<(), StoreError> {
         self.call(Method::POST, &resource.trustee_path(), value, now, None)
             .await
@@ -73,36 +76,34 @@ impl Trustee {
         .await
     }
 
-    /// Sends every stored name to `names`, as Trustee lists them. Only [`crate::api::reconcile`]
-    /// calls this, when the writer starts. The answer is read as a stream, and the names of one
-    /// piece wait in memory until `names` takes them.
+    /// Streams Trustee's names into one bounded page for `owner`.
     pub async fn names(
         &self,
+        owner: &str,
+        after: Option<Name>,
         now: i64,
-        names: tokio::sync::mpsc::Sender<String>,
-    ) -> Result<(), StoreError> {
-        let mut filter = NameFilter::new("");
+    ) -> Result<List, StoreError> {
+        let mut filter = NameFilter::new(owner, after);
         self.call(
             Method::GET,
             "/kbs/v0/resource",
             Bytes::new(),
             now,
-            Some((&mut filter, &names)),
+            Some(&mut filter),
         )
         .await?;
-        filter.finish().map(drop)
+        filter.finish()
     }
 
-    /// Sends one admin request. With `names` the answer goes through the filter to the channel;
-    /// without, it is at most `MAX_REPLY` bytes and dropped. The time limit bounds the whole
-    /// call, or with `names` each wait for Trustee, so a slow index does not fail the list.
+    /// Sends one admin request. With `names` the answer goes through the filter; without, it
+    /// is at most `MAX_REPLY` bytes and dropped. The time limit bounds each wait for Trustee.
     async fn call(
         &self,
         method: Method,
         path: &str,
         body: Bytes,
         now: i64,
-        names: Option<(&mut NameFilter, &tokio::sync::mpsc::Sender<String>)>,
+        names: Option<&mut NameFilter>,
     ) -> Result<(), StoreError> {
         let request = Request::builder()
             .method(method)
@@ -131,7 +132,7 @@ impl Trustee {
     async fn send(
         &self,
         request: Request<Body>,
-        names: Option<(&mut NameFilter, &tokio::sync::mpsc::Sender<String>)>,
+        names: Option<&mut NameFilter>,
     ) -> Result<(), StoreError> {
         let err = |e: &dyn std::fmt::Display| StoreError::Unreachable(e.to_string());
         let tcp = self
@@ -152,7 +153,7 @@ impl Trustee {
                 return Err(StoreError::Status(response.status()));
             }
             let mut body = response.into_body();
-            let Some((filter, names)) = names else {
+            let Some(filter) = names else {
                 return to_bytes(Body::new(body), MAX_REPLY)
                     .await
                     .map(drop)
@@ -165,10 +166,6 @@ impl Trustee {
                 if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
                     filter.feed(data)?;
                 }
-                // The index takes the names at its own pace. Only the waits for Trustee have a limit.
-                for name in filter.take() {
-                    names.send(name).await.map_err(|_| StoreError::Stopped)?;
-                }
             }
             Ok(())
         }
@@ -178,12 +175,14 @@ impl Trustee {
     }
 }
 
-/// Reads a JSON array of strings in pieces and keeps the strings that start with a prefix:
-/// `<owner>/` for one owner, or nothing for every name. A string longer than a resource name
-/// is dropped as it is read.
-pub(crate) struct NameFilter {
+/// Reads a JSON array of stored names into a sorted page of valid names for the owner.
+struct NameFilter {
     prefix: String,
-    kept: Vec<String>,
+    after: Option<Name>,
+    kept: BTreeSet<Name>,
+    size: usize,
+    /// All names at or beyond this name belong to a later page.
+    first_excluded: Option<Name>,
     /// The bytes of the string being read. `None` between strings.
     name: Option<Vec<u8>>,
     /// The string being read cannot be a resource name: it has an escape or is too long.
@@ -194,16 +193,13 @@ pub(crate) struct NameFilter {
 }
 
 impl NameFilter {
-    /// A filter for the names of `owner`. An empty owner keeps every name.
-    pub(crate) fn new(owner: &str) -> Self {
-        let prefix = if owner.is_empty() {
-            String::new()
-        } else {
-            format!("{owner}/")
-        };
+    fn new(owner: &str, after: Option<Name>) -> Self {
         Self {
-            prefix,
-            kept: Vec::new(),
+            prefix: format!("{owner}/"),
+            after,
+            kept: BTreeSet::new(),
+            size: LIST_OVERHEAD,
+            first_excluded: None,
             name: None,
             skip: false,
             escape: false,
@@ -212,7 +208,7 @@ impl NameFilter {
         }
     }
 
-    pub(crate) fn feed(&mut self, data: &[u8]) -> Result<(), StoreError> {
+    fn feed(&mut self, data: &[u8]) -> Result<(), StoreError> {
         for &b in data {
             let Some(name) = &mut self.name else {
                 match b {
@@ -234,11 +230,13 @@ impl NameFilter {
                 self.escape = true;
                 self.skip = true;
             } else if b == b'"' {
+                let name = self.name.take().unwrap();
                 if !self.skip && name.starts_with(self.prefix.as_bytes()) {
-                    let name = String::from_utf8(std::mem::take(name));
-                    self.kept.push(name.map_err(|_| StoreError::BadList)?);
+                    let name = std::str::from_utf8(&name).map_err(|_| StoreError::BadList)?;
+                    if let Some(Resource { kind, tag, .. }) = Resource::from_stored(name) {
+                        self.keep(Name { kind, tag });
+                    }
                 }
-                self.name = None;
             } else if !self.skip {
                 name.push(b);
                 if name.len() > MAX_NAME {
@@ -250,18 +248,48 @@ impl NameFilter {
         Ok(())
     }
 
-    /// The names kept so far. The filter keeps none of them.
-    pub(crate) fn take(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.kept)
+    fn keep(&mut self, name: Name) {
+        if self.after.as_ref().is_some_and(|after| &name <= after)
+            || self
+                .first_excluded
+                .as_ref()
+                .is_some_and(|first| &name >= first)
+        {
+            return;
+        }
+        let size = entry_size(&name);
+        if !self.kept.insert(name) {
+            return;
+        }
+        self.size += size;
+        let has_next = self.first_excluded.is_some() || self.size > MAX_LIST;
+        if has_next {
+            while self.size > MAX_LIST - MAX_CURSOR_OVERHEAD {
+                let name = self.kept.pop_last().expect("the page contains a name");
+                self.size -= entry_size(&name);
+                self.first_excluded = Some(name);
+            }
+        }
     }
 
-    pub(crate) fn finish(self) -> Result<Vec<String>, StoreError> {
+    fn finish(self) -> Result<List, StoreError> {
         if self.closed && self.name.is_none() {
-            Ok(self.kept)
+            let mut next = None;
+            if self.first_excluded.is_some() {
+                next = self.kept.last().map(Name::cursor);
+            }
+            Ok(List {
+                resources: self.kept.into_iter().collect(),
+                next,
+            })
         } else {
             Err(StoreError::BadList)
         }
     }
+}
+
+fn entry_size(name: &Name) -> usize {
+    name.kind.len() + name.tag.len() + r#"{"type":"","tag":""},"#.len()
 }
 
 #[cfg(test)]
@@ -271,11 +299,11 @@ mod tests {
     const OWNER: &str = "00000000-0000-4000-8000-000000000001";
 
     fn filter(pieces: &[&[u8]]) -> Result<Vec<String>, StoreError> {
-        let mut f = NameFilter::new(OWNER);
+        let mut f = NameFilter::new(OWNER, None);
         for p in pieces {
             f.feed(p)?;
         }
-        f.finish()
+        Ok(f.finish()?.resources.iter().map(Name::cursor).collect())
     }
 
     #[test]
@@ -291,10 +319,7 @@ mod tests {
             format!("{OWNER}0/secret/b"),
         ])
         .unwrap();
-        let want = vec![
-            format!("{OWNER}/secret/a"),
-            format!("{OWNER}/registry/auth"),
-        ];
+        let want = vec!["registry/auth", "secret/a"];
         assert_eq!(filter(&[&list]).unwrap(), want);
         // Every split point gives the same names.
         for at in 0..list.len() {
@@ -330,7 +355,7 @@ mod tests {
 
     #[test]
     fn the_filter_holds_only_the_owner_names_of_a_list_over_4_mib() {
-        let mut f = NameFilter::new(OWNER);
+        let mut f = NameFilter::new(OWNER, None);
         f.feed(b"[").unwrap();
         let other = format!(
             "\"00000000-0000-4000-8000-000000000002/secret/{}\",",
@@ -343,6 +368,9 @@ mod tests {
         }
         f.feed(format!("\"{OWNER}/secret/mine\"]").as_bytes())
             .unwrap();
-        assert_eq!(f.finish().unwrap(), vec![format!("{OWNER}/secret/mine")]);
+        let page = f.finish().unwrap();
+        assert_eq!(page.resources.len(), 1);
+        assert_eq!(page.resources[0].cursor(), "secret/mine");
+        assert!(page.next.is_none());
     }
 }

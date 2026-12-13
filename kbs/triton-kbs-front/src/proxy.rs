@@ -44,7 +44,7 @@ pub struct Limits {
     pub max_request_body: usize,
     /// The largest request body for the writer: one resource value.
     pub max_writer_body: usize,
-    /// The largest Trustee response body. Larger bodies get 502.
+    /// The largest upstream response body. Larger bodies get 502.
     pub max_response_body: usize,
     /// Requests in flight to Trustee. The rest get 503. A request takes a slot only after its
     /// body has arrived.
@@ -61,7 +61,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_request_body: 256 * 1024,
-            max_writer_body: 64 * 1024,
+            max_writer_body: 256 * 1024,
             max_response_body: 1024 * 1024,
             max_in_flight: 64,
             body_timeout: Duration::from_secs(5),
@@ -135,12 +135,8 @@ pub fn allowed(method: &Method, uri: &Uri) -> bool {
     false
 }
 
-/// The writer API: `GET /triton/v1/resource/<owner>` and `PUT` or `DELETE`
-/// `/triton/v1/resource/<owner>/<type>/<tag>`. The writer checks the names itself.
+/// Allows the writer list, put and delete paths. Only the list takes a cursor.
 pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
-    if uri.query().is_some() {
-        return false;
-    }
     let Some(rest) = uri.path().strip_prefix("/triton/v1/resource/") else {
         return false;
     };
@@ -149,10 +145,21 @@ pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
         return false;
     }
     match parts.len() {
-        1 => *method == Method::GET,
-        3 => *method == Method::PUT || *method == Method::DELETE,
+        1 => *method == Method::GET && uri.query().is_none_or(list_query_allowed),
+        3 => uri.query().is_none() && (*method == Method::PUT || *method == Method::DELETE),
         _ => false,
     }
+}
+
+fn list_query_allowed(query: &str) -> bool {
+    let Some(cursor) = query.strip_prefix("after=") else {
+        return false;
+    };
+    cursor
+        .split_once('/')
+        .or_else(|| cursor.split_once("%2F"))
+        .or_else(|| cursor.split_once("%2f"))
+        .is_some_and(|(kind, tag)| [kind, tag].iter().all(|s| s.len() <= 63 && segment_ok(s)))
 }
 
 fn copy_headers(from: &HeaderMap, to: &mut HeaderMap, names: &[header::HeaderName]) {
@@ -276,12 +283,12 @@ async fn relay(
     let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
         return Err(refused(StatusCode::SERVICE_UNAVAILABLE));
     };
-    let Ok(uri) = Uri::builder().path_and_query(parts.uri.path()).build() else {
+    let Some(path_and_query) = parts.uri.path_and_query().cloned() else {
         return Err(refused(StatusCode::BAD_REQUEST));
     };
     let mut request = Request::new(Body::from(body));
     *request.method_mut() = parts.method;
-    *request.uri_mut() = uri;
+    *request.uri_mut() = path_and_query.into();
     copy_headers(&parts.headers, request.headers_mut(), &REQUEST_HEADERS);
     if let Some(Ok(id)) = writer_request.map(HeaderValue::from_str) {
         request.headers_mut().insert(WRITER_REQUEST_ID, id);
@@ -387,6 +394,10 @@ mod tests {
     fn only_the_writer_api_reaches_the_writer() {
         assert!(writer(Method::GET, &format!("/triton/v1/resource/{OWNER}")));
         assert!(writer(
+            Method::GET,
+            &format!("/triton/v1/resource/{OWNER}?after=secret%2Fa.b")
+        ));
+        assert!(writer(
             Method::PUT,
             &format!("/triton/v1/resource/{OWNER}/secret/a.b")
         ));
@@ -407,6 +418,29 @@ mod tests {
                 format!("/triton/v1/resource/{OWNER}/secret/a?x=1"),
             ),
             (Method::GET, format!("/triton/v1/resource/{OWNER}?x=1")),
+            (
+                Method::GET,
+                format!("/triton/v1/resource/{OWNER}?after=secret/"),
+            ),
+            (
+                Method::GET,
+                format!("/triton/v1/resource/{OWNER}?after=secret/a&x=1"),
+            ),
+            (
+                Method::GET,
+                format!("/triton/v1/resource/{OWNER}?after=secret/a/b"),
+            ),
+            (
+                Method::GET,
+                format!(
+                    "/triton/v1/resource/{OWNER}?after=secret/{}",
+                    "a".repeat(64)
+                ),
+            ),
+            (
+                Method::DELETE,
+                format!("/triton/v1/resource/{OWNER}/secret/a?after=secret/a"),
+            ),
             (Method::PUT, format!("/triton/v1/resource/{OWNER}/secret")),
             (
                 Method::PUT,
@@ -530,12 +564,48 @@ mod tests {
         }
     }
 
-    /// The proxy forwards the writer API to the writer, caps its bodies at 64 KiB and still
+    /// The proxy passes the writer's status on as it is, with its empty body.
+    #[tokio::test]
+    async fn a_status_of_the_writer_passes_through() {
+        for status in [204u16, 400, 409, 413, 503] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let writer = l.local_addr().unwrap();
+            let app = Router::new().fallback(move || async move {
+                StatusCode::from_u16(status).unwrap().into_response()
+            });
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            let upstreams = Upstreams {
+                trustee: "127.0.0.1:1".parse().unwrap(),
+                writer,
+            };
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = l.local_addr().unwrap();
+            let app = router(upstreams, Limits::default());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut tcp = TcpStream::connect(front).await.unwrap();
+            let head = format!(
+                "PUT /triton/v1/resource/{OWNER}/image-key/default HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 32\r\n\r\n"
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            tcp.write_all(&[7; 32]).await.unwrap();
+            let mut raw = Vec::new();
+            let _ = tcp.read_to_end(&mut raw).await;
+            let r = String::from_utf8_lossy(&raw).into_owned();
+            assert!(r.starts_with(&format!("HTTP/1.1 {status} ")), "{r}");
+            assert!(r.ends_with("\r\n\r\n"), "{r}");
+        }
+    }
+
+    /// The proxy forwards the writer API to the writer, caps its bodies at 256 KiB and still
     /// answers 404 for Trustee's admin API.
     #[tokio::test]
     async fn the_writer_api_goes_to_the_writer() {
         use axum::extract::Request as Req;
         async fn named(name: &'static str, req: Req) -> String {
+            if let Some(query) = req.uri().query() {
+                return format!("{name} {query}");
+            }
             let len = to_bytes(req.into_body(), 1 << 20).await.unwrap().len();
             format!("{name} {len}")
         }
@@ -568,15 +638,22 @@ mod tests {
             String::from_utf8_lossy(&raw).into_owned()
         };
         let put = format!("/triton/v1/resource/{OWNER}/secret/a");
-        let r = call("PUT", put.clone(), 64 * 1024).await;
+        let r = call("PUT", put.clone(), 256 * 1024).await;
         assert!(
-            r.starts_with("HTTP/1.1 200") && r.ends_with("writer 65536"),
+            r.starts_with("HTTP/1.1 200") && r.ends_with("writer 262144"),
             "{r}"
         );
-        let r = call("PUT", put, 64 * 1024 + 1).await;
+        let r = call("PUT", put, 256 * 1024 + 1).await;
         assert!(r.starts_with("HTTP/1.1 413"), "{r}");
         let r = call("GET", format!("/triton/v1/resource/{OWNER}"), 0).await;
         assert!(r.ends_with("writer 0"), "{r}");
+        let r = call(
+            "GET",
+            format!("/triton/v1/resource/{OWNER}?after=secret/a.b"),
+            0,
+        )
+        .await;
+        assert!(r.ends_with("writer after=secret/a.b"), "{r}");
         let r = call("POST", "/kbs/v0/auth".into(), 10).await;
         assert!(r.ends_with("trustee 10"), "{r}");
         // The reserved handoff and chain paths get 404 here and reach neither upstream.

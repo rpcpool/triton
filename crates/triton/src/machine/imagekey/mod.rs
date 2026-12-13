@@ -289,6 +289,10 @@ async fn upload(
             .await
         {
             Ok(()) => return Ok(()),
+            Err(e) if e.is::<write::Busy>() => match pauses.next() {
+                Some(pause) => tokio::time::sleep(*pause).await,
+                None => bail!("the KBS is busy and did not store the key; run the push again"),
+            },
             Err(e) if !e.is::<write::Unconfirmed>() && !e.is::<write::UnknownOutcome>() => {
                 return Err(e);
             }
@@ -694,6 +698,28 @@ mod tests {
         let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
         assert_eq!(outcome, Outcome::Stored(None));
         assert_eq!(stored(&store, &tag("v2", &kek(2))).unwrap(), vec![2; 32]);
+    }
+
+    #[tokio::test]
+    async fn a_503_is_retried_and_three_503s_keep_the_new_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        faults.busy.store(1, Ordering::Release);
+        let (k, _, _) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        assert_eq!(image_keys(&store).len(), 1);
+        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
+        faults.busy.store(3, Ordering::Release);
+        let e = ensure(&keys, &w, &t, A, "v2", None).await;
+        let e = format!("{:#}", e.err().unwrap());
+        assert!(
+            e.ends_with("the KBS is busy and did not store the key; run the push again"),
+            "{e}"
+        );
+        assert!(e.contains("The key is saved at "), "{e}");
+        assert_eq!(image_keys(&store).len(), 1);
+        assert!(read_key(&key_path(root.path(), A, "v2").unwrap()).is_ok());
     }
 
     #[tokio::test]

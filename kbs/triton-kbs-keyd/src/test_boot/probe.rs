@@ -105,12 +105,6 @@ pub fn serve_and_probe(
     } = handoff;
     trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
     crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
-    confine::own_dir(
-        state_dir,
-        confine::WRITER_INDEX,
-        confine::WRITER.id,
-        confine::WRITER.id,
-    )?;
     let store = Path::new(config::KDS_STORE);
     trustee::stage_vcek(store, reports.vcek(), reports.vcek_der())?;
     for path in trustee::vcek_paths(store, reports.vcek()) {
@@ -378,7 +372,7 @@ async fn probe(
     signer(keys).await?;
     tokens(&client, keys).await?;
     writer(&client, state_dir).await?;
-    writer_index(&client, state_dir).await?;
+    writer_restart(&client).await?;
     released(&client, keys).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
@@ -598,8 +592,42 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
                 )));
             }
             console!("triton-kbs-keyd: test: the stored secret reached its owner as a JWE");
+            // The ciphertext is as long as the value. The name holds the value of its last put.
+            let sealed = jwe["ciphertext"].as_str().and_then(|c| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(c)
+                    .ok()
+            });
+            if sealed.map(|c| c.len()) != Some(PROBE_VALUE.len()) {
+                return Err(Error::Supervise(
+                    "test probe: the released value is not the one of the last put".into(),
+                ));
+            }
+            console!(
+                "triton-kbs-keyd: test: the released secret is as long as the value of the last put"
+            );
         }
     }
+    // A value of the largest size comes out whole: the JWE holds every byte of it.
+    let mut claims = ear(owner)?;
+    claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] =
+        serde_json::json!({"tee-pubkey": tee_pubkey});
+    let bearer = format!("Bearer {}", mint(&keys.token, &trusted, &claims, "ES384")?);
+    let full = format!("/kbs/v0/resource/{owner}/secret/full");
+    let answer = client
+        .tls("GET", &full, &[("authorization", &bearer)], "")
+        .await?;
+    let jwe: serde_json::Value = serde_json::from_str(&answer.body).unwrap_or_default();
+    let sealed = jwe["ciphertext"].as_str().map_or(0, str::len);
+    let cap = triton_kbs_writer::api::MAX_VALUE;
+    if answer.status != 200 || sealed < cap * 4 / 3 {
+        return Err(Error::Supervise(format!(
+            "test probe: stored secret of {cap} bytes: status {}, {sealed} characters",
+            answer.status
+        )));
+    }
+    console!("triton-kbs-keyd: test: a stored secret of {cap} bytes reached its owner whole");
     Ok(())
 }
 
@@ -701,9 +729,14 @@ fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
 }
 
 const PROBE_VALUE: &str = "probe value";
+/// The value that the probe secret holds first. Its length differs from the one above.
+const FIRST_VALUE: &str = "the first value of the probe secret";
+/// The list that the writer probes leave: the probe secret and a secret of the largest size.
+const STORED_LIST: &str =
+    r#"{"resources":[{"type":"secret","tag":"full"},{"type":"secret","tag":"probe"}]}"#;
 
 /// Checks the writer through the TLS proxy with test tickets, and Trustee's admin ACL with the
-/// per-boot admin token. The disk keeps `secret/probe` for the next boot, which checks its value.
+/// per-boot admin token. The disk keeps `secret/probe` and `secret/full` for the next boot.
 async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     let owner = writer_testing::TEST_OWNER;
     let list_path = format!("/triton/v1/resource/{owner}");
@@ -737,6 +770,27 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
             "triton-kbs-keyd: test: writer resource from an earlier boot survived the restart"
         );
     }
+    // A put replaces the value of a name from an earlier boot, and a delete removes the name.
+    let a = auth();
+    let h = [("authorization", a.as_str())];
+    for tag in ["probe", "full"] {
+        if listed
+            .body
+            .contains(&format!(r#"{{"type":"secret","tag":"{tag}"}}"#))
+        {
+            let r = client.tls("PUT", &path("secret", tag), &h, "new").await?;
+            if r.status != 204 {
+                return Err(failed("put to a name of an earlier boot", &r));
+            }
+            let r = client.tls("DELETE", &path("secret", tag), &h, "").await?;
+            if r.status != 204 {
+                return Err(failed("delete of a name of an earlier boot", &r));
+            }
+            console!(
+                "triton-kbs-keyd: test: writer secret/{tag} of an earlier boot: put 204, delete 204"
+            );
+        }
+    }
     let expect = |what: &str, r: &Response, status: u16| {
         console!("triton-kbs-keyd: test: writer {what} {}", r.status);
         if r.status == status {
@@ -745,16 +799,28 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
             Err(failed(what, r))
         }
     };
-    let a = auth();
-    let h = [("authorization", a.as_str())];
     let r = client
         .tls("PUT", &path("registry", "auth"), &h, r#"{"auths":{}}"#)
         .await?;
     expect("put registry/auth", &r, 204)?;
     let r = client
-        .tls("PUT", &path("secret", "probe"), &h, PROBE_VALUE)
+        .tls("PUT", &path("secret", "probe"), &h, FIRST_VALUE)
         .await?;
     expect("put secret/probe", &r, 204)?;
+    // A put to a stored name replaces its value.
+    let r = client
+        .tls("PUT", &path("secret", "probe"), &h, PROBE_VALUE)
+        .await?;
+    expect("put of another value to a stored name", &r, 204)?;
+    let file = trustee::storage_dir(state_dir)
+        .join("repository")
+        .join(format!("{owner}\\x2Fsecret\\x2Fprobe"));
+    let stored = std::fs::read(&file).map_err(|e| Error::Io(file.display().to_string(), e))?;
+    if stored != PROBE_VALUE.as_bytes() {
+        return Err(Error::Supervise(
+            "test probe: a put to a stored name left another value".into(),
+        ));
+    }
     let r = client.tls("GET", &list_path, &h, "").await?;
     let want =
         r#"{"resources":[{"type":"registry","tag":"auth"},{"type":"secret","tag":"probe"}]}"#;
@@ -829,27 +895,37 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         .tls("PUT", &path("secret", "probe"), &[], "x")
         .await?;
     expect("put without a ticket", &r, 401)?;
-    let big = "a".repeat(64 * 1024 + 1);
+    // One bound on the body, 256 KiB, in the proxy and the writer. No type has its own.
+    let cap = triton_kbs_writer::api::MAX_VALUE;
+    let big = "a".repeat(cap + 1);
     let r = client.tls("PUT", &path("secret", "big"), &h, &big).await?;
-    expect("put of 64 KiB + 1", &r, 413)?;
-    let r = client.tls("PUT", &path("image-kek", "k"), &h, "x").await?;
-    expect("put of an unknown type", &r, 404)?;
-    // An image key is exactly 32 bytes. The key goes again, so the lists below stay as they are.
-    let image_key = "k".repeat(32);
-    for (what, value) in [("31", &image_key[1..]), ("33", &*format!("{image_key}k"))] {
-        let r = client
-            .tls("PUT", &path("image-key", "default"), &h, value)
-            .await?;
-        expect(&format!("put of an image key of {what} bytes"), &r, 400)?;
+    expect("put of 256 KiB + 1", &r, 413)?;
+    let r = client
+        .tls("PUT", &path("secret", "full"), &h, &big[..cap])
+        .await?;
+    expect("put of 256 KiB", &r, 204)?;
+    for bad in [
+        path("Secret", "k"),
+        path("secret", ".k"),
+        path("secret", "a%23b"),
+    ] {
+        let r = client.tls("PUT", &bad, &h, "x").await?;
+        expect("put of a name outside the grammar", &r, 404)?;
     }
-    let r = client
-        .tls("PUT", &path("image-key", "default"), &h, &image_key)
-        .await?;
-    expect("put image-key/default", &r, 204)?;
-    let r = client
-        .tls("DELETE", &path("image-key", "default"), &h, "")
-        .await?;
-    expect("delete image-key/default", &r, 204)?;
+    // Any type and any length is stored. A delete removes each, so the lists below stay.
+    for (kind, tag, value) in [
+        ("image-key", "default.aaaaaaaaaaaaaaaa", "k".repeat(33)),
+        ("any-type.0_x", "0", String::new()),
+    ] {
+        let r = client.tls("PUT", &path(kind, tag), &h, &value).await?;
+        expect(
+            &format!("put {kind}/{tag} of {} bytes", value.len()),
+            &r,
+            204,
+        )?;
+        let r = client.tls("DELETE", &path(kind, tag), &h, "").await?;
+        expect(&format!("delete {kind}/{tag}"), &r, 204)?;
+    }
 
     // The admin token writes and lists, but reads no value and reaches no other admin path.
     let pem = std::fs::read_to_string(Path::new(config::ADMIN_DIR).join("writer.key"))
@@ -897,46 +973,21 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     let r = client
         .tls("DELETE", &path("registry", "auth"), &h, "")
         .await?;
-    expect("delete of a missing resource", &r, 404)?;
+    expect("delete of a missing resource", &r, 204)?;
     let r = client.tls("GET", &list_path, &h, "").await?;
-    if r.status != 200 || r.body != r#"{"resources":[{"type":"secret","tag":"probe"}]}"# {
+    if r.status != 200 || r.body != STORED_LIST {
         return Err(failed("writer list after delete", &r));
     }
     console!("triton-kbs-keyd: test: writer probes passed");
     Ok(())
 }
 
-/// Checks the writer's index on the disk, then breaks it both ways and kills the writer. The
-/// new writer serves from the index at once and sets it equal to Trustee's list.
-async fn writer_index(client: &Client, state_dir: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
+/// Kills the writer. The new writer holds nothing of its own and lists Trustee's store.
+async fn writer_restart(client: &Client) -> Result<()> {
     let owner = writer_testing::TEST_OWNER;
-    let bad = |why: &str| Error::Supervise(format!("test probe: writer index: {why}"));
-    let index = state_dir.join(confine::WRITER_INDEX);
-    let secrets = index.join(owner).join("secret");
-    let io = |e| Error::Io(index.display().to_string(), e);
-    let root = std::fs::metadata(&index).map_err(io)?;
-    if (root.uid(), root.mode() & 0o7777) != (confine::WRITER.id, 0o700) {
-        return Err(bad("the directory is not the writer's alone"));
-    }
-    let marker = std::fs::symlink_metadata(secrets.join("probe")).map_err(io)?;
-    if !marker.is_file() || marker.len() != 0 || marker.uid() != confine::WRITER.id {
-        return Err(bad("secret/probe has no empty marker of the writer"));
-    }
-    if index.join(owner).join("registry").exists() {
-        return Err(bad("the deleted registry/auth left its directory"));
-    }
-    // A marker with no resource, and a resource with no marker.
-    std::fs::write(secrets.join("orphan"), "").map_err(io)?;
-    std::fs::remove_file(secrets.join("probe")).map_err(io)?;
+    let bad = |why: &str| Error::Supervise(format!("test probe: writer restart: {why}"));
     let list_path = format!("/triton/v1/resource/{owner}");
     let auth = || bearer(&claims(client, owner, now()));
-    let r = client
-        .tls("GET", &list_path, &[("authorization", &auth())], "")
-        .await?;
-    if r.status != 200 || r.body != r#"{"resources":[{"type":"secret","tag":"orphan"}]}"# {
-        return Err(failed("writer list from a changed index", &r));
-    }
     let pid = super::confined::pid_of(confine::WRITER_BINARY)
         .ok_or_else(|| bad("the writer is not running"))?;
     // SAFETY: kill takes a pid and a signal number.
@@ -946,14 +997,13 @@ async fn writer_index(client: &Client, state_dir: &Path) -> Result<()> {
             std::io::Error::last_os_error(),
         ));
     }
-    let want = r#"{"resources":[{"type":"secret","tag":"probe"}]}"#;
     let started = Instant::now();
     loop {
         let listed = client
             .tls("GET", &list_path, &[("authorization", &auth())], "")
             .await;
         match listed {
-            Ok(r) if r.status == 200 && r.body == want => break,
+            Ok(r) if r.status == 200 && r.body == STORED_LIST => break,
             Ok(r) if started.elapsed() > READY_TIMEOUT => {
                 return Err(failed("writer list after its restart", &r));
             }
@@ -964,13 +1014,7 @@ async fn writer_index(client: &Client, state_dir: &Path) -> Result<()> {
     if super::confined::pid_of(confine::WRITER_BINARY).is_none_or(|new| new == pid) {
         return Err(bad("no new writer process"));
     }
-    if secrets.join("orphan").exists() || !secrets.join("probe").is_file() {
-        return Err(bad("the restart did not reconcile the markers"));
-    }
-    console!(
-        "triton-kbs-keyd: test: the writer restarted and reconciled its index: the marker \
-         without a resource is gone and the resource without a marker is listed"
-    );
+    console!("triton-kbs-keyd: test: the writer restarted and lists Trustee's store");
     Ok(())
 }
 
