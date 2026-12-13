@@ -513,14 +513,14 @@ mod index {
         }
         let path = path(root, owner)?;
         let dir = path.parent().context("the index path has no folder")?;
-        crate::machine::store::create_private_dir(dir)?;
+        create_synced_dirs(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)
             .with_context(|| format!("create a file in {}", dir.display()))?;
         serde_json::to_writer_pretty(&mut tmp, &index)?;
         tmp.as_file().sync_all()?;
         tmp.persist(&path)
             .with_context(|| format!("write {}", path.display()))?;
-        Ok(())
+        sync_dirs(dir, &[])
     }
 }
 
@@ -670,6 +670,18 @@ pub(super) mod tests {
         assert_eq!(SYNCED.with(|s| s.borrow().clone()), [root.join(A)]);
         assert_eq!(read_key(&path).unwrap().as_bytes(), &[5; 32]);
         drop(lock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_index_is_synced_after_its_rename() {
+        let root = tempfile::tempdir().unwrap();
+        index::set(root.path(), A, "a", Some("keyring")).unwrap();
+        SYNCED.with(|s| s.borrow_mut().clear());
+        index::set(root.path(), A, "b", Some("keyring")).unwrap();
+        assert_eq!(SYNCED.with(|s| s.borrow().clone()), [root.path().join(A)]);
+        let index = index::read(root.path(), A).unwrap();
+        assert_eq!(index.keys.keys().collect::<Vec<_>>(), ["a", "b"]);
     }
 
     #[test]
