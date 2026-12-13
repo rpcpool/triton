@@ -94,8 +94,8 @@ pub fn resource_policy_path(state_dir: &Path) -> PathBuf {
         .join("resource-policy.rego")
 }
 
-/// Gives `trustee/` to the KBS identity (0700) and writes [`RESOURCE_POLICY`] over any stored copy.
-/// The KBS owns that tree across boots, so no step here follows a link inside it.
+/// Gives `trustee/` to the KBS identity (0700), makes its `repository` directory and writes
+/// [`RESOURCE_POLICY`] over any stored copy. No step here follows a link inside that tree.
 #[cfg(target_os = "linux")]
 pub fn prepare(state_dir: &Path, uid: u32, gid: u32) -> Result<()> {
     let path = resource_policy_path(state_dir);
@@ -155,14 +155,19 @@ mod storage {
         let state = open(state_dir, dir_flags(), Mode::empty())?;
         let storage = subdir(&state, "trustee")?;
         let namespace = subdir(&storage, "kbs")?;
+        // Trustee syncs this directory after each write. It is on the disk before the first one.
+        let repository = subdir(&storage, "repository")?;
         // A tree from a build that ran the KBS as root. The top changes last, so a boot that
         // stops halfway runs this again.
         if fstat(&storage)?.st_uid != uid.as_raw() {
             give_tree(&storage, uid, gid)?;
         }
-        for dir in [&namespace, &storage] {
+        for dir in [&namespace, &repository, &storage] {
             fchown(dir, Some(uid), Some(gid))?;
             fchmod(dir, Mode::RWXU)?;
+        }
+        for dir in [&repository, &storage, &state] {
+            fsync(dir)?;
         }
         match unlinkat(&namespace, POLICY_TMP, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
@@ -254,6 +259,7 @@ mod tests {
         assert_eq!(mode(dir.clone()), 0o750);
         assert_eq!(mode(storage_dir(&dir)), 0o700);
         assert_eq!(mode(storage_dir(&dir).join("kbs")), 0o700);
+        assert_eq!(mode(storage_dir(&dir).join("repository")), 0o700);
         assert_eq!(mode(resource_policy_path(&dir)), 0o444);
         assert_eq!(
             fs::read_to_string(resource_policy_path(&dir)).unwrap(),

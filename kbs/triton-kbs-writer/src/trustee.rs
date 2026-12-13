@@ -14,12 +14,12 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::admin::AdminKey;
-use crate::api::Resource;
+use crate::api::{Name, Resource};
 
 /// The largest answer to a write or a delete. Trustee answers both with an empty body.
 const MAX_REPLY: usize = 64 * 1024;
 /// The longest stored name that can be a writer resource: owner, type and tag with two `/`.
-const MAX_NAME: usize = 36 + 1 + 8 + 1 + 63;
+const MAX_NAME: usize = 36 + 1 + 63 + 1 + 63;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -29,8 +29,8 @@ pub enum StoreError {
     Status(StatusCode),
     #[error("Trustee answered a bad name list")]
     BadList,
-    #[error("the index stopped taking names")]
-    Stopped,
+    #[error("the resource exists")]
+    Exists,
 }
 
 pub struct Trustee {
@@ -55,10 +55,16 @@ impl Trustee {
         self
     }
 
-    /// Stores `value` under `resource`, replacing any stored value.
+    /// Stores `value` under `resource`. Trustee stores a name once: [`StoreError::Exists`]
+    /// means that the name holds a whole value that is on the disk, and this one is dropped.
     pub async fn put(&self, resource: &Resource, value: Bytes, now: i64) -> Result<(), StoreError> {
-        self.call(Method::POST, &resource.trustee_path(), value, now, None)
-            .await
+        let stored = self
+            .call(Method::POST, &resource.trustee_path(), value, now, None)
+            .await;
+        match stored {
+            Err(StoreError::Status(StatusCode::CONFLICT)) => Err(StoreError::Exists),
+            other => other,
+        }
     }
 
     /// Deletes `resource`. Trustee treats a missing resource as deleted.
@@ -73,36 +79,37 @@ impl Trustee {
         .await
     }
 
-    /// Sends every stored name to `names`, as Trustee lists them. Only [`crate::api::reconcile`]
-    /// calls this, when the writer starts. The answer is read as a stream, and the names of one
-    /// piece wait in memory until `names` takes them.
-    pub async fn names(
-        &self,
-        now: i64,
-        names: tokio::sync::mpsc::Sender<String>,
-    ) -> Result<(), StoreError> {
-        let mut filter = NameFilter::new("");
+    /// The stored names of `owner`. Trustee lists every owner's names: the answer is read as
+    /// a stream, and only the names of this owner are kept.
+    pub async fn names(&self, owner: &str, now: i64) -> Result<Vec<Name>, StoreError> {
+        let mut filter = NameFilter::new(owner);
         self.call(
             Method::GET,
             "/kbs/v0/resource",
             Bytes::new(),
             now,
-            Some((&mut filter, &names)),
+            Some(&mut filter),
         )
         .await?;
-        filter.finish().map(drop)
+        let names = filter.finish()?;
+        let names = names.iter().filter_map(|name| Resource::from_stored(name));
+        Ok(names
+            .map(|r| Name {
+                kind: r.kind,
+                tag: r.tag,
+            })
+            .collect())
     }
 
-    /// Sends one admin request. With `names` the answer goes through the filter to the channel;
-    /// without, it is at most `MAX_REPLY` bytes and dropped. The time limit bounds the whole
-    /// call, or with `names` each wait for Trustee, so a slow index does not fail the list.
+    /// Sends one admin request. With `names` the answer goes through the filter; without, it
+    /// is at most `MAX_REPLY` bytes and dropped. The time limit bounds each wait for Trustee.
     async fn call(
         &self,
         method: Method,
         path: &str,
         body: Bytes,
         now: i64,
-        names: Option<(&mut NameFilter, &tokio::sync::mpsc::Sender<String>)>,
+        names: Option<&mut NameFilter>,
     ) -> Result<(), StoreError> {
         let request = Request::builder()
             .method(method)
@@ -131,7 +138,7 @@ impl Trustee {
     async fn send(
         &self,
         request: Request<Body>,
-        names: Option<(&mut NameFilter, &tokio::sync::mpsc::Sender<String>)>,
+        names: Option<&mut NameFilter>,
     ) -> Result<(), StoreError> {
         let err = |e: &dyn std::fmt::Display| StoreError::Unreachable(e.to_string());
         let tcp = self
@@ -152,7 +159,7 @@ impl Trustee {
                 return Err(StoreError::Status(response.status()));
             }
             let mut body = response.into_body();
-            let Some((filter, names)) = names else {
+            let Some(filter) = names else {
                 return to_bytes(Body::new(body), MAX_REPLY)
                     .await
                     .map(drop)
@@ -165,10 +172,6 @@ impl Trustee {
                 if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
                     filter.feed(data)?;
                 }
-                // The index takes the names at its own pace. Only the waits for Trustee have a limit.
-                for name in filter.take() {
-                    names.send(name).await.map_err(|_| StoreError::Stopped)?;
-                }
             }
             Ok(())
         }
@@ -179,7 +182,7 @@ impl Trustee {
 }
 
 /// Reads a JSON array of strings in pieces and keeps the strings that start with a prefix:
-/// `<owner>/` for one owner, or nothing for every name. A string longer than a resource name
+/// `<owner>/`. A string longer than a resource name
 /// is dropped as it is read.
 pub(crate) struct NameFilter {
     prefix: String,
@@ -194,15 +197,10 @@ pub(crate) struct NameFilter {
 }
 
 impl NameFilter {
-    /// A filter for the names of `owner`. An empty owner keeps every name.
+    /// A filter for the names of `owner`.
     pub(crate) fn new(owner: &str) -> Self {
-        let prefix = if owner.is_empty() {
-            String::new()
-        } else {
-            format!("{owner}/")
-        };
         Self {
-            prefix,
+            prefix: format!("{owner}/"),
             kept: Vec::new(),
             name: None,
             skip: false,
@@ -248,11 +246,6 @@ impl NameFilter {
             }
         }
         Ok(())
-    }
-
-    /// The names kept so far. The filter keeps none of them.
-    pub(crate) fn take(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.kept)
     }
 
     pub(crate) fn finish(self) -> Result<Vec<String>, StoreError> {

@@ -61,7 +61,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_request_body: 256 * 1024,
-            max_writer_body: 64 * 1024,
+            max_writer_body: 256 * 1024,
             max_response_body: 1024 * 1024,
             max_in_flight: 64,
             body_timeout: Duration::from_secs(5),
@@ -563,7 +563,7 @@ mod tests {
         }
     }
 
-    /// The proxy forwards the writer API to the writer, caps its bodies at 64 KiB and still
+    /// The proxy forwards the writer API to the writer, caps its bodies at 256 KiB and still
     /// answers 404 for Trustee's admin API.
     #[tokio::test]
     async fn the_writer_api_goes_to_the_writer() {
@@ -601,12 +601,12 @@ mod tests {
             String::from_utf8_lossy(&raw).into_owned()
         };
         let put = format!("/triton/v1/resource/{OWNER}/secret/a");
-        let r = call("PUT", put.clone(), 64 * 1024).await;
+        let r = call("PUT", put.clone(), 256 * 1024).await;
         assert!(
-            r.starts_with("HTTP/1.1 200") && r.ends_with("writer 65536"),
+            r.starts_with("HTTP/1.1 200") && r.ends_with("writer 262144"),
             "{r}"
         );
-        let r = call("PUT", put, 64 * 1024 + 1).await;
+        let r = call("PUT", put, 256 * 1024 + 1).await;
         assert!(r.starts_with("HTTP/1.1 413"), "{r}");
         let r = call("GET", format!("/triton/v1/resource/{OWNER}"), 0).await;
         assert!(r.ends_with("writer 0"), "{r}");
