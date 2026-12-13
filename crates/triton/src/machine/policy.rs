@@ -129,7 +129,7 @@ async fn pod(
         memory_mb: m.spec.memory_mb,
     };
     let pod = template::fill(&served, &values)?;
-    template::check(&pod, &values)?;
+    let pod = template::check(&pod, &values)?;
     Ok((pod, hash))
 }
 
@@ -316,6 +316,46 @@ mod tests {
         let text = render(&r);
         assert!(text.contains("CHANGED       data.triton.owner"), "{text}");
         assert!(text.contains("-acct-1\n+acct-2\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn pod_accepts_a_matching_pin_and_uses_the_machine_record() {
+        use crate::machine::api::mock;
+
+        let (client, _) = mock::serve_machine("registry.ontriton.io", None).await;
+        let machine = super::super::api::Machine {
+            id: mock::MACHINE.into(),
+            owner: "machine-owner".into(),
+            spec: super::super::api::Spec {
+                image: "registry.ontriton.io/team/image@sha256:0123".into(),
+                vcpus: 7,
+                memory_mb: 6144,
+            },
+            status: "stopped".into(),
+            reason: None,
+            created_at: String::new(),
+            init_data_sha256: String::new(),
+            init_data: None,
+        };
+        let served_hash = template::hash(&template::tests::served().template);
+
+        let (filled, hash) = pod(&client, &machine, Some(&served_hash)).await.unwrap();
+        assert_eq!(hash, served_hash);
+        let filled: serde_json::Value = serde_json::from_str(&filled).unwrap();
+        assert_eq!(
+            filled["metadata"]["labels"]["example/owner"],
+            "machine-owner"
+        );
+        let container = &filled["spec"]["containers"][0];
+        assert_eq!(container["image"], machine.spec.image);
+        assert_eq!(container["resources"]["limits"]["cpu"], "7");
+        assert_eq!(container["resources"]["limits"]["memory"], "6144Mi");
+        assert_eq!(container["resources"]["requests"]["cpu"], "7");
+        assert_eq!(container["resources"]["requests"]["memory"], "6144Mi");
+
+        let other = "0".repeat(96);
+        let err = pod(&client, &machine, Some(&other)).await.unwrap_err();
+        assert!(err.to_string().contains("not the accepted one"), "{err}");
     }
 
     #[test]

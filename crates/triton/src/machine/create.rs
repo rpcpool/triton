@@ -86,7 +86,7 @@ async fn run_at(client: &Client, args: Args, term: &mut dyn Terminal) -> anyhow:
         memory_mb: args.memory_mb,
     };
     let pod = template::fill(&served, &values)?;
-    template::check(&pod, &values)?;
+    let pod = template::check(&pod, &values)?;
     let review = accept::Review {
         pod: &pod,
         template_sha384: &template::hash(&served.template),

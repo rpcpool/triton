@@ -88,9 +88,9 @@ pub fn fill(served: &PodTemplate, v: &Values) -> anyhow::Result<String> {
         .replace(MEMORY_MB, &v.memory_mb.to_string()))
 }
 
-/// Refuses a filled Pod that is not one workload container with the image and the sizes
-/// of `v`. Everything else in the Pod is for the customer to review.
-pub fn check(pod: &str, v: &Values) -> anyhow::Result<()> {
+/// Checks a filled Pod and returns the checked value as readable JSON. Everything else in the
+/// Pod is for the customer to review.
+pub fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
     let pod: serde_json::Value = serde_json::from_str(pod).context("the filled pod is no JSON")?;
     if pod["kind"] != "Pod" {
         bail!("the pod template is no Pod");
@@ -119,7 +119,7 @@ pub fn check(pod: &str, v: &Values) -> anyhow::Result<()> {
             bail!("the pod has the {part} {got}, not cpu {cpu} and memory {memory}");
         }
     }
-    Ok(())
+    serde_json::to_string_pretty(&pod).context("serialize the checked pod")
 }
 
 /// A random machine ID from the OS secure random source: 16 lowercase hex characters.
@@ -273,6 +273,19 @@ pub(crate) mod tests {
         );
         refused(|p| p["kind"] = json!("Deployment"), "no Pod");
         assert!(check("not json", &values()).is_err());
+    }
+
+    #[test]
+    fn check_returns_readable_json_for_the_value_it_validates() {
+        let raw = fill(&served(), &values()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let compact = serde_json::to_string(&value).unwrap();
+
+        let checked = check(&compact, &values()).unwrap();
+
+        assert_eq!(checked, serde_json::to_string_pretty(&value).unwrap());
+        assert!(checked.contains("\n  \"apiVersion\""));
+        assert_ne!(hash(&compact), hash(&checked));
     }
 
     #[test]
