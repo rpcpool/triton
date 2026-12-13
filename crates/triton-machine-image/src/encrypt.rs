@@ -568,6 +568,8 @@ pub fn encrypt_image(
         layer.insert("mediaType".into(), media_type.into());
         layer.insert("digest".into(), sealed.digest.to_string().into());
         layer.insert("size".into(), sealed.size.into());
+        // Embedded `data` holds the plaintext blob, so it must not reach the output manifest.
+        layer.remove("data");
         let annotations = layer
             .entry("annotations")
             .or_insert_with(|| Value::Object(Map::new()));

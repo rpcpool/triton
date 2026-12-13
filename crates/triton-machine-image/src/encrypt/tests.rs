@@ -345,6 +345,20 @@ fn each_layer_gets_a_fresh_key() {
     );
 }
 
+#[test]
+fn drops_embedded_layer_data() {
+    let plain = b"secret layer bytes";
+    let embedded = STANDARD.encode(plain);
+    let (dir, md) = source(OCI_MANIFEST, OCI_CONFIG, &[(OCI_TAR, plain)], |m| {
+        m["layers"][0]["data"] = json!(embedded);
+    });
+    let image = run(&dir, &md).unwrap();
+    let (bytes, m) = out_manifest(&dir, &image);
+    assert!(!m["layers"][0].as_object().unwrap().contains_key("data"));
+    let needle = embedded.as_bytes();
+    assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+}
+
 #[tokio::test]
 async fn docker_manifest_becomes_an_oci_manifest() {
     let (dir, md) = source(
