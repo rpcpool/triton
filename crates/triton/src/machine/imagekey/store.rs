@@ -93,19 +93,47 @@ impl KeyStore for FileStore {
     }
 }
 
-/// Saves `kek` at `path` with mode 0600. An existing file wins: its key comes back instead.
+/// Saves `kek` at `path` with mode 0600 and syncs it to disk. An existing file wins: its key
+/// comes back instead.
 pub(super) fn save_new(path: &Path, kek: &Kek) -> anyhow::Result<Kek> {
     let dir = path.parent().context("the key path has no folder")?;
-    crate::machine::store::create_private_dir(dir)?;
+    let created = create_dirs(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)
         .with_context(|| format!("create a file in {}", dir.display()))?;
     tmp.write_all(kek.as_bytes())?;
     tmp.as_file().sync_all()?;
     match tmp.persist_noclobber(path) {
-        Ok(_) => Ok(Kek::from_slice(kek.as_bytes())?),
-        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => read_key(path),
-        Err(e) => Err(e.error).with_context(|| format!("write {}", path.display())),
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => return read_key(path),
+        Err(e) => return Err(e.error).with_context(|| format!("write {}", path.display())),
     }
+    sync_dirs(dir, &created)?;
+    Ok(Kek::from_slice(kek.as_bytes())?)
+}
+
+/// Creates `dir` and its missing parents with mode 0700. Returns the folders it created.
+fn create_dirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let missing = dir.ancestors().take_while(|d| !d.exists());
+    let missing: Vec<PathBuf> = missing.map(Path::to_owned).collect();
+    crate::machine::store::create_private_dir(dir)?;
+    Ok(missing)
+}
+
+/// Syncs `dir`, which holds the new file, and the parent of each folder in `created`.
+#[cfg(unix)]
+fn sync_dirs(dir: &Path, created: &[PathBuf]) -> anyhow::Result<()> {
+    let parents = created.iter().filter_map(|c| c.parent());
+    for d in std::iter::once(dir).chain(parents) {
+        std::fs::File::open(d)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("sync {}", d.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_dirs(_dir: &Path, _created: &[PathBuf]) -> anyhow::Result<()> {
+    Ok(())
 }
 
 type Open = dyn Fn(&str, &str) -> keyring_core::Result<keyring_core::Entry> + Send + Sync;
@@ -496,6 +524,21 @@ pub(super) mod tests {
 
     fn kek(b: u8) -> Kek {
         Kek::from_slice(&[b; 32]).unwrap()
+    }
+
+    #[test]
+    fn a_key_file_in_new_folders_is_saved_and_synced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("a").join("b");
+        assert_eq!(
+            create_dirs(&dir).unwrap(),
+            [dir.clone(), root.path().join("a")]
+        );
+        assert!(create_dirs(&dir).unwrap().is_empty());
+        let path = root.path().join("x").join("y").join("default.key");
+        assert_eq!(save_new(&path, &kek(4)).unwrap().as_bytes(), &[4; 32]);
+        assert_eq!(read_key(&path).unwrap().as_bytes(), &[4; 32]);
+        sync_dirs(&dir, &[dir.clone(), root.path().join("a")]).unwrap();
     }
 
     #[test]
