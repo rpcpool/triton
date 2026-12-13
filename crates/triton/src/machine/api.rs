@@ -396,7 +396,7 @@ pub(crate) mod mock {
                 "/v1/pod-template",
                 get(move || async move {
                     s4.lock().unwrap().push(("pod-template".into(), Value::Null));
-                    let served = crate::machine::template::tests::served();
+                    let served = crate::machine::template::tests::served_reformatted();
                     Json(json!({"template": served.template, "placeholders": served.placeholders}))
                 }),
             )

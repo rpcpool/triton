@@ -14,7 +14,7 @@ use super::{genpolicy, kbs, push, render, store, template};
 pub struct Args {
     /// Machine ID, 16 lowercase hex characters.
     id: String,
-    /// Fail unless the pod template of the API has this SHA-384.
+    /// Fail unless the canonical JSON of the API pod template has this SHA-384.
     #[arg(long, value_name = "SHA384", value_parser = super::accept::parse_hash)]
     accept_pod: Option<String>,
     #[command(flatten)]
@@ -48,7 +48,7 @@ pub struct Report {
     pub stored_host_data: Option<String>,
     pub keys: Vec<KeyDiff>,
     pub running_init_data: String,
-    /// The SHA-384 of the pod template of the API that the local init-data is made from.
+    /// The SHA-384 of the canonical API pod template used for the local init-data.
     pub pod_template_sha384: String,
 }
 
@@ -107,7 +107,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     })
 }
 
-/// The Pod of `m` from the template of the API as it is now, and the SHA-384 of that template.
+/// The Pod of `m` and the SHA-384 of the canonical template from the API.
 async fn pod(
     client: &Client,
     m: &super::api::Machine,
@@ -117,7 +117,8 @@ async fn pod(
         .pod_template()
         .await
         .context("read the pod template")?;
-    let hash = template::hash(&served.template);
+    let template = template::Template::new(&served)?;
+    let hash = template.sha384();
     if pinned.is_some_and(|p| p != hash) {
         bail!("the pod template of the API has the SHA-384 {hash}, not the accepted one");
     }
@@ -128,8 +129,7 @@ async fn pod(
         vcpus: m.spec.vcpus,
         memory_mb: m.spec.memory_mb,
     };
-    let pod = template::fill(&served, &values)?;
-    template::check(&pod, &values)?;
+    let pod = template.fill(&values)?;
     Ok((pod, hash))
 }
 
@@ -316,6 +316,48 @@ mod tests {
         let text = render(&r);
         assert!(text.contains("CHANGED       data.triton.owner"), "{text}");
         assert!(text.contains("-acct-1\n+acct-2\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn pod_accepts_a_matching_pin_and_uses_the_machine_record() {
+        use crate::machine::api::mock;
+
+        let (client, _) = mock::serve_machine("registry.ontriton.io", None).await;
+        let machine = super::super::api::Machine {
+            id: mock::MACHINE.into(),
+            owner: "machine-owner".into(),
+            spec: super::super::api::Spec {
+                image: "registry.ontriton.io/team/image@sha256:0123".into(),
+                vcpus: 7,
+                memory_mb: 6144,
+            },
+            status: "stopped".into(),
+            reason: None,
+            created_at: String::new(),
+            init_data_sha256: String::new(),
+            init_data: None,
+        };
+        let served_hash = template::Template::new(&template::tests::served())
+            .unwrap()
+            .sha384();
+
+        let (filled, hash) = pod(&client, &machine, Some(&served_hash)).await.unwrap();
+        assert_eq!(hash, served_hash);
+        let filled: serde_json::Value = serde_json::from_str(&filled).unwrap();
+        assert_eq!(
+            filled["metadata"]["labels"]["example/owner"],
+            "machine-owner"
+        );
+        let container = &filled["spec"]["containers"][0];
+        assert_eq!(container["image"], machine.spec.image);
+        assert_eq!(container["resources"]["limits"]["cpu"], "7");
+        assert_eq!(container["resources"]["limits"]["memory"], "6144Mi");
+        assert_eq!(container["resources"]["requests"]["cpu"], "7");
+        assert_eq!(container["resources"]["requests"]["memory"], "6144Mi");
+
+        let other = "0".repeat(96);
+        let err = pod(&client, &machine, Some(&other)).await.unwrap_err();
+        assert!(err.to_string().contains("not the accepted one"), "{err}");
     }
 
     #[test]

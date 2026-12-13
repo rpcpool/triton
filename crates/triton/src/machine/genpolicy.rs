@@ -18,7 +18,7 @@ pub use child::invoked_as_child;
 /// The Kata release of the genpolicy crate in `Cargo.toml` and of the files in `kata/`.
 #[cfg(unix)]
 pub const KATA_VERSION: &str = "4.2.0";
-const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
+pub(super) const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
 const INITDATA_FILE: &str = "initdata.toml";
 const RULES_FILE: &str = "rules.rego";
 /// The policy rules and the default settings of the pinned Kata release.
@@ -365,7 +365,10 @@ mod tests {
         let base = kbs::initdata_toml(v.id, Some(OWNER), Some(&kbs_at)).unwrap();
         (
             base,
-            template::fill(&template::tests::served(), &v).unwrap(),
+            template::Template::new(&template::tests::served())
+                .unwrap()
+                .fill(&v)
+                .unwrap(),
         )
     }
 
