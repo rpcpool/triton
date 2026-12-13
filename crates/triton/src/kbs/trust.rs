@@ -20,6 +20,10 @@ pub const DOMAIN: &[u8] = b"triton-kbs/v1 trust-document";
 pub const MAX_SIGNED_LEN: usize = 32 * 1024;
 /// The latest `not_after`: the last second of the year 9999, which still prints as a date.
 pub const MAX_NOT_AFTER: u64 = 253_402_300_799;
+/// The longest time from now to `not_after` that the tool writes: 90 days.
+pub const MAX_VALIDITY: u64 = 90 * 86_400;
+/// The clock difference that a reader allows on top of `MAX_VALIDITY`: one day.
+pub const CLOCK_SLACK: u64 = 86_400;
 
 /// The TCB minimum of one CPU product. `fmc` exists on Turin only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,9 +80,8 @@ pub struct Signed {
     /// The TCB minimum of each CPU product: milan, genoa or turin.
     #[serde(default)]
     pub min_tcb: BTreeMap<String, Min>,
-    /// Unix seconds after which the document counts as unreadable. None: no expiry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_after: Option<u64>,
+    /// Unix seconds after which the document counts as unreadable. Each document has one.
+    pub not_after: u64,
     /// The sequence number. Each new document has a higher one.
     pub seq: u64,
     #[serde(default = "version")]
@@ -101,7 +104,7 @@ impl Signed {
         ensure!(self.v == 1, "v is {}, and this reader knows 1", self.v);
         ensure!(self.seq >= 1, "seq is 0");
         ensure!(
-            self.not_after.is_none_or(|end| end <= MAX_NOT_AFTER),
+            self.not_after <= MAX_NOT_AFTER,
             "not_after is after the year 9999"
         );
         for (label, hash) in &self.genesis {
@@ -142,20 +145,6 @@ impl Signed {
             json.len()
         );
         Ok(json)
-    }
-
-    /// Signed data that holds nothing.
-    #[cfg(test)]
-    pub fn none() -> Self {
-        Self {
-            genesis: BTreeMap::new(),
-            genesis_release_sums: BTreeMap::new(),
-            min_generation: BTreeMap::new(),
-            min_tcb: BTreeMap::new(),
-            not_after: None,
-            seq: 0,
-            v: 1,
-        }
     }
 
     /// The TCB minimum of each product.
@@ -270,8 +259,18 @@ pub fn read(
     let body = fetched.map_err(|e| cannot(format!("{e:#}")))?;
     let (signed, signature) = parts(&body).map_err(|Unreadable(cause)| cannot(cause))?;
     let (_, parsed) = verified(key, &signed, &signature, url)?;
-    if let Some(end) = expired(&parsed, now) {
+    let end = parsed.not_after;
+    if now > end {
         return Err(cannot(format!("the document expired on {}", date(end))));
+    }
+    if end - now > MAX_VALIDITY + CLOCK_SLACK {
+        return Err(cannot(format!(
+            "the document is valid until {}, more than {} days after the clock of this \
+             computer, {}. Check the clock",
+            date(end),
+            (MAX_VALIDITY + CLOCK_SLACK) / 86_400,
+            date(now)
+        )));
     }
     Ok((parsed, super::series::hint_of(&body).ok()))
 }
@@ -295,10 +294,6 @@ fn verified(
     let parsed = Signed::from_canonical_json(&canonical)
         .with_context(|| format!("the signed part of the trust document {url} is malformed"))?;
     Ok((canonical, parsed))
-}
-
-fn expired(signed: &Signed, now: u64) -> Option<u64> {
-    signed.not_after.filter(|end| now > *end)
 }
 
 /// What a newer signed part must keep from `previous`. The offline tool checks it.
@@ -363,10 +358,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// Signed data that holds nothing and ends one day after `NOW`.
     pub fn signed(seq: u64) -> Signed {
         Signed {
+            genesis: BTreeMap::new(),
+            genesis_release_sums: BTreeMap::new(),
+            min_generation: BTreeMap::new(),
+            min_tcb: BTreeMap::new(),
+            not_after: NOW + DAY,
             seq,
-            ..Signed::none()
+            v: 1,
         }
     }
 
@@ -412,7 +413,7 @@ pub(crate) mod tests {
     #[test]
     fn the_signed_part_has_one_canonical_form() {
         let mut s = full(7);
-        s.not_after = Some(NOW);
+        s.not_after = NOW;
         s.min_tcb.insert(
             "turin".into(),
             Min {
@@ -429,7 +430,7 @@ pub(crate) mod tests {
         );
         assert_eq!(Signed::from_canonical_json(&json).unwrap(), s);
         // The latest expiry still prints as a date.
-        s.not_after = Some(MAX_NOT_AFTER);
+        s.not_after = MAX_NOT_AFTER;
         s.validate().unwrap();
         assert_eq!(date(MAX_NOT_AFTER), "9999-12-31T23:59:59Z");
         // The hash of the genesis release files sits after the genesis hash of its series.
@@ -442,7 +443,7 @@ pub(crate) mod tests {
         assert_eq!(
             String::from_utf8(json.clone()).unwrap(),
             format!(
-                r#"{{"genesis":{{"a":"{G1}"}},"genesis_release_sums":{{"a":"{}"}},"min_generation":{{}},"min_tcb":{{}},"seq":1,"v":1}}"#,
+                r#"{{"genesis":{{"a":"{G1}"}},"genesis_release_sums":{{"a":"{}"}},"min_generation":{{}},"min_tcb":{{}},"not_after":1800086400,"seq":1,"v":1}}"#,
                 "0a".repeat(32)
             )
         );
@@ -463,11 +464,10 @@ pub(crate) mod tests {
             "\"genesis_release_sums\":{},\"min_generation\"",
         );
         assert!(Signed::from_canonical_json(empty.as_bytes()).is_err());
-        // Without an expiry the key is absent.
         let plain = signed(1).canonical_json().unwrap();
         assert_eq!(
             plain,
-            br#"{"genesis":{},"min_generation":{},"min_tcb":{},"seq":1,"v":1}"#
+            br#"{"genesis":{},"min_generation":{},"min_tcb":{},"not_after":1800086400,"seq":1,"v":1}"#
         );
         // Other bytes of the same value, an unknown key and bad values are refused.
         let text = String::from_utf8(plain).unwrap();
@@ -476,8 +476,10 @@ pub(crate) mod tests {
             text.replace("\"v\":1", "\"v\":1,\"x\":0"),
             text.replace("\"v\":1", "\"v\":2"),
             text.replace("\"seq\":1", "\"seq\":0"),
-            text.replace("\"seq\"", "\"not_after\":253402300800,\"seq\""),
-            text.replace("\"seq\"", "\"not_after\":18446744073709551615,\"seq\""),
+            text.replace("1800086400", "253402300800"),
+            text.replace("1800086400", "18446744073709551615"),
+            text.replace("\"not_after\":1800086400,", ""),
+            text.replace("1800086400", "null"),
             // A list of revoked releases is no part of the format.
             text.replace("\"seq\"", "\"revoked\":[],\"seq\""),
             text.replace("\"seq\"", "\"revoked\":[\"kbs-v0.1.0\"],\"seq\""),
@@ -573,11 +575,9 @@ pub(crate) mod tests {
 
     #[test]
     fn an_expired_document_is_refused() {
-        let mut dated = full(2);
-        dated.not_after = Some(NOW + DAY);
-        // Before its end the document is accepted. Without an end it never expires.
+        let dated = full(2);
+        // Up to its end the document is accepted.
         read_at(Some(body(&dated)), NOW + DAY).unwrap();
-        read_at(Some(body(&full(2))), NOW + 1000 * DAY).unwrap();
         let err = read_at(Some(body(&dated)), NOW + DAY + 1).unwrap_err();
         assert!(
             err.to_string()
@@ -587,9 +587,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_document_needs_an_end_within_the_window() {
+        let open = br#"{"genesis":{},"min_generation":{},"min_tcb":{},"seq":1,"v":1}"#;
+        let err = read_at(Some(body_of(open, DOMAIN)), NOW).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("missing field `not_after`"),
+            "{err:#}"
+        );
+        let reach = MAX_VALIDITY + CLOCK_SLACK;
+        let mut dated = full(2);
+        dated.not_after = NOW + reach;
+        read_at(Some(body(&dated)), NOW).unwrap();
+        dated.not_after = NOW + reach + 1;
+        let err = read_at(Some(body(&dated)), NOW).unwrap_err().to_string();
+        let want = "the document is valid until 2027-04-16T08:00:01Z, more than 91 days after \
+                    the clock of this computer, 2027-01-15T08:00:00Z";
+        assert!(err.contains(want), "{err}");
+        // The same document is accepted once the clock is within the window.
+        read_at(Some(body(&dated)), NOW + 1).unwrap();
+    }
+
+    #[test]
     fn the_largest_signed_part_fits_the_document_that_a_client_reads() {
         let mut s = full(1);
-        s.not_after = Some(MAX_NOT_AFTER);
+        s.not_after = MAX_NOT_AFTER;
         let mut i = 0u32;
         while s.canonical_json().is_ok() {
             s.genesis.insert(format!("s{i}"), format!("{i:0128x}"));
@@ -611,7 +632,7 @@ pub(crate) mod tests {
             "{}",
             document.len()
         );
-        read_at(Some(document), NOW).unwrap();
+        read_at(Some(document), MAX_NOT_AFTER - DAY).unwrap();
     }
 
     #[test]
@@ -639,7 +660,7 @@ pub(crate) mod tests {
         let previous = full(3);
         let mut next = full(4);
         next.genesis.insert("b".into(), G2.into());
-        next.not_after = Some(1);
+        next.not_after = 1;
         check_successor(&previous, &next).unwrap();
         type Edit = fn(&mut Signed);
         let edits: [(&str, Edit); 5] = [
