@@ -533,7 +533,7 @@ mod tests {
     /// The proxy passes the writer's status on as it is, with its empty body.
     #[tokio::test]
     async fn a_status_of_the_writer_passes_through() {
-        for status in [204u16, 400, 409, 412, 413] {
+        for status in [204u16, 400, 409, 413, 503] {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let writer = l.local_addr().unwrap();
             let app = Router::new().fallback(move || async move {

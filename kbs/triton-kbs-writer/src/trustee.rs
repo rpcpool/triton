@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::admin::AdminKey;
-use crate::api::{Name, Resource};
+use crate::api::{MAX_LIST, Name, Resource};
 
 /// The largest answer to a write or a delete. Trustee answers both with an empty body.
 const MAX_REPLY: usize = 64 * 1024;
@@ -29,8 +29,8 @@ pub enum StoreError {
     Status(StatusCode),
     #[error("Trustee answered a bad name list")]
     BadList,
-    #[error("the resource exists")]
-    Exists,
+    #[error("the name list is over the bound")]
+    LongList,
 }
 
 pub struct Trustee {
@@ -55,16 +55,11 @@ impl Trustee {
         self
     }
 
-    /// Stores `value` under `resource`. Trustee stores a name once: [`StoreError::Exists`]
-    /// means that the name holds a whole value that is on the disk, and this one is dropped.
+    /// Stores `value` under `resource`, replacing any stored value. Trustee answers after
+    /// the value is on the disk.
     pub async fn put(&self, resource: &Resource, value: Bytes, now: i64) -> Result<(), StoreError> {
-        let stored = self
-            .call(Method::POST, &resource.trustee_path(), value, now, None)
-            .await;
-        match stored {
-            Err(StoreError::Status(StatusCode::CONFLICT)) => Err(StoreError::Exists),
-            other => other,
-        }
+        self.call(Method::POST, &resource.trustee_path(), value, now, None)
+            .await
     }
 
     /// Deletes `resource`. Trustee treats a missing resource as deleted.
@@ -80,7 +75,7 @@ impl Trustee {
     }
 
     /// The stored names of `owner`. Trustee lists every owner's names: the answer is read as
-    /// a stream, and only the names of this owner are kept.
+    /// a stream, and only the names of this owner are kept, up to a list of `MAX_LIST` bytes.
     pub async fn names(&self, owner: &str, now: i64) -> Result<Vec<Name>, StoreError> {
         let mut filter = NameFilter::new(owner);
         self.call(
@@ -187,6 +182,8 @@ impl Trustee {
 pub(crate) struct NameFilter {
     prefix: String,
     kept: Vec<String>,
+    /// The bytes that the list answer still has for names.
+    room: usize,
     /// The bytes of the string being read. `None` between strings.
     name: Option<Vec<u8>>,
     /// The string being read cannot be a resource name: it has an escape or is too long.
@@ -202,6 +199,7 @@ impl NameFilter {
         Self {
             prefix: format!("{owner}/"),
             kept: Vec::new(),
+            room: MAX_LIST - r#"{"resources":]}"#.len(),
             name: None,
             skip: false,
             escape: false,
@@ -233,6 +231,9 @@ impl NameFilter {
                 self.skip = true;
             } else if b == b'"' {
                 if !self.skip && name.starts_with(self.prefix.as_bytes()) {
+                    // One list entry: the type, the tag and `{"type":"","tag":""},`.
+                    let entry = name.len() - self.prefix.len() + r#"{"type":"","tag":""}"#.len();
+                    self.room = self.room.checked_sub(entry).ok_or(StoreError::LongList)?;
                     let name = String::from_utf8(std::mem::take(name));
                     self.kept.push(name.map_err(|_| StoreError::BadList)?);
                 }

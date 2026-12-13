@@ -1,6 +1,6 @@
 # Trustee v0.23.0 as static musl binaries: `kbs` without a built-in AS, and `grpc-as` with the
 # SNP verifier only. Cargo features select both. One source patch lets the AS sign tokens with
-# a P-384 key (ES384). One makes LocalFs write a value atomically. One stores a resource once.
+# a P-384 key (ES384) and lets the KBS verify them. One makes LocalFs replace a value atomically.
 { pkgs }:
 let
   static = pkgs.pkgsStatic;
@@ -17,7 +17,6 @@ let
   pinned = [
     { name = "es384-token-signer.patch"; sha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3"; }
     { name = "local-fs-atomic-set.patch"; sha256 = "2adab17164cdb138c00625b4c3ef314f83fffed77814e58ea57e6d675488a344"; }
-    { name = "resource-create-only.patch"; sha256 = "c95090e37ee90a2a6e175134cbb103062c93e7d1ec6877b34cb93661d221bfe2"; }
   ];
   file = patch: ./. + "/${patch.name}";
 

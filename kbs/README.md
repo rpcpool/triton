@@ -33,15 +33,16 @@ The writer stores customer resources in Trustee through its loopback admin API. 
 - Every request carries a scheduler ticket for the owner in the path. A ticket of another owner gets 403.
 - `<owner>` is the lowercase account UUID. `<type>` and `<tag>` each match `[a-z0-9][a-z0-9._-]{0,62}`. Any other path gets 404. The KBS gives no meaning to a type, and it puts no rule on a value.
 - One bound applies to the request body: 256 KiB, in the front and in the writer. A larger body gets 413. Trustee refuses a request over 1 MiB.
-- A name is stored once. A put to a stored name changes nothing and gets 412, for the same bytes too. To replace a value, delete the name and put it again, or use a new name.
-- Trustee enforces the rule under its own lock, so two puts to one new name give one 204 and one 412.
+- A put stores the value under a free name and replaces the value of a stored name. Both get 204, for the same bytes too. A reader gets the old value or the new one whole, never a mix.
 - Trustee writes a value to a temporary file, syncs it, renames it into place and syncs the directory before it answers. The init makes and syncs the `repository` directory at boot. A 204 means that the value is on the disk.
-- A 412 means that the name holds a whole value that is on the disk. Trustee reports a stored name only after a sync of the directory.
-- A put gets 502 when Trustee fails or takes over 10 seconds. The value is then stored or it is absent. The next put of the name tells: 204 stores it, and 412 means that it is stored.
-- A put that got 502 can still land in Trustee later. It fills a free name and replaces nothing, so a name can appear in the list after its put got 502.
-- A stop of the VM between Trustee's write and the 204 leaves the value stored. The repeated put gets 412. A client that needs its own value under the name deletes the name and puts it again.
+- Two puts to one name at the same time both get 204. The name holds the value that reached Trustee last.
+- A put gets 502 when Trustee fails or takes over 10 seconds. The value is then stored or it is absent. The client repeats the put until it gets 204.
+- A put that got 502 can still land in Trustee later. It then replaces a newer value of the same name. A client that repeats its put until 204 ends with its own value.
+- A stop of the VM between Trustee's write and the 204 leaves the value stored.
 - A delete gets 204 for a stored name and for a missing one. After a 502 the list shows whether the name is still stored.
+- At most 64 puts and deletes run at a time. A put or a delete keeps its place until Trustee answers, also when its client goes away. One more gets 503 and changes nothing.
 - The list comes from Trustee's list of every owner's names. The writer reads it as a stream and keeps the names of the one owner.
+- The list is one answer of at most 1 MiB, and each name takes its type, its tag and 21 bytes. That is 7,133 names of the longest type and tag, or about 36,000 names such as `secret/db`. An owner with more names gets 502 for the list. Its puts and deletes still work.
 - Each request logs one line with the operation, the owner, the type, the tag, the size in bytes, the ticket ID and the status. It never logs a value.
 
 ## Handoff

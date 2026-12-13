@@ -1,5 +1,5 @@
 //! The writer API against a fake Trustee that checks admin tokens as Trustee's `bearer_jwt`
-//! and `regex_acl` do, stores a name once as the patched Trustee does, and records every call.
+//! and `regex_acl` do, stores or replaces a value as Trustee does, and records every call.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -41,12 +41,18 @@ struct Fake {
     list_fails: bool,
     /// Answers every write and delete with 500 and changes nothing.
     writes_fail: bool,
+    /// Answers every write and delete with this status and changes nothing.
+    answers: Option<StatusCode>,
     /// Stores the value of a write and then answers 500.
     writes_land_and_fail: bool,
     /// Removes the value at a delete and then answers 500.
     deletes_land_and_fail: bool,
     /// Waits this long before it handles a write or a delete.
     delay: std::time::Duration,
+    /// Keeps every write and delete waiting while it is set.
+    holds: bool,
+    /// The writes and deletes that arrived.
+    arrived: usize,
     /// Drops a write or a delete whose caller went away during the wait.
     drops_with_its_caller: bool,
     /// Sends the name list in pieces of this size, with a short wait before each, as a large
@@ -134,7 +140,11 @@ async fn fake_trustee(State(shared): State<Shared>, request: Request) -> axum::r
     };
     let handle = async move {
         if request.method() != Method::GET {
+            shared.0.lock().unwrap().arrived += 1;
             tokio::time::sleep(delay).await;
+            while shared.0.lock().unwrap().holds {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
         fake_answer(shared, request).await
     };
@@ -174,9 +184,8 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
             (StatusCode::OK, serde_json::to_vec(&names).unwrap().into())
         }
         (Method::POST | Method::DELETE, Some(_)) if fake.writes_fail => failed,
-        // A stored name keeps its value: the patched Trustee answers 409.
-        (Method::POST, Some(name)) if fake.store.contains_key(&name) => {
-            (StatusCode::CONFLICT, Bytes::new())
+        (Method::POST | Method::DELETE, Some(_)) if fake.answers.is_some() => {
+            (fake.answers.unwrap_or_default(), Bytes::new())
         }
         (Method::POST, Some(name)) => {
             fake.store.insert(name, body.to_vec());
@@ -363,72 +372,72 @@ async fn raw_put(addr: SocketAddr, path: &str, auth: &str, head: &str, sent: &[u
     String::from_utf8_lossy(&raw[9..12]).parse().unwrap()
 }
 
-/// A name is stored once. A put to a stored name gets 412 for another value and for the same
-/// one, and the first value stays. A delete frees the name.
+/// A put stores a value under a free name and replaces the value of a stored name. Both
+/// get 204, for the same bytes too.
 #[tokio::test]
-async fn a_stored_name_keeps_its_value() {
+async fn a_put_stores_or_replaces_the_value() {
     let h = harness().await;
     assert_eq!(h.put("x", b"first").await, 204);
-    for value in [&b"second"[..], b"first", b""] {
-        assert_eq!(h.put("x", value).await, 412);
-        assert_eq!(h.stored()[&name("x")], b"first");
+    for value in [&b"second"[..], b"second", b"", b"third"] {
+        assert_eq!(h.put("x", value).await, 204);
+        assert_eq!(h.stored()[&name("x")], value);
     }
     assert_eq!(h.list(TEST_OWNER).await.body, listed(&[("secret", "x")]));
     // Another tag and another type are other names.
-    assert_eq!(h.put("y", b"second").await, 204);
-    assert_eq!(h.put_as(TEST_OWNER, "other", "x", b"third").await, 204);
+    assert_eq!(h.put("y", b"fourth").await, 204);
+    assert_eq!(h.put_as(TEST_OWNER, "other", "x", b"fifth").await, 204);
+    assert_eq!(h.stored()[&name("x")], b"third");
     assert_eq!(h.delete("x").await, 204);
-    assert_eq!(h.put("x", b"second").await, 204);
-    assert_eq!(h.stored()[&name("x")], b"second");
-    assert_eq!(h.put("x", b"first").await, 412);
+    assert_eq!(h.put("x", b"sixth").await, 204);
+    assert_eq!(h.stored()[&name("x")], b"sixth");
     assert_eq!(
         h.list(TEST_OWNER).await.body,
         listed(&[("other", "x"), ("secret", "x"), ("secret", "y")])
     );
+    assert_eq!(h.writes(), 8);
     h.check_calls();
 }
 
-/// Parallel puts of different values to one new name: one is stored, and the others get 412.
+/// Parallel puts of different values to one name all get 204. The name holds one of the
+/// values whole: the last one to reach Trustee.
 #[tokio::test]
-async fn parallel_puts_of_one_name_store_one_value() {
+async fn parallel_puts_of_one_name_all_store_and_one_value_stays() {
     let h = Arc::new(harness().await);
     let puts: Vec<_> = (1..=8u8)
         .map(|i| {
             let h = h.clone();
-            tokio::spawn(async move { (i, h.put("x", &[i; 32]).await) })
+            tokio::spawn(async move { h.put("x", &[i; 32]).await })
         })
         .collect();
-    let mut done = Vec::new();
     for put in puts {
-        done.push(put.await.unwrap());
+        assert_eq!(put.await.unwrap(), 204);
     }
-    let won: Vec<u8> = done.iter().filter(|d| d.1 == 204).map(|d| d.0).collect();
-    assert_eq!(won.len(), 1, "{done:?}");
-    assert_eq!(done.iter().filter(|d| d.1 == 412).count(), 7, "{done:?}");
-    assert_eq!(h.stored()[&name("x")], [won[0]; 32]);
+    let stored = h.stored()[&name("x")].clone();
+    assert!((1..=8u8).any(|i| stored == [i; 32]), "{stored:?}");
+    assert_eq!(h.writes(), 8);
     assert_eq!(h.list(TEST_OWNER).await.body, listed(&[("secret", "x")]));
     h.check_calls();
 }
 
-/// The writer answers 412 only when Trustee says that the name is stored. Any other answer of
-/// Trustee is 502, and nothing is taken for stored.
+/// Only a 200 of Trustee is a 204. Every other answer of Trustee is 502, and the writer
+/// keeps nothing from it.
 #[tokio::test]
-async fn only_trustee_says_that_a_name_exists() {
+async fn any_other_answer_of_trustee_is_502() {
     let h = harness().await;
-    h.fake().writes_fail = true;
-    assert_eq!(h.put("x", b"v").await, 502);
-    assert_eq!(h.delete("x").await, 502);
-    h.fake().writes_fail = false;
+    for status in [401u16, 403, 404, 409, 412, 500, 204] {
+        h.fake().answers = Some(StatusCode::from_u16(status).unwrap());
+        assert_eq!(h.put("x", b"v").await, 502, "{status}");
+        assert_eq!(h.delete("x").await, 502, "{status}");
+    }
+    h.fake().answers = None;
     assert!(h.stored().is_empty());
-    // The failed put left nothing behind in the writer: the next one is the first.
     assert_eq!(h.put("x", b"w").await, 204);
     assert_eq!(h.stored()[&name("x")], b"w");
-    assert_eq!(h.writes(), 2);
     h.check_calls();
 }
 
-/// Trustee stored the value and its answer failed or was lost: the put gets 502. The value
-/// is stored, so the next put of the name gets 412, also with the same bytes.
+/// Trustee stored the value and its answer failed or was lost: the put gets 502 and the
+/// value is stored. The repeated put gets 204.
 #[tokio::test]
 async fn a_put_that_lands_and_fails_is_stored() {
     let h = harness().await;
@@ -436,35 +445,32 @@ async fn a_put_that_lands_and_fails_is_stored() {
     assert_eq!(h.put("x", b"first").await, 502);
     h.fake().writes_land_and_fail = false;
     assert_eq!(h.list(TEST_OWNER).await.body, listed(&[("secret", "x")]));
-    for value in [&b"first"[..], b"second"] {
-        assert_eq!(h.put("x", value).await, 412);
-    }
     assert_eq!(h.stored()[&name("x")], b"first");
-    assert_eq!(h.delete("x").await, 204);
+    assert_eq!(h.put("x", b"first").await, 204);
     assert_eq!(h.put("x", b"second").await, 204);
+    assert_eq!(h.stored()[&name("x")], b"second");
     h.check_calls();
 }
 
 /// A put that passes the writer's time limit gets 502 and can still land in Trustee later.
-/// It fills a free name and never replaces a value that was stored meanwhile.
+/// It then replaces a value that was stored meanwhile. A put after it stores its own value.
 #[tokio::test]
-async fn a_late_put_never_replaces_a_stored_value() {
+async fn a_late_put_lands_after_its_502() {
     let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(100)).await;
     h.fake().delay = std::time::Duration::from_millis(400);
-    assert_eq!(h.put("late", b"slow").await, 502);
     assert_eq!(h.put("x", b"slow").await, 502);
     h.fake().delay = std::time::Duration::ZERO;
     assert_eq!(h.put("x", b"quick").await, 204);
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     assert_eq!(h.stored()[&name("x")], b"quick");
-    // The late put of the free name is there now, and a put of the name gets 412.
-    assert_eq!(h.stored()[&name("late")], b"slow");
-    assert_eq!(h.put("late", b"other").await, 412);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert_eq!(h.stored()[&name("x")], b"slow");
+    assert_eq!(h.put("x", b"quick").await, 204);
+    assert_eq!(h.stored()[&name("x")], b"quick");
     h.check_calls();
 }
 
 /// A delete that failed after Trustee removed the value: the list tells the truth, and a put
-/// of the same value stores it again.
+/// stores the value again.
 #[tokio::test]
 async fn a_put_after_a_delete_that_landed_and_failed_stores_the_value() {
     let h = harness().await;
@@ -475,13 +481,110 @@ async fn a_put_after_a_delete_that_landed_and_failed_stores_the_value() {
     assert_eq!(h.list(TEST_OWNER).await.body, listed(&[]));
     assert_eq!(h.put("x", b"key").await, 204);
     assert_eq!(h.stored()[&name("x")], b"key");
-    // A delete that failed before Trustee removed the value leaves it, and the put says so.
+    // A delete that failed before Trustee removed the value leaves it.
     h.fake().writes_fail = true;
     assert_eq!(h.delete("x").await, 502);
     h.fake().writes_fail = false;
     assert_eq!(h.list(TEST_OWNER).await.body, listed(&[("secret", "x")]));
-    assert_eq!(h.put("x", b"key").await, 412);
     assert_eq!(h.stored()[&name("x")], b"key");
+    h.check_calls();
+}
+
+/// At most `MAX_CHANGES` puts and deletes run at a time, also when their clients went away.
+/// One more gets 503 and reaches Trustee with nothing. The list has no part in the bound.
+#[tokio::test]
+async fn a_change_over_the_bound_gets_503() {
+    let h = Arc::new(harness().await);
+    assert_eq!(h.put("old", b"v").await, 204);
+    h.fake().holds = true;
+    let auth = bearer(TEST_OWNER);
+    let mut clients = Vec::new();
+    for i in 0..MAX_CHANGES {
+        let (method, tag) = match i % 2 {
+            0 => ("PUT", format!("n{i}")),
+            _ => ("DELETE", format!("d{i}")),
+        };
+        let (addr, auth, p) = (h.writer, auth.clone(), path(TEST_OWNER, "secret", &tag));
+        clients.push(tokio::spawn(async move {
+            call(addr, method, &p, Some(&auth), b"v").await
+        }));
+    }
+    let until = |want: usize, h: Arc<Harness>, arrived: bool| async move {
+        for _ in 0..3000 {
+            let now = match arrived {
+                true => h.fake().arrived,
+                false => h.calls().len(),
+            };
+            if now == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the fake Trustee never got to {want}");
+    };
+    until(1 + MAX_CHANGES, h.clone(), true).await;
+    // The clients go away. Their changes still run and still hold their places.
+    clients.iter().for_each(|c| c.abort());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let limit = std::time::Duration::from_secs(5);
+    assert_eq!(
+        tokio::time::timeout(limit, h.put("over", b"v")).await,
+        Ok(503)
+    );
+    assert_eq!(tokio::time::timeout(limit, h.delete("old")).await, Ok(503));
+    assert_eq!(h.list(TEST_OWNER).await.status, 200);
+    assert_eq!(
+        h.fake().arrived,
+        1 + MAX_CHANGES,
+        "a refused change reached Trustee"
+    );
+    h.fake().holds = false;
+    // The put of `old`, the list and every admitted change.
+    until(2 + MAX_CHANGES, h.clone(), false).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(h.put("over", b"v").await, 204);
+    assert_eq!(h.delete("old").await, 204);
+    assert_eq!(h.stored().len(), MAX_CHANGES / 2 + 1);
+    assert_eq!(MAX_CHANGES, 64);
+    h.check_calls();
+}
+
+/// The list holds at most `MAX_LIST` bytes, which is the largest answer that the proxy
+/// passes. An owner with more names gets 502 for the list, and the puts still get 204.
+#[tokio::test]
+async fn a_list_over_the_bound_is_502() {
+    let h = harness().await;
+    let long = "t".repeat(59);
+    {
+        let mut fake = h.fake();
+        // 7133 names of the longest type and tag make a list of 1,048,566 bytes.
+        for i in 0..7133 {
+            let name = format!("{TEST_OWNER}/{i:04}{long}/{i:04}{long}");
+            fake.store.insert(name, vec![1]);
+        }
+        // The names of another owner take no part.
+        for i in 0..2000 {
+            fake.store
+                .insert(format!("{OTHER_OWNER}/secret/{i:04}{long}"), vec![1]);
+        }
+    }
+    let a = h.list(TEST_OWNER).await;
+    assert_eq!((a.status, a.body.len()), (200, 1_048_566));
+    assert_eq!(
+        h.put_as(
+            TEST_OWNER,
+            &format!("7133{long}"),
+            &format!("7133{long}"),
+            b"v"
+        )
+        .await,
+        204
+    );
+    let a = h.list(TEST_OWNER).await;
+    assert_eq!((a.status, a.body.len()), (502, 0));
+    assert_eq!(h.put("more", b"v").await, 204);
+    assert_eq!(h.list(OTHER_OWNER).await.status, 200);
+    assert_eq!(MAX_LIST, 1024 * 1024);
     h.check_calls();
 }
 

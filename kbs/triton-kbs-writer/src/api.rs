@@ -3,6 +3,7 @@
 //! store is the only store: the writer keeps no name and no value.
 
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use triton_kbs_sandbox::console;
 
 use axum::Router;
@@ -15,10 +16,15 @@ use axum::routing::{get, put};
 use serde::Serialize;
 
 use crate::ticket::{Keys, Ticket, TicketError, owner_ok};
-use crate::trustee::{StoreError, Trustee};
+use crate::trustee::Trustee;
 
 /// The largest request body, which is one resource value. It bounds the transport and no more.
 pub const MAX_VALUE: usize = 256 * 1024;
+
+/// The most puts and deletes that run at a time. One more gets 503.
+pub const MAX_CHANGES: usize = 64;
+/// The largest list answer in bytes, which is the largest answer that the proxy passes.
+pub const MAX_LIST: usize = 1024 * 1024;
 
 /// One resource: `kbs:///<owner>/<type>/<tag>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -80,6 +86,8 @@ pub struct App {
     pub keys: Keys,
     pub trustee: Trustee,
     pub clock: fn() -> i64,
+    /// One permit for each put or delete that runs.
+    changes: Arc<Semaphore>,
 }
 
 impl App {
@@ -88,6 +96,7 @@ impl App {
             keys,
             trustee,
             clock,
+            changes: Arc::new(Semaphore::new(MAX_CHANGES)),
         }
     }
 }
@@ -303,6 +312,9 @@ async fn store(
         Ok(t) => t,
         Err(denied) => return denied.respond("put", &owner, Some(&resource)),
     };
+    let Some(permit) = admit(&app) else {
+        return busy("put", &resource, &ticket);
+    };
     // A body that declares more than the cap is refused unread. Any other body is read to
     // the first frame that passes the cap.
     let declared = headers.get(header::CONTENT_LENGTH);
@@ -318,16 +330,11 @@ async fn store(
         return s.into_response();
     };
     let size = value.len();
-    to_the_end(async move {
-        // Trustee stores a name once and answers after the value is on the disk. A name that
-        // it holds already keeps its value, and the answer is 412.
+    to_the_end(permit, async move {
+        // Trustee stores or replaces the value and answers after it is on the disk.
         let (status, error): (_, Option<Failure>) =
             match app.trustee.put(&resource, value, (app.clock)()).await {
                 Ok(()) => (StatusCode::NO_CONTENT, None),
-                Err(StoreError::Exists) => (
-                    StatusCode::PRECONDITION_FAILED,
-                    Some(Box::new("resource exists")),
-                ),
                 Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
@@ -353,7 +360,10 @@ async fn remove(
         Ok(t) => t,
         Err(denied) => return denied.respond("delete", &owner, Some(&resource)),
     };
-    to_the_end(async move {
+    let Some(permit) = admit(&app) else {
+        return busy("delete", &resource, &ticket);
+    };
+    to_the_end(permit, async move {
         // Trustee answers a delete of a missing name as it answers one of a stored name.
         let (status, error): (_, Option<Failure>) =
             match app.trustee.delete(&resource, (app.clock)()).await {
@@ -368,12 +378,40 @@ async fn remove(
     .await
 }
 
+/// A permit for one put or delete. `None` when `MAX_CHANGES` of them run.
+fn admit(app: &App) -> Option<OwnedSemaphorePermit> {
+    app.changes.clone().try_acquire_owned().ok()
+}
+
+/// The answer to a put or a delete over the bound: 503, and Trustee gets no call.
+fn busy(op: &str, resource: &Resource, ticket: &Ticket) -> Response {
+    let s = StatusCode::SERVICE_UNAVAILABLE;
+    let why: &dyn std::fmt::Display = &"too many changes";
+    audit(
+        op,
+        &resource.owner,
+        Some(resource),
+        0,
+        &ticket.jti,
+        Some(why),
+        s,
+    );
+    s.into_response()
+}
+
 /// Runs the Trustee call of a put or a delete in its own task, so it ends and logs its line
-/// even when its client goes away.
-async fn to_the_end(change: impl Future<Output = Response> + Send + 'static) -> Response {
+/// even when its client goes away. The task holds the permit until it ends.
+async fn to_the_end(
+    permit: OwnedSemaphorePermit,
+    change: impl Future<Output = Response> + Send + 'static,
+) -> Response {
     let rid = REQUEST_ID
         .try_with(Clone::clone)
         .unwrap_or_else(|_| "-".into());
+    let change = async move {
+        let _permit = permit;
+        change.await
+    };
     tokio::spawn(REQUEST_ID.scope(rid, change))
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())

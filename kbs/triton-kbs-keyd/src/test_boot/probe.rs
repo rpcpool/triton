@@ -592,6 +592,21 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
                 )));
             }
             console!("triton-kbs-keyd: test: the stored secret reached its owner as a JWE");
+            // The ciphertext is as long as the value. The name holds the value of its last put.
+            let sealed = jwe["ciphertext"].as_str().and_then(|c| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(c)
+                    .ok()
+            });
+            if sealed.map(|c| c.len()) != Some(PROBE_VALUE.len()) {
+                return Err(Error::Supervise(
+                    "test probe: the released value is not the one of the last put".into(),
+                ));
+            }
+            console!(
+                "triton-kbs-keyd: test: the released secret is as long as the value of the last put"
+            );
         }
     }
     // A value of the largest size comes out whole: the JWE holds every byte of it.
@@ -714,6 +729,8 @@ fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
 }
 
 const PROBE_VALUE: &str = "probe value";
+/// The value that the probe secret holds first. Its length differs from the one above.
+const FIRST_VALUE: &str = "the first value of the probe secret";
 /// The list that the writer probes leave: the probe secret and a secret of the largest size.
 const STORED_LIST: &str =
     r#"{"resources":[{"type":"secret","tag":"full"},{"type":"secret","tag":"probe"}]}"#;
@@ -753,7 +770,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
             "triton-kbs-keyd: test: writer resource from an earlier boot survived the restart"
         );
     }
-    // A name from an earlier boot is stored: a put gets 412. A delete frees it for this boot.
+    // A put replaces the value of a name from an earlier boot, and a delete removes the name.
     let a = auth();
     let h = [("authorization", a.as_str())];
     for tag in ["probe", "full"] {
@@ -762,7 +779,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
             .contains(&format!(r#"{{"type":"secret","tag":"{tag}"}}"#))
         {
             let r = client.tls("PUT", &path("secret", tag), &h, "new").await?;
-            if r.status != 412 {
+            if r.status != 204 {
                 return Err(failed("put to a name of an earlier boot", &r));
             }
             let r = client.tls("DELETE", &path("secret", tag), &h, "").await?;
@@ -770,7 +787,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
                 return Err(failed("delete of a name of an earlier boot", &r));
             }
             console!(
-                "triton-kbs-keyd: test: writer secret/{tag} of an earlier boot: put 412, delete 204"
+                "triton-kbs-keyd: test: writer secret/{tag} of an earlier boot: put 204, delete 204"
             );
         }
     }
@@ -787,23 +804,21 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         .await?;
     expect("put registry/auth", &r, 204)?;
     let r = client
-        .tls("PUT", &path("secret", "probe"), &h, PROBE_VALUE)
+        .tls("PUT", &path("secret", "probe"), &h, FIRST_VALUE)
         .await?;
     expect("put secret/probe", &r, 204)?;
-    // A stored name keeps its value, for the same bytes and for other ones.
-    for (what, value) in [("the same value", PROBE_VALUE), ("another value", "other")] {
-        let r = client
-            .tls("PUT", &path("secret", "probe"), &h, value)
-            .await?;
-        expect(&format!("put of {what} to a stored name"), &r, 412)?;
-    }
+    // A put to a stored name replaces its value.
+    let r = client
+        .tls("PUT", &path("secret", "probe"), &h, PROBE_VALUE)
+        .await?;
+    expect("put of another value to a stored name", &r, 204)?;
     let file = trustee::storage_dir(state_dir)
         .join("repository")
         .join(format!("{owner}\\x2Fsecret\\x2Fprobe"));
     let stored = std::fs::read(&file).map_err(|e| Error::Io(file.display().to_string(), e))?;
     if stored != PROBE_VALUE.as_bytes() {
         return Err(Error::Supervise(
-            "test probe: a put to a stored name changed its value".into(),
+            "test probe: a put to a stored name left another value".into(),
         ));
     }
     let r = client.tls("GET", &list_path, &h, "").await?;
@@ -897,7 +912,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         let r = client.tls("PUT", &bad, &h, "x").await?;
         expect("put of a name outside the grammar", &r, 404)?;
     }
-    // Any type and any length is stored. These go again, so the lists below stay as they are.
+    // Any type and any length is stored. A delete removes each, so the lists below stay.
     for (kind, tag, value) in [
         ("image-key", "default.aaaaaaaaaaaaaaaa", "k".repeat(33)),
         ("any-type.0_x", "0", String::new()),
@@ -908,8 +923,6 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
             &r,
             204,
         )?;
-        let r = client.tls("PUT", &path(kind, tag), &h, &value).await?;
-        expect(&format!("put {kind}/{tag} again"), &r, 412)?;
         let r = client.tls("DELETE", &path(kind, tag), &h, "").await?;
         expect(&format!("delete {kind}/{tag}"), &r, 204)?;
     }
@@ -1001,23 +1014,7 @@ async fn writer_restart(client: &Client) -> Result<()> {
     if super::confined::pid_of(confine::WRITER_BINARY).is_none_or(|new| new == pid) {
         return Err(bad("no new writer process"));
     }
-    // The stored name is still made once for the new writer.
-    let a = auth();
-    let r = client
-        .tls(
-            "PUT",
-            &format!("{list_path}/secret/probe"),
-            &[("authorization", &a)],
-            "x",
-        )
-        .await?;
-    if r.status != 412 {
-        return Err(failed("put to a stored name after the restart", &r));
-    }
-    console!(
-        "triton-kbs-keyd: test: the writer restarted: it lists Trustee's store and a stored \
-         name still gets 412"
-    );
+    console!("triton-kbs-keyd: test: the writer restarted and lists Trustee's store");
     Ok(())
 }
 

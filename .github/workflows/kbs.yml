@@ -161,22 +161,21 @@ jobs:
             test "$attempt" -lt 3 && sleep $((attempt * 10))
           done
           git -C trustee checkout -q FETCH_HEAD
-          # The patches are the pinned files, there is no other, and they apply in order to the pinned commit.
+          # The patches are the pinned files, there is no other, and they apply to the pinned commit.
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch resource-create-only.patch)"
+          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch)"
           echo "$pinned" | sha256sum -c -
           test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}')"
           grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
           grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
           test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
-          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 3
+          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 2
           touched=
           for patch in $(echo "$pinned" | awk '{print $2}'); do
             git -C trustee apply --check "../$patch"
             touched="$touched$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')"
-            git -C trustee apply "../$patch"
           done
-          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/error.rs kbs/src/plugins/implementations/resource/backend.rs kbs/src/plugins/implementations/resource/kv_storage.rs kbs/src/plugins/implementations/resource/mod.rs kbs/src/plugins/plugin_manager.rs "
+          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs "
           ls trustee/attestation-service/src/ear_token/*.rego
           if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
@@ -200,7 +199,7 @@ jobs:
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 3
+          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 2
           echo "$pinned" | sha256sum -c -
           git init -q trustee
           for attempt in 1 2 3; do
@@ -233,9 +232,6 @@ jobs:
           grep -Fx 'test local_fs::tests::test_local_fs_ignores_a_leftover_value_tmp ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_delete_retries_a_failed_sync ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
-          # A key is stored once, also when writes race, and is reported after a sync of the directory.
-          grep -Fx 'test local_fs::tests::test_local_fs_create_only_never_replaces ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_concurrent_set_without_overwrite_inserts_once ... ok' local-fs-tests.log
 
   plan:
     name: Plan parts
@@ -884,9 +880,9 @@ jobs:
               'put with a forged ticket 401' 'put with a ticket for no series 401' 'put with a ticket for another series 401' \
               'put with an expired ticket 401' 'put without a ticket 401' \
               'put of 256 KiB + 1 413' 'put of 256 KiB 204' 'put of a name outside the grammar 404' \
-              'put of the same value to a stored name 412' 'put of another value to a stored name 412' \
-              'put image-key/default.aaaaaaaaaaaaaaaa of 33 bytes 204' 'put image-key/default.aaaaaaaaaaaaaaaa again 412' 'delete image-key/default.aaaaaaaaaaaaaaaa 204' \
-              'put any-type.0_x/0 of 0 bytes 204' 'put any-type.0_x/0 again 412' 'delete any-type.0_x/0 204' \
+              'put of another value to a stored name 204' \
+              'put image-key/default.aaaaaaaaaaaaaaaa of 33 bytes 204' 'delete image-key/default.aaaaaaaaaaaaaaaa 204' \
+              'put any-type.0_x/0 of 0 bytes 204' 'delete any-type.0_x/0 204' \
               'delete registry/auth 204' 'delete of a missing resource 204'; do
               grep -Fx "triton-kbs-keyd: test: writer $line" console.log
             done
@@ -905,11 +901,9 @@ jobs:
             if grep -F 'failed after dispatch' console.log; then exit 1; fi
             if grep -E '^triton-kbs-writer: (put|delete|list): ' console.log; then exit 1; fi
             grep -Fx 'triton-kbs-keyd: test: writer probes passed' console.log
-            # A put to a stored name logs the reason, and the name keeps its value.
-            grep -E '^triton-kbs-writer: op=put owner=00000000-0000-4000-8000-000000000001 type=secret tag=probe size=5 jti=[0-9a-f]{32} rid=[0-9a-f]+ reason=resource_exists status=412$' console.log
             # The writer holds nothing of its own. A killed writer comes back and lists Trustee's store.
             grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-writer exited with signal: 9 \(SIGKILL\); restart in 1s' console.log
-            grep -Fx "triton-kbs-keyd: test: the writer restarted: it lists Trustee's store and a stored name still gets 412" console.log
+            grep -Fx "triton-kbs-keyd: test: the writer restarted and lists Trustee's store" console.log
             # The AS holds the P-384 token key for ES384. The KBS takes its tokens under ES384 alone.
             grep -Fx 'triton-kbs-keyd: test: the AS signs ES384 with the P-384 token key alone' console.log
             for line in 'a foreign signer: 401' 'a signer on another curve: 401' 'the token key under another algorithm: 401' 'another owner: 403' 'the owner: 404'; do
@@ -920,6 +914,8 @@ jobs:
               grep -Fx "triton-kbs-keyd: test: stored secret for $line" console.log
             done
             grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner as a JWE' console.log
+            # The second put of the probe secret replaced the first, and the guest gets that value.
+            grep -Fx 'triton-kbs-keyd: test: the released secret is as long as the value of the last put' console.log
             grep -Fx 'triton-kbs-keyd: test: a stored secret of 262144 bytes reached its owner whole' console.log
             # Each service runs under its own identity, and none opens a key device, another
             # identity's files or another process's memory.
@@ -1108,9 +1104,9 @@ jobs:
           probes
           # The resource that the genesis boot wrote is still on the encrypted disk.
           grep -Fx 'triton-kbs-keyd: test: writer resource from an earlier boot survived the restart' console.log
-          # A name of the genesis boot is still made once: a put gets 412 until a delete.
+          # A put replaces a value of the genesis boot.
           for tag in probe full; do
-            grep -Fx "triton-kbs-keyd: test: writer secret/$tag of an earlier boot: put 412, delete 204" console.log
+            grep -Fx "triton-kbs-keyd: test: writer secret/$tag of an earlier boot: put 204, delete 204" console.log
           done
           if grep -E 'genesis formatted|header is blank|wrote the genesis record|ignored|unusable' console.log; then exit 1; fi
           test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
