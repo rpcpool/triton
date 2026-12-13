@@ -42,11 +42,6 @@ pub struct CreateRequest<'a> {
     pub init_data: &'a str,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct PodTemplate {
-    pub template: String,
-}
-
 #[derive(Debug, Deserialize)]
 struct Account {
     owner: String,
@@ -236,11 +231,6 @@ impl Client {
             .with_context(|| format!("{method} {path}: empty response"))
     }
 
-    pub async fn pod_template(&self) -> anyhow::Result<PodTemplate> {
-        self.must(Method::GET, "/v1/pod-template", None::<&()>)
-            .await
-    }
-
     pub async fn create(&self, req: &CreateRequest<'_>) -> anyhow::Result<Machine> {
         self.must(Method::POST, "/v1/machines", Some(req)).await
     }
@@ -370,7 +360,7 @@ pub(crate) mod mock {
         init_data: Option<String>,
     ) -> (Client, Seen) {
         let seen = Seen::default();
-        let (s1, s2, s3) = (seen.clone(), seen.clone(), seen.clone());
+        let (s1, s2, s3, s4) = (seen.clone(), seen.clone(), seen.clone(), seen.clone());
         let machine = move |status: &str| {
             Json(json!({
                 "id": MACHINE, "owner": OWNER, "status": status, "init_data": init_data,
@@ -388,6 +378,14 @@ pub(crate) mod mock {
                 post(move || async move {
                     s3.lock().unwrap().push(("start".into(), Value::Null));
                     started("starting")
+                }),
+            )
+            // The CLI renders its own template. A read of this route is recorded as a fault.
+            .route(
+                "/v1/pod-template",
+                get(move || async move {
+                    s4.lock().unwrap().push(("pod-template".into(), Value::Null));
+                    axum::http::StatusCode::GONE
                 }),
             )
             .route(
@@ -530,10 +528,6 @@ mod tests {
                 post(|| async { Json(machine("pending")) }),
             )
             .route(
-                "/v1/pod-template",
-                get(|| async { Json(json!({"template": "{}", "placeholders": {"${ID}": "id"}})) }),
-            )
-            .route(
                 "/v1/account",
                 get({
                     let r = rec(s.clone(), "account");
@@ -592,7 +586,6 @@ mod tests {
         assert_eq!(c.stop(ID).await.unwrap().status, "stopped");
         assert_eq!(c.start(ID).await.unwrap().status, "pending");
         c.delete(ID).await.unwrap();
-        assert_eq!(c.pod_template().await.unwrap().template, "{}");
 
         let seen = seen.lock().unwrap();
         let (what, tok, auth, owner, body) = &seen[0];
