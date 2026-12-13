@@ -103,6 +103,11 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
         );
         assert!(allow(&c, &[OWNER, "image-key", "default"]), "{generation}");
         assert!(allow(&c, &[OWNER, "image-key", "v2"]), "{generation}");
+        // Any type of the name grammar is released to its owner, with a client's key name too.
+        let key = "default.aaaaaaaaaaaaaaaa";
+        assert!(allow(&c, &[OWNER, "image-key", key]), "{generation}");
+        assert!(allow(&c, &[OWNER, "any-type.0_x", "0"]), "{generation}");
+        assert!(allow(&c, &[OWNER, &"a".repeat(63), "k"]), "{generation}");
     }
     let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
     for launch in m.as_object().unwrap().values() {
@@ -241,10 +246,13 @@ fn bad_paths_are_denied() {
     let c = genoa();
     let long = "a".repeat(64);
     for path in [
-        &[OWNER, "image-kek", "k1"][..],
-        &[OWNER, "image", "k1"],
-        &[OWNER, "image-keys", "k1"],
-        &[OWNER, "Image-key", "k1"],
+        &[OWNER, "Image-key", "k1"][..],
+        &[OWNER, ".image-key", "k1"],
+        &[OWNER, "-image-key", "k1"],
+        &[OWNER, "image key", "k1"],
+        &[OWNER, "image/key", "k1"],
+        &[OWNER, "", "k1"],
+        &[OWNER, &long, "k1"],
         &[OWNER, "image-key", "Upper"],
         &[OWNER, "image-key"],
         &[OWNER, "image-key", "default", "x"],

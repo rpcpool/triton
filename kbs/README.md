@@ -25,20 +25,26 @@ Each build keeps a floor file on the encrypted data area: `seal-floor-<measureme
 - To recover a refused disk, hand the identity back to it from an instance that holds the identity.
 - The floor protects against the loss of one header slot. A host that rolls back the whole disk is out of scope.
 
-## Writer index
+## Writer
 
-The writer keeps one empty marker file for each resource name on the data disk, under `<owner>/<type>/` in its index directory. The types are `image-key`, `registry` and `secret`.
+The writer stores customer resources in Trustee through its loopback admin API. Trustee's store is the only store. The writer keeps no name, no value and no file, and it has no way to read a value.
 
-- A put of a new name makes the pending marker `.<tag>`, stores the value in Trustee and then replaces the marker with the listed marker `<tag>`.
-- A delete deletes the value in Trustee and then removes the marker. The marker stays as it is until Trustee confirms the delete.
-- Trustee writes a value to a temporary file, syncs it and renames it over the stored one. It confirms a put or a delete after it synced the directory. A stop of the VM leaves the old value or the new one.
-- Trustee's store and the index share the data disk. After Trustee confirms a put or a delete, the writer syncs that file system, which also covers a directory that Trustee just made. It changes the marker and answers 204 after the sync.
-- The list returns the listed names alone. A name appears in it only after Trustee stored its value.
-- A failed put of a new name leaves it pending. A put of the name stores and lists it, and a delete removes it.
-- A failed delete leaves a stored name listed, because Trustee may still serve its value. A repeated delete removes it.
-- A pending name counts toward the limit of 1000 resources for each owner, because Trustee may store its value.
-- An `image-key` value is exactly 32 bytes. A put of any other length stores nothing. The writer answers 400. It reads no body that declares more than 32 bytes, and it stops at the first frame that passes 32 bytes of a body without a length. The front answers 413 to a body over 64 KiB of any type, before the writer sees it. The limit, the list and the release to the owner's guests are the same for every type.
-- At each start the writer reads Trustee's name list once. It lists each stored name and removes each marker that has no resource.
+- `PUT /triton/v1/resource/<owner>/<type>/<tag>` stores the body under that name. `DELETE` on the same path removes it. `GET /triton/v1/resource/<owner>` lists the owner's names: `{"resources":[{"type":"secret","tag":"db"}]}`, sorted by type and tag.
+- Every request carries a scheduler ticket for the owner in the path. A ticket of another owner gets 403.
+- `<owner>` is the lowercase account UUID. `<type>` and `<tag>` each match `[a-z0-9][a-z0-9._-]{0,62}`. Any other path gets 404. The KBS gives no meaning to a type, and it puts no rule on a value.
+- One bound applies to the request body: 256 KiB, in the front and in the writer. A larger body gets 413. Trustee refuses a request over 1 MiB.
+- A put stores the value under a free name and replaces the value of a stored name. Both get 204, for the same bytes too. A reader gets the old value or the new one whole, never a mix.
+- Trustee writes a value to a temporary file, syncs it, renames it into place and syncs the directory before it answers. The init makes and syncs the `repository` directory at boot. A 204 acknowledges that durable write.
+- Two concurrent puts to one name can both get 204. The last rename into place sets the stored value.
+- A put gets 502 when Trustee fails or takes over 10 seconds. Its outcome is unknown, and the client can retry.
+- An earlier put that got 502 can still finish and replace the value under the same name after a later put gets 204.
+- A stop of the VM between Trustee's write and the 204 leaves the value stored.
+- A delete gets 204 for a stored name and for a missing one. After a 502 the list shows whether the name is still stored.
+- At most 64 puts and deletes run at a time. A put or a delete keeps its place until Trustee answers, also when its client goes away. One more gets 503 and changes nothing.
+- The writer reads Trustee's list as a stream and keeps a page of valid names for the owner. Each page is at most 1 MiB.
+- If another page exists, the response includes `next` with the last name in the page, such as `"secret/db"`. Pass it as `?after=secret/db` on the same list path. The next page starts strictly after that type and tag. The final page omits `next`.
+- Each page reads the current store. Names added at or before the cursor and names deleted before their page are skipped. The Triton CLI follows the cursors and also accepts single-page responses from earlier releases.
+- Each request logs one line with the operation, the owner, the type, the tag, the size in bytes, the ticket ID and the status. It never logs a value.
 
 ## Handoff
 
