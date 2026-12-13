@@ -3,7 +3,7 @@
 //! `triton machine` runs the same checks before it trusts the KBS. Crypto checks come from `triton-attest`.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,8 +26,8 @@ use triton_attest::{
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
 
+use super::http;
 use super::release::{self, Releases};
-use super::{http, series};
 
 /// The path where the KBS serves its genesis record.
 pub const GENESIS_PATH: &str = "/.well-known/triton-kbs/genesis";
@@ -44,7 +44,7 @@ pub struct TrustArgs {
     /// KBS series label, such as a. The KBS of a series is at https://kbs-<series>.ontriton.io.
     /// Without it: `kbs_series` in the config file, then the label that the trust document at
     /// https://kbs.ontriton.io/.well-known/triton-kbs/v1.json names. The label only selects a
-    /// host. The genesis pin decides the trust.
+    /// host. The genesis pin in the signed trust document decides the trust.
     #[arg(
         long = "kbs-series",
         visible_alias = "series",
@@ -89,10 +89,6 @@ pub struct TrustArgs {
     /// fmc. It never lowers a floor; `fmc` applies to products that report it (Turin).
     #[arg(long, value_parser = parse_tcb_raise, verbatim_doc_comment)]
     pub min_tcb: Option<TcbRaise>,
-    /// The genesis hash of the series, 128 hex characters, for a series that the signed trust
-    /// document does not pin. For a series that it pins, the value must be that pin.
-    #[arg(long, env = "TRITON_KBS_GENESIS", verbatim_doc_comment)]
-    pub genesis: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -331,9 +327,8 @@ pub struct Checked {
     /// The genesis CA certificate, PEM. Its key is the genesis `ca_pub`.
     pub ca_certificate: String,
     pub pin: String,
-    /// The ID of the approval key of this triton build. None: the build names no key and
-    /// reads no signed trust document.
-    pub approval_key: Option<String>,
+    /// The ID of the approval key of this triton build, which signs the trust document.
+    pub approval_key: String,
     /// The DER of every leaf this run verified. The writer connects only to one of them.
     #[serde(skip)]
     pub leaves: Vec<Vec<u8>>,
@@ -510,7 +505,7 @@ pub fn check(
         evidence_tcb: evidence.tcb.to_string(),
         ca_certificate,
         pin: String::new(),
-        approval_key: None,
+        approval_key: String::new(),
         leaves: session.leaves.clone(),
     })
 }
@@ -733,13 +728,13 @@ pub fn check_host(url: &str, leaves: &[Vec<u8>]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Compares the verified genesis hash with the pin of `series`. With no pin it fails and
-/// prints the hash and the config lines that pin it.
+/// Compares the verified genesis hash with the signed pin of `series` from the trust document
+/// at `trust_url`. Without a signed pin the KBS cannot be verified.
 pub fn check_pin(
     series: &str,
     genesis: &str,
     pin: Option<&[u8; 64]>,
-    config: &Path,
+    trust_url: &str,
 ) -> anyhow::Result<()> {
     match pin {
         Some(p) if hex::encode(p) == genesis => Ok(()),
@@ -749,13 +744,9 @@ pub fn check_pin(
             hex::encode(p)
         ),
         None => bail!(
-            "no genesis pin for KBS series {series}: neither the signed trust document nor \
-             {} holds one. The verified KBS genesis is {genesis}. Compare it with the published \
-             genesis hash of series {series} first. If the two are equal, put these lines in \
-             {}:\n{}",
-            config.display(),
-            config.display(),
-            series::pin_lines(series, genesis)
+            "the signed trust document {trust_url} pins no genesis for KBS series {series}, so \
+             this triton build cannot verify that KBS: only the signed trust document pins a KBS \
+             genesis. The verified genesis of the KBS is {genesis}"
         ),
     }
 }
@@ -848,14 +839,10 @@ pub fn render(c: &Checked) -> String {
         c.evidence_release, c.evidence_tcb, c.nonce
     ));
     out.push_str(&format!("pin          {}\n", c.pin));
-    out.push_str(&match &c.approval_key {
-        Some(id) => {
-            format!("trust        the signed trust document, under the approval key {id}\n")
-        }
-        None => "trust        this triton build names no approval key: it reads no signed trust \
-                 document, and the pin comes from --genesis or the config file\n"
-            .to_owned(),
-    });
+    out.push_str(&format!(
+        "trust        the signed trust document, under the approval key {}\n",
+        c.approval_key
+    ));
     out
 }
 
@@ -1349,14 +1336,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_report_says_whether_the_build_reads_a_signed_trust_document() {
+    fn the_report_names_the_approval_key_of_the_trust_document() {
         let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
-        assert!(render(&c).ends_with(
-            "trust        this triton build names no approval key: it reads no signed trust \
-             document, and the pin comes from --genesis or the config file\n"
-        ));
-        assert!(serde_json::to_value(&c).unwrap()["approval_key"].is_null());
-        c.approval_key = Some("test-only:v1".into());
+        c.approval_key = "test-only:v1".into();
         assert!(render(&c).ends_with(
             "trust        the signed trust document, under the approval key test-only:v1\n"
         ));
@@ -1453,7 +1435,7 @@ pub(crate) mod tests {
     /// alone, and only as series a.
     #[test]
     fn the_record_series_must_be_the_series_of_the_connected_host() {
-        use series::{Source, Target, check_target};
+        use crate::kbs::series::{Source, Target, check_target};
         let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
         assert_eq!((c.series.as_str(), c.generation), ("a", 0));
         let text = render(&c);
@@ -1594,23 +1576,21 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_pin_must_match_and_a_missing_pin_prints_the_lines_to_add() {
+    fn the_pin_must_match_and_a_series_without_a_signed_pin_cannot_be_verified() {
         let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
         let pin = parse_pin(&c.genesis).unwrap();
-        let path = Path::new("/home/u/.config/triton/config.toml");
-        check_pin("a", &c.genesis, Some(&pin), path).unwrap();
-        let err = check_pin("a", &c.genesis, Some(&[7; 64]), path).unwrap_err();
+        let url = "https://kbs.ontriton.io/.well-known/triton-kbs/v1.json";
+        check_pin("a", &c.genesis, Some(&pin), url).unwrap();
+        let err = check_pin("a", &c.genesis, Some(&[7; 64]), url).unwrap_err();
         assert!(err.to_string().contains("another series"), "{err}");
-        let err = check_pin("a", &c.genesis, None, path).unwrap_err();
+        let err = check_pin("a", &c.genesis, None, url).unwrap_err();
         let g = &c.genesis;
         assert_eq!(
             err.to_string(),
             format!(
-                "no genesis pin for KBS series a: neither the signed trust document nor \
-                 /home/u/.config/triton/config.toml holds one. The verified KBS genesis is {g}. \
-                 Compare it with the published genesis hash of series a first. If the two are \
-                 equal, put these lines in /home/u/.config/triton/config.toml:\n\
-                 [kbs_genesis]\na = \"{g}\""
+                "the signed trust document {url} pins no genesis for KBS series a, so this \
+                 triton build cannot verify that KBS: only the signed trust document pins a KBS \
+                 genesis. The verified genesis of the KBS is {g}"
             )
         );
     }
@@ -1675,7 +1655,6 @@ pub(crate) mod tests {
         if !args.contains(&"--measurements") {
             trust.measurements = None;
         }
-        trust.genesis = None;
         trust
     }
 
@@ -1758,7 +1737,7 @@ pub(crate) mod tests {
     #[test]
     fn the_help_shows_the_flags_of_the_default_path_and_of_stricter_trust() {
         let help = trust_help();
-        for shown in ["--kbs-series", "--min-tcb", "--genesis"] {
+        for shown in ["--kbs-series", "--min-tcb"] {
             assert!(help.contains(shown), "{shown}: {help}");
         }
         for hidden in ["--release", "--kbs-url", "--url", "--measurements"] {
@@ -1767,7 +1746,7 @@ pub(crate) mod tests {
         // The hidden flags still parse.
         let t = trust(&["--release", "kbs-v0.1.0,kbs-v0.2.0", "--measurements", "/m"]);
         assert_eq!(t.releases, ["kbs-v0.1.0", "kbs-v0.2.0"]);
-        assert_eq!(t.measurements.as_deref(), Some(Path::new("/m")));
+        assert_eq!(t.measurements.as_deref(), Some(std::path::Path::new("/m")));
         trust(&["--kbs-url", "https://kbs-a.ontriton.io"]);
         // `fetch-release` and `entry` keep their folder flag in the help.
         use clap::CommandFactory as _;
@@ -1795,7 +1774,7 @@ pub(crate) mod tests {
             #[command(flatten)]
             trust: TrustArgs,
         }
-        for removed in ["--no-revocations", "--tofu", "--revocations"] {
+        for removed in ["--no-revocations", "--tofu", "--revocations", "--genesis"] {
             let err = Cli::try_parse_from(["t", removed, "r.json"]).unwrap_err();
             assert_eq!(
                 err.kind(),
@@ -1803,37 +1782,15 @@ pub(crate) mod tests {
                 "{removed}"
             );
         }
-        // No argument reads a revocation list from the environment.
+        // No argument reads a revocation list or a genesis pin from the environment.
         use clap::CommandFactory as _;
         let envs: Vec<String> = Cli::command()
             .get_arguments()
             .filter_map(|a| a.get_env().map(|e| e.to_string_lossy().into_owned()))
             .collect();
-        assert!(envs.contains(&"TRITON_KBS_GENESIS".to_owned()), "{envs:?}");
-        assert!(!envs.iter().any(|e| e.contains("REVOCATION")), "{envs:?}");
-    }
-
-    #[test]
-    fn the_environment_pin_is_the_genesis_flag() {
-        use clap::CommandFactory as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            trust: TrustArgs,
+        assert!(envs.contains(&"TRITON_KBS_SERIES".to_owned()), "{envs:?}");
+        for word in ["REVOCATION", "GENESIS", "PIN"] {
+            assert!(!envs.iter().any(|e| e.contains(word)), "{word}: {envs:?}");
         }
-        // One argument takes both, so the pin rules of the flag hold for the variable.
-        let command = Cli::command();
-        let genesis = command
-            .get_arguments()
-            .find(|a| a.get_long() == Some("genesis"))
-            .unwrap();
-        assert_eq!(genesis.get_env().unwrap(), "TRITON_KBS_GENESIS");
-        assert_eq!(
-            command
-                .get_arguments()
-                .filter(|a| a.get_env().is_some_and(|e| e == "TRITON_KBS_GENESIS"))
-                .count(),
-            1
-        );
     }
 }
