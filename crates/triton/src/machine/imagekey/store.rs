@@ -36,11 +36,14 @@ impl From<anyhow::Error> for StoreError {
     }
 }
 
+/// A lock that a store call keeps until the call really ends.
+pub type Hold = Option<Arc<std::fs::File>>;
+
 /// One place that holds image keys.
 pub trait KeyStore: Send + Sync {
     fn name(&self) -> &'static str;
     fn get(&self, owner: &str, tag: &str) -> Result<Option<Kek>, StoreError>;
-    fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError>;
+    fn put(&self, owner: &str, tag: &str, kek: &Kek, hold: Hold) -> Result<(), StoreError>;
 }
 
 /// Which store a command uses. `auto` uses the OS credential store, or a file without one.
@@ -83,7 +86,7 @@ impl KeyStore for FileStore {
         }
     }
 
-    fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
+    fn put(&self, owner: &str, tag: &str, kek: &Kek, _hold: Hold) -> Result<(), StoreError> {
         let path = self.path(owner, tag)?;
         let kept = save_new(&path, kek)?;
         if kept.as_bytes() != kek.as_bytes() {
@@ -170,25 +173,37 @@ impl KeyringStore {
     }
 
     /// Runs `f` on its own thread: a Secret Service can block without end on an unlock prompt.
+    /// A write keeps its `Hold` until `f` ends; process exit ends the thread and frees the lock.
     fn call<T: Send + 'static>(
         &self,
         owner: &str,
         tag: &str,
+        write: Option<Hold>,
         f: impl FnOnce(&keyring_core::Entry) -> keyring_core::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
+        let (write, hold) = (write.is_some(), write.flatten());
         let (open, account) = (self.open.clone(), format!("{owner}/{tag}"));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(open(SERVICE, &account).and_then(|e| f(&e)));
+            drop(hold);
         });
         let result = match rx.recv_timeout(self.wait) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(StoreError::Fatal(anyhow!(
-                    "the OS credential store gave no answer in {} seconds. Unlock it and run the \
-                     command again, or pass --image-key-store file",
-                    self.wait.as_secs()
-                )));
+                let secs = self.wait.as_secs();
+                return Err(StoreError::Fatal(if write {
+                    anyhow!(
+                        "the OS credential store gave no answer in {secs} seconds to the save of \
+                         image key {owner}/{tag}, so the key may or may not be saved. Unlock the \
+                         store and run the command again"
+                    )
+                } else {
+                    anyhow!(
+                        "the OS credential store gave no answer in {secs} seconds. Unlock it and \
+                         run the command again, or pass --image-key-store file"
+                    )
+                }));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(StoreError::Fatal(anyhow!(
@@ -221,7 +236,7 @@ impl KeyStore for KeyringStore {
     }
 
     fn get(&self, owner: &str, tag: &str) -> Result<Option<Kek>, StoreError> {
-        let text = self.call(owner, tag, |e| match e.get_password() {
+        let text = self.call(owner, tag, None, |e| match e.get_password() {
             Ok(s) => Ok(Some(Zeroizing::new(s))),
             Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(e),
@@ -238,9 +253,9 @@ impl KeyStore for KeyringStore {
         }
     }
 
-    fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
+    fn put(&self, owner: &str, tag: &str, kek: &Kek, hold: Hold) -> Result<(), StoreError> {
         let text = Zeroizing::new(STANDARD.encode(kek.as_bytes()));
-        self.call(owner, tag, move |e| e.set_password(&text))
+        self.call(owner, tag, Some(hold), move |e| e.set_password(&text))
     }
 }
 
@@ -389,7 +404,7 @@ impl Keys {
                 path.display()
             ));
         }
-        self.file.put(owner, tag, kek).map_err(fatal)?;
+        self.file.put(owner, tag, kek, None).map_err(fatal)?;
         Ok(Place::File(path))
     }
 
@@ -408,8 +423,8 @@ impl Keys {
     /// Gets, puts and reads back a new keyring entry under the per-user lock. The entry of
     /// another key under the same name stays, and the call fails.
     fn keyring_create(&self, owner: &str, tag: &str, kek: &Kek) -> Result<Place, StoreError> {
-        let _lock = match &self.keyring_lock {
-            Some(path) => Some(super::lock_file(path)?),
+        let lock = match &self.keyring_lock {
+            Some(path) => Some(Arc::new(super::lock_file(path)?)),
             None => None,
         };
         match self.keyring.get(owner, tag)? {
@@ -421,7 +436,7 @@ impl Keys {
                 )
                 .into());
             }
-            None => self.keyring.put(owner, tag, kek)?,
+            None => self.keyring.put(owner, tag, kek, lock.clone())?,
         }
         Ok(self.check_saved(owner, tag, kek)?)
     }
@@ -601,6 +616,7 @@ mod index {
 pub(super) mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     pub const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
 
@@ -655,7 +671,7 @@ pub(super) mod tests {
             Ok(Some(Kek::from_slice(&b).unwrap()))
         }
 
-        fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
+        fn put(&self, owner: &str, tag: &str, kek: &Kek, _: Hold) -> Result<(), StoreError> {
             if self.unavailable {
                 return Err(StoreError::Unavailable("no bus".into()));
             }
@@ -1020,7 +1036,7 @@ pub(super) mod tests {
     fn the_keyring_adapter_stores_padded_base64() {
         let (kr, store) = mock_keyring();
         assert!(kr.get(A, "default").unwrap().is_none());
-        kr.put(A, "default", &kek(0xfb)).unwrap();
+        kr.put(A, "default", &kek(0xfb), None).unwrap();
         let text = mock_entry(&store, "default").get_password().unwrap();
         assert_eq!(text, STANDARD.encode([0xfb; 32]));
         assert!(text.ends_with('='));
@@ -1050,7 +1066,7 @@ pub(super) mod tests {
         let kr = KeyringStore::with(none, WAIT);
         assert!(matches!(kr.get(A, "a"), Err(StoreError::Unavailable(_))));
         assert!(matches!(
-            kr.put(A, "a", &kek(1)),
+            kr.put(A, "a", &kek(1), None),
             Err(StoreError::Unavailable(_))
         ));
         // A store that opened and then fails, locked or denied, is fatal from the first call.
@@ -1068,7 +1084,10 @@ pub(super) mod tests {
             }
         }
         fail_next(&mock_entry(&store, "a"), locked());
-        assert!(matches!(kr.put(A, "a", &kek(1)), Err(StoreError::Fatal(_))));
+        assert!(matches!(
+            kr.put(A, "a", &kek(1), None),
+            Err(StoreError::Fatal(_))
+        ));
         // Ambiguous and malformed entries are fatal at any time.
         let (kr, store) = mock_keyring();
         fail_next(
@@ -1102,6 +1121,44 @@ pub(super) mod tests {
         assert!(e.contains("Unlock it"), "{e}");
         assert!(!key_path(root.path(), A, "default").unwrap().exists());
         assert!(warnings.lock().unwrap().is_empty());
+    }
+
+    /// A mock keyring whose call number `slow` sleeps for `pause`, and a count of calls.
+    fn slow_keyring(slow: usize, pause: Duration) -> (KeyringStore, Arc<AtomicUsize>) {
+        let store = keyring_core::mock::Store::new().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let open: Arc<Open> = Arc::new(move |svc, acct| {
+            if c.fetch_add(1, Ordering::SeqCst) == slow {
+                std::thread::sleep(pause);
+            }
+            let store: Arc<keyring_core::CredentialStore> = store.clone();
+            keyring_core::Entry::new_in_store(&store, svc, acct)
+        });
+        (KeyringStore::with(open, Duration::from_millis(100)), calls)
+    }
+
+    #[test]
+    fn a_late_keyring_write_keeps_the_lock_and_never_falls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("state").join("image-key-store.lock");
+        // The get is call 0; the put is call 1 and answers after the caller gave up.
+        let (kr, calls) = slow_keyring(1, Duration::from_millis(600));
+        let root = tmp.path().join("root");
+        let mut keys = Keys::new(root.clone(), Mode::Auto, Box::new(kr), Box::new(|_| {}));
+        keys.keyring_lock = Some(lock.clone());
+        let e = keys.put(A, "default", &kek(1)).unwrap_err().to_string();
+        assert!(e.contains("may or may not be saved"), "{e}");
+        assert!(!e.contains("--image-key-store file"), "{e}");
+        assert!(!FileStore::new(root).path(A, "default").unwrap().exists());
+        let other = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        assert!(
+            other.try_lock().is_err(),
+            "the pending write holds the lock"
+        );
+        std::thread::sleep(Duration::from_millis(1000));
+        other.try_lock().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]
