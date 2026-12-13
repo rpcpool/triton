@@ -1,10 +1,13 @@
-//! Fills the Pod template the same way the scheduler renders a machine Pod. The template is
-//! part of the CLI, so the API cannot add to the Pod that genpolicy writes the policy for.
+//! Fills the Pod template that the machine API serves. The scheduler renders machine Pods
+//! from that template, and the customer reviews the filled Pod before genpolicy pins it.
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value};
+use sha2::{Digest as _, Sha384};
 
-/// The Pod template of this CLI: a copy of the one the scheduler renders machines from.
-pub const TEMPLATE: &str = include_str!("pod-template.json");
+use super::api::PodTemplate;
+use super::genpolicy::ANNOTATION;
 
 pub const ID: &str = "${ID}";
 pub const OWNER: &str = "${OWNER}";
@@ -26,7 +29,7 @@ pub struct Values<'a> {
 }
 
 /// Every `${NAME}` in the template, in order of first use.
-pub fn placeholders(template: &str) -> Vec<&str> {
+fn placeholders(template: &str) -> anyhow::Result<Vec<&str>> {
     let mut out = Vec::new();
     let mut rest = template;
     while let Some(start) = rest.find("${") {
@@ -34,45 +37,220 @@ pub fn placeholders(template: &str) -> Vec<&str> {
             break;
         };
         let p = &rest[start..start + len + 1];
+        if !KNOWN.contains(&p) {
+            bail!("the pod template has an unknown placeholder {p}; update triton");
+        }
         if !out.contains(&p) {
             out.push(p);
         }
         rest = &rest[start + len + 1..];
     }
-    out
+    Ok(out)
 }
 
-/// The owner label value the CLI renders. genpolicy 4.2.0 leaves labels out of the policy,
-/// so the init-data does not depend on it. The scheduler sets the real owner.
-pub const OWNER_STAND_IN: &str = "unknown";
+/// The validated canonical JSON of the unfilled Pod template.
+#[derive(Debug)]
+pub struct Template(String);
 
-/// Fills [`TEMPLATE`]: every placeholder except `${INIT_DATA}`, which genpolicy fills.
-pub fn fill(v: &Values) -> anyhow::Result<String> {
-    fill_in(TEMPLATE, v)
+impl Template {
+    pub fn new(served: &PodTemplate) -> anyhow::Result<Self> {
+        let template = canonical_json(&served.template)?;
+        check_placeholders(&template, served)?;
+        Ok(Self(template))
+    }
+
+    /// The hex SHA-384 of the canonical template for `--accept-pod`.
+    pub fn sha384(&self) -> String {
+        hex::encode(Sha384::digest(self.0.as_bytes()))
+    }
+
+    /// Fills and checks the Pod. Genpolicy supplies `${INIT_DATA}` later.
+    pub fn fill(&self, v: &Values) -> anyhow::Result<String> {
+        for (what, s) in [("machine ID", v.id), ("owner", v.owner), ("image", v.image)] {
+            // Substitution inserts these values directly into JSON strings.
+            if s.bytes()
+                .any(|b| !b.is_ascii_graphic() || b == b'"' || b == b'\\')
+            {
+                bail!("{what} {s:?} has characters a pod spec cannot carry");
+            }
+        }
+        let (vcpus, memory_mb) = (v.vcpus.to_string(), v.memory_mb.to_string());
+        let values = [
+            (ID, v.id),
+            (OWNER, v.owner),
+            (IMAGE, v.image),
+            (VCPUS, vcpus.as_str()),
+            (MEMORY_MB, memory_mb.as_str()),
+        ];
+        // One pass over the template: a value that holds a placeholder stays as it is.
+        let (mut pod, mut rest) = (String::with_capacity(self.0.len()), self.0.as_str());
+        while let Some(at) = rest.find("${") {
+            pod.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let (taken, put) = match values.iter().find(|(p, _)| rest.starts_with(p)) {
+                Some((placeholder, value)) => (placeholder.len(), *value),
+                None => (2, "${"),
+            };
+            pod.push_str(put);
+            rest = &rest[taken..];
+        }
+        pod.push_str(rest);
+        check(&pod, v)
+    }
 }
 
-fn fill_in(template: &str, v: &Values) -> anyhow::Result<String> {
-    let found = placeholders(template);
-    if let Some(p) = found.iter().find(|p| !KNOWN.contains(p)) {
+fn canonical_json(input: &str) -> anyhow::Result<String> {
+    let StrictJson(value) = serde_json::from_str(input).context("invalid pod template JSON")?;
+    let canonical =
+        serde_json_canonicalizer::to_string(&value).context("canonicalize the pod template")?;
+    let roundtrip: Value =
+        serde_json::from_str(&canonical).context("read canonical pod template")?;
+    if value != roundtrip {
+        bail!("canonical JSON changes a number in the pod template");
+    }
+    Ok(canonical)
+}
+
+/// A JSON value with unique object keys at every depth.
+struct StrictJson(Value);
+
+impl<'de> Deserialize<'de> for StrictJson {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct JsonVisitor;
+
+        impl<'de> Visitor<'de> for JsonVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON with unique object keys")
+            }
+
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+                // Integers past the parser's integer range arrive here too, as floats.
+                if v.abs() >= (1u64 << 53) as f64 {
+                    return Err(E::custom(
+                        "a number is a float of 2^53 or more or an integer past 64 bits, and the template hash takes neither",
+                    ));
+                }
+                Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("JSON numbers must be finite"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+                Ok(v.into())
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(StrictJson(item)) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Value::Array(items))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+                let mut object = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match object.entry(key) {
+                        serde_json::map::Entry::Occupied(entry) => {
+                            return Err(de::Error::custom(format!(
+                                "duplicate JSON object key {:?}",
+                                entry.key()
+                            )));
+                        }
+                        serde_json::map::Entry::Vacant(entry) => {
+                            let StrictJson(value) = map.next_value()?;
+                            entry.insert(value);
+                        }
+                    }
+                }
+                Ok(Value::Object(object))
+            }
+        }
+
+        d.deserialize_any(JsonVisitor).map(Self)
+    }
+}
+
+fn check_placeholders(template: &str, served: &PodTemplate) -> anyhow::Result<()> {
+    let found = placeholders(template)?;
+    if let Some(p) = served
+        .placeholders
+        .keys()
+        .map(String::as_str)
+        .find(|p| !KNOWN.contains(p))
+    {
         bail!("the pod template has an unknown placeholder {p}; update triton");
     }
-    if let Some(p) = REQUIRED.iter().find(|p| !found.contains(p)) {
-        bail!("the pod template lacks the placeholder {p}; update triton");
+    if let Some(p) = found
+        .iter()
+        .find(|p| !served.placeholders.contains_key(**p))
+    {
+        bail!("the pod template uses the placeholder {p}, which its own list lacks");
     }
-    for (what, s) in [("machine ID", v.id), ("owner", v.owner), ("image", v.image)] {
-        // Values go inside JSON strings unescaped, as the scheduler's own render does.
-        if s.bytes()
-            .any(|b| !b.is_ascii_graphic() || b == b'"' || b == b'\\')
-        {
-            bail!("{what} {s:?} has characters a pod spec cannot carry");
+    if let Some(p) = REQUIRED.iter().find(|p| !found.contains(p)) {
+        bail!("the pod template lacks the placeholder {p}");
+    }
+    if template.matches(INIT_DATA).count() != 1 {
+        bail!("the pod template must hold {INIT_DATA} exactly once");
+    }
+    // genpolicy writes the init-data to this annotation and nowhere else.
+    let pod: Value = serde_json::from_str(template).context("read canonical pod template")?;
+    if pod["metadata"]["annotations"][ANNOTATION] != INIT_DATA {
+        bail!("{INIT_DATA} must be the whole value of the pod annotation {ANNOTATION}");
+    }
+    Ok(())
+}
+
+/// Checks a filled Pod and returns the checked value as readable JSON. Everything else in the
+/// Pod is for the customer to review.
+fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
+    let StrictJson(pod) = serde_json::from_str(pod).context("invalid filled pod JSON")?;
+    if pod["kind"] != "Pod" {
+        bail!("the pod template is no Pod");
+    }
+    let spec = &pod["spec"];
+    for other in ["initContainers", "ephemeralContainers"] {
+        if !spec[other].is_null() {
+            bail!("the pod template has {other}");
         }
     }
-    Ok(template
-        .replace(ID, v.id)
-        .replace(OWNER, v.owner)
-        .replace(IMAGE, v.image)
-        .replace(VCPUS, &v.vcpus.to_string())
-        .replace(MEMORY_MB, &v.memory_mb.to_string()))
+    let containers = spec["containers"].as_array().map(Vec::as_slice);
+    let [container] = containers.unwrap_or_default() else {
+        bail!("the pod template must have exactly one container");
+    };
+    if container["image"] != v.image {
+        bail!(
+            "the pod runs the image {}, not {}",
+            container["image"],
+            v.image
+        );
+    }
+    let (cpu, memory) = (v.vcpus.to_string(), format!("{}Mi", v.memory_mb));
+    for part in ["limits", "requests"] {
+        let got = &container["resources"][part];
+        if got["cpu"] != cpu.as_str() || got["memory"] != memory.as_str() {
+            bail!("the pod has the {part} {got}, not cpu {cpu} and memory {memory}");
+        }
+    }
+    serde_json::to_string_pretty(&pod).context("serialize the checked pod")
 }
 
 /// A random machine ID from the OS secure random source: 16 lowercase hex characters.
@@ -84,6 +262,8 @@ pub fn new_id() -> anyhow::Result<String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use serde_json::json;
+
     use super::*;
 
     pub const IMAGE_REF: &str = "ghcr.io/rpcpool/guest@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -98,52 +278,307 @@ pub(crate) mod tests {
         }
     }
 
+    /// A template in the form the API serves, changed by `edit`. Its content is a stand-in.
+    pub fn served_with(edit: impl FnOnce(&mut serde_json::Value)) -> PodTemplate {
+        let sizes = json!({"cpu": VCPUS, "memory": "${MEMORY_MB}Mi"});
+        let mut pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "m-${ID}",
+                "annotations": {"io.katacontainers.config.hypervisor.cc_init_data": INIT_DATA},
+                "labels": {"example/owner": OWNER},
+            },
+            "spec": {
+                "containers": [{
+                    "name": "machine",
+                    "image": IMAGE,
+                    "resources": {"limits": sizes, "requests": sizes},
+                }],
+                "restartPolicy": "Never",
+                // genpolicy needs an explicit user and the groups of root in the image.
+                "securityContext": {"runAsUser": 0, "runAsGroup": 0, "supplementalGroups": [10]},
+            },
+        });
+        edit(&mut pod);
+        let template = serde_json::to_string_pretty(&pod).unwrap() + "\n";
+        let placeholders = KNOWN.iter().map(|p| ((*p).to_owned(), "what".to_owned()));
+        PodTemplate {
+            template,
+            placeholders: placeholders.collect(),
+        }
+    }
+
+    pub fn served() -> PodTemplate {
+        served_with(|_| {})
+    }
+
+    pub fn served_reformatted() -> PodTemplate {
+        let mut served = served();
+        let fields: Map<String, Value> = serde_json::from_str(&served.template).unwrap();
+        let mut entries: Vec<_> = fields.iter().collect();
+        entries.reverse();
+        let entries: Vec<_> = entries
+            .into_iter()
+            .map(|(key, value)| format!("{key:?}:{value}"))
+            .collect();
+        served.template = format!("{{{}}}", entries.join(","));
+        served
+    }
+
     #[test]
-    fn fills_the_scheduler_template() {
-        let out = fill(&values()).unwrap();
+    fn fills_the_served_template_and_leaves_the_init_data_to_genpolicy() {
+        let out = Template::new(&served()).unwrap().fill(&values()).unwrap();
         let pod: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(pod["metadata"]["name"], "m-0123456789abcdef");
-        assert_eq!(
-            pod["metadata"]["labels"]["triton.one/machine"],
-            "0123456789abcdef"
-        );
-        assert_eq!(pod["metadata"]["labels"]["triton.one/owner"], "acct-1");
+        assert_eq!(pod["metadata"]["labels"]["example/owner"], "acct-1");
         let c = &pod["spec"]["containers"][0];
         assert_eq!(c["image"], IMAGE_REF);
         assert_eq!(c["resources"]["limits"]["cpu"], "2");
         assert_eq!(c["resources"]["requests"]["memory"], "1024Mi");
-        assert_eq!(
-            pod["metadata"]["annotations"]["io.katacontainers.config.hypervisor.cc_init_data"],
-            INIT_DATA
+        assert_eq!(placeholders(&out).unwrap(), [INIT_DATA]);
+    }
+
+    #[test]
+    fn the_fill_takes_whatever_else_the_api_puts_in_the_pod() {
+        // The CLI has no template of its own: the review is the control over these.
+        let more = served_with(|p| {
+            p["spec"]["hostNetwork"] = json!(true);
+            p["spec"]["containers"][0]["env"] = json!([{"name": "A", "value": "b"}]);
+        });
+        let out = Template::new(&more).unwrap().fill(&values()).unwrap();
+        let pod: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(pod["spec"]["hostNetwork"], true);
+        assert_eq!(pod["spec"]["containers"][0]["env"][0]["value"], "b");
+    }
+
+    #[test]
+    fn the_init_data_placeholder_is_the_whole_init_data_annotation() {
+        const KEY: &str = "io.katacontainers.config.hypervisor.cc_init_data";
+        let moved = |put: fn(&mut Value)| {
+            served_with(|p| {
+                p["metadata"]["annotations"] = json!({});
+                put(p);
+            })
+        };
+        // genpolicy fills only this annotation, and the scheduler fills every occurrence.
+        let elsewhere: [fn(&mut Value); 5] = [
+            |p| p["spec"]["containers"][0]["env"] = json!([{"name": "A", "value": INIT_DATA}]),
+            |p| p["metadata"]["annotations"]["example/other"] = json!(INIT_DATA),
+            |p| p["metadata"]["annotations"][KEY] = json!("x${INIT_DATA}"),
+            |p| p["metadata"]["annotations"][KEY] = json!([INIT_DATA]),
+            |p| p["metadata"]["labels"][KEY] = json!(INIT_DATA),
+        ];
+        for put in elsewhere {
+            let served = moved(put);
+            let err = Template::new(&served).unwrap_err().to_string();
+            assert!(err.contains("whole value"), "{}: {err}", served.template);
+        }
+        // A key that holds the placeholder is no annotation value either.
+        let in_key = moved(|p| p["metadata"]["annotations"][INIT_DATA] = json!("x"));
+        assert!(Template::new(&in_key).is_err());
+        assert!(
+            Template::new(&moved(
+                |p| p["metadata"]["annotations"][KEY] = json!(INIT_DATA)
+            ))
+            .is_ok()
         );
-        assert_eq!(placeholders(&out), [INIT_DATA]);
     }
 
     #[test]
     fn placeholder_checks() {
-        assert_eq!(placeholders("a ${ID} b ${ID} ${X}"), ["${ID}", "${X}"]);
-        let err = fill_in(&format!("{TEMPLATE} ${{NEW}}"), &values()).unwrap_err();
-        assert!(err.to_string().contains("${NEW}"), "{err}");
-        let err = fill_in(&TEMPLATE.replace(IMAGE, "x"), &values()).unwrap_err();
-        assert!(err.to_string().contains("${IMAGE}"), "{err}");
-        let without = TEMPLATE.replace(",\n      \"triton.one/owner\": \"${OWNER}\"", "");
-        assert!(fill_in(&without, &values()).is_ok());
+        assert_eq!(
+            placeholders("a ${ID} b ${ID} ${OWNER}").unwrap(),
+            [ID, OWNER]
+        );
+        assert!(
+            placeholders("a ${X}")
+                .unwrap_err()
+                .to_string()
+                .contains("unknown placeholder ${X}")
+        );
+        let refused = |served: PodTemplate, word: &str| {
+            let err = Template::new(&served).unwrap_err().to_string();
+            assert!(err.contains(word), "{err}");
+        };
+        let mut new = served_with(|p| p["metadata"]["labels"]["x"] = json!("${NEW}"));
+        refused(new.clone(), "${NEW}");
+        new.placeholders.insert("${NEW}".into(), "what".into());
+        refused(new, "unknown placeholder ${NEW}");
+        let mut listed = served();
+        listed.placeholders.insert("${NEW}".into(), "what".into());
+        refused(listed, "unknown placeholder ${NEW}");
+        let mut unlisted = served();
+        unlisted.placeholders.remove(OWNER);
+        refused(unlisted, "its own list lacks");
+        refused(
+            served_with(|p| p["spec"]["containers"][0]["image"] = json!("x")),
+            "lacks the placeholder ${IMAGE}",
+        );
+        let twice = served_with(|p| p["metadata"]["labels"]["x"] = json!(INIT_DATA));
+        refused(twice, "exactly once");
+        let mut no_owner = served_with(|p| drop(p["metadata"]["labels"].take()));
+        no_owner.placeholders.remove(OWNER);
+        assert!(Template::new(&no_owner).unwrap().fill(&values()).is_ok());
     }
 
     #[test]
-    fn the_rendered_pod_comes_from_the_compiled_template() {
-        // One container and no command: the Pod that genpolicy writes the policy for.
-        let pod: serde_json::Value = serde_json::from_str(&fill(&values()).unwrap()).unwrap();
-        let containers = pod["spec"]["containers"].as_array().unwrap();
-        assert_eq!(containers.len(), 1);
-        assert!(containers[0].get("command").is_none());
+    fn the_filled_pod_must_be_one_container_with_the_image_and_the_sizes() {
+        let refused = |edit: fn(&mut serde_json::Value), word: &str| {
+            let err = Template::new(&served_with(edit))
+                .unwrap()
+                .fill(&values())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(word), "{err}");
+        };
+        let extra = |p: &mut serde_json::Value| {
+            let more = json!({"name": "x", "image": "example.com/x:1"});
+            p["spec"]["containers"].as_array_mut().unwrap().push(more);
+        };
+        refused(extra, "exactly one container");
+        refused(
+            |p| p["spec"]["initContainers"] = json!([{"name": "x", "image": "y"}]),
+            "initContainers",
+        );
+        refused(
+            |p| p["spec"]["ephemeralContainers"] = json!([]),
+            "ephemeralContainers",
+        );
+        refused(
+            |p| p["spec"]["containers"][0]["image"] = json!("${IMAGE}x"),
+            "runs the image",
+        );
+        refused(
+            |p| p["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("${VCPUS}0"),
+            "limits",
+        );
+        refused(
+            |p| {
+                p["spec"]["containers"][0]["resources"]["requests"]["memory"] =
+                    json!("${MEMORY_MB}Gi")
+            },
+            "requests",
+        );
+        refused(|p| p["kind"] = json!("Deployment"), "no Pod");
+    }
+
+    #[test]
+    fn fill_returns_readable_json_for_the_value_it_validates() {
+        let checked = Template::new(&served()).unwrap().fill(&values()).unwrap();
+        let value: Value = serde_json::from_str(&checked).unwrap();
+        assert_eq!(checked, serde_json::to_string_pretty(&value).unwrap());
+        assert!(checked.contains("\n  \"apiVersion\""));
+    }
+
+    #[test]
+    fn the_pin_covers_the_canonical_unfilled_template() {
+        let template = Template::new(&served()).unwrap();
+        let reformatted = served_reformatted();
+        assert_ne!(served().template, reformatted.template);
+        let alternative = Template::new(&reformatted).unwrap();
+        assert_eq!(template.sha384().len(), 96);
+        assert_eq!(template.sha384(), alternative.sha384());
+        assert_eq!(
+            template.fill(&values()).unwrap(),
+            alternative.fill(&values()).unwrap()
+        );
+        let other = Values {
+            id: "0123456789abcdee",
+            owner: "acct-2",
+            vcpus: 3,
+            ..values()
+        };
+        assert_ne!(
+            template.fill(&values()).unwrap(),
+            alternative.fill(&other).unwrap()
+        );
+        let change = served_with(|pod| pod["spec"]["restartPolicy"] = json!("Always"));
+        assert_ne!(template.sha384(), Template::new(&change).unwrap().sha384());
+
+        let groups = |list| {
+            served_with(|pod| pod["spec"]["securityContext"]["supplementalGroups"] = json!(list))
+        };
+        assert_ne!(
+            Template::new(&groups([10, 20])).unwrap().sha384(),
+            Template::new(&groups([20, 10])).unwrap().sha384()
+        );
+    }
+
+    #[test]
+    fn canonical_json_uses_utf16_key_order_and_ecmascript_number_format() {
+        assert_eq!(
+            canonical_json(r#"{"\ue000": 4.50, "\ud83d\ude00": 2e-3, "a": "\u0024"}"#).unwrap(),
+            r#"{"a":"$","😀":0.002,"":4.5}"#
+        );
+    }
+
+    #[test]
+    fn invalid_json_and_duplicate_keys_are_rejected() {
+        for input in [r#"{"a":1,"a":2}"#, r#"[{"a":1,"\u0061":2}]"#] {
+            let err = canonical_json(input).unwrap_err();
+            assert!(format!("{err:#}").contains("duplicate JSON object key"));
+        }
+        assert!(canonical_json("{} {}").is_err());
+    }
+
+    #[test]
+    fn numbers_must_remain_the_same_after_canonicalization() {
+        for input in ["9007199254740993", "18446744073709551617", "1.0"] {
+            assert!(canonical_json(input).is_err(), "{input}");
+        }
+        assert_eq!(
+            canonical_json("9007199254740992").unwrap(),
+            "9007199254740992"
+        );
+    }
+
+    #[test]
+    fn a_number_the_hash_cannot_carry_gets_a_true_message() {
+        // An integer past u64 and an ordinary large float both arrive as floats.
+        for input in ["18446744073709551617", "1e300", "-9.5e20"] {
+            let err = format!("{:#}", canonical_json(input).unwrap_err());
+            assert!(
+                err.contains("a float of 2^53 or more or an integer past 64 bits"),
+                "{input}: {err}"
+            );
+            assert!(!err.contains("integer range"), "{input}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_holds_a_placeholder_is_not_filled_again() {
+        let template = Template::new(&served()).unwrap();
+        for owner in [
+            "${IMAGE}",
+            "x${ID}y",
+            "${VCPUS}",
+            "${MEMORY_MB}",
+            "${INIT_DATA}",
+        ] {
+            let v = Values { owner, ..values() };
+            let pod: Value = serde_json::from_str(&template.fill(&v).unwrap()).unwrap();
+            assert_eq!(pod["metadata"]["labels"]["example/owner"], owner);
+        }
+        // An image that names a later placeholder stays as it is too.
+        let v = Values {
+            image: "a/${VCPUS}@sha256:00",
+            ..values()
+        };
+        let pod: Value = serde_json::from_str(&template.fill(&v).unwrap()).unwrap();
+        assert_eq!(
+            pod["spec"]["containers"][0]["image"],
+            "a/${VCPUS}@sha256:00"
+        );
+        assert_eq!(pod["metadata"]["name"], "m-0123456789abcdef");
     }
 
     #[test]
     fn rejects_values_that_break_json() {
+        let template = Template::new(&served()).unwrap();
         for image in ["a\"b", "a\\b", "a b", "a\nb"] {
             let v = Values { image, ..values() };
-            assert!(fill(&v).is_err(), "{image:?}");
+            assert!(template.fill(&v).is_err(), "{image:?}");
         }
     }
 

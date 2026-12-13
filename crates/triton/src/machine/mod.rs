@@ -5,6 +5,7 @@ use std::io::{BufRead as _, Write as _};
 use anyhow::bail;
 use serde_json::json;
 
+mod accept;
 pub mod api;
 pub(crate) mod apicred;
 pub(crate) mod attest;
@@ -18,7 +19,6 @@ mod policy;
 mod push;
 pub(crate) mod registry;
 mod render;
-mod start;
 pub mod store;
 mod template;
 mod verify;
@@ -55,12 +55,8 @@ pub enum Command {
     List,
     /// Show one machine.
     Get(Id),
-    /// Start a stopped machine again from its record. It first stores new registry pull
-    /// credentials in the KBS when the machine uses them.
-    Start(start::Args),
-    /// Store new registry pull credentials for your machines in the KBS. They last 30 days.
-    /// `create` and `start` do this too.
-    RegistryAuth(RegistryAuthArgs),
+    /// Start a stopped machine again from its record.
+    Start(Id),
     /// Stop a machine and keep its record.
     Stop(Id),
     /// Delete a machine and its record.
@@ -90,14 +86,6 @@ pub enum KeyCommand {
     /// whether the KBS holds it. It never prints a key.
     #[command(visible_alias = "ls")]
     List(imagekey::ListArgs),
-}
-
-#[derive(clap::Args)]
-pub struct RegistryAuthArgs {
-    /// Machine ID. The credentials then go to the KBS that this machine reads.
-    id: Option<String>,
-    #[command(flatten)]
-    trust: crate::kbs::verify::TrustArgs,
 }
 
 #[derive(clap::Args)]
@@ -152,18 +140,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
         }
         Command::Get(Id { id }) => show(json, &client.get(&id).await?)?,
-        Command::Start(a) => show(json, &start::run(&client, a).await?)?,
-        Command::RegistryAuth(a) => {
-            let r = start::refresh(&client, &a.trust, a.id.as_deref()).await?;
-            if json {
-                print_json(&r)?;
-            } else {
-                println!(
-                    "stored registry pull credentials at {} in KBS series {}; they last 30 days",
-                    r.uri, r.series
-                );
-            }
-        }
+        Command::Start(Id { id }) => show(json, &client.start(&id).await?)?,
         Command::Stop(Id { id }) => show(json, &client.stop(&id).await?)?,
         Command::Image(ImageCommand::Push(a)) => {
             let p = push::run(a, &client).await?;
@@ -288,6 +265,27 @@ fn table(ms: &[Machine]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_command_or_flag_stores_registry_credentials() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: Command,
+        }
+        let id = "0123456789abcdef";
+        assert!(Cli::try_parse_from(["t", "start", id]).is_ok());
+        for gone in [
+            &["registry-auth"][..],
+            &["registry-auth", id],
+            &["refresh"],
+            &["start", id, "--no-registry-auth"],
+        ] {
+            let args = [&["t"], gone].concat();
+            assert!(Cli::try_parse_from(args).is_err(), "{gone:?}");
+        }
+    }
 
     #[test]
     fn table_aligns_columns() {

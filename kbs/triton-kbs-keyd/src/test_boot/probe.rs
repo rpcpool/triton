@@ -470,6 +470,18 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let forged = token::self_signed(&forged_key, keys.epoch)?;
     let other = "00000000-0000-4000-8000-000000000001";
     let ours = |alg, claim_owner| mint(&keys.token, &trusted, &ear(claim_owner)?, alg);
+    // The owner's claims with a firmware at launch below the floor, and with no launch TCB.
+    let launched = |low: bool| {
+        let mut claims = ear(owner)?;
+        let snp = &mut claims["submods"]["cpu0"]["ear_attester_claims"]["claims"];
+        let floor = snp["launch_tcb_bootloader"].as_u64().unwrap_or(0);
+        match (low, snp.as_object_mut()) {
+            (true, _) => snp["launch_tcb_bootloader"] = serde_json::json!(floor.saturating_sub(1)),
+            (false, Some(snp)) => snp.retain(|k, _| !k.starts_with("launch_tcb_")),
+            (false, None) => {}
+        }
+        mint(&keys.token, &trusted, &claims, "ES384")
+    };
     for (what, jwt, want) in [
         (
             "a foreign signer",
@@ -487,6 +499,8 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
             401,
         ),
         ("another owner", ours("ES384", other)?, 403),
+        ("a guest launched below the floor", launched(true)?, 403),
+        ("a guest without a launch TCB", launched(false)?, 403),
         ("the owner", ours("ES384", owner)?, 404),
     ] {
         let bearer = format!("Bearer {jwt}");
@@ -609,6 +623,59 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
             );
         }
     }
+    // The operator's registry credential goes to the owner's guest and to no other guest.
+    let credential = format!("/kbs/v0/resource/triton-op/{owner}/registry-auth");
+    let other_name = format!("/kbs/v0/resource/triton-op/{owner}/other");
+    for (what, claim_owner, path, want) in [
+        ("its owner", Some(owner), &credential, 200),
+        (
+            "another owner",
+            Some(writer_testing::OTHER_OWNER),
+            &credential,
+            403,
+        ),
+        ("a guest without an owner", None, &credential, 403),
+        (
+            "its owner, another operator name",
+            Some(owner),
+            &other_name,
+            403,
+        ),
+    ] {
+        let mut claims = ear(claim_owner.unwrap_or(owner))?;
+        let verified = &mut claims["submods"]["cpu0"]["ear_verifier_claims"];
+        verified["runtime_data"] = serde_json::json!({"tee-pubkey": tee_pubkey});
+        if claim_owner.is_none() {
+            let removed = verified["init_data"]
+                .as_object_mut()
+                .and_then(|init| init.remove("triton.owner"));
+            if removed.is_none() {
+                return Err(Error::Supervise("test probe: no owner claim".into()));
+            }
+        }
+        let bearer = format!("Bearer {}", mint(&keys.token, &trusted, &claims, "ES384")?);
+        let answer = client
+            .tls("GET", path, &[("authorization", &bearer)], "")
+            .await?;
+        console!(
+            "triton-kbs-keyd: test: operator registry credential for {what}: {}",
+            answer.status
+        );
+        let jwe: serde_json::Value = serde_json::from_str(&answer.body).unwrap_or_default();
+        let sealed = jwe["ciphertext"].as_str().and_then(|c| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(c)
+                .ok()
+        });
+        let whole = sealed.map(|c| c.len()) == Some(OPERATOR_VALUE.len());
+        if answer.status != want || whole != (want == 200) {
+            return Err(Error::Supervise(format!(
+                "test probe: operator registry credential for {what}: status {}, want {want}",
+                answer.status
+            )));
+        }
+    }
     // A value of the largest size comes out whole: the JWE holds every byte of it.
     let mut claims = ear(owner)?;
     claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] =
@@ -663,6 +730,10 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
                 "reported_tcb_tee": f.tee,
                 "reported_tcb_snp": f.snp,
                 "reported_tcb_microcode": f.microcode,
+                "launch_tcb_bootloader": f.bootloader,
+                "launch_tcb_tee": f.tee,
+                "launch_tcb_snp": f.snp,
+                "launch_tcb_microcode": f.microcode,
             }},
             "ear_verifier_claims": {"init_data": {"triton.owner": owner}},
         }},
@@ -729,6 +800,8 @@ fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
 }
 
 const PROBE_VALUE: &str = "probe value";
+/// The registry credential that the probe stores with the operator's ticket.
+const OPERATOR_VALUE: &str = "the registry credential of the operator probe";
 /// The value that the probe secret holds first. Its length differs from the one above.
 const FIRST_VALUE: &str = "the first value of the probe secret";
 /// The list that the writer probes leave: the probe secret and a secret of the largest size.
@@ -839,6 +912,36 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         )
         .await?;
     expect("put with another owner's ticket", &r, 403)?;
+    // The operator's ticket stores the owner's registry credential and no other name.
+    let operator = bearer(&Claims {
+        scope: serde_json::json!(triton_kbs_writer::ticket::OPERATOR_SCOPE),
+        ..claims(client, owner, now())
+    });
+    let op = [("authorization", operator.as_str())];
+    let credential = format!("/triton/v1/resource/triton-op/{owner}/registry-auth");
+    let r = client.tls("PUT", &credential, &op, OPERATOR_VALUE).await?;
+    expect("operator put of the registry credential", &r, 204)?;
+    let r = client.tls("PUT", &credential, &h, "x").await?;
+    expect(
+        "put of the registry credential with a customer ticket",
+        &r,
+        403,
+    )?;
+    let r = client.tls("DELETE", &credential, &h, "").await?;
+    expect(
+        "delete of the registry credential with a customer ticket",
+        &r,
+        403,
+    )?;
+    let r = client
+        .tls("PUT", &path("secret", "probe"), &op, "x")
+        .await?;
+    expect("put of a secret with an operator ticket", &r, 403)?;
+    let r = client.tls("GET", &list_path, &op, "").await?;
+    expect("list with an operator ticket", &r, 403)?;
+    let other_name = format!("/triton/v1/resource/triton-op/{owner}/other");
+    let r = client.tls("PUT", &other_name, &op, "x").await?;
+    expect("operator put of another operator name", &r, 404)?;
     let forged = format!(
         "Bearer {}",
         writer_testing::sign(

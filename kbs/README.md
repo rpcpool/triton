@@ -25,6 +25,10 @@ Each build keeps a floor file on the encrypted data area: `seal-floor-<measureme
 - To recover a refused disk, hand the identity back to it from an instance that holds the identity.
 - The floor protects against the loss of one header slot. A host that rolls back the whole disk is out of scope.
 
+## Release policy
+
+Trustee releases a resource to a guest on a listed chip whose reported TCB and launch TCB both meet the floor of its generation. `kbs/trustee/launch-tcb-claims.patch` adds the launch TCB to Trustee's SNP claims.
+
 ## Writer
 
 The writer stores customer resources in Trustee through its loopback admin API. Trustee's store is the only store. The writer keeps no name, no value and no file, and it has no way to read a value.
@@ -44,7 +48,11 @@ The writer stores customer resources in Trustee through its loopback admin API. 
 - The writer reads Trustee's list as a stream and keeps a page of valid names for the owner. Each page is at most 1 MiB.
 - If another page exists, the response includes `next` with the last name in the page, such as `"secret/db"`. Pass it as `?after=secret/db` on the same list path. The next page starts strictly after that type and tag. The final page omits `next`.
 - Each page reads the current store. Names added at or before the cursor and names deleted before their page are skipped. The Triton CLI follows the cursors and also accepts single-page responses from earlier releases.
-- Each request logs one line with the operation, the owner, the type, the tag, the size in bytes, the ticket ID and the status. It never logs a value.
+- The operator stores one name for each owner: the registry credential `triton-op/<owner>/registry-auth`, with `PUT` and `DELETE /triton/v1/resource/triton-op/<owner>/registry-auth`. Any other name under `triton-op` gets 404, and no list shows the name.
+- A ticket has one role in its `scope` claim. `kbs:write` is the customer role: it changes and lists `<owner>/...`. `kbs:op:registry-auth` is the operator role: it changes `triton-op/<owner>/registry-auth` for the owner in `sub`. A ticket with both values or with neither gets 401. Other scope values are ignored.
+- A ticket in the other role's namespace gets 403. The machine API issues the operator role to its own scheduler alone.
+- A guest reads `kbs:///triton-op/<owner>/registry-auth` under the checks of its owner's resources: the platform checks and the owner in its init-data.
+- Each request logs one line with the operation, the owner, the type, the tag, the size in bytes, the ticket ID and the status. An operator change logs `op-put` or `op-delete`, with `triton-op` as the type. It never logs a value.
 
 ## Handoff
 

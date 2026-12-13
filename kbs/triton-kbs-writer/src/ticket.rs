@@ -13,8 +13,10 @@ use serde_json::Value;
 
 /// The ticket issuer, the scheduler's public API.
 pub const ISSUER: &str = "https://api.ontriton.io";
-/// The scope that allows writes.
+/// The scope of a customer's ticket: it writes and lists the owner's own names.
 pub const WRITE_SCOPE: &str = "kbs:write";
+/// The scope of the operator's ticket for an owner's registry credential.
+pub const OPERATOR_SCOPE: &str = "kbs:op:registry-auth";
 /// The longest ticket lifetime, `exp - iat`, in seconds.
 pub const MAX_LIFETIME: i64 = 300;
 /// Clock skew allowed between the scheduler and this VM, in seconds.
@@ -53,6 +55,17 @@ pub struct Ticket {
     /// The ticket ID, for the audit log only.
     pub jti: String,
     pub kid: String,
+    /// The namespace that the ticket writes.
+    pub role: Role,
+}
+
+/// Who a ticket is for. A ticket has one role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// `kbs:write`: the owner's own names, `<owner>/<type>/<tag>`, and their list.
+    Customer,
+    /// `kbs:op:registry-auth`: `triton-op/<owner>/registry-auth` alone.
+    Operator,
 }
 
 /// One entry of `ticket-keys.json`.
@@ -244,14 +257,17 @@ impl Keys {
         if text("account_id")? != sub {
             return Err(TicketError::Claim("account_id"));
         }
-        let scope_ok = match claims.get("scope") {
-            Some(Value::String(s)) => s.split(' ').any(|s| s == WRITE_SCOPE),
-            Some(Value::Array(a)) => a.iter().any(|v| v == WRITE_SCOPE),
+        let has = |scope: &str| match claims.get("scope") {
+            Some(Value::String(s)) => s.split(' ').any(|s| s == scope),
+            Some(Value::Array(a)) => a.iter().any(|v| v == scope),
             _ => false,
         };
-        if !scope_ok {
-            return Err(TicketError::Claim("scope"));
-        }
+        // One role for each ticket. Any other scope value beside it has no meaning here.
+        let role = match (has(WRITE_SCOPE), has(OPERATOR_SCOPE)) {
+            (true, false) => Role::Customer,
+            (false, true) => Role::Operator,
+            _ => return Err(TicketError::Claim("scope")),
+        };
         let (iat, exp) = (int("iat")?, int("exp")?);
         // A lifetime that overflows is longer than any limit.
         if !matches!(exp.checked_sub(iat), Some(1..=MAX_LIFETIME)) {
@@ -271,6 +287,7 @@ impl Keys {
             owner: sub.to_owned(),
             jti: jti.to_owned(),
             kid: header.kid,
+            role,
         })
     }
 }

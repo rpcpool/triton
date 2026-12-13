@@ -13,8 +13,20 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - A generation is one VM that holds the key of a series. Each handoff raises it by one.
 - Each series is served at `https://kbs-<series>.ontriton.io`. `triton kbs verify --series a` selects one.
 - The trust document at `https://kbs.ontriton.io/.well-known/triton-kbs/v1.json` names the current series. Its signed part holds the genesis hash of each series and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
+- Each signed part ends at `not_after`, at most 90 days after the tool builds it. A client refuses a document without `not_after`, after it, or with a `not_after` more than 91 days after its own clock. Sign a new document before the live one ends.
 - The signed part of the trust document is the only source of a genesis pin. A `triton` build without an approval key cannot verify a KBS. A config file that still holds `kbs_genesis` is refused.
 - Each `triton` run reads and verifies the trust document again and uses only what it says. A build with an approval key stops when it cannot read the document. The client keeps no copy of it and no record of the generations it saw. Older builds wrote `trust/` and `<genesis>/generation.json` under `~/.local/share/triton/kbs/`. This build ignores them.
+
+## Machines
+
+`triton machine create` runs your image in the Pod that the machine API builds. The API serves the Pod template, and the CLI holds no copy of it.
+
+- `create` fills the template for your image and sizes and shows you the Pod in `$PAGER`, or in `less`. It asks `Create the machine from this pod? [y/N]`, and only `y` goes on.
+- Your review is the check on what the API puts in the Pod besides your image: users, groups, volumes, environment, host access. The CLI itself checks only that the Pod has one container, with your image and your sizes.
+- The policy that `create` writes pins the Pod you accepted. The guest refuses any other Pod.
+- `create` prints the SHA-384 digest of the unfilled template, before it substitutes your image, sizes and machine values. RFC 8785 JSON Canonicalization Scheme (JCS) makes the pin stable across whitespace, object key order and machine values. The CLI takes a subset of JCS input: it refuses a template with a duplicate object key, or with a number that canonical JSON writes back changed, such as `1.0` or `9007199254740993`. `--accept-pod <SHA384>` accepts a template with that digest without a prompt. Supply 96 lowercase hexadecimal characters. Without a terminal, `create` stops unless the flag is set. There is no flag that accepts any Pod, and the CLI stores no decision.
+- The machine API stores the registry pull credential of a machine in the KBS when it starts the machine. The init-data names where the guest reads it, `kbs:///triton-op/<owner>/registry-auth`, and the CLI never handles it. `--no-registry-auth` leaves that name out.
+- `triton machine policy <id>` fills the template that the API serves now, and prints its canonical SHA-384. `--accept-pod` makes another template an error.
 
 ## Registry
 

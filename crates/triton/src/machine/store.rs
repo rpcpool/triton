@@ -7,10 +7,6 @@ use anyhow::Context as _;
 
 use super::config::xdg_dir;
 use super::initdata::InitData;
-use super::template::OWNER_STAND_IN;
-
-const LABEL_OWNER: &str = "triton.one/owner";
-
 pub const INIT_DATA: &str = "init-data.b64";
 pub const HOST_DATA: &str = "host-data.hex";
 pub const POD: &str = "pod.yaml";
@@ -37,25 +33,6 @@ pub fn save(root: &Path, id: &str, init: &InitData, pod_yaml: &str) -> anyhow::R
     Ok(dir)
 }
 
-/// Puts the real owner into the stored `pod.yaml` label. The policy does not cover labels.
-pub fn set_owner(dir: &Path, owner: &str) -> anyhow::Result<()> {
-    let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
-    if owner.is_empty() || !owner.bytes().all(valid) {
-        anyhow::bail!("the scheduler answered an invalid owner {owner:?}");
-    }
-    let path = dir.join(POD);
-    let pod = std::fs::read_to_string(&path)?;
-    let from = format!("{LABEL_OWNER}: {OWNER_STAND_IN}\n");
-    if pod.matches(&from).count() != 1 {
-        anyhow::bail!("{} has no single owner label to fill", path.display());
-    }
-    std::fs::write(
-        &path,
-        pod.replace(&from, &format!("{LABEL_OWNER}: {owner}\n")),
-    )?;
-    Ok(())
-}
-
 pub(crate) fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     b.recursive(true);
@@ -80,17 +57,5 @@ mod tests {
         assert_eq!(read(INIT_DATA), init.encoded);
         assert_eq!(read(HOST_DATA), init.host_data_hex());
         assert_eq!(read(POD), "kind: Pod\n");
-        assert!(set_owner(&dir, "acct-1").is_err());
-    }
-
-    #[test]
-    fn fills_the_owner_label() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pod = "metadata:\n  labels:\n    triton.one/machine: 0123456789abcdef\n    triton.one/owner: unknown\n";
-        std::fs::write(tmp.path().join(POD), pod).unwrap();
-        assert!(set_owner(tmp.path(), "a b").is_err());
-        set_owner(tmp.path(), "acct-1").unwrap();
-        let got = std::fs::read_to_string(tmp.path().join(POD)).unwrap();
-        assert_eq!(got, pod.replace("owner: unknown", "owner: acct-1"));
     }
 }
