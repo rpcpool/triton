@@ -227,7 +227,6 @@ impl Writer {
         name: &str,
         value: Vec<u8>,
     ) -> anyhow::Result<()> {
-        ensure!(!value.is_empty(), "the value is empty");
         ensure!(
             value.len() <= MAX_VALUE,
             "the value is {} bytes; the KBS stores at most {MAX_VALUE} bytes",
@@ -322,7 +321,7 @@ fn never_sent(e: &reqwest::Error) -> bool {
     e.is_connect() || e.is_builder()
 }
 
-/// The KBS answered 502 to a change: the value may or may not be stored.
+/// The KBS or its proxy answered 502, 504 or 408 to a change: the value may or may not be stored.
 #[derive(Debug)]
 pub struct Unconfirmed(String);
 
@@ -409,15 +408,18 @@ async fn check(
             "the KBS refused {what} with HTTP 413 (Payload Too Large). The maximum value size is {} KiB",
             MAX_VALUE / 1024
         ),
-        StatusCode::BAD_GATEWAY if method == Method::GET => {
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT
+            if method == Method::GET =>
+        {
             bail!("the KBS could not list your resources. Run the command again")
         }
-        StatusCode::BAD_GATEWAY if method == Method::DELETE => Err(Unconfirmed(format!(
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT
+            if method == Method::DELETE => Err(Unconfirmed(format!(
             "{method} {what}: the KBS did not confirm the delete; the name may still exist; run \
              the command again"
         ))
         .into()),
-        StatusCode::BAD_GATEWAY => Err(Unconfirmed(format!(
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT | StatusCode::REQUEST_TIMEOUT => Err(Unconfirmed(format!(
             "{method} {what}: the KBS did not confirm the write; the value may or may not be \
              stored; run the command again"
         ))
@@ -611,10 +613,7 @@ pub(crate) mod double {
     }
 
     fn checked(h: &HeaderMap, owner: &str, kind: &str, tag: &str) -> Result<(), StatusCode> {
-        if !valid_owner(owner)
-            || !matches!(kind, "registry" | "secret" | "image-key")
-            || !valid_name(tag)
-        {
+        if !valid_owner(owner) || !valid_name(kind) || !valid_name(tag) {
             return Err(StatusCode::NOT_FOUND);
         }
         if owner_of(h)? != owner {
@@ -1042,6 +1041,16 @@ mod tests {
         assert!(e.to_string().contains("did not confirm the delete"), "{e}");
         let e = w.list(&t, A).await.unwrap_err();
         assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
+        // The front proxy's 504 and 408 leave the outcome open in the same way.
+        for proxy in [504, 408] {
+            let w = answering(proxy).await;
+            let e = put(&w).await.unwrap_err();
+            assert!(e.is::<Unconfirmed>(), "{proxy}: {e:#}");
+            let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
+            assert!(e.is::<Unconfirmed>(), "{proxy}: {e:#}");
+            let e = w.list(&t, A).await.unwrap_err();
+            assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
+        }
         // A 503 means nothing happened, for a PUT and for a DELETE.
         let w = answering(503).await;
         let e = put(&w).await.unwrap_err();
@@ -1080,8 +1089,6 @@ mod tests {
         let big = vec![0u8; MAX_VALUE + 1];
         let e = w.put(&t, A, Kind::Secret, "db", big).await.unwrap_err();
         assert!(e.to_string().contains("at most 262144"), "{e}");
-        let e = w.put(&t, A, Kind::Secret, "db", vec![]).await.unwrap_err();
-        assert!(e.to_string().contains("empty"), "{e}");
         let e = w
             .put(&t, A, Kind::Secret, "../x", b"v".to_vec())
             .await
@@ -1091,6 +1098,20 @@ mod tests {
             let e = w.list(&t, other).await.unwrap_err();
             assert!(e.to_string().contains("lowercase UUID"), "{e}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_writer_stores_an_empty_value_and_an_image_key() {
+        let (w, store) = double::writer().await;
+        let t = double::ticket(A);
+        w.put(&t, A, Kind::Secret, "empty", vec![]).await.unwrap();
+        w.put(&t, A, Kind::ImageKey, "img", b"k".to_vec())
+            .await
+            .unwrap();
+        let store = store.lock().unwrap();
+        let key = |kind: &str, tag: &str| (A.to_owned(), kind.to_owned(), tag.to_owned());
+        assert!(store[&key("secret", "empty")].is_empty());
+        assert_eq!(store[&key("image-key", "img")], b"k");
     }
 
     #[tokio::test]
