@@ -50,7 +50,7 @@ fn the_cli_starts_this_binary_as_genpolicy_in_the_work_folder() {
     std::fs::write(dir.path().join("rules.rego"), RULES).unwrap();
     std::fs::write(dir.path().join("settings.json"), SETTINGS).unwrap();
     let cli = Path::new(env!("CARGO_BIN_EXE_triton"));
-    let mut command = child::command(cli, dir.path(), std::env::vars_os());
+    let mut command = child::command(cli, dir.path(), std::env::vars_os()).unwrap();
     let out = command.args(FLAGS).arg("in.yaml").output().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     let written = std::fs::read_to_string(dir.path().join("in.yaml")).unwrap();
@@ -95,7 +95,7 @@ fn child_log(parent_env: &[(&str, &str)]) -> String {
     std::fs::write(dir.path().join("settings.json"), SETTINGS).unwrap();
     let cli = Path::new(env!("CARGO_BIN_EXE_triton"));
     let env = parent_env.iter().map(|(k, v)| (k.into(), v.into()));
-    let mut command = child::command(cli, dir.path(), env.collect::<Vec<_>>().into_iter());
+    let mut command = child::command(cli, dir.path(), env.collect::<Vec<_>>().into_iter()).unwrap();
     let out = command.args(FLAGS).arg("in.yaml").output().unwrap();
     assert!(out.status.success(), "{}", text(&out.stderr));
     text(&out.stderr)

@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::ExitCode;
 
 use anyhow::{Context as _, bail};
@@ -11,9 +12,11 @@ use super::initdata::{self, InitData};
 use super::registry::GenpolicyAuth;
 
 mod child;
+#[cfg(unix)]
 pub use child::invoked_as_child;
 
 /// The Kata release of the genpolicy crate in `Cargo.toml` and of the files in `kata/`.
+#[cfg(unix)]
 pub const KATA_VERSION: &str = "4.2.0";
 const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
 const INITDATA_FILE: &str = "initdata.toml";
@@ -37,6 +40,7 @@ pub fn other_images() -> anyhow::Result<Vec<String>> {
 
 /// The genpolicy entry point: the upstream program over this process's arguments.
 /// `RUST_LOG` selects what it logs to stderr, as upstream does.
+#[cfg(unix)]
 pub async fn child_main() -> ExitCode {
     env_logger::init();
     let config = ::genpolicy::utils::Config::new();
@@ -99,7 +103,7 @@ impl Tools {
         let rules = work.join(RULES_FILE);
         std::fs::write(&rules, RULES)?;
         std::fs::write(work.join(INITDATA_FILE), initdata)?;
-        let command = child::command(&self.program, work, parent_env);
+        let command = child::command(&self.program, work, parent_env)?;
         let mut command = tokio::process::Command::from(command);
         command
             .arg(format!("--initdata-path={INITDATA_FILE}"))
