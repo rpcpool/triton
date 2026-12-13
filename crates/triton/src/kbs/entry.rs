@@ -178,10 +178,7 @@ async fn signed_release(
     dir: &Option<PathBuf>,
     tag: &str,
 ) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
-    let dir = match dir {
-        Some(d) => d.clone(),
-        None => release::default_dir()?,
-    };
+    let dir = release::dir_or_default(dir.as_deref())?;
     if !release::complete(&dir.join(tag)) {
         eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
         release::fetch(&dir, tag).await?;

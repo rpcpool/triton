@@ -402,10 +402,7 @@ impl Target {
 
 /// `establish` for the KBS in `wanted`. A KBS that is not the target is refused.
 pub async fn establish_at(args: &TrustArgs, wanted: &Target) -> anyhow::Result<Checked> {
-    let dir = match &args.measurements {
-        Some(d) => d.clone(),
-        None => release::default_dir()?,
-    };
+    let dir = release::dir_or_default(args.measurements.as_deref())?;
     let net = super::establish::Live::new(dir)?;
     super::establish::run(args, wanted, &net, &super::establish::Ground::compiled()?).await
 }
