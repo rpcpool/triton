@@ -476,7 +476,16 @@ impl Keys {
         let tags = indexed.iter().cloned().map(|t| (t, true));
         for (tag, in_index) in tags.chain(unindexed.map(|t| (t, false))) {
             let key = match self.keyring_get(owner, &tag) {
-                Ok(Some(Some(k))) => Ok(k),
+                Ok(Some(Some(k))) => {
+                    // A probed key goes back in the index; a failed write only warns.
+                    let set = || index::set(&self.root, owner, &tag, Some(store));
+                    if let Err(e) = if in_index { Ok(()) } else { set() } {
+                        (self.warn)(&format!(
+                            "cannot record image key {tag:?} in the index ({e:#})"
+                        ));
+                    }
+                    Ok(k)
+                }
                 Ok(Some(None)) => {
                     if in_index {
                         index::set(&self.root, owner, &tag, None)?;

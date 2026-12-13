@@ -1301,6 +1301,46 @@ mod tests {
             ]
         );
         assert!(warnings.lock().unwrap().is_empty());
+        // The probe put both names back in the index, so they stay listed without the KBS.
+        store.lock().unwrap().clear();
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let names: Vec<_> = got.iter().map(|l| (l.name.as_str(), l.store)).collect();
+        assert_eq!(
+            names,
+            [("same", Some("keyring")), ("split", Some("keyring"))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_index_write_never_fails_the_list() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/same"), [1; 32]);
+        hold(&store, "same", 1);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        drop(lock(root.path(), A).await.unwrap());
+        let dir = root.path().join(A);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            return; // Root writes to a read-only folder, so this check needs another user.
+        }
+        let got = list(&keys, &w, &t, A).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let got = got.unwrap();
+        assert!(got[0].local && got[0].kbs && got.len() == 1);
+        let warnings = warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("cannot record image key \"same\""),
+            "{warnings:?}"
+        );
     }
 
     #[tokio::test]
