@@ -64,6 +64,8 @@ pub enum EncryptError {
     Cipher(String),
     #[error("{} already exists", .0.display())]
     OutputExists(PathBuf),
+    #[error("this system has no rename that refuses to replace an existing path")]
+    NoAtomicPublish,
     #[error("blob {digest} in the layout does not match its digest: {source}")]
     BlobDigest {
         digest: Digest,
@@ -496,6 +498,9 @@ pub fn encrypt_image(
     kek: &Kek,
     kid: &KeyId,
 ) -> Result<EncryptedImage> {
+    if !ATOMIC_PUBLISH {
+        return Err(EncryptError::NoAtomicPublish);
+    }
     if fs::symlink_metadata(dst).is_ok() {
         return Err(EncryptError::OutputExists(dst.to_path_buf()));
     }
@@ -606,13 +611,24 @@ pub fn encrypt_image(
 fn publish(staging: &Path, dst: &Path) -> Result<()> {
     if let Err(e) = rename_no_replace(staging, dst) {
         let _ = fs::remove_dir_all(staging);
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            return Err(EncryptError::OutputExists(dst.to_path_buf()));
+        match e.kind() {
+            io::ErrorKind::AlreadyExists => {
+                return Err(EncryptError::OutputExists(dst.to_path_buf()));
+            }
+            io::ErrorKind::Unsupported => return Err(EncryptError::NoAtomicPublish),
+            _ => {}
         }
         return Err(io_err(format!("move the layout to {}", dst.display()))(e));
     }
     Ok(())
 }
+
+/// Whether this target can publish the layout without replacing an existing path.
+const ATOMIC_PUBLISH: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple"
+));
 
 /// Fails with `AlreadyExists` if anything exists at `to`, also an empty directory.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -621,13 +637,10 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
-/// This target has no atomic no-replace rename, so a path created after the check is replaced.
+/// This target has no atomic no-replace rename, so it refuses to publish.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
-    fs::rename(from, to)
+fn rename_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]
