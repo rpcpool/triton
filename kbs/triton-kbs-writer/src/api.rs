@@ -28,6 +28,28 @@ pub const TYPES: [&str; 3] = [IMAGE_KEY, "registry", "secret"];
 /// The type of an image key. Its value is exactly [`IMAGE_KEY_LEN`] raw bytes.
 pub const IMAGE_KEY: &str = "image-key";
 pub const IMAGE_KEY_LEN: usize = 32;
+/// The length of an image key's fingerprint: 16 lowercase hex characters, 8 bytes.
+pub const FINGERPRINT_LEN: usize = 16;
+const FINGERPRINT_LABEL: &[u8] = b"triton image key fingerprint v1";
+
+/// The fingerprint of an image key: the first 8 bytes of SHA-384 over the label and the key.
+/// Only an image key has one: it is 32 random bytes, so 64 bits of a hash tell nothing of it.
+pub fn fingerprint(key: &[u8]) -> String {
+    use sha2::Digest as _;
+    let hash = sha2::Sha384::new()
+        .chain_update(FINGERPRINT_LABEL)
+        .chain_update(key)
+        .finalize();
+    hash[..FINGERPRINT_LEN / 2]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// True for the text of a fingerprint.
+pub fn fingerprint_ok(text: &str) -> bool {
+    text.len() == FINGERPRINT_LEN && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// One resource: `kbs:///<owner>/<type>/<tag>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -101,9 +123,19 @@ pub struct Name {
     pub tag: String,
 }
 
+/// One name in the list. An image key that the writer has a fingerprint of carries it.
+#[derive(Debug, Serialize)]
+pub struct Entry {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub tag: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct List {
-    pub resources: Vec<Name>,
+    pub resources: Vec<Entry>,
 }
 
 pub struct App {
@@ -554,7 +586,30 @@ async fn list(
         return not_ready("list", &owner, None, &ticket.jti);
     }
     let of = owner.clone();
-    match app.index(move |index| index.list(&of)).await {
+    let entries = move |index: &Index| {
+        let entry = |name: Name| {
+            let fingerprint = match name.kind.as_str() {
+                IMAGE_KEY => {
+                    let key = Resource {
+                        owner: of.clone(),
+                        kind: name.kind.clone(),
+                        tag: name.tag.clone(),
+                    };
+                    let marker = index.marker(&key)?;
+                    marker.map(|m| m.fingerprint).filter(|f| !f.is_empty())
+                }
+                _ => None,
+            };
+            Ok(Entry {
+                kind: name.kind,
+                tag: name.tag,
+                fingerprint,
+            })
+        };
+        let names = index.list(&of)?.into_iter();
+        names.map(entry).collect::<std::io::Result<Vec<Entry>>>()
+    };
+    match app.index(entries).await {
         Ok(resources) => {
             audit(
                 "list",
@@ -576,14 +631,42 @@ async fn list(
     }
 }
 
-/// The index part of a put: the owner limit, which counts pending names too, then the marker.
-/// False at the limit. A marker that is there already is synced again before the write.
-fn mark_within_limit(index: &Index, resource: &Resource) -> std::io::Result<bool> {
+/// What the index says to a put.
+#[derive(Debug, PartialEq, Eq)]
+enum Marked {
+    /// The marker is there, new or old: the value goes to Trustee.
+    Write,
+    /// The owner holds the most names, and this one is new.
+    Limit,
+    /// A listed image key with the fingerprint of this value: stored already.
+    Stored,
+    /// An image key with another fingerprint, or a listed one with none: its value stays.
+    Exists,
+}
+
+/// The index part of a put. An image key that has a marker is never written with another
+/// value. Then the owner limit, which counts pending names too, then the marker.
+fn mark_put(index: &Index, resource: &Resource, value: &[u8]) -> std::io::Result<Marked> {
+    let key = (resource.kind == IMAGE_KEY).then(|| fingerprint(value));
+    let held = match &key {
+        Some(_) => index.marker(resource)?,
+        None => None,
+    };
+    if let (Some(key), Some(held)) = (&key, held) {
+        // A pending key without a fingerprint was never acknowledged, so this value is its first.
+        match (held.listed, held.fingerprint.as_str()) {
+            (true, has) if has == key => return index.confirm(resource).map(|()| Marked::Stored),
+            (false, "") => {}
+            (false, has) if has == key => {}
+            _ => return Ok(Marked::Exists),
+        }
+    }
     let new = !index.contains(resource)?;
     if new && index.held(&resource.owner)?.len() >= MAX_RESOURCES_PER_OWNER {
-        return Ok(false);
+        return Ok(Marked::Limit);
     }
-    index.mark(resource).map(|_| true)
+    index.mark_noted(resource, key.as_deref().unwrap_or_default())?;
+    Ok(Marked::Write)
 }
 
 async fn store(
@@ -636,13 +719,18 @@ async fn store(
         let now = (app.clock)();
         // The marker first, and the list entry after the write. If the write fails or the VM
         // stops, a new name stays pending: it is not listed, and a put or a delete repairs it.
-        let marked = resource.clone();
+        let (marked, probe) = (resource.clone(), value.clone());
         let (status, error): (_, Option<Failure>) = match app
-            .index(move |index| mark_within_limit(index, &marked))
+            .index(move |index| mark_put(index, &marked, &probe))
             .await
         {
-            Ok(false) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
-            Ok(true) => match app.trustee.put(&resource, value, now).await {
+            Ok(Marked::Limit) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
+            Ok(Marked::Exists) => (
+                StatusCode::PRECONDITION_FAILED,
+                Some(Box::new("image key exists")),
+            ),
+            Ok(Marked::Stored) => (StatusCode::NO_CONTENT, None),
+            Ok(Marked::Write) => match app.trustee.put(&resource, value, now).await {
                 Ok(()) => {
                     // Trustee's file reaches the disk before the name is listed or acknowledged.
                     let stored = resource.clone();

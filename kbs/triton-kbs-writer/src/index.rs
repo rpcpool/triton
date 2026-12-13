@@ -1,6 +1,6 @@
-//! The writer's index of names: one empty marker file per resource under `<owner>/<type>/` on
-//! the data disk. A pending marker `.<tag>` is made before the write of a new name. The listed
-//! marker `<tag>` replaces it after Trustee stored the value. See `kbs/README.md`.
+//! The writer's index of names: one marker file per resource under `<owner>/<type>/` on the
+//! data disk, empty or with the fingerprint of an image key. A pending marker `.<tag>` is made
+//! before the write of a new name. The listed marker `<tag>` replaces it after the write.
 //! A failed sync closes the index until a sync of the whole file system succeeds.
 
 use std::collections::BTreeSet;
@@ -14,7 +14,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 
-use crate::api::{Name, Resource, TYPES, Writes, tag_ok};
+use crate::api::{FINGERPRINT_LEN, Name, Resource, TYPES, Writes, fingerprint_ok, tag_ok};
 use crate::ticket::owner_ok;
 
 pub struct Index {
@@ -66,11 +66,41 @@ fn marker_at(dir: &impl AsFd, name: &str) -> io::Result<bool> {
     }
 }
 
-/// Makes the empty marker file `name` in `dir`. A name that is there already is an error.
-fn create(dir: &impl AsFd, name: &str) -> io::Result<()> {
+/// Makes the marker file `name` in `dir` with `note` in it. A name that is there already is
+/// an error.
+fn create(dir: &impl AsFd, name: &str, note: &str) -> io::Result<()> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?;
+    write_note(openat(dir, name, flags, Mode::RUSR | Mode::WUSR)?, note)
+}
+
+/// Writes `note` from the start of the marker `file` and syncs it. A marker whose write a
+/// stop cut short holds no fingerprint.
+fn write_note(file: OwnedFd, note: &str) -> io::Result<()> {
+    if !note.is_empty() {
+        let written = rustix::io::write(&file, note.as_bytes())?;
+        if written != note.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        fsync(&file)?;
+    }
     Ok(())
+}
+
+/// The fingerprint in the marker file `name` in `dir`. Empty for a marker without one.
+fn note_at(dir: &impl AsFd, name: &str) -> io::Result<String> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = openat(dir, name, flags, Mode::empty())?;
+    let mut bytes = [0u8; FINGERPRINT_LEN + 1];
+    let n = rustix::io::read(&file, &mut bytes)?;
+    let note = std::str::from_utf8(&bytes[..n]).unwrap_or_default();
+    Ok(if fingerprint_ok(note) { note } else { "" }.to_owned())
+}
+
+/// The marker of a name: whether it is listed, and its fingerprint, empty when it has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Marker {
+    pub listed: bool,
+    pub fingerprint: String,
 }
 
 fn dir_flags() -> OFlags {
@@ -342,9 +372,50 @@ impl Index {
         Ok(listed || marker_at(&kind, &pending(&resource.tag))?)
     }
 
+    /// The marker of `resource`, the listed one before the pending one. `None` without a marker.
+    pub fn marker(&self, resource: &Resource) -> io::Result<Option<Marker>> {
+        Self::checked(resource)?;
+        self.usable()?;
+        let Some(kind) = self.kind_dir(resource)? else {
+            return Ok(None);
+        };
+        // A stop in the middle of `confirm` leaves both markers. The fingerprint is in one.
+        let mut found: Option<Marker> = None;
+        for (listed, name) in [
+            (true, resource.tag.clone()),
+            (false, pending(&resource.tag)),
+        ] {
+            if marker_at(&kind, &name)? {
+                let fingerprint = note_at(&kind, &name)?;
+                match &mut found {
+                    Some(marker) if marker.fingerprint.is_empty() => {
+                        marker.fingerprint = fingerprint
+                    }
+                    Some(_) => {}
+                    None => {
+                        found = Some(Marker {
+                            listed,
+                            fingerprint,
+                        })
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Makes a pending marker for `resource` unless it has a marker already. The marker and its
     /// directories are on the disk before this returns. True when the marker is new.
     pub fn mark(&self, resource: &Resource) -> io::Result<bool> {
+        self.mark_noted(resource, "")
+    }
+
+    /// [`Index::mark`] with `fingerprint` in the marker. A pending marker without one takes
+    /// it. A marker with one, and a listed marker, keep what they have.
+    pub fn mark_noted(&self, resource: &Resource, fingerprint: &str) -> io::Result<bool> {
+        if !fingerprint.is_empty() && !fingerprint_ok(fingerprint) {
+            return Err(invalid("not a fingerprint"));
+        }
         Self::checked(resource)?;
         let _changes = self.lock_owner(&resource.owner);
         self.usable()?;
@@ -353,14 +424,20 @@ impl Index {
         let name = pending(&resource.tag);
         let new = !marker_at(&kind, &resource.tag)? && !marker_at(&kind, &name)?;
         if new {
-            create(&kind, &name)?;
+            create(&kind, &name, fingerprint)?;
+        } else if !fingerprint.is_empty()
+            && !marker_at(&kind, &resource.tag)?
+            && note_at(&kind, &name)?.is_empty()
+        {
+            let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            write_note(openat(&kind, &*name, flags, Mode::empty())?, fingerprint)?;
         }
         self.sync(&kind)?;
         Ok(new)
     }
 
-    /// Lists `resource`: the listed marker replaces its pending one. The listed marker is on
-    /// the disk before the pending one goes. An error when the name has no marker.
+    /// Lists `resource`: the listed marker replaces its pending one and takes its fingerprint.
+    /// It is on the disk before the pending one goes. An error when the name has no marker.
     pub fn confirm(&self, resource: &Resource) -> io::Result<()> {
         Self::checked(resource)?;
         let _changes = self.lock_owner(&resource.owner);
@@ -374,7 +451,7 @@ impl Index {
             if !old {
                 return Err(io::ErrorKind::NotFound.into());
             }
-            create(&kind, &resource.tag)?;
+            create(&kind, &resource.tag, &note_at(&kind, &pending)?)?;
         }
         if old {
             self.sync(&kind)?;

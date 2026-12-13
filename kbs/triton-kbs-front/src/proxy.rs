@@ -530,6 +530,39 @@ mod tests {
         }
     }
 
+    /// The proxy passes the writer's status on as it is, with its empty body.
+    #[tokio::test]
+    async fn a_status_of_the_writer_passes_through() {
+        for status in [204u16, 400, 409, 412, 413] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let writer = l.local_addr().unwrap();
+            let app = Router::new().fallback(move || async move {
+                StatusCode::from_u16(status).unwrap().into_response()
+            });
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            let upstreams = Upstreams {
+                trustee: "127.0.0.1:1".parse().unwrap(),
+                writer,
+            };
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let front = l.local_addr().unwrap();
+            let app = router(upstreams, Limits::default());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut tcp = TcpStream::connect(front).await.unwrap();
+            let head = format!(
+                "PUT /triton/v1/resource/{OWNER}/image-key/default HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 32\r\n\r\n"
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            tcp.write_all(&[7; 32]).await.unwrap();
+            let mut raw = Vec::new();
+            let _ = tcp.read_to_end(&mut raw).await;
+            let r = String::from_utf8_lossy(&raw).into_owned();
+            assert!(r.starts_with(&format!("HTTP/1.1 {status} ")), "{r}");
+            assert!(r.ends_with("\r\n\r\n"), "{r}");
+        }
+    }
+
     /// The proxy forwards the writer API to the writer, caps its bodies at 64 KiB and still
     /// answers 404 for Trustee's admin API.
     #[tokio::test]

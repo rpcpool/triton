@@ -17,6 +17,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
+
+mod image_key;
 use crate::admin::{self, AdminKey};
 use crate::index::Index;
 use crate::testing::{self, Claims, OTHER_OWNER, TEST_OWNER};
@@ -516,8 +518,8 @@ async fn an_image_key_is_exactly_32_bytes() {
         assert_eq!(put(key.clone(), vec![9; len]).await, 400, "{len} bytes");
     }
     assert_eq!(h.stored()[&name], [7; 32]);
-    assert_eq!(put(key.clone(), vec![9; 32]).await, 204);
-    assert_eq!(h.stored()[&name], [9; 32]);
+    assert_eq!(put(key.clone(), vec![9; 32]).await, 412);
+    assert_eq!(h.stored()[&name], [7; 32]);
     // The ticket of another owner writes no key of this one.
     let other = bearer(OTHER_OWNER);
     let a = call(h.writer, "PUT", &key, Some(&other), &[1; 32]).await;
@@ -536,7 +538,7 @@ async fn an_image_key_is_exactly_32_bytes() {
     let list = h.list(TEST_OWNER).await;
     assert_eq!(
         list.body,
-        r#"{"resources":[{"type":"image-key","tag":"default"},{"type":"registry","tag":"n32"},{"type":"secret","tag":"n31"},{"type":"secret","tag":"n32"},{"type":"secret","tag":"n33"}]}"#
+        r#"{"resources":[{"type":"image-key","tag":"default","fingerprint":"e191b4cb135aa45d"},{"type":"registry","tag":"n32"},{"type":"secret","tag":"n31"},{"type":"secret","tag":"n32"},{"type":"secret","tag":"n33"}]}"#
     );
     let a = call(h.writer, "DELETE", &key, Some(&auth), b"").await;
     assert_eq!(a.status, 204);

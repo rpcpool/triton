@@ -432,3 +432,60 @@ fn a_confirm_with_both_markers_syncs_before_the_pending_one_goes() {
     index.confirm(&r).unwrap();
     assert_eq!(index.syncs(), before);
 }
+
+/// A marker keeps the fingerprint that it was made with: the pending one, then the listed one.
+/// A marker made without one reads as empty, and so does a file with other text.
+#[test]
+fn a_marker_carries_its_fingerprint_from_pending_to_listed() {
+    let (temp, index) = Temp::new("fingerprint");
+    let key = resource(OWNER, "image-key", "default");
+    assert_eq!(index.marker(&key).unwrap(), None);
+    assert!(index.mark_noted(&key, "0123456789abcdef").unwrap());
+    let marker = |listed| {
+        Some(Marker {
+            listed,
+            fingerprint: "0123456789abcdef".into(),
+        })
+    };
+    assert_eq!(index.marker(&key).unwrap(), marker(false));
+    // A second mark changes no fingerprint that is there.
+    assert!(!index.mark_noted(&key, "fedcba9876543210").unwrap());
+    assert_eq!(index.marker(&key).unwrap(), marker(false));
+    index.confirm(&key).unwrap();
+    assert_eq!(index.marker(&key).unwrap(), marker(true));
+    assert!(!index.mark_noted(&key, "fedcba9876543210").unwrap());
+    assert_eq!(index.marker(&key).unwrap(), marker(true));
+    let dir = temp.0.join(OWNER).join("image-key");
+    assert_eq!(
+        std::fs::read(dir.join("default")).unwrap(),
+        b"0123456789abcdef"
+    );
+    assert!(!dir.join(".default").exists());
+
+    let plain = resource(OWNER, "image-key", "plain");
+    index.mark(&plain).unwrap();
+    index.confirm(&plain).unwrap();
+    assert_eq!(std::fs::read(dir.join("plain")).unwrap(), b"");
+    let empty = Some(Marker {
+        listed: true,
+        fingerprint: String::new(),
+    });
+    assert_eq!(index.marker(&plain).unwrap(), empty);
+    // A listed marker without a fingerprint takes none later.
+    assert!(!index.mark_noted(&plain, "0123456789abcdef").unwrap());
+    assert_eq!(index.marker(&plain).unwrap(), empty);
+    for text in [
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789ABCDEF",
+        "\u{0}",
+    ] {
+        std::fs::write(dir.join("plain"), text).unwrap();
+        assert_eq!(index.marker(&plain).unwrap(), empty, "{text:?}");
+    }
+    for bad in ["0123", "0123456789abcdeg", "0123456789abcdef0"] {
+        let other = resource(OWNER, "image-key", "other");
+        assert!(index.mark_noted(&other, bad).is_err(), "{bad}");
+        assert_eq!(index.marker(&other).unwrap(), None);
+    }
+}

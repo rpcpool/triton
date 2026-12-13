@@ -834,7 +834,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     expect("put of 64 KiB + 1", &r, 413)?;
     let r = client.tls("PUT", &path("image-kek", "k"), &h, "x").await?;
     expect("put of an unknown type", &r, 404)?;
-    // An image key is exactly 32 bytes. The key goes again, so the lists below stay as they are.
+    // An image key is exactly 32 bytes and is made once. It goes again, so the lists below stay.
     let image_key = "k".repeat(32);
     for (what, value) in [("31", &image_key[1..]), ("33", &*format!("{image_key}k"))] {
         let r = client
@@ -846,6 +846,20 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         .tls("PUT", &path("image-key", "default"), &h, &image_key)
         .await?;
     expect("put image-key/default", &r, 204)?;
+    let r = client
+        .tls("PUT", &path("image-key", "default"), &h, &image_key)
+        .await?;
+    expect("put of the same image key again", &r, 204)?;
+    let r = client
+        .tls("PUT", &path("image-key", "default"), &h, &"n".repeat(32))
+        .await?;
+    expect("put of another image key to the name", &r, 412)?;
+    let r = client.tls("GET", &list_path, &h, "").await?;
+    let print = triton_kbs_writer::api::fingerprint(image_key.as_bytes());
+    let entry = format!(r#"{{"type":"image-key","tag":"default","fingerprint":"{print}"}}"#);
+    if r.status != 200 || !r.body.contains(&entry) {
+        return Err(failed("list of an image key with its fingerprint", &r));
+    }
     let r = client
         .tls("DELETE", &path("image-key", "default"), &h, "")
         .await?;

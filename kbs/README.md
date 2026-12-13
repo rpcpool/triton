@@ -27,7 +27,7 @@ Each build keeps a floor file on the encrypted data area: `seal-floor-<measureme
 
 ## Writer index
 
-The writer keeps one empty marker file for each resource name on the data disk, under `<owner>/<type>/` in its index directory. The types are `image-key`, `registry` and `secret`.
+The writer keeps one marker file for each resource name on the data disk, under `<owner>/<type>/` in its index directory. The marker of an image key holds the key's fingerprint. Every other marker is empty. The types are `image-key`, `registry` and `secret`.
 
 - A put of a new name makes the pending marker `.<tag>`, stores the value in Trustee and then replaces the marker with the listed marker `<tag>`.
 - A delete deletes the value in Trustee and then removes the marker. The marker stays as it is until Trustee confirms the delete.
@@ -38,6 +38,10 @@ The writer keeps one empty marker file for each resource name on the data disk, 
 - A failed delete leaves a stored name listed, because Trustee may still serve its value. A repeated delete removes it.
 - A pending name counts toward the limit of 1000 resources for each owner, because Trustee may store its value.
 - An `image-key` value is exactly 32 bytes. A put of any other length stores nothing. The writer answers 400. It reads no body that declares more than 32 bytes, and it stops at the first frame that passes 32 bytes of a body without a length. The front answers 413 to a body over 64 KiB of any type, before the writer sees it. The limit, the list and the release to the owner's guests are the same for every type.
+- An `image-key` name is made once. Under the owner's lock the writer compares the fingerprint of the put with the one in the marker. A put of another value to a name that has a marker, pending or listed, stores nothing. The writer answers 412 and logs `reason=image_key_exists`. A put of the same value answers 204: a listed key is left as it is, and a pending key goes to Trustee again and is listed. A delete frees the name. A new key takes a new tag. Two puts of different values to one new name give one 204 and one 412.
+- The key check comes before the owner limit, so 409 means only that the owner holds 1000 names. A `registry` or `secret` value is replaced by a put, as before.
+- The fingerprint is the first 8 bytes of SHA-384 over `triton image key fingerprint v1` and the key, as 16 lowercase hex characters. The list returns it as `fingerprint` in the entry of an image key: `{"type":"image-key","tag":"default","fingerprint":"e191b4cb135aa45d"}`. An image key is 32 random bytes, so 64 bits of a hash of it help no search for it. The writer computes a fingerprint for an image key only. A secret or a registry value can be short or guessable, and its entry stays `{"type":"secret","tag":"db"}`.
+- An image key that an earlier writer stored has an empty marker. It lists without `fingerprint`, and every put to it answers 412 until a delete. A pending marker without a fingerprint is a put that got no 204, so the next put is its first.
 - At each start the writer reads Trustee's name list once. It lists each stored name and removes each marker that has no resource.
 
 ## Handoff
