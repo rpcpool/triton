@@ -25,6 +25,10 @@ Each build keeps a floor file on the encrypted data area: `seal-floor-<measureme
 - To recover a refused disk, hand the identity back to it from an instance that holds the identity.
 - The floor protects against the loss of one header slot. A host that rolls back the whole disk is out of scope.
 
+## Release policy
+
+Trustee releases a resource to a guest on a listed chip whose reported TCB and launch TCB both meet the floor of its generation. `kbs/trustee/launch-tcb-claims.patch` adds the launch TCB to Trustee's SNP claims.
+
 ## Writer
 
 The writer stores customer resources in Trustee through its loopback admin API. Trustee's store is the only store. The writer keeps no name, no value and no file, and it has no way to read a value.
