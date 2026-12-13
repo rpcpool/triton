@@ -21,7 +21,8 @@ echo "work dir: $WORK"
 if [ "$(id -u)" = 0 ]; then AS_ROOT=(); FULL=1
 elif sudo -n true 2>/dev/null; then AS_ROOT=(sudo -n); FULL=1
 else AS_ROOT=(); FULL=0; fi
-if [ "$FULL" = 1 ]; then UID_IN_IMAGE=0; WH=(); else UID_IN_IMAGE=$(id -u); WH=(--no-whiteouts); fi
+if [ "$FULL" = 1 ]; then UID_IN_IMAGE=0; GID_IN_IMAGE=0; WH=()
+else UID_IN_IMAGE=$(id -u); GID_IN_IMAGE=$(id -g); WH=(--no-whiteouts); fi
 
 PIDS=()
 cleanup() {
@@ -183,7 +184,7 @@ kek "$WORK/kek"
 kek "$WORK/other.kek"
 TAG=$(keyname default "$WORK/kek")
 for t in oci docker; do
-  python3 -I "$HERE/oci.py" mkimage "$WORK/src-$t" "$WORK/expect-$t.json" --types "$t" --uid "$UID_IN_IMAGE" "${WH[@]}" >"$WORK/src-$t.digest"
+  python3 -I "$HERE/oci.py" mkimage "$WORK/src-$t" "$WORK/expect-$t.json" --types "$t" --uid "$UID_IN_IMAGE" --gid "$GID_IN_IMAGE" "${WH[@]}" >"$WORK/src-$t.digest"
   "$SEAL" "$WORK/src-$t" "$(cat "$WORK/src-$t.digest")" "$WORK/enc-$t" "$WORK/kek" "$OWNER" "$TAG" >/dev/null
   python3 -I "$HERE/oci.py" push "$WORK/enc-$t" "$R" "$OWNER/app" "$t" >"$WORK/enc-$t.digest"
 done

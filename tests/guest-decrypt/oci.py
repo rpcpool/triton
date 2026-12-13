@@ -75,12 +75,12 @@ def layers(whiteouts):
     return [(l1, "gzip"), (l2, "tar"), (l3, "gzip")]
 
 
-def make_tar(entries, uid):
+def make_tar(entries, uid, gid):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as t:
         for path, kind, data, mode in entries:
             ti = tarfile.TarInfo(path)
-            ti.mtime, ti.mode, ti.uid, ti.gid = MTIME, mode, uid, uid
+            ti.mtime, ti.mode, ti.uid, ti.gid = MTIME, mode, uid, gid
             if kind == "dir":
                 ti.type = tarfile.DIRTYPE
                 t.addfile(ti)
@@ -132,7 +132,7 @@ def cmd_mkimage(a):
     kinds = TYPES[a.types]
     descs, diff_ids, tree, per_layer = [], [], {}, []
     for entries, comp in layers(a.whiteouts):
-        raw = make_tar(entries, a.uid)
+        raw = make_tar(entries, a.uid, a.gid)
         blob = gzip.compress(raw, mtime=0) if comp == "gzip" else raw
         descs.append({"mediaType": kinds[comp], "digest": write_blob(a.layout, blob), "size": len(blob)})
         diff_ids.append(sha256(raw))
@@ -299,6 +299,7 @@ def main():
     m.add_argument("layout")
     m.add_argument("expect")
     m.add_argument("--uid", type=int, default=0)
+    m.add_argument("--gid", type=int, default=0)
     m.add_argument("--types", choices=["oci", "docker"], default="oci")
     m.add_argument("--no-whiteouts", dest="whiteouts", action="store_false")
     m.set_defaults(fn=cmd_mkimage)
