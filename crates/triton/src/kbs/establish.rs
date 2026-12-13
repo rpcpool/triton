@@ -1022,7 +1022,7 @@ mod tests {
         run_fixture(&series_a(), &net, &ground).await.unwrap();
         // An expired document stops the run.
         let mut dated = signed_pin(5);
-        dated.not_after = Some(NOW - 1);
+        dated.not_after = NOW - 1;
         *net.document.borrow_mut() = Some(trust::tests::body(&dated));
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(err.to_string().contains("the document expired on"), "{err}");

@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use serde::Serialize;
 
-use crate::ticket::{Keys, Ticket, TicketError, owner_ok};
+use crate::ticket::{Keys, Role, Ticket, TicketError, owner_ok};
 use crate::trustee::Trustee;
 
 /// The largest request body, which is one resource value. It bounds the transport and no more.
@@ -26,12 +26,19 @@ pub const MAX_CHANGES: usize = 64;
 /// The largest list answer in bytes, which is the largest answer that the proxy passes.
 pub const MAX_LIST: usize = 1024 * 1024;
 
-/// One resource: `kbs:///<owner>/<type>/<tag>`.
+/// The first path segment of the names that the operator stores for owners.
+pub const OPERATOR_NAMESPACE: &str = "triton-op";
+/// The one operator name of an owner: `kbs:///triton-op/<owner>/registry-auth`.
+pub const OPERATOR_REGISTRY_AUTH: &str = "registry-auth";
+
+/// One resource: `kbs:///<owner>/<type>/<tag>`, or the operator's name for an owner.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Resource {
     pub owner: String,
     pub kind: String,
     pub tag: String,
+    /// The name is `triton-op/<owner>/<tag>`, and only the operator's ticket changes it.
+    pub operator: bool,
 }
 
 impl Resource {
@@ -41,7 +48,29 @@ impl Resource {
             owner: owner.into(),
             kind: kind.into(),
             tag: tag.into(),
+            operator: false,
         })
+    }
+
+    /// The resource of a request path. `None` means the path does not exist.
+    pub fn route(first: &str, second: &str, third: &str) -> Option<Self> {
+        if first != OPERATOR_NAMESPACE {
+            return Self::parse(first, second, third);
+        }
+        (owner_ok(second) && third == OPERATOR_REGISTRY_AUTH).then(|| Self {
+            owner: second.into(),
+            kind: OPERATOR_NAMESPACE.into(),
+            tag: third.into(),
+            operator: true,
+        })
+    }
+
+    /// The role that a ticket needs for this resource.
+    pub fn role(&self) -> Role {
+        match self.operator {
+            true => Role::Operator,
+            false => Role::Customer,
+        }
     }
 
     /// A name from Trustee's list, `<owner>/<type>/<tag>`. `None` for any other name.
@@ -56,7 +85,11 @@ impl Resource {
     }
 
     pub fn trustee_path(&self) -> String {
-        format!("/kbs/v0/resource/{}/{}/{}", self.owner, self.kind, self.tag)
+        let (owner, kind, tag) = (&self.owner, &self.kind, &self.tag);
+        match self.operator {
+            true => format!("/kbs/v0/resource/{kind}/{owner}/{tag}"),
+            false => format!("/kbs/v0/resource/{owner}/{kind}/{tag}"),
+        }
     }
 }
 
@@ -253,8 +286,9 @@ impl Denied {
     }
 }
 
-/// Verifies the bearer ticket and its owner. 401 for a bad ticket, 403 for another owner.
-fn authorize(app: &App, headers: &HeaderMap, owner: &str) -> Result<Ticket, Denied> {
+/// Verifies the bearer ticket, its owner and its role. 401 for a bad ticket, 403 for another
+/// owner or another role.
+fn authorize(app: &App, headers: &HeaderMap, owner: &str, role: Role) -> Result<Ticket, Denied> {
     let unauthorized = |error| Denied {
         status: StatusCode::UNAUTHORIZED,
         jti: "-".into(),
@@ -272,7 +306,7 @@ fn authorize(app: &App, headers: &HeaderMap, owner: &str) -> Result<Ticket, Deni
         .keys
         .verify(token, (app.clock)())
         .map_err(|e| unauthorized(Some(e)))?;
-    if ticket.owner != owner {
+    if ticket.owner != owner || ticket.role != role {
         return Err(Denied {
             status: StatusCode::FORBIDDEN,
             jti: ticket.jti,
@@ -296,7 +330,7 @@ async fn list(
     if !owner_ok(&owner) {
         return unknown("list");
     }
-    let ticket = match authorize(&app, &headers, &owner) {
+    let ticket = match authorize(&app, &headers, &owner, Role::Customer) {
         Ok(t) => t,
         Err(denied) => return denied.respond("list", &owner, None),
     };
@@ -333,15 +367,20 @@ async fn store(
     let Ok(Path((owner, kind, tag))) = names else {
         return unknown("put");
     };
-    let Some(resource) = Resource::parse(&owner, &kind, &tag) else {
+    let Some(resource) = Resource::route(&owner, &kind, &tag) else {
         return unknown("put");
     };
-    let ticket = match authorize(&app, &headers, &owner) {
+    let owner = resource.owner.clone();
+    let op = match resource.operator {
+        true => "op-put",
+        false => "put",
+    };
+    let ticket = match authorize(&app, &headers, &owner, resource.role()) {
         Ok(t) => t,
-        Err(denied) => return denied.respond("put", &owner, Some(&resource)),
+        Err(denied) => return denied.respond(op, &owner, Some(&resource)),
     };
     let Some(permit) = admit(&app) else {
-        return busy("put", &resource, &ticket);
+        return busy(op, &resource, &ticket);
     };
     // A body that declares more than the cap is refused unread. Any other body is read to
     // the first frame that passes the cap.
@@ -354,7 +393,7 @@ async fn store(
     let Some(value) = read else {
         let s = StatusCode::PAYLOAD_TOO_LARGE;
         let jti = &ticket.jti;
-        audit("put", &owner, Some(&resource), MAX_VALUE + 1, jti, None, s);
+        audit(op, &owner, Some(&resource), MAX_VALUE + 1, jti, None, s);
         return s.into_response();
     };
     let size = value.len();
@@ -367,7 +406,7 @@ async fn store(
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
         let jti = &ticket.jti;
-        audit("put", &owner, Some(&resource), size, jti, error, status);
+        audit(op, &owner, Some(&resource), size, jti, error, status);
         status.into_response()
     })
     .await
@@ -381,15 +420,20 @@ async fn remove(
     let Ok(Path((owner, kind, tag))) = names else {
         return unknown("delete");
     };
-    let Some(resource) = Resource::parse(&owner, &kind, &tag) else {
+    let Some(resource) = Resource::route(&owner, &kind, &tag) else {
         return unknown("delete");
     };
-    let ticket = match authorize(&app, &headers, &owner) {
+    let owner = resource.owner.clone();
+    let op = match resource.operator {
+        true => "op-delete",
+        false => "delete",
+    };
+    let ticket = match authorize(&app, &headers, &owner, resource.role()) {
         Ok(t) => t,
-        Err(denied) => return denied.respond("delete", &owner, Some(&resource)),
+        Err(denied) => return denied.respond(op, &owner, Some(&resource)),
     };
     let Some(permit) = admit(&app) else {
-        return busy("delete", &resource, &ticket);
+        return busy(op, &resource, &ticket);
     };
     to_the_end(permit, async move {
         // Trustee answers a delete of a missing name as it answers one of a stored name.
@@ -400,7 +444,7 @@ async fn remove(
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
         let jti = &ticket.jti;
-        audit("delete", &owner, Some(&resource), 0, jti, error, status);
+        audit(op, &owner, Some(&resource), 0, jti, error, status);
         status.into_response()
     })
     .await

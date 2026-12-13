@@ -405,6 +405,19 @@ mod tests {
             Method::DELETE,
             &format!("/triton/v1/resource/{OWNER}/registry/auth")
         ));
+        // The operator's name for an owner has three segments, as every resource has.
+        for method in [Method::PUT, Method::DELETE] {
+            let uri = format!("/triton/v1/resource/triton-op/{OWNER}/registry-auth");
+            assert!(writer(method, &uri));
+        }
+        assert!(ok(
+            Method::GET,
+            &format!("/kbs/v0/resource/triton-op/{OWNER}/registry-auth")
+        ));
+        assert!(!writer(
+            Method::PUT,
+            &format!("/triton/v1/resource/triton-op/{OWNER}/registry-auth/x")
+        ));
         for (method, uri) in [
             (
                 Method::POST,
