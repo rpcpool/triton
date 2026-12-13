@@ -14,6 +14,9 @@ use super::{genpolicy, kbs, push, render, store, template};
 pub struct Args {
     /// Machine ID, 16 lowercase hex characters.
     id: String,
+    /// Fail unless the pod template of the API has this SHA-384.
+    #[arg(long, value_name = "SHA384", value_parser = super::accept::parse_hash)]
+    accept_pod: Option<String>,
     #[command(flatten)]
     kbs: kbs::KbsArgs,
 }
@@ -45,6 +48,8 @@ pub struct Report {
     pub stored_host_data: Option<String>,
     pub keys: Vec<KeyDiff>,
     pub running_init_data: String,
+    /// The SHA-384 of the pod template of the API that the local init-data is made from.
+    pub pod_template_sha384: String,
 }
 
 impl Report {
@@ -91,23 +96,41 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     let auth = Resolver::new()?
         .for_genpolicy(&m.spec.image, fallback.as_ref(), &others)
         .await?;
-    let local = render::init_data(
-        &template::Values {
-            id: &m.id,
-            owner: template::OWNER_STAND_IN,
-            image: &m.spec.image,
-            vcpus: m.spec.vcpus,
-            memory_mb: m.spec.memory_mb,
-        },
-        &base,
-        auth.as_ref(),
-    )
-    .await?
-    .init;
+    let (pod, pod_template_sha384) = pod(client, &m, args.accept_pod.as_deref()).await?;
+    let local = render::init_data(&pod, &base, auth.as_ref()).await?.init;
     let stored = std::fs::read_to_string(store::root()?.join(&m.id).join(store::HOST_DATA))
         .ok()
         .map(|s| s.trim().to_owned());
-    Ok(report(&m.id, &running, &local, stored))
+    Ok(Report {
+        pod_template_sha384,
+        ..report(&m.id, &running, &local, stored)
+    })
+}
+
+/// The Pod of `m` from the template of the API as it is now, and the SHA-384 of that template.
+async fn pod(
+    client: &Client,
+    m: &super::api::Machine,
+    pinned: Option<&str>,
+) -> anyhow::Result<(String, String)> {
+    let served = client
+        .pod_template()
+        .await
+        .context("read the pod template")?;
+    let hash = template::hash(&served.template);
+    if pinned.is_some_and(|p| p != hash) {
+        bail!("the pod template of the API has the SHA-384 {hash}, not the accepted one");
+    }
+    let values = template::Values {
+        id: &m.id,
+        owner: &m.owner,
+        image: &m.spec.image,
+        vcpus: m.spec.vcpus,
+        memory_mb: m.spec.memory_mb,
+    };
+    let pod = template::fill(&served, &values)?;
+    template::check(&pod, &values)?;
+    Ok((pod, hash))
 }
 
 pub fn report(id: &str, running: &InitData, local: &InitData, stored: Option<String>) -> Report {
@@ -118,6 +141,7 @@ pub fn report(id: &str, running: &InitData, local: &InitData, stored: Option<Str
         stored_host_data: stored,
         keys: compare(&running.toml, &local.toml),
         running_init_data: running.toml.clone(),
+        pod_template_sha384: String::new(),
     }
 }
 
@@ -220,6 +244,7 @@ pub fn render(r: &Report) -> String {
         Some(s) => out.push_str(&format!("stored host-data   {s}\n")),
         None => out.push_str("stored host-data   none: this computer did not create the machine\n"),
     }
+    out.push_str(&format!("pod template       {}\n", r.pod_template_sha384));
     for k in &r.keys {
         let s = match k.status {
             Status::Same => "same",

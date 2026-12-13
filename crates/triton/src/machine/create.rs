@@ -1,11 +1,12 @@
-//! `triton machine create`: pins the image, renders the Pod, runs genpolicy locally, and
-//! sends the init-data to the scheduler. The customer's machine writes the policy, not Triton.
+//! `triton machine create`: pins the image, fills the Pod template of the API, has the
+//! customer accept the Pod, runs genpolicy locally and sends the init-data to the scheduler.
 //! Before the scheduler call it stores a registry pull token in the KBS for the machine.
 
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 
+use super::accept::{self, Terminal};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::apicred::ApiCredential;
 use super::registry::Resolver;
@@ -23,6 +24,9 @@ pub struct Args {
     /// Memory in MiB.
     #[arg(long, default_value_t = 1024)]
     memory_mb: u32,
+    /// Accept the pod without a prompt when the pod template of the API has this SHA-384.
+    #[arg(long, value_name = "SHA384", value_parser = accept::parse_hash)]
+    accept_pod: Option<String>,
     #[command(flatten)]
     kbs: kbs::KbsArgs,
 }
@@ -48,6 +52,10 @@ async fn local_pull(client: &Client, wanted: bool) -> anyhow::Result<Option<ApiC
 }
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
+    run_at(client, args, &mut accept::Console).await
+}
+
+async fn run_at(client: &Client, args: Args, term: &mut dyn Terminal) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = client.account().await.context("look up your account")?;
@@ -65,24 +73,32 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
         .resolve(&args.image, pull.as_ref())
         .await
         .context("resolve the image digest")?;
+    // The scheduler renders the Pod from its template, so the customer accepts that Pod first.
+    let served = client
+        .pod_template()
+        .await
+        .context("read the pod template")?;
+    let values = template::Values {
+        id: &id,
+        owner: &owner,
+        image: &image,
+        vcpus: args.vcpus,
+        memory_mb: args.memory_mb,
+    };
+    let pod = template::fill(&served, &values)?;
+    template::check(&pod, &values)?;
+    let review = accept::Review {
+        pod: &pod,
+        template_sha384: &template::hash(&served.template),
+    };
+    accept::decide(&review, args.accept_pod.as_deref(), term)?;
     // genpolicy pulls the image too, so it gets the short credential when Docker has none.
     let others = genpolicy::other_images()?;
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
     let auth = resolver
         .for_genpolicy(&image, pull.as_ref(), &others)
         .await?;
-    let render::Rendered { init, pod_yaml } = render::init_data(
-        &template::Values {
-            id: &id,
-            owner: template::OWNER_STAND_IN,
-            image: &image,
-            vcpus: args.vcpus,
-            memory_mb: args.memory_mb,
-        },
-        &base,
-        auth.as_ref(),
-    )
-    .await?;
+    let render::Rendered { init, pod_yaml } = render::init_data(&pod, &base, auth.as_ref()).await?;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
 
     // The 30-day credential goes to the KBS and nowhere else.
@@ -126,7 +142,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
             machine.owner
         );
     }
-    store::set_owner(&dir, &machine.owner)?;
     Ok(Created {
         machine,
         host_data,
@@ -137,10 +152,11 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::accept::tests::Script;
     use crate::machine::api::mock;
 
-    #[tokio::test]
-    async fn create_never_reads_the_pod_template_of_the_api() {
+    /// Runs create for a pinned public image, which needs no registry read before the review.
+    async fn create(flags: &[&str], term: &mut Script) -> (String, Vec<String>) {
         use clap::Parser as _;
         #[derive(clap::Parser)]
         struct Cli {
@@ -148,15 +164,86 @@ mod tests {
             args: Args,
         }
         let (api, seen) = mock::serve("registry.ontriton.io").await;
-        // A pinned public image needs no registry read. The run stops at genpolicy at the latest.
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
-        let cli = Cli::try_parse_from(["t", "--image", &image, "--no-kbs"]).unwrap();
-        assert!(run(&api, cli.args).await.is_err());
+        let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Err(err) = run_at(&api, cli.args, term).await else {
+            panic!("a machine from an image that does not exist");
+        };
         let seen = seen.lock().unwrap();
+        let calls = seen.iter().map(|(what, _)| what.clone()).collect();
+        (format!("{err:#}"), calls)
+    }
+
+    fn served_hash() -> String {
+        template::hash(&template::tests::served().template)
+    }
+
+    #[tokio::test]
+    async fn create_shows_the_filled_pod_of_the_api_and_stops_without_a_yes() {
+        let mut term = Script {
+            interactive: true,
+            answer: "\n",
+            ..Script::default()
+        };
+        let (err, calls) = create(&[], &mut term).await;
+        assert!(err.contains("not accepted"), "{err}");
+        assert_eq!(calls, ["pod-template"]);
+        // The pod shown is the template of the API with the values of this machine.
+        let pod: serde_json::Value = serde_json::from_str(&term.shown[0]).unwrap();
+        let image = pod["spec"]["containers"][0]["image"].as_str().unwrap();
+        assert!(image.starts_with("example.invalid/a@sha256:"), "{pod}");
+        assert_eq!(pod["metadata"]["labels"]["example/owner"], mock::OWNER);
+        assert!(term.notes.iter().any(|n| n.contains(&served_hash())));
+    }
+
+    #[tokio::test]
+    async fn create_without_a_terminal_needs_the_hash_of_the_template() {
+        let mut term = Script::default();
+        let (err, _) = create(&[], &mut term).await;
         assert!(
-            seen.iter().all(|(what, _)| what != "pod-template"),
-            "{seen:?}"
+            err.contains(&format!("--accept-pod {}", served_hash())),
+            "{err}"
         );
+        let other = "0".repeat(96);
+        let (err, _) = create(&["--accept-pod", &other], &mut Script::default()).await;
+        assert!(err.contains(&format!("not the accepted {other}")), "{err}");
+        // With the hash of the served template the run goes on to genpolicy.
+        let mut term = Script::default();
+        let (err, _) = create(&["--accept-pod", &served_hash()], &mut term).await;
+        assert!(!err.contains("accept"), "{err}");
+        assert_eq!(term.asked, 0);
+    }
+
+    #[tokio::test]
+    async fn a_typed_yes_goes_on_to_genpolicy() {
+        let mut term = Script {
+            interactive: true,
+            answer: "y\n",
+            ..Script::default()
+        };
+        let (err, _) = create(&[], &mut term).await;
+        assert!(!err.contains("accept"), "{err}");
+        assert_eq!(term.asked, 1);
+    }
+
+    #[test]
+    fn there_is_no_flag_that_accepts_any_pod() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        for flags in [
+            &["--yes"][..],
+            &["-y"],
+            &["--accept-pod"],
+            &["--accept-pod", "yes"],
+        ] {
+            let args = [&["t", "--image", "a"], flags].concat();
+            assert!(Cli::try_parse_from(args).is_err(), "{flags:?}");
+        }
     }
 
     #[tokio::test]

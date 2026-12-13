@@ -16,6 +16,16 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - The signed part of the trust document is the only source of a genesis pin. A `triton` build without an approval key cannot verify a KBS. A config file that still holds `kbs_genesis` is refused.
 - Each `triton` run reads and verifies the trust document again and uses only what it says. A build with an approval key stops when it cannot read the document. The client keeps no copy of it and no record of the generations it saw. Older builds wrote `trust/` and `<genesis>/generation.json` under `~/.local/share/triton/kbs/`. This build ignores them.
 
+## Machines
+
+`triton machine create` runs your image in the Pod that the machine API builds. The API serves the Pod template, and the CLI holds no copy of it.
+
+- `create` fills the template for your image and sizes and shows you the Pod in `$PAGER`, or in `less`. It asks `Create the machine from this pod? [y/N]`, and only `y` goes on.
+- Your review is the check on what the API puts in the Pod besides your image: users, groups, volumes, environment, host access. The CLI itself checks only that the Pod has one container, with your image and your sizes.
+- The policy that `create` writes pins the Pod you accepted. The guest refuses any other Pod.
+- `create` prints the SHA-384 of the template. `--accept-pod <SHA384>` accepts a template with that hash without a prompt. The hash stays the same for every image, size and machine, so a pipeline can pin it. Without a terminal, `create` stops unless the flag is set. There is no flag that accepts any Pod, and the CLI stores no decision.
+- `triton machine policy <id>` fills the template that the API serves now, and prints its SHA-384. `--accept-pod` makes another template an error.
+
 ## Registry
 
 `triton registry` gives Docker access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.

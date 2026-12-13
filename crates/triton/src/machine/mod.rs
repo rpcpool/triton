@@ -5,6 +5,7 @@ use std::io::{BufRead as _, Write as _};
 use anyhow::bail;
 use serde_json::json;
 
+mod accept;
 pub mod api;
 pub(crate) mod apicred;
 pub(crate) mod attest;

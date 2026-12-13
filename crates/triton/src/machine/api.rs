@@ -42,6 +42,13 @@ pub struct CreateRequest<'a> {
     pub init_data: &'a str,
 }
 
+/// The Pod template of the scheduler, and what goes in the place of each `${NAME}` in it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PodTemplate {
+    pub template: String,
+    pub placeholders: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct Account {
     owner: String,
@@ -235,6 +242,11 @@ impl Client {
         self.must(Method::POST, "/v1/machines", Some(req)).await
     }
 
+    pub async fn pod_template(&self) -> anyhow::Result<PodTemplate> {
+        self.must(Method::GET, "/v1/pod-template", None::<&()>)
+            .await
+    }
+
     pub async fn list(&self) -> anyhow::Result<Vec<Machine>> {
         self.must(Method::GET, "/v1/machines", None::<&()>).await
     }
@@ -380,12 +392,12 @@ pub(crate) mod mock {
                     started("starting")
                 }),
             )
-            // The CLI renders its own template. A read of this route is recorded as a fault.
             .route(
                 "/v1/pod-template",
                 get(move || async move {
                     s4.lock().unwrap().push(("pod-template".into(), Value::Null));
-                    axum::http::StatusCode::GONE
+                    let served = crate::machine::template::tests::served();
+                    Json(json!({"template": served.template, "placeholders": served.placeholders}))
                 }),
             )
             .route(
@@ -524,6 +536,10 @@ mod tests {
                 post(|| async { Json(machine("stopped")) }),
             )
             .route(
+                "/v1/pod-template",
+                get(|| async { Json(json!({"template": "{}", "placeholders": {"${ID}": "id"}})) }),
+            )
+            .route(
                 "/v1/machines/{id}/start",
                 post(|| async { Json(machine("pending")) }),
             )
@@ -585,6 +601,9 @@ mod tests {
         assert_eq!(c.get(ID).await.unwrap().status, "running");
         assert_eq!(c.stop(ID).await.unwrap().status, "stopped");
         assert_eq!(c.start(ID).await.unwrap().status, "pending");
+        let served = c.pod_template().await.unwrap();
+        assert_eq!(served.template, "{}");
+        assert_eq!(served.placeholders["${ID}"], "id");
         c.delete(ID).await.unwrap();
 
         let seen = seen.lock().unwrap();
