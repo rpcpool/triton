@@ -589,6 +589,22 @@ fn refuses_an_existing_output() {
 }
 
 #[test]
+fn publish_keeps_an_existing_empty_directory() {
+    let dir = TempDir::new().unwrap();
+    let staging = dir.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    fs::write(staging.join("index.json"), b"{}").unwrap();
+    let dst = dir.path().join("out");
+    fs::create_dir(&dst).unwrap();
+    assert!(matches!(
+        publish(&staging, &dst),
+        Err(EncryptError::OutputExists(_))
+    ));
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 0);
+    assert!(!staging.exists());
+}
+
+#[test]
 fn kek_takes_exactly_32_bytes() {
     assert!(matches!(
         Kek::from_slice(&[0; 31]),

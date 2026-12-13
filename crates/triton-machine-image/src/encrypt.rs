@@ -598,12 +598,36 @@ pub fn encrypt_image(
     fs::write(out.join("oci-layout"), br#"{"imageLayoutVersion":"1.0.0"}"#)
         .map_err(io_err("write oci-layout"))?;
 
-    let kept = staging.keep();
-    if let Err(e) = fs::rename(&kept, dst) {
-        let _ = fs::remove_dir_all(&kept);
+    publish(&staging.keep(), dst)?;
+    Ok(EncryptedImage { digest, size })
+}
+
+/// Moves the finished layout from `staging` to `dst`, and removes `staging` if that fails.
+fn publish(staging: &Path, dst: &Path) -> Result<()> {
+    if let Err(e) = rename_no_replace(staging, dst) {
+        let _ = fs::remove_dir_all(staging);
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            return Err(EncryptError::OutputExists(dst.to_path_buf()));
+        }
         return Err(io_err(format!("move the layout to {}", dst.display()))(e));
     }
-    Ok(EncryptedImage { digest, size })
+    Ok(())
+}
+
+/// Fails with `AlreadyExists` if anything exists at `to`, also an empty directory.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
+}
+
+/// This target has no atomic no-replace rename, so a path created after the check is replaced.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
 }
 
 #[cfg(test)]

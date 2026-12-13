@@ -11,6 +11,7 @@ encrypt = [
     "dep:aes-gcm",
     "dep:base64",
     "dep:ocicrypt-rs",
+    "dep:rustix",
     "dep:serde",
     "dep:serde_json",
     "dep:tempfile",
@@ -30,6 +31,10 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
 zeroize = { version = "1", optional = true }
+
+# Publishes the layout with a rename that never replaces an existing path.
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
 
 [dev-dependencies]
 ocicrypt-rs = { git = "https://github.com/confidential-containers/guest-components", rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a", default-features = false, features = ["async-io", "block-cipher-ring"] }
