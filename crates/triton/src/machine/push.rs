@@ -1301,8 +1301,9 @@ mod tests {
     fn encrypting(dir: &Path, host: &str) -> (Args, Kek, KeyId) {
         let mut a = args(dir, host);
         a.no_encrypt = false;
-        let id = imagekey::key_id(OWNER, "default").unwrap();
-        (a, Kek::from_slice(&[4; 32]).unwrap(), id)
+        let kek = Kek::from_slice(&[4; 32]).unwrap();
+        let id = imagekey::key_id(OWNER, "default", &kek).unwrap();
+        (a, kek, id)
     }
 
     #[tokio::test]

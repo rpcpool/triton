@@ -1,5 +1,5 @@
 //! Where this computer keeps image keys: the OS credential store, or a 0600 file at
-//! `image-keys/<owner>/<tag>.key`. `image-keys/<owner>/index.json` names the keys in the
+//! `image-keys/<owner>/<name>.key`. `image-keys/<owner>/index.json` names the keys in the
 //! credential store, because not every credential store can list its entries.
 
 use std::collections::BTreeMap;
@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use super::{key_path, read_key};
 
-/// The credential store service name. The account is `<owner>/<tag>`.
+/// The credential store service name. The account is `<owner>/<name>`.
 pub const SERVICE: &str = "triton-image-key";
 /// The longest wait for one credential store call, unlock prompt included.
 const WAIT: Duration = Duration::from_secs(60);
@@ -41,8 +41,6 @@ pub trait KeyStore: Send + Sync {
     fn name(&self) -> &'static str;
     fn get(&self, owner: &str, tag: &str) -> Result<Option<Kek>, StoreError>;
     fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError>;
-    /// Removes the key. A missing key is no error.
-    fn delete(&self, owner: &str, tag: &str) -> Result<(), StoreError>;
 }
 
 /// Which store a command uses. `auto` uses the OS credential store, or a file without one.
@@ -91,21 +89,6 @@ impl KeyStore for FileStore {
         if kept.as_bytes() != kek.as_bytes() {
             return Err(anyhow!("{} already holds another image key", path.display()).into());
         }
-        Ok(())
-    }
-
-    fn delete(&self, owner: &str, tag: &str) -> Result<(), StoreError> {
-        let path = self.path(owner, tag)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(anyhow!(e)
-                    .context(format!("remove {}", path.display()))
-                    .into());
-            }
-        }
-        sync_dirs(path.parent().context("the key path has no folder")?, &[])?;
         Ok(())
     }
 }
@@ -255,13 +238,6 @@ impl KeyStore for KeyringStore {
     fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
         let text = Zeroizing::new(STANDARD.encode(kek.as_bytes()));
         self.call(owner, tag, move |e| e.set_password(&text))
-    }
-
-    fn delete(&self, owner: &str, tag: &str) -> Result<(), StoreError> {
-        self.call(owner, tag, |e| match e.delete_credential() {
-            Err(keyring_core::Error::NoEntry) => Ok(()),
-            r => r,
-        })
     }
 }
 
@@ -413,17 +389,6 @@ impl Keys {
         }
     }
 
-    /// Removes the key at `place`, and its index entry.
-    pub fn delete(&self, owner: &str, tag: &str, place: &Place) -> anyhow::Result<()> {
-        match place {
-            Place::Keyring => {
-                self.keyring.delete(owner, tag).map_err(fatal)?;
-                index::set(&self.root, owner, tag, None)
-            }
-            Place::File(_) => self.file.delete(owner, tag).map_err(fatal),
-        }
-    }
-
     /// Reads a new keyring entry back before anything relies on it.
     fn check_saved(&self, owner: &str, tag: &str, kek: &Kek) -> anyhow::Result<Place> {
         let back = self.keyring.get(owner, tag).map_err(fatal);
@@ -545,7 +510,6 @@ pub(super) mod tests {
         pub fail_get: Mutex<Option<StoreError>>,
         /// Read back this value instead of the stored one.
         pub read_back: Mutex<Option<[u8; 32]>>,
-        pub fail_delete: bool,
     }
 
     impl KeyStore for Arc<Fake> {
@@ -575,14 +539,6 @@ pub(super) mod tests {
             }
             let mut keys = self.keys.lock().unwrap();
             keys.insert(format!("{owner}/{tag}"), *kek.as_bytes());
-            Ok(())
-        }
-
-        fn delete(&self, owner: &str, tag: &str) -> Result<(), StoreError> {
-            if self.fail_delete {
-                return Err(StoreError::Fatal(anyhow!("locked")));
-            }
-            self.keys.lock().unwrap().remove(&format!("{owner}/{tag}"));
             Ok(())
         }
     }
