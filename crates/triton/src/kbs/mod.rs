@@ -71,10 +71,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         Command::Entry(command) => entry::run(command).await,
         Command::Trust(command) => trust_tool::run(command),
         Command::FetchRelease(args) => {
-            let dir = match args.measurements {
-                Some(d) => d,
-                None => release::default_dir()?,
-            };
+            let dir = release::dir_or_default(args.measurements.as_deref())?;
             for m in release::fetch(&dir, &args.tag).await? {
                 println!("{} {} {}", m.release, m.product, hex::encode(m.measurement));
             }
