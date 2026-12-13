@@ -168,7 +168,7 @@ fn check_private(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
 /// Takes the lock that serialises key resolution for `owner` on this computer.
 async fn lock(root: &Path, owner: &str) -> anyhow::Result<std::fs::File> {
     let dir = root.join(owner);
-    super::store::create_private_dir(&dir)?;
+    store::create_synced_dirs(&dir)?;
     let path = dir.join(".lock");
     tokio::task::spawn_blocking(move || {
         let file =

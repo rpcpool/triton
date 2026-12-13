@@ -97,7 +97,7 @@ impl KeyStore for FileStore {
 /// comes back instead.
 pub(super) fn save_new(path: &Path, kek: &Kek) -> anyhow::Result<Kek> {
     let dir = path.parent().context("the key path has no folder")?;
-    let created = create_dirs(dir)?;
+    create_synced_dirs(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)
         .with_context(|| format!("create a file in {}", dir.display()))?;
     tmp.write_all(kek.as_bytes())?;
@@ -107,8 +107,18 @@ pub(super) fn save_new(path: &Path, kek: &Kek) -> anyhow::Result<Kek> {
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => return read_key(path),
         Err(e) => return Err(e.error).with_context(|| format!("write {}", path.display())),
     }
-    sync_dirs(dir, &created)?;
+    sync_dirs(dir, &[])?;
     Ok(Kek::from_slice(kek.as_bytes())?)
+}
+
+/// Creates `dir` and its missing parents with mode 0700, and syncs the parent of each folder
+/// it created. Returns those folders. Every folder of the key tree comes from here.
+pub(super) fn create_synced_dirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let created = create_dirs(dir)?;
+    if !created.is_empty() {
+        sync_dirs(dir, &created)?;
+    }
+    Ok(created)
 }
 
 /// Creates `dir` and its missing parents with mode 0700. Returns the folders it created.
@@ -124,6 +134,8 @@ fn create_dirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 fn sync_dirs(dir: &Path, created: &[PathBuf]) -> anyhow::Result<()> {
     let parents = created.iter().filter_map(|c| c.parent());
     for d in std::iter::once(dir).chain(parents) {
+        #[cfg(test)]
+        tests::SYNCED.with(|s| s.borrow_mut().push(d.to_owned()));
         std::fs::File::open(d)
             .and_then(|f| f.sync_all())
             .with_context(|| format!("sync {}", d.display()))?;
@@ -502,6 +514,11 @@ pub(super) mod tests {
 
     pub const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
 
+    thread_local! {
+        /// The folders that `sync_dirs` synced on this thread.
+        pub static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// An in-memory keyring that can fail on demand.
     #[derive(Default)]
     pub struct Fake {
@@ -570,6 +587,35 @@ pub(super) mod tests {
         assert_eq!(save_new(&path, &kek(4)).unwrap().as_bytes(), &[4; 32]);
         assert_eq!(read_key(&path).unwrap().as_bytes(), &[4; 32]);
         sync_dirs(&dir, &[dir.clone(), root.path().join("a")]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_lock_syncs_the_folders_that_it_creates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("r").join("s");
+        SYNCED.with(|s| s.borrow_mut().clear());
+        let lock = super::super::lock(&root, A).await.unwrap();
+        // The lock made r, r/s and r/s/<owner>, so it synced the parent of each.
+        let synced = SYNCED.with(|s| s.borrow().clone());
+        for parent in [tmp.path().to_owned(), tmp.path().join("r"), root.clone()] {
+            assert!(synced.contains(&parent), "{parent:?} in {synced:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(root.join(A))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // The save path then finds the folders and syncs the one that holds the key.
+        SYNCED.with(|s| s.borrow_mut().clear());
+        let path = key_path(&root, A, "default").unwrap();
+        save_new(&path, &kek(5)).unwrap();
+        assert_eq!(SYNCED.with(|s| s.borrow().clone()), [root.join(A)]);
+        assert_eq!(read_key(&path).unwrap().as_bytes(), &[5; 32]);
+        drop(lock);
     }
 
     #[test]
