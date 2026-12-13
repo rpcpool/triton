@@ -1,23 +1,18 @@
 //! The trust document: an unsigned series hint, and data that the offline approval key signs.
-//! The signed data adds genesis pins, revocations and minimums. It only tightens a check.
-//! This client stores each verified sequence and never accepts an earlier one.
+//! The signed data adds genesis pins and minimums. It only tightens a check.
+//! Each run reads and verifies it again. This client keeps no copy.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p384::ecdsa::signature::Verifier as _;
 use p384::ecdsa::{Signature, VerifyingKey};
-use p384::pkcs8::EncodePublicKey as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha384, Sha512};
 use triton_attest::handoff::{APPROVAL_LEN, product_key};
 use triton_attest::{Product, Tcb};
-
-use crate::machine::store;
 
 /// The prefix of the signed bytes. No other message of the approval key starts with it.
 pub const DOMAIN: &[u8] = b"triton-kbs/v1 trust-document";
@@ -25,13 +20,6 @@ pub const DOMAIN: &[u8] = b"triton-kbs/v1 trust-document";
 pub const MAX_SIGNED_LEN: usize = 32 * 1024;
 /// The latest `not_after`: the last second of the year 9999, which still prints as a date.
 pub const MAX_NOT_AFTER: u64 = 253_402_300_799;
-/// How long a verified copy on disk stands in for a document that cannot be read.
-pub const MAX_CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
-
-const FILE: &str = "trust.json";
-const LOCK: &str = "trust.lock";
-/// The folders above the key folder that this client owns: trust, kbs, triton and their parent.
-const OWN_DEPTH: usize = 4;
 
 /// The TCB minimum of one CPU product. `fmc` exists on Turin only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,9 +76,6 @@ pub struct Signed {
     /// Unix seconds after which the document counts as unreadable. None: no expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_after: Option<u64>,
-    /// The revoked KBS release tags, sorted.
-    #[serde(default)]
-    pub revoked: Vec<String>,
     /// The sequence number. Each new document has a higher one.
     pub seq: u64,
     #[serde(default = "version")]
@@ -131,13 +116,6 @@ impl Signed {
                 "min_tcb of {key} has fmc, and {key} reports none"
             );
         }
-        for tag in &self.revoked {
-            triton_attest::allowlist::check_release_tag(tag).context("revoked")?;
-        }
-        ensure!(
-            self.revoked.windows(2).all(|w| w[0] < w[1]),
-            "revoked is not sorted, or it names a tag twice"
-        );
         Ok(())
     }
 
@@ -151,6 +129,34 @@ impl Signed {
             json.len()
         );
         Ok(json)
+    }
+
+    /// The signed data of a build without an approval key: nothing.
+    pub fn none() -> Self {
+        Self {
+            genesis: BTreeMap::new(),
+            min_generation: BTreeMap::new(),
+            min_tcb: BTreeMap::new(),
+            not_after: None,
+            seq: 0,
+            v: 1,
+        }
+    }
+
+    /// The pins as (series, genesis hash).
+    pub fn pins(&self) -> Vec<(&str, &str)> {
+        self.genesis
+            .iter()
+            .map(|(s, g)| (s.as_str(), g.as_str()))
+            .collect()
+    }
+
+    /// The TCB minimum of each product.
+    pub fn minimums(&self) -> anyhow::Result<Vec<(Product, Tcb)>> {
+        self.min_tcb
+            .iter()
+            .map(|(key, min)| Ok((product_of(key)?, min.tcb())))
+            .collect()
     }
 
     pub fn from_canonical_json(json: &[u8]) -> anyhow::Result<Self> {
@@ -189,12 +195,6 @@ impl Key {
         }
     }
 
-    /// The folder name of this trust root: 32 hex characters of the SHA-384 of the key.
-    fn folder(&self) -> anyhow::Result<String> {
-        let der = self.key.to_public_key_der().context("encode the key")?;
-        Ok(hex::encode(&Sha384::digest(der.as_bytes())[..16]))
-    }
-
     /// Verifies a raw 96-byte `R || S` ES384 signature over [`message`] of `canonical`.
     pub fn verify(&self, canonical: &[u8], signature: &[u8]) -> anyhow::Result<()> {
         ensure!(
@@ -219,89 +219,8 @@ pub struct Document {
     pub signature: Option<String>,
 }
 
-/// Everything signed that this client has verified, united. It only grows.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Held {
-    #[serde(default)]
-    pub genesis: BTreeMap<String, String>,
-    #[serde(default)]
-    pub min_generation: BTreeMap<String, u64>,
-    #[serde(default)]
-    pub min_tcb: BTreeMap<String, Min>,
-    #[serde(default)]
-    pub revoked: BTreeSet<String>,
-}
-
-impl Held {
-    /// Adds `signed`. A genesis that differs from a held one is an error.
-    fn absorb(&mut self, signed: &Signed, path: &Path, url: &str) -> anyhow::Result<()> {
-        for (label, hash) in &signed.genesis {
-            match self.genesis.get(label) {
-                Some(held) if held != hash => bail!(
-                    "the trust document {url} gives genesis {hash} for KBS series {label}, \
-                     and this client recorded {held} for it in {}: the genesis of a series never \
-                     changes",
-                    path.display()
-                ),
-                _ => drop(self.genesis.insert(label.clone(), hash.clone())),
-            }
-        }
-        for (label, min) in &signed.min_generation {
-            let held = self.min_generation.entry(label.clone()).or_insert(0);
-            *held = (*held).max(*min);
-        }
-        for (product, min) in &signed.min_tcb {
-            let held = self.min_tcb.entry(product.clone()).or_insert(*min);
-            *held = held.raised(*min);
-        }
-        self.revoked.extend(signed.revoked.iter().cloned());
-        Ok(())
-    }
-
-    /// The pins as (series, genesis hash).
-    pub fn pins(&self) -> Vec<(&str, &str)> {
-        self.genesis
-            .iter()
-            .map(|(s, g)| (s.as_str(), g.as_str()))
-            .collect()
-    }
-
-    /// The TCB minimum of each product.
-    pub fn minimums(&self) -> anyhow::Result<Vec<(Product, Tcb)>> {
-        self.min_tcb
-            .iter()
-            .map(|(key, min)| Ok((product_of(key)?, min.tcb())))
-            .collect()
-    }
-}
-
-/// The file of one trust root: the last verified document and everything held.
-#[derive(Serialize, Deserialize)]
-struct State {
-    seq: u64,
-    sha512: String,
-    fetched_at: u64,
-    signed: String,
-    signature: String,
-    held: Held,
-    /// The last series hint that a document gave. It is unsigned and only selects a label.
-    #[serde(default)]
-    hint: Option<String>,
-}
-
-/// Why a run has no document to verify. The copy on disk may stand in.
+/// Why a body carries no signed part.
 struct Unreadable(String);
-
-/// `$XDG_DATA_HOME/triton/kbs/trust`, beside the generation floors.
-pub fn root() -> anyhow::Result<PathBuf> {
-    Ok(super::floor::root()?.join("trust"))
-}
-
-fn sync_dir(dir: &Path) -> anyhow::Result<()> {
-    std::fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .with_context(|| format!("sync {}", dir.display()))
-}
 
 fn date(unix: u64) -> String {
     humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(unix)).to_string()
@@ -321,6 +240,29 @@ fn parts(body: &[u8]) -> Result<(String, String), Unreadable> {
         (Some(signed), Some(signature)) => Ok((signed, signature)),
         _ => Err(Unreadable("the document carries no signed part".into())),
     }
+}
+
+/// The signed data that this run stands on: the verified, unexpired document of `fetched`, the
+/// body at `url` or why the read failed. The second value is the unsigned series hint of the body.
+pub fn read(
+    fetched: anyhow::Result<Vec<u8>>,
+    key: &Key,
+    url: &str,
+    now: u64,
+) -> anyhow::Result<(Signed, Option<String>)> {
+    let cannot = |cause: String| {
+        anyhow::anyhow!(
+            "cannot read the trust document {url}: {cause}. This triton build checks every KBS \
+             against it. Restore the connection to {url} and run the command again"
+        )
+    };
+    let body = fetched.map_err(|e| cannot(format!("{e:#}")))?;
+    let (signed, signature) = parts(&body).map_err(|Unreadable(cause)| cannot(cause))?;
+    let (_, parsed) = verified(key, &signed, &signature, url)?;
+    if let Some(end) = expired(&parsed, now) {
+        return Err(cannot(format!("the document expired on {}", date(end))));
+    }
+    Ok((parsed, super::series::hint_of(&body).ok()))
 }
 
 /// Verifies the signature and the form of a signed part.
@@ -348,146 +290,6 @@ fn expired(signed: &Signed, now: u64) -> Option<u64> {
     signed.not_after.filter(|end| now > *end)
 }
 
-/// The signed data that this run stands on. `fetched` is the body of the document at `url`,
-/// or why the read failed. It stores a verified document under `root` and never accepts an
-/// earlier sequence. The second value is the series hint: of this body, or else the stored one.
-pub fn settle(
-    fetched: anyhow::Result<Vec<u8>>,
-    key: &Key,
-    url: &str,
-    root: &Path,
-    now: u64,
-) -> anyhow::Result<(Held, Option<String>)> {
-    let dir = root.join(key.folder()?);
-    let created: Vec<&Path> = dir.ancestors().take_while(|p| !p.exists()).collect();
-    store::create_private_dir(&dir)?;
-    for parent in created.iter().filter_map(|p| p.parent()) {
-        sync_dir(parent)?;
-    }
-    // Another run may have created the folders just now and not synced them yet.
-    for parent in dir.ancestors().skip(1).take(OWN_DEPTH) {
-        sync_dir(parent)?;
-    }
-    let lock = std::fs::File::create(dir.join(LOCK))
-        .with_context(|| format!("create {}", dir.join(LOCK).display()))?;
-    lock.lock()
-        .with_context(|| format!("lock {}", dir.join(LOCK).display()))?;
-    let path = dir.join(FILE);
-    let state: Option<State> = match std::fs::read(&path) {
-        Ok(b) => {
-            Some(serde_json::from_slice(&b).with_context(|| format!("parse {}", path.display()))?)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-    };
-    let fresh = fetched
-        .as_ref()
-        .ok()
-        .and_then(|body| super::series::hint_of(body).ok());
-    let hint = fresh.or_else(|| state.as_ref().and_then(|s| s.hint.clone()));
-    let read = match fetched {
-        Ok(body) => parts(&body),
-        Err(e) => Err(Unreadable(format!("{e:#}"))),
-    };
-    let read = match read {
-        Ok((signed, signature)) => {
-            let (canonical, parsed) = verified(key, &signed, &signature, url)?;
-            match expired(&parsed, now) {
-                Some(end) => Err(Unreadable(format!("the document expired on {}", date(end)))),
-                None => Ok((signed, signature, canonical, parsed)),
-            }
-        }
-        Err(e) => Err(e),
-    };
-    match read {
-        Ok((signed, signature, canonical, parsed)) => {
-            let sha512 = hex::encode(Sha512::digest(&canonical));
-            let mut held = Held::default();
-            if let Some(state) = &state {
-                let (n, m) = (parsed.seq, state.seq);
-                ensure!(
-                    n >= m,
-                    "the trust document {url} has sequence {n}, below sequence {m} that \
-                     this client recorded in {}: the document is rolled back",
-                    path.display()
-                );
-                ensure!(
-                    n > m || sha512 == state.sha512,
-                    "the trust document {url} has sequence {n} with other content than the \
-                     copy of sequence {n} in {}: one sequence number has one document",
-                    path.display()
-                );
-                held = state.held.clone();
-            }
-            held.absorb(&parsed, &path, url)?;
-            let next = State {
-                seq: parsed.seq,
-                sha512,
-                fetched_at: now,
-                signed,
-                signature,
-                held: held.clone(),
-                hint: hint.clone(),
-            };
-            let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-            serde_json::to_writer(&mut tmp, &next)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(&path)
-                .with_context(|| format!("write {}", path.display()))?;
-            // The rename is durable before this run trusts the document.
-            sync_dir(&dir)?;
-            Ok((held, hint))
-        }
-        Err(Unreadable(cause)) => {
-            let Some(state) = state else {
-                bail!(
-                    "cannot read the trust document {url}: {cause}. This client holds no \
-                     verified copy, so it knows no revocations and no genesis pins. Restore the \
-                     connection to {url} and run the command again"
-                );
-            };
-            let (_, copy) = verified(key, &state.signed, &state.signature, url)
-                .with_context(|| format!("the copy in {}", path.display()))?;
-            if let Some(end) = expired(&copy, now) {
-                bail!(
-                    "cannot read the trust document {url}: {cause}. The copy on this \
-                     client expired on {}. Restore the connection to {url} and run the \
-                     command again",
-                    date(end)
-                );
-            }
-            // A copy from the future has no known age, so it counts as too old.
-            let age = now.checked_sub(state.fetched_at);
-            let limit = MAX_CACHE_AGE.as_secs();
-            match age {
-                Some(age) if age <= limit => {
-                    eprintln!(
-                        "triton: cannot read the trust document {url}: {cause}. Using the \
-                         copy of sequence {} that this client verified {} hours ago",
-                        state.seq,
-                        age / 3600
-                    );
-                    Ok((state.held, hint))
-                }
-                Some(age) => bail!(
-                    "cannot read the trust document {url}: {cause}. The copy on this \
-                     client is {} days old, and the limit is {} days. Restore the connection to \
-                     {url} and run the command again",
-                    age / 86400,
-                    limit / 86400
-                ),
-                None => bail!(
-                    "cannot read the trust document {url}: {cause}. The copy on this \
-                     client has a time in the future, {}, so its age is unknown. Check the \
-                     clock of this computer, restore the connection to {url} and run the \
-                     command again",
-                    date(state.fetched_at)
-                ),
-            }
-        }
-    }
-}
-
 /// What a newer signed part must keep from `previous`. The offline tool checks it.
 pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
     ensure!(
@@ -512,12 +314,6 @@ pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
         ensure!(
             next.min_tcb.get(product).is_some_and(|n| n.at_least(min)),
             "min_tcb of {product} is below the previous one, or missing"
-        );
-    }
-    for tag in &previous.revoked {
-        ensure!(
-            next.revoked.contains(tag),
-            "the revocation of {tag} is missing: a revocation never disappears"
         );
     }
     Ok(())
@@ -552,13 +348,8 @@ pub(crate) mod tests {
 
     pub fn signed(seq: u64) -> Signed {
         Signed {
-            genesis: BTreeMap::new(),
-            min_generation: BTreeMap::new(),
-            min_tcb: BTreeMap::new(),
-            not_after: None,
-            revoked: Vec::new(),
             seq,
-            v: 1,
+            ..Signed::none()
         }
     }
 
@@ -594,16 +385,11 @@ pub(crate) mod tests {
         s.genesis.insert("a".into(), G1.into());
         s.min_generation.insert("a".into(), 3);
         s.min_tcb.insert("milan".into(), min(200));
-        s.revoked = vec!["kbs-v0.1.0".into()];
         s
     }
 
-    fn file(root: &Path) -> PathBuf {
-        root.join(key().folder().unwrap()).join(FILE)
-    }
-
-    fn settle_at(root: &Path, body: Option<Vec<u8>>, now: u64) -> anyhow::Result<Held> {
-        settle(body.context("connection refused"), &key(), URL, root, now).map(|s| s.0)
+    fn read_at(body: Option<Vec<u8>>, now: u64) -> anyhow::Result<Signed> {
+        read(body.context("connection refused"), &key(), URL, now).map(|s| s.0)
     }
 
     #[test]
@@ -621,7 +407,7 @@ pub(crate) mod tests {
         assert_eq!(
             String::from_utf8(json.clone()).unwrap(),
             format!(
-                r#"{{"genesis":{{"a":"{G1}"}},"min_generation":{{"a":3}},"min_tcb":{{"milan":{{"bl":4,"snp":20,"tee":0,"ucode":200}},"turin":{{"bl":4,"fmc":1,"snp":20,"tee":0,"ucode":70}}}},"not_after":1800000000,"revoked":["kbs-v0.1.0"],"seq":7,"v":1}}"#
+                r#"{{"genesis":{{"a":"{G1}"}},"min_generation":{{"a":3}},"min_tcb":{{"milan":{{"bl":4,"snp":20,"tee":0,"ucode":200}},"turin":{{"bl":4,"fmc":1,"snp":20,"tee":0,"ucode":70}}}},"not_after":1800000000,"seq":7,"v":1}}"#
             )
         );
         assert_eq!(Signed::from_canonical_json(&json).unwrap(), s);
@@ -633,7 +419,7 @@ pub(crate) mod tests {
         let plain = signed(1).canonical_json().unwrap();
         assert_eq!(
             plain,
-            br#"{"genesis":{},"min_generation":{},"min_tcb":{},"revoked":[],"seq":1,"v":1}"#
+            br#"{"genesis":{},"min_generation":{},"min_tcb":{},"seq":1,"v":1}"#
         );
         // Other bytes of the same value, an unknown key and bad values are refused.
         let text = String::from_utf8(plain).unwrap();
@@ -642,16 +428,11 @@ pub(crate) mod tests {
             text.replace("\"v\":1", "\"v\":1,\"x\":0"),
             text.replace("\"v\":1", "\"v\":2"),
             text.replace("\"seq\":1", "\"seq\":0"),
-            text.replace("\"revoked\"", "\"not_after\":253402300800,\"revoked\""),
-            text.replace(
-                "\"revoked\"",
-                "\"not_after\":18446744073709551615,\"revoked\"",
-            ),
-            text.replace("\"revoked\":[]", "\"revoked\":[\"v1\"]"),
-            text.replace(
-                "\"revoked\":[]",
-                "\"revoked\":[\"kbs-v0.2.0\",\"kbs-v0.1.0\"]",
-            ),
+            text.replace("\"seq\"", "\"not_after\":253402300800,\"seq\""),
+            text.replace("\"seq\"", "\"not_after\":18446744073709551615,\"seq\""),
+            // A list of revoked releases is no part of the format.
+            text.replace("\"seq\"", "\"revoked\":[],\"seq\""),
+            text.replace("\"seq\"", "\"revoked\":[\"kbs-v0.1.0\"],\"seq\""),
             text.replace("\"genesis\":{}", "\"genesis\":{\"a\":\"00\"}"),
             text.replace("\"genesis\":{}", &format!("\"genesis\":{{\"A\":\"{G1}\"}}")),
             text.replace(
@@ -671,59 +452,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_verified_document_is_stored_and_its_data_is_held() {
-        let dir = tempfile::tempdir().unwrap();
-        let held = settle_at(dir.path(), Some(body(&full(1))), NOW).unwrap();
-        assert_eq!(held.pins(), [("a", G1)]);
-        assert_eq!(held.min_generation["a"], 3);
-        assert_eq!(held.minimums().unwrap(), [(Product::Milan, min(200).tcb())]);
-        assert!(held.revoked.contains("kbs-v0.1.0"));
-        let state: State =
-            serde_json::from_slice(&std::fs::read(file(dir.path())).unwrap()).unwrap();
-        assert_eq!((state.seq, state.fetched_at), (1, NOW));
-        // The same document again is accepted, and it renews the time of the copy.
-        settle_at(dir.path(), Some(body(&full(1))), NOW + 5).unwrap();
-        let state: State =
-            serde_json::from_slice(&std::fs::read(file(dir.path())).unwrap()).unwrap();
-        assert_eq!((state.seq, state.fetched_at), (1, NOW + 5));
-    }
-
-    #[test]
-    fn a_later_sequence_only_tightens() {
-        let dir = tempfile::tempdir().unwrap();
-        settle_at(dir.path(), Some(body(&full(1))), NOW).unwrap();
-        // Sequence 2 drops the revocation and the minimums, and adds series b.
+    fn a_verified_document_gives_its_own_data() {
+        let got = read_at(Some(body(&full(1))), NOW).unwrap();
+        assert_eq!(got.pins(), [("a", G1)]);
+        assert_eq!(got.min_generation["a"], 3);
+        assert_eq!(got.minimums().unwrap(), [(Product::Milan, min(200).tcb())]);
+        // Each read stands on its own document: a later one with less replaces the data.
         let mut next = signed(2);
         next.genesis.insert("b".into(), G2.into());
-        next.min_generation.insert("a".into(), 1);
-        next.min_tcb
-            .insert("milan".into(), Min { bl: 9, ..min(100) });
-        next.revoked = vec!["kbs-v0.2.0".into()];
-        let held = settle_at(dir.path(), Some(body(&next)), NOW).unwrap();
-        assert_eq!(held.pins(), [("a", G1), ("b", G2)]);
-        assert_eq!(held.min_generation["a"], 3);
-        assert_eq!(held.min_tcb["milan"], Min { bl: 9, ..min(200) });
-        let revoked: Vec<&str> = held.revoked.iter().map(String::as_str).collect();
-        assert_eq!(revoked, ["kbs-v0.1.0", "kbs-v0.2.0"]);
-        // A run without the network stands on the same united data.
-        assert_eq!(settle_at(dir.path(), None, NOW).unwrap(), held);
+        let read = read_at(Some(body(&next)), NOW).unwrap();
+        assert_eq!(read, next);
+        assert!(read.min_generation.is_empty() && read.minimums().unwrap().is_empty());
+        // A lower sequence after a higher one is accepted: the client keeps no record of seq.
+        assert_eq!(read_at(Some(body(&full(1))), NOW).unwrap(), full(1));
     }
 
     #[test]
-    fn a_response_that_does_not_verify_changes_nothing_on_disk() {
-        let dir = tempfile::tempdir().unwrap();
-        settle_at(dir.path(), Some(body(&full(5))), NOW).unwrap();
-        let before = std::fs::read(file(dir.path())).unwrap();
-        let mut changed = full(6);
-        changed.genesis.insert("a".into(), G2.into());
-        let mut other = full(5);
-        other.revoked.clear();
-        let spaced =
-            br#"{"genesis":{},"min_generation":{},"min_tcb":{},"revoked":[], "seq":9,"v":1}"#;
-        let cases: [(&str, Vec<u8>); 7] = [
-            ("below sequence 5", body(&signed(4))),
-            ("one sequence number has one document", body(&other)),
-            ("the genesis of a series never changes", body(&changed)),
+    fn a_response_that_does_not_verify_is_refused() {
+        let spaced = br#"{"genesis":{},"min_generation":{},"min_tcb":{}, "seq":9,"v":1}"#;
+        let cases: [(&str, Vec<u8>); 4] = [
             // A valid signature of the approval key over a handoff approval message.
             (
                 "is not signed by the approval key test-only:v1",
@@ -745,120 +492,64 @@ pub(crate) mod tests {
             }),
         ];
         for (want, response) in cases {
-            let err = settle_at(dir.path(), Some(response), NOW).unwrap_err();
+            let err = read_at(Some(response), NOW).unwrap_err();
             assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
-            assert_eq!(std::fs::read(file(dir.path())).unwrap(), before, "{want}");
         }
-        // The same responses leave a client without a copy without one.
-        let fresh = tempfile::tempdir().unwrap();
-        assert!(settle_at(fresh.path(), Some(body_of(spaced, DOMAIN)), NOW).is_err());
-        assert!(!file(fresh.path()).exists());
     }
 
     #[test]
-    fn an_unreadable_document_falls_back_to_a_fresh_copy_only() {
-        let dir = tempfile::tempdir().unwrap();
+    fn an_unreadable_document_stops_the_run() {
         let stripped = br#"{"series":"a"}"#.to_vec();
-        let unreadable = [None, Some(stripped), Some(b"<html>".to_vec())];
-        // With no copy every one of them stops the run, and nothing is stored.
-        for response in unreadable.clone() {
-            let err = settle_at(dir.path(), response, NOW)
-                .unwrap_err()
-                .to_string();
+        let causes = [
+            (None, "connection refused"),
+            (Some(stripped), "the document carries no signed part"),
+            (
+                Some(b"<html>".to_vec()),
+                "the document is not a JSON object",
+            ),
+        ];
+        for (response, cause) in causes {
+            let err = read_at(response, NOW).unwrap_err().to_string();
+            let want = format!("cannot read the trust document {URL}: {cause}");
             assert!(
-                err.starts_with(
-                    "cannot read the trust document https://kbs.ontriton.io/.well-known/triton-kbs/v1.json: "
-                ) && err.contains("This client holds no verified copy"),
+                err.starts_with(&want) && err.contains("Restore the connection to"),
                 "{err}"
             );
-            assert!(!file(dir.path()).exists());
         }
-        let held = settle_at(dir.path(), Some(body(&full(1))), NOW).unwrap();
-        let before = std::fs::read(file(dir.path())).unwrap();
-        let limit = MAX_CACHE_AGE.as_secs();
-        for response in unreadable {
-            // Up to the limit the copy stands in, and the file stays as it is.
-            assert_eq!(
-                settle_at(dir.path(), response.clone(), NOW + limit).unwrap(),
-                held
-            );
-            let err = settle_at(dir.path(), response.clone(), NOW + limit + DAY)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                err.contains("is 8 days old, and the limit is 7 days"),
-                "{err}"
-            );
-            // A copy from the future has no age: it is too old, not fresh.
-            let err = settle_at(dir.path(), response, NOW - 1)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("has a time in the future"), "{err}");
-            assert_eq!(std::fs::read(file(dir.path())).unwrap(), before);
-        }
-        // A stripped document names the cause.
-        let err = settle_at(
-            dir.path(),
-            Some(br#"{"series":"a"}"#.to_vec()),
-            NOW + 9 * DAY,
-        );
-        let err = err.unwrap_err().to_string();
-        assert!(err.contains("the document carries no signed part"), "{err}");
     }
 
     #[test]
-    fn an_expired_document_counts_as_unreadable_and_an_expired_copy_is_never_used() {
-        let dir = tempfile::tempdir().unwrap();
+    fn an_expired_document_is_refused() {
         let mut dated = full(2);
         dated.not_after = Some(NOW + DAY);
         // Before its end the document is accepted. Without an end it never expires.
-        settle_at(dir.path(), Some(body(&dated)), NOW + DAY).unwrap();
-        let other = tempfile::tempdir().unwrap();
-        settle_at(other.path(), Some(body(&full(2))), NOW + 1000 * DAY).unwrap();
-        // After its end it is no document: a client without a copy stops.
-        let fresh = tempfile::tempdir().unwrap();
-        let err = settle_at(fresh.path(), Some(body(&dated)), NOW + DAY + 1);
-        let err = err.unwrap_err().to_string();
+        read_at(Some(body(&dated)), NOW + DAY).unwrap();
+        read_at(Some(body(&full(2))), NOW + 1000 * DAY).unwrap();
+        let err = read_at(Some(body(&dated)), NOW + DAY + 1).unwrap_err();
         assert!(
-            err.contains("the document expired on 2027-01-16T08:00:00Z")
-                && err.contains("holds no verified copy"),
+            err.to_string()
+                .contains("the document expired on 2027-01-16T08:00:00Z"),
             "{err}"
         );
-        assert!(!file(fresh.path()).exists());
-        // The copy of the same document is young, and expired too, so it is not used.
-        for response in [None, Some(body(&dated))] {
-            let err = settle_at(dir.path(), response, NOW + DAY + 1);
-            let err = err.unwrap_err().to_string();
-            assert!(
-                err.contains("The copy on this client expired on 2027-01-16"),
-                "{err}"
-            );
-        }
-        // An expired document of a higher sequence does not replace an unexpired copy.
-        let mut late = full(3);
-        late.not_after = Some(NOW + 2 * DAY);
-        let mut expired = full(4);
-        expired.not_after = Some(NOW);
-        settle_at(dir.path(), Some(body(&late)), NOW + DAY + 1).unwrap();
-        let before = std::fs::read(file(dir.path())).unwrap();
-        settle_at(dir.path(), Some(body(&expired)), NOW + DAY + 2).unwrap();
-        assert_eq!(std::fs::read(file(dir.path())).unwrap(), before);
     }
 
     #[test]
     fn the_largest_signed_part_fits_the_document_that_a_client_reads() {
         let mut s = full(1);
         s.not_after = Some(MAX_NOT_AFTER);
-        let tag = |i: u32| format!("kbs-v9.{i:05}.0");
-        let mut i = 10000;
+        let mut i = 0u32;
         while s.canonical_json().is_ok() {
-            s.revoked.push(tag(i));
+            s.genesis.insert(format!("s{i}"), format!("{i:0128x}"));
             i += 1;
         }
-        // One tag less is the largest signed part that the tool writes.
-        s.revoked.pop();
+        // One series less is the largest signed part that the tool writes.
+        s.genesis.remove(&format!("s{}", i - 1));
         let canonical = s.canonical_json().unwrap();
-        assert!(canonical.len() > MAX_SIGNED_LEN - 20, "{}", canonical.len());
+        assert!(
+            canonical.len() > MAX_SIGNED_LEN - 200,
+            "{}",
+            canonical.len()
+        );
         let mut doc: Document = serde_json::from_slice(&body(&s)).unwrap();
         doc.series = Some("abcdefgh".into());
         let document = serde_json::to_vec(&doc).unwrap();
@@ -867,45 +558,27 @@ pub(crate) mod tests {
             "{}",
             document.len()
         );
-        let dir = tempfile::tempdir().unwrap();
-        settle_at(dir.path(), Some(document), NOW).unwrap();
+        read_at(Some(document), NOW).unwrap();
     }
 
     #[test]
-    fn the_last_hint_stands_in_when_a_body_gives_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let run = |body: Option<Vec<u8>>| {
-            settle(body.context("down"), &key(), URL, dir.path(), NOW).map(|s| s.1)
-        };
-        assert_eq!(run(Some(body(&full(1)))).unwrap().as_deref(), Some("a"));
-        // No body and a body that is no JSON give the stored hint.
-        assert_eq!(run(None).unwrap().as_deref(), Some("a"));
-        assert_eq!(run(Some(b"<html>".to_vec())).unwrap().as_deref(), Some("a"));
-        // A body with a hint wins, also when it carries no signed part.
-        let other = br#"{"series":"b"}"#.to_vec();
-        assert_eq!(run(Some(other)).unwrap().as_deref(), Some("b"));
-        assert_eq!(run(None).unwrap().as_deref(), Some("a"));
-        // A verified document without a valid hint keeps the stored one.
+    fn the_hint_comes_from_the_body_alone() {
+        let hint = |body: Vec<u8>| read(Ok(body), &key(), URL, NOW).unwrap().1;
+        assert_eq!(hint(body(&full(1))).as_deref(), Some("a"));
+        // A verified document without a valid hint gives none.
         let mut doc: Document = serde_json::from_slice(&body(&full(2))).unwrap();
         doc.series = Some("NOT A LABEL".into());
-        let unhinted = serde_json::to_vec(&doc).unwrap();
-        assert_eq!(run(Some(unhinted)).unwrap().as_deref(), Some("a"));
+        assert_eq!(hint(serde_json::to_vec(&doc).unwrap()), None);
     }
 
     #[test]
-    fn each_key_has_its_own_sequence_space() {
-        let dir = tempfile::tempdir().unwrap();
-        settle_at(dir.path(), Some(body(&full(9))), NOW).unwrap();
+    fn another_key_does_not_verify_the_document() {
         let other = Key {
             id: "test-only:v2".into(),
             key: *SigningKey::from_slice(&[8; 48]).unwrap().verifying_key(),
         };
-        assert_ne!(other.folder().unwrap(), key().folder().unwrap());
-        // The other key did not sign the document, and it holds no copy.
-        let err = settle(Ok(body(&full(9))), &other, URL, dir.path(), NOW).unwrap_err();
+        let err = read(Ok(body(&full(9))), &other, URL, NOW).unwrap_err();
         assert!(err.to_string().contains("test-only:v2"), "{err}");
-        let err = settle(Err(anyhow::anyhow!("down")), &other, URL, dir.path(), NOW).unwrap_err();
-        assert!(err.to_string().contains("holds no verified copy"), "{err}");
     }
 
     #[test]
@@ -913,11 +586,10 @@ pub(crate) mod tests {
         let previous = full(3);
         let mut next = full(4);
         next.genesis.insert("b".into(), G2.into());
-        next.revoked.push("kbs-v0.2.0".into());
         next.not_after = Some(1);
         check_successor(&previous, &next).unwrap();
         type Edit = fn(&mut Signed);
-        let edits: [(&str, Edit); 6] = [
+        let edits: [(&str, Edit); 5] = [
             ("seq 3 is not above", |s| s.seq = 3),
             ("genesis of series a", |s| {
                 drop(s.genesis.insert("a".into(), G2.into()))
@@ -929,7 +601,6 @@ pub(crate) mod tests {
             ("min_tcb of milan", |s| {
                 _ = s.min_tcb.insert("milan".into(), min(199))
             }),
-            ("revocation of kbs-v0.1.0", |s| s.revoked.clear()),
         ];
         for (want, edit) in edits {
             let mut bad = next.clone();

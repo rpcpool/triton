@@ -15,8 +15,8 @@ use triton_attest::handoff::{
     product_key,
 };
 use triton_attest::{
-    Allowlist, AllowlistEntry, Expectations, GuestPolicy, Product, Report, Revocations, Roots, Tcb,
-    Vcek, verify_with_roots,
+    Allowlist, AllowlistEntry, Expectations, GuestPolicy, Product, Report, Roots, Tcb, Vcek,
+    verify_with_roots,
 };
 use triton_kbs_ipc::relverify::{Question, Verdict};
 use triton_kbs_ipc::{Grant, NONCE_LEN};
@@ -661,7 +661,6 @@ impl Sender {
         let expect = Expectations {
             min_tcb: accept.min_tcb,
             allowlist: &allowlist,
-            revocations: &Revocations::default(),
             report_data: offer.report_data().map_err(deny)?,
             host_data: [0; 32],
             vmpl: 0,

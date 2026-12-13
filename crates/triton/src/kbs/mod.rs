@@ -3,7 +3,6 @@
 mod domain;
 pub mod entry;
 mod establish;
-pub mod floor;
 mod http;
 pub mod release;
 pub mod series;
@@ -13,6 +12,15 @@ pub mod verify;
 pub mod write;
 
 use std::path::PathBuf;
+
+/// `$XDG_DATA_HOME/triton/kbs`, or `~/.local/share/triton/kbs`.
+pub fn data_root() -> anyhow::Result<PathBuf> {
+    Ok(
+        crate::machine::config::xdg_dir("XDG_DATA_HOME", ".local/share")?
+            .join("triton")
+            .join("kbs"),
+    )
+}
 
 pub const EXAMPLES: &str = "\
 Examples:
