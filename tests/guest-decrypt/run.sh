@@ -81,6 +81,15 @@ EOF
 # kek <file>: 32 random raw bytes, mode 0600, as `push --image-key-file` reads them.
 kek() { (umask 077; head -c 32 /dev/urandom >"$1"); }
 
+# keyname <name> <kek-file>: the KBS tag that `push` stores the key under, `<name>.<fingerprint>`.
+keyname() {
+  python3 -I - "$1" "$2" <<'EOF'
+import hashlib, sys
+key = open(sys.argv[2], "rb").read()
+print(sys.argv[1] + "." + hashlib.sha384(b"triton image key fingerprint v1" + key).hexdigest()[:16])
+EOF
+}
+
 # resources <out> [<tag> <kek-file>]...: the offline_fs_kbc resource file.
 resources() {
   local out=$1; shift
@@ -172,9 +181,10 @@ echo "mode: $([ "$FULL" = 1 ] && echo "full (root)" || echo "layers only (no roo
 
 kek "$WORK/kek"
 kek "$WORK/other.kek"
+TAG=$(keyname default "$WORK/kek")
 for t in oci docker; do
   python3 -I "$HERE/oci.py" mkimage "$WORK/src-$t" "$WORK/expect-$t.json" --types "$t" --uid "$UID_IN_IMAGE" "${WH[@]}" >"$WORK/src-$t.digest"
-  "$SEAL" "$WORK/src-$t" "$(cat "$WORK/src-$t.digest")" "$WORK/enc-$t" "$WORK/kek" "$OWNER" default >/dev/null
+  "$SEAL" "$WORK/src-$t" "$(cat "$WORK/src-$t.digest")" "$WORK/enc-$t" "$WORK/kek" "$OWNER" "$TAG" >/dev/null
   python3 -I "$HERE/oci.py" push "$WORK/enc-$t" "$R" "$OWNER/app" "$t" >"$WORK/enc-$t.digest"
 done
 python3 -I "$HERE/oci.py" push "$WORK/enc-oci" "$R" "$OWNER/stored" oci >/dev/null
@@ -187,8 +197,8 @@ idx = json.load(open(sys.argv[1] + "/index.json"))["manifests"][0]["digest"]
 print(json.load(open(sys.argv[1] + "/blobs/sha256/" + idx[7:]))["layers"][1]["digest"])
 EOF
 
-resources "$WORK/good.json" default "$WORK/kek"
-resources "$WORK/wrong.json" default "$WORK/other.kek"
+resources "$WORK/good.json" "$TAG" "$WORK/kek"
+resources "$WORK/wrong.json" "$TAG" "$WORK/other.kek"
 resources "$WORK/missing.json" other "$WORK/kek"
 
 expect_ok oci-layers "$WORK/good.json" "$R/$OWNER/app@$(cat "$WORK/enc-oci.digest")" "$WORK/expect-oci.json"

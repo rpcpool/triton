@@ -16,7 +16,8 @@ fn main() -> ExitCode {
     let run = || -> Result<String, Box<dyn std::error::Error>> {
         let manifest: Digest = manifest.parse().map_err(|_| "bad manifest digest")?;
         let kek = Kek::from_slice(&std::fs::read(kek)?)?;
-        // The same key ID that `push` names: kbs:///<owner>/image-key/<tag>.
+        // The key ID that `push` names: kbs:///<owner>/image-key/<name>.<fingerprint>. run.sh
+        // passes that tag, computed from the key.
         let kid = KeyId::new(owner, "image-key", tag)?;
         let made = encrypt_image(Path::new(src), &manifest, Path::new(dst), &kek, &kid)?;
         Ok(made.digest.to_string())
