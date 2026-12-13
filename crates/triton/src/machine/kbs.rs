@@ -92,10 +92,10 @@ pub async fn mint_local_pull(client: &Client) -> anyhow::Result<ApiCredential> {
     ApiCredential::new(DEFAULT_REGISTRY, &token.username, &token.token)
 }
 
-/// `kbs:///<owner>/registry/auth`, where the guest reads its image pull credentials. The
+/// `kbs:///triton-op/<owner>/registry-auth`, where the guest reads its image pull credentials. The
 /// machine API stores them there when it starts the machine.
 pub fn registry_auth_uri(owner: &str) -> String {
-    format!("kbs:///{owner}/registry/auth")
+    format!("kbs:///triton-op/{owner}/registry-auth")
 }
 
 fn table(entries: impl IntoIterator<Item = (&'static str, Value)>) -> Table {
@@ -211,7 +211,7 @@ mod tests {
         let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
         assert_eq!(
             image["authenticated_registry_credentials_uri"].as_str(),
-            Some("kbs:///6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry/auth")
+            Some("kbs:///triton-op/6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry-auth")
         );
         let reg = image["registry_config"]["registry"][0].as_table().unwrap();
         assert_eq!(reg["prefix"].as_str(), Some("registry.ontriton.io"));
