@@ -109,7 +109,7 @@ fn confined(pid: u32) -> Result<()> {
     if owner != 0 {
         return Err(bad(format!("the verifier can be dumped: owner {owner}")));
     }
-    // Its descriptors: the null input, the console twice, and the one socket.
+    // Its descriptors: the null input, the output pipe twice, and the one socket.
     let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .map_err(|e| Error::Io("verifier fds".into(), e))?
         .count();
