@@ -492,16 +492,23 @@ fn listing(found: BTreeMap<(String, Option<String>), Entry>) -> Vec<(String, Ent
     found.into_iter().map(|((tag, _), e)| (tag, e)).collect()
 }
 
-/// `$XDG_RUNTIME_DIR/triton/image-key-store.lock`, or the same name under `~/.local/state/triton`.
-/// Neither path depends on the configuration root.
+/// The per-user lock of new keyring entries. It depends only on the home folder, so every
+/// configuration root and environment of one user shares it.
 fn keyring_lock_path() -> Option<PathBuf> {
-    let name = "image-key-store.lock";
-    let nonempty = |v: &str| std::env::var_os(v).filter(|d| !d.is_empty());
-    if let Some(dir) = nonempty("XDG_RUNTIME_DIR") {
-        return Some(PathBuf::from(dir).join("triton").join(name));
-    }
-    let home = PathBuf::from(nonempty("HOME")?);
-    Some(home.join(".local").join("state").join("triton").join(name))
+    let home = std::env::home_dir().filter(|h| !h.as_os_str().is_empty())?;
+    Some(keyring_lock_in(&home))
+}
+
+/// `Library/Application Support` on macOS, `AppData\Local` on Windows, `.local/state` elsewhere.
+fn keyring_lock_in(home: &Path) -> PathBuf {
+    let dir = if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support")
+    } else if cfg!(windows) {
+        home.join("AppData").join("Local")
+    } else {
+        home.join(".local").join("state")
+    };
+    dir.join("triton").join("image-key-store.lock")
 }
 
 fn fatal(e: StoreError) -> anyhow::Error {
@@ -912,12 +919,18 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn keyring_lock_path_ignores_the_configuration_root() {
-        let path = keyring_lock_path().unwrap();
-        assert!(path.ends_with("triton/image-key-store.lock"), "{path:?}");
-        if let Some(c) = std::env::var_os("XDG_CONFIG_HOME") {
-            assert!(!path.starts_with(c), "{path:?}");
-        }
+    fn keyring_lock_path_depends_only_on_the_home_folder() {
+        let home = std::env::home_dir().unwrap();
+        assert_eq!(keyring_lock_path().unwrap(), keyring_lock_in(&home));
+        let path = keyring_lock_in(Path::new("/h"));
+        let dir = if cfg!(target_os = "macos") {
+            "/h/Library/Application Support/triton"
+        } else if cfg!(windows) {
+            "/h/AppData/Local/triton"
+        } else {
+            "/h/.local/state/triton"
+        };
+        assert_eq!(path, Path::new(dir).join("image-key-store.lock"));
     }
 
     #[test]
