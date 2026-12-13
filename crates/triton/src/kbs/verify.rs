@@ -20,14 +20,14 @@ use triton_attest::handoff::SuccessorEntry;
 use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
 use triton_attest::series::check_host as check_series_host;
 use triton_attest::{
-    BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Revocations, Roots, Tcb,
-    Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
+    BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Roots, Tcb, Verified,
+    check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
 
 use super::release::{self, Releases};
-use super::{floor, http, series};
+use super::{http, series};
 
 /// The path where the KBS serves its genesis record.
 pub const GENESIS_PATH: &str = "/.well-known/triton-kbs/genesis";
@@ -171,7 +171,6 @@ pub fn parse_tcb_raise(s: &str) -> Result<TcbRaise, String> {
 /// What a report must meet beyond `triton-attest`'s checks.
 pub struct Policy<'a> {
     pub releases: &'a Releases,
-    pub revocations: &'a Revocations,
     /// The per-product floor: `triton_attest::tcb::floor` outside tests.
     pub floor: fn(Product) -> Tcb,
     /// The minimums of the signed trust document. They only raise the floor.
@@ -192,7 +191,6 @@ impl Policy<'_> {
                 fmc: None,
             },
             allowlist: &self.releases.allowlist,
-            revocations: self.revocations,
             report_data: [0; 64],
             host_data: [0; 32],
             vmpl: 0,
@@ -232,12 +230,9 @@ impl Policy<'_> {
 }
 
 impl Policy<'_> {
-    /// Checks one VM that held the identity before the live one: its release is not revoked
-    /// and its TCB at the handoff meets the product's minimum.
+    /// Checks one VM that held the identity before the live one: its TCB at the handoff meets
+    /// the product's minimum.
     fn check_holder(&self, holder: &Holder<'_>) -> triton_attest::Result<()> {
-        if self.revocations.revoked.iter().any(|r| r == holder.release) {
-            return Err(triton_attest::Error::Revoked(holder.release.to_owned()));
-        }
         let min = self.min_for(holder.product);
         if !holder.tcb.meets(&min) {
             return Err(triton_attest::Error::Handoff(format!(
@@ -404,7 +399,7 @@ impl Target {
     }
 }
 
-/// `establish` for the KBS in `wanted`. A KBS that is not the target leaves no pin and no generation floor.
+/// `establish` for the KBS in `wanted`. A KBS that is not the target is refused.
 pub async fn establish_at(args: &TrustArgs, wanted: &Target) -> anyhow::Result<Checked> {
     let dir = match &args.measurements {
         Some(d) => d.clone(),
@@ -414,15 +409,11 @@ pub async fn establish_at(args: &TrustArgs, wanted: &Target) -> anyhow::Result<C
     super::establish::run(args, wanted, &net, &super::establish::Ground::compiled()?).await
 }
 
-/// Checks the target, then stores the generation floor of the pinned genesis.
-pub(super) fn commit(
-    checked: &mut Checked,
-    floor_root: &Path,
-    target: &Target,
-) -> anyhow::Result<()> {
+/// Checks the target, then marks the pin as matched.
+pub(super) fn commit(checked: &mut Checked, target: &Target) -> anyhow::Result<()> {
     target.check(checked)?;
     checked.pin = "matched".into();
-    floor::advance(floor_root, &checked.genesis, checked.generation)
+    Ok(())
 }
 
 /// Trims the URL and requires https://.
@@ -1071,10 +1062,8 @@ pub(crate) mod tests {
     }
 
     fn run_with(s: &Session, r: &Releases, floor: fn(Product) -> Tcb) -> anyhow::Result<Checked> {
-        let none = Revocations::default();
         let policy = Policy {
             releases: r,
-            revocations: &none,
             floor,
             signed: &[],
             raise: TcbRaise::default(),
@@ -1257,10 +1246,8 @@ pub(crate) mod tests {
         let err = run_with(&s, &good_releases(), triton_attest::tcb::floor).unwrap_err();
         assert!(format!("{err:#}").contains("below the minimum"), "{err:#}");
         let r = good_releases();
-        let none = Revocations::default();
         let mut policy = Policy {
             releases: &r,
-            revocations: &none,
             floor: test_floor,
             signed: &[],
             raise: TcbRaise::default(),
@@ -1276,9 +1263,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_holder_in_the_chain_meets_the_revocations_and_the_tcb_minimum() {
+    fn a_holder_in_the_chain_meets_the_tcb_minimum() {
         let r = good_releases();
-        let none = Revocations::default();
         let measurement = hex::encode(testing::ReportFields::default().measurement);
         let holder = Holder {
             release: "kbs-v0.1.0",
@@ -1288,19 +1274,12 @@ pub(crate) mod tests {
         };
         let mut policy = Policy {
             releases: &r,
-            revocations: &none,
             floor: test_floor,
             signed: &[],
             raise: TcbRaise::default(),
         };
         policy.check_holder(&holder).unwrap();
-        // A release that was revoked after it held the identity.
-        let revoked = Revocations::from_json(br#"{"version":1,"revoked":["kbs-v0.1.0"]}"#).unwrap();
-        policy.revocations = &revoked;
-        let err = policy.check_holder(&holder).unwrap_err();
-        assert!(err.to_string().contains("kbs-v0.1.0 is revoked"), "{err}");
         // A holder below the product's minimum.
-        policy.revocations = &none;
         policy.floor = triton_attest::tcb::floor;
         let err = policy.check_holder(&holder).unwrap_err();
         assert!(err.to_string().contains("below the minimum"), "{err}");
@@ -1407,10 +1386,8 @@ pub(crate) mod tests {
     #[test]
     fn the_pinned_amd_roots_reject_the_test_chain() {
         let r = good_releases();
-        let none = Revocations::default();
         let policy = Policy {
             releases: &r,
-            revocations: &none,
             floor: test_floor,
             signed: &[],
             raise: TcbRaise::default(),
@@ -1433,25 +1410,6 @@ pub(crate) mod tests {
             format!("{err:#}").contains("not in the allowlist"),
             "{err:#}"
         );
-    }
-
-    #[test]
-    fn a_revoked_release_fails() {
-        let r = good_releases();
-        let revoked = Revocations {
-            version: 1,
-            revoked: vec![RELEASE.into()],
-        };
-        let policy = Policy {
-            releases: &r,
-            revocations: &revoked,
-            floor: test_floor,
-            signed: &[],
-            raise: TcbRaise::default(),
-        };
-        let s = session(GENESIS, &[LEAF]);
-        let err = check(&s, None, &policy, &testing::roots()).unwrap_err();
-        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
     }
 
     #[test]
@@ -1528,10 +1486,8 @@ pub(crate) mod tests {
             m.remove("vcek");
         });
         let r = good_releases();
-        let none = Revocations::default();
         let policy = Policy {
             releases: &r,
-            revocations: &none,
             floor: test_floor,
             signed: &[],
             raise: TcbRaise::default(),
@@ -1628,9 +1584,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_kbs_that_is_not_the_target_leaves_no_floor() {
-        let dir = tempfile::tempdir().unwrap();
-        let floors = dir.path().join("floors");
+    fn a_kbs_that_is_not_the_target_is_refused() {
         let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
         c.url = KBS_A.into();
         let ca = c.ca_certificate.clone();
@@ -1644,16 +1598,15 @@ pub(crate) mod tests {
             (&other_ca, "another genesis CA"),
             (&other_url, "the machine reads"),
         ] {
-            let err = commit(&mut c, &floors, target).unwrap_err();
+            let err = commit(&mut c, target).unwrap_err();
             assert!(err.to_string().contains(want), "{err}");
-            assert!(!floors.exists() && c.pin.is_empty());
+            assert!(c.pin.is_empty());
         }
-        // The recorded KBS gets its floor, and so does a resolved one.
+        // The recorded KBS matches, and so does a resolved one.
         let own = recorded(&format!("{ca}\n"));
-        commit(&mut c, &floors, &own).unwrap();
-        assert!(floors.join(&c.genesis).exists());
+        commit(&mut c, &own).unwrap();
         assert_eq!(c.pin, "matched");
-        commit(&mut c, &floors, &Target::Resolved).unwrap();
+        commit(&mut c, &Target::Resolved).unwrap();
     }
 
     /// The long help of a command that takes the trust flags.

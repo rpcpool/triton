@@ -1,7 +1,7 @@
 //! The full check of a KBS report, in the order the design lists it. Both the CLI (aTLS,
 //! evidence endpoint) and the KBS (peer handoff) call [`verify`].
 
-use crate::allowlist::{Allowlist, Revocations};
+use crate::allowlist::Allowlist;
 use crate::policy::GuestPolicy;
 use crate::report::Report;
 use crate::roots::{Product, Roots};
@@ -14,9 +14,8 @@ use crate::{Error, Result};
 pub struct Expectations<'a> {
     /// The published TCB minimum.
     pub min_tcb: Tcb,
-    /// The signature-checked allowlist and revocations.
+    /// The signature-checked allowlist.
     pub allowlist: &'a Allowlist,
-    pub revocations: &'a Revocations,
     /// REPORT_DATA from the binding doc, or from the nonce for the evidence endpoint.
     pub report_data: [u8; 64],
     /// HOST_DATA, all zero for the KBS.
@@ -74,10 +73,8 @@ pub fn verify_with_roots(
         return Err(Error::ReportData);
     }
 
-    // 6. MEASUREMENT in the allowlist and not revoked.
-    let entry = expect
-        .allowlist
-        .lookup(report.measurement(), expect.revocations)?;
+    // 6. MEASUREMENT in the allowlist.
+    let entry = expect.allowlist.lookup(report.measurement())?;
 
     // 7. Policy equal to the release's, HOST_DATA and VMPL.
     let policy = report.policy();

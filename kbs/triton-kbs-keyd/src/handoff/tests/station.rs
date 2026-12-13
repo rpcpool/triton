@@ -776,9 +776,15 @@ fn a_client_applies_its_policy_to_every_holder_in_the_chain() {
     let holder = (RELEASE.to_owned(), Product::Milan, testing::TCB);
     assert_eq!(*seen.borrow(), vec![holder.clone(), holder]);
     // A holder that the client's policy refuses fails the chain.
-    let err = walk(&|h| Err(triton_attest::Error::Revoked(h.release.to_owned()))).unwrap_err();
+    let refuse = |h: &Holder<'_>| {
+        Err(triton_attest::Error::Handoff(format!(
+            "{} refused",
+            h.release
+        )))
+    };
+    let err = walk(&refuse).unwrap_err();
     assert!(err.to_string().contains("record 0"), "{err}");
-    assert!(err.to_string().contains("is revoked"), "{err}");
+    assert!(err.to_string().contains("refused"), "{err}");
 }
 
 #[test]

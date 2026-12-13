@@ -5,12 +5,12 @@
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
-use triton_attest::{GenesisRecord, Product, Revocations, Roots, Tcb};
+use triton_attest::{GenesisRecord, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
 use super::release::{self, Loaded, Releases};
 use super::verify::{self, Checked, Policy, Session, Target, TrustArgs};
-use super::{domain, floor, series, trust};
+use super::{domain, series, trust};
 use crate::machine::config;
 
 /// The network reads of a verification.
@@ -69,22 +69,17 @@ impl Net for Live {
     }
 }
 
-/// What a verification stands on besides the flags: the compiled defaults and the local files.
+/// What a verification stands on besides the flags: the compiled defaults and the config file.
 pub(super) struct Ground {
     pub roots: Roots,
     pub floor: fn(Product) -> Tcb,
     /// Genesis pins beside the signed ones, as (series, genesis hash). Tests set them.
     pub pins: &'static [(&'static str, &'static str)],
-    /// The revoked release tags of this build.
-    pub revoked: &'static [&'static str],
-    /// The key of the trust document, the folder of its verified copies, and the time.
+    /// The URL and the key of the trust document, and the time.
     pub trust_url: String,
     pub trust_key: Option<trust::Key>,
-    pub trust: PathBuf,
     pub now: u64,
-    /// The config file, and the folder of the generation floors.
     pub config: PathBuf,
-    pub floors: PathBuf,
 }
 
 impl Ground {
@@ -93,15 +88,12 @@ impl Ground {
             roots: Roots::pinned()?,
             floor: triton_attest::tcb::floor,
             pins: &[],
-            revoked: triton_attest::allowlist::REVOKED,
             trust_url: domain::OFFICIAL.trust_url()?,
             trust_key: domain::OFFICIAL.key()?,
-            trust: trust::root()?,
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs(),
             config: config::path()?,
-            floors: floor::root()?,
         })
     }
 }
@@ -154,8 +146,7 @@ async fn accepted(
     Ok(Releases::of(&loaded))
 }
 
-/// Runs every check against the KBS in `wanted`, then the pin of its series. Only after the
-/// pin matches does it store the generation floor.
+/// Runs every check against the KBS in `wanted`, then the pin of its series.
 pub(super) async fn run(
     args: &TrustArgs,
     wanted: &Target,
@@ -172,20 +163,16 @@ pub(super) async fn run(
     if let Some(pin) = args.genesis.as_deref().filter(|g| !g.is_empty()) {
         triton_attest::genesis::parse_pin(pin).context("--genesis")?;
     }
-    let mut revocations = Revocations::of(ground.revoked)?;
     let file = config::load(&ground.config)?;
     // A build with a key reads the signed part first. A build without one reads only the hint.
     let trust_url = ground.trust_url.as_str();
-    let (held, stored_hint) = match &ground.trust_key {
+    let (signed, hint) = match &ground.trust_key {
         Some(key) => {
             let fetched = net.trust_document(trust_url).await;
-            trust::settle(fetched, key, trust_url, &ground.trust, ground.now)?
+            trust::read(fetched, key, trust_url, ground.now)?
         }
-        None => (trust::Held::default(), None),
+        None => (trust::Signed::none(), None),
     };
-    let tags: Vec<&str> = held.revoked.iter().map(String::as_str).collect();
-    revocations.add(&Revocations::of(&tags)?);
-    let minimums = held.minimums()?;
     let local = series::local(
         args.series.as_deref(),
         args.url.as_deref(),
@@ -194,7 +181,7 @@ pub(super) async fn run(
     let target = match local {
         Some(target) => target,
         None => {
-            let label = match (&ground.trust_key, stored_hint) {
+            let label = match (&ground.trust_key, hint) {
                 (Some(_), Some(label)) => label,
                 (Some(_), None) => bail!("{}", series::NO_SERIES),
                 (None, _) => {
@@ -209,27 +196,27 @@ pub(super) async fn run(
     let mut session = net.session(&url).await?;
     verify::check_host(&url, &session.leaves)?;
     let releases = accepted(&mut session, &args.releases, net).await?;
-    let policy = Policy {
-        releases: &releases,
-        revocations: &revocations,
-        floor: ground.floor,
-        signed: &minimums,
-        raise: args.min_tcb.unwrap_or_default(),
-    };
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
     let kds = match record.vcek {
         Some(_) => None,
         None => Some(net.kds_vcek(&record.report).await?),
     };
+    let minimums = signed.minimums()?;
+    let policy = Policy {
+        releases: &releases,
+        floor: ground.floor,
+        signed: &minimums,
+        raise: args.min_tcb.unwrap_or_default(),
+    };
     let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
-    checked.url = url;
+    checked.url = url.clone();
     series::check_target(&target, &checked.series)?;
     let pin = series::resolve_pin(
         args.genesis.as_deref(),
         file.kbs_genesis.as_ref(),
         &ground.config,
         &checked.series,
-        &[ground.pins, &held.pins()].concat(),
+        &[ground.pins, &signed.pins()].concat(),
     )?;
     verify::check_pin(
         &checked.series,
@@ -237,7 +224,7 @@ pub(super) async fn run(
         pin.as_ref(),
         &ground.config,
     )?;
-    if let Some(min) = held.min_generation.get(&checked.series) {
+    if let Some(min) = signed.min_generation.get(&checked.series) {
         anyhow::ensure!(
             checked.generation >= *min,
             "the KBS of series {} is at generation {}, below the minimum generation {min} of \
@@ -246,7 +233,7 @@ pub(super) async fn run(
             checked.generation
         );
     }
-    verify::commit(&mut checked, &ground.floors, wanted)?;
+    verify::commit(&mut checked, wanted)?;
     Ok(checked)
 }
 
@@ -352,20 +339,25 @@ mod tests {
         }
     }
 
-    /// The test AMD chain and its TCB, with the config file and the floors in `dir`.
+    /// The test AMD chain and its TCB, with the config file in `dir`.
     fn ground(dir: &Path) -> Ground {
         Ground {
             roots: testing::roots(),
             floor: |_| testing::TCB,
             pins: &[],
-            revoked: &[],
             trust_url: domain::OFFICIAL.trust_url().unwrap(),
             trust_key: None,
-            trust: dir.join("trust"),
             now: NOW,
             config: dir.join("config.toml"),
-            floors: dir.join("floors"),
         }
+    }
+
+    /// Whether the folder of the config file holds nothing beside that file.
+    fn no_state(ground: &Ground) -> bool {
+        let dir = ground.config.parent().unwrap();
+        std::fs::read_dir(dir)
+            .unwrap()
+            .all(|e| e.unwrap().path() == ground.config)
     }
 
     /// The genesis hash of the fixture record.
@@ -418,7 +410,7 @@ mod tests {
             net.calls(),
             [format!("session {KBS_A}"), format!("release {V1}")]
         );
-        assert!(ground.floors.join(&checked.genesis).exists());
+        assert!(no_state(&ground));
         // Without a series flag the trust document is the first read.
         let net = Fake::fixture();
         let mut args = series_a();
@@ -447,7 +439,7 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("404 Not Found"), "{text}");
-        assert!(!ground.floors.exists());
+        assert!(no_state(&ground));
         // Signed files with another MEASUREMENT than the one that the KBS runs.
         let net = Fake::with(session(GENESIS, &[LEAF]), &[(V1, 0x22)]);
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
@@ -455,7 +447,7 @@ mod tests {
             format!("{err:#}").contains("not in the allowlist"),
             "{err:#}"
         );
-        assert!(!ground.floors.exists());
+        assert!(no_state(&ground));
     }
 
     #[tokio::test]
@@ -487,23 +479,6 @@ mod tests {
     fn pins(series: &'static str, genesis: &str) -> &'static [(&'static str, &'static str)] {
         let genesis: &'static str = genesis.to_owned().leak();
         vec![(series, genesis)].leak()
-    }
-
-    #[tokio::test]
-    async fn the_compiled_revocations_always_apply() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ground = ground(dir.path());
-        pin_in_config(&ground, &fixture_genesis());
-        ground.revoked = &[V1];
-        let err = run_fixture(&series_a(), &Fake::fixture(), &ground).await;
-        let err = format!("{:#}", err.unwrap_err());
-        assert!(err.contains("kbs-v0.1.0 is revoked"), "{err}");
-        assert!(!ground.floors.exists());
-        // A list that names another release leaves this KBS accepted.
-        ground.revoked = &[V2];
-        run_fixture(&series_a(), &Fake::fixture(), &ground)
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -577,7 +552,7 @@ mod tests {
                 .contains("the signed trust document pins 0707"),
             "{err}"
         );
-        assert!(!ground.floors.exists());
+        assert!(no_state(&ground));
     }
 
     #[tokio::test]
@@ -622,7 +597,7 @@ mod tests {
             net.calls(),
             [format!("session {KBS_A}"), format!("release {V1}")]
         );
-        assert!(!ground.config.exists() && !ground.floors.exists());
+        assert!(!ground.config.exists() && no_state(&ground));
     }
 
     #[tokio::test]
@@ -661,7 +636,7 @@ mod tests {
         let err = run_fixture(&args, &net, &ground).await.unwrap_err();
         assert!(format!("{err:#}").contains("does not name"), "{err:#}");
         assert_eq!(net.calls(), ["session https://kbs-b.ontriton.io"]);
-        assert!(!ground.floors.exists());
+        assert!(no_state(&ground));
     }
 
     #[tokio::test]
@@ -791,10 +766,8 @@ mod tests {
         releases: &Releases,
         known: &[Descriptor],
     ) -> anyhow::Result<triton_attest::handoff::chain::End> {
-        let none = Revocations::default();
         let policy = Policy {
             releases,
-            revocations: &none,
             signed: &[],
             floor: |_| testing::TCB,
             raise: Default::default(),
@@ -847,8 +820,7 @@ mod tests {
             net.calls(),
             [format!("release {V1}"), format!("release {V2}")]
         );
-        let none = Revocations::default();
-        let live = releases.allowlist.lookup(&[0x22; 48], &none).unwrap();
+        let live = releases.allowlist.lookup(&[0x22; 48]).unwrap();
         assert_eq!(live.release, V2);
         releases
             .check_product(V2, &[0x22; 48], Product::Milan)
@@ -927,7 +899,7 @@ mod tests {
                 format!("release {V1}")
             ]
         );
-        assert!(!ground.config.exists() && ground.floors.exists());
+        assert!(!ground.config.exists() && no_state(&ground));
         // A user pin for the same series must agree with the signed pin.
         let mut flag = series_a();
         flag.genesis = Some(OTHER.into());
@@ -958,7 +930,7 @@ mod tests {
                 "{err}"
             );
             assert_eq!(net.calls(), ["trust document"]);
-            assert!(!ground.floors.exists() && !ground.trust.join("x").exists());
+            assert!(no_state(&ground));
         }
         // A document with a bad signature stops there too.
         let mut body = trust::tests::body(&signed_pin(1));
@@ -971,7 +943,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_run_without_flags_survives_an_outage_on_a_verified_copy() {
+    async fn a_build_with_a_key_stops_when_the_document_is_gone_after_a_good_run() {
         let dir = tempfile::tempdir().unwrap();
         let (ground, net) = with_trust(dir.path(), &signed_pin(1));
         let no_flags = TrustArgs {
@@ -979,29 +951,55 @@ mod tests {
             ..series_a()
         };
         run_fixture(&no_flags, &net, &ground).await.unwrap();
-        // The document is gone, or it is no JSON: the copy and its hint stand in.
+        // A user pin and a series flag do not stand in for the document either.
+        pin_in_config(&ground, &fixture_genesis());
+        let mut pinned = series_a();
+        pinned.genesis = Some(fixture_genesis());
         for document in [None, Some(b"<html>".to_vec())] {
             *net.document.borrow_mut() = document;
-            let checked = run_fixture(&no_flags, &net, &ground).await.unwrap();
-            assert_eq!(
-                (checked.series.as_str(), checked.pin.as_str()),
-                ("a", "matched")
-            );
+            for args in [&no_flags, &pinned] {
+                net.calls.borrow_mut().clear();
+                let err = run_fixture(args, &net, &ground).await.unwrap_err();
+                assert!(
+                    err.to_string().starts_with(&format!(
+                        "cannot read the trust document {}: ",
+                        ground.trust_url
+                    )),
+                    "{err}"
+                );
+                assert_eq!(net.calls(), ["trust document"]);
+            }
         }
-        // A stored hint for another series still meets the host and pin checks.
-        *net.document.borrow_mut() = Some(br#"{"series":"b"}"#.to_vec());
-        let err = run_fixture(&no_flags, &net, &ground).await.unwrap_err();
-        assert!(err.to_string().contains("kbs-b.ontriton.io"), "{err}");
-        // A client without a copy and without the document still stops at the document.
-        let fresh = tempfile::tempdir().unwrap();
-        let (ground, net) = with_trust(fresh.path(), &signed_pin(1));
-        *net.document.borrow_mut() = None;
-        let err = run_fixture(&no_flags, &net, &ground).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn each_run_stands_on_the_document_it_reads_and_keeps_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ground, net) = with_trust(dir.path(), &signed_pin(2));
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        assert!(no_state(&ground) && !ground.config.exists());
+        // A lower sequence after a higher one is accepted: the client records no sequence.
+        *net.document.borrow_mut() = Some(trust::tests::body(&signed_pin(1)));
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // A newer document without the minimum of an older one no longer applies it.
+        let mut strict = signed_pin(3);
+        strict.min_generation.insert("a".into(), 1);
+        *net.document.borrow_mut() = Some(trust::tests::body(&strict));
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(
-            err.to_string()
-                .starts_with("cannot read the trust document"),
+            err.to_string().contains("below the minimum generation 1"),
             "{err}"
         );
+        *net.document.borrow_mut() = Some(trust::tests::body(&signed_pin(4)));
+        run_fixture(&series_a(), &net, &ground).await.unwrap();
+        // An expired document stops the run.
+        let mut dated = signed_pin(5);
+        dated.not_after = Some(NOW - 1);
+        *net.document.borrow_mut() = Some(trust::tests::body(&dated));
+        let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
+        assert!(err.to_string().contains("the document expired on"), "{err}");
+        assert!(no_state(&ground));
     }
 
     #[tokio::test]
@@ -1016,12 +1014,13 @@ mod tests {
         };
         let err = run_fixture(&no_flags, &net, &ground).await.unwrap_err();
         assert!(err.to_string().starts_with("no genesis pin"), "{err}");
-        assert!(!ground.trust.exists() && !ground.floors.exists());
+        assert!(no_state(&ground));
         // With a series flag it never reads the document, and a config pin still works.
         pin_in_config(&ground, &fixture_genesis());
         net.calls.borrow_mut().clear();
         run_fixture(&series_a(), &net, &ground).await.unwrap();
         assert!(!net.calls().contains(&"trust document".to_owned()));
+        assert!(no_state(&ground));
     }
 
     #[tokio::test]
@@ -1034,9 +1033,8 @@ mod tests {
             let (ground, net) = with_trust(dir.path(), &signed);
             let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
             assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
-            assert!(!ground.floors.exists(), "{want}");
+            assert!(no_state(&ground), "{want}");
         };
-        fails(|s| s.revoked = vec![V1.into()], "kbs-v0.1.0 is revoked").await;
         fails(
             |s| _ = s.min_generation.insert("a".into(), 1),
             "the KBS of series a is at generation 0, below the minimum generation 1 of the trust document",
@@ -1058,7 +1056,6 @@ mod tests {
         .await;
         // Values at or below what the KBS presents, and values for others, change nothing.
         let mut signed = signed_pin(1);
-        signed.revoked = vec![V2.into()];
         signed.min_generation.insert("a".into(), 0);
         signed.min_generation.insert("b".into(), 9);
         let low = trust::Min {
@@ -1085,7 +1082,7 @@ mod tests {
             ) && err.to_string().ends_with(&lines),
             "{err}"
         );
-        assert!(!ground.floors.exists());
+        assert!(no_state(&ground));
         pin_in_config(&ground, &fixture_genesis());
         run_fixture(&series_a(), &net, &ground).await.unwrap();
     }

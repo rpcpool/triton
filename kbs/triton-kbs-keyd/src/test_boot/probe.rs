@@ -14,8 +14,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use triton_attest::{
-    Allowlist, Expectations, GenesisRecord, Revocations, Vcek, testing, verify_evidence,
-    verify_leaf_for_genesis,
+    Allowlist, Expectations, GenesisRecord, Vcek, testing, verify_evidence, verify_leaf_for_genesis,
 };
 use triton_kbs_front::config::TRUSTEE;
 use triton_kbs_front::evidence::{self, EvidenceResponse};
@@ -976,11 +975,10 @@ fn allowlist() -> Result<Allowlist> {
     )?)
 }
 
-fn expectations<'a>(allowlist: &'a Allowlist, revocations: &'a Revocations) -> Expectations<'a> {
+fn expectations<'a>(allowlist: &'a Allowlist) -> Expectations<'a> {
     Expectations {
         min_tcb: testing::TCB,
         allowlist,
-        revocations,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,
@@ -990,8 +988,7 @@ fn expectations<'a>(allowlist: &'a Allowlist, revocations: &'a Revocations) -> E
 /// Verifies a served genesis record and the live leaf as the CLI does, with the test chain.
 fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
     let allow = allowlist()?;
-    let none = Revocations::default();
-    let expect = expectations(&allow, &none);
+    let expect = expectations(&allow);
     let record = GenesisRecord::from_json(body)?;
     record.verify(&expect, &testing::roots())?;
     verify_leaf_for_genesis(leaf, &record.doc, &expect, &testing::roots())?;
@@ -1013,14 +1010,13 @@ pub(super) fn check_evidence(answer: &Response) -> Result<()> {
         .and_then(|c| c.to_der())
         .map_err(|e| bad(e.to_string()))?;
     let allow = allowlist()?;
-    let none = Revocations::default();
     verify_evidence(
         &report,
         &vcek,
         parsed.binding.as_bytes(),
         &PROBE_NONCE,
         &answer.leaf,
-        &expectations(&allow, &none),
+        &expectations(&allow),
         &testing::roots(),
     )?;
     Ok(())
