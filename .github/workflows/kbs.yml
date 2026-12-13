@@ -165,7 +165,7 @@ jobs:
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
           test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch)"
           echo "$pinned" | sha256sum -c -
-          test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}')"
+          test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}' | sort)"
           grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
           grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
           test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
@@ -240,7 +240,7 @@ jobs:
           CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
-          grep -c 'report\.launch_tcb\.' deps/verifier/src/snp/mod.rs | grep -Fx 4
+          grep -c '": report\.launch_tcb\.' deps/verifier/src/snp/mod.rs | grep -Fx 4
           cargo test --locked -p verifier --no-default-features --features snp-verifier --lib snp::tests 2>&1 | tee snp-claims-tests.log
           grep -Fx 'test snp::tests::test_hex_encoding_in_parsed_claims ... ok' snp-claims-tests.log
 
