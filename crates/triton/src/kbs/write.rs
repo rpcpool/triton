@@ -62,6 +62,9 @@ pub struct Resource {
     #[serde(rename = "type")]
     pub kind: String,
     pub tag: String,
+    /// The fingerprint of an image key, on KBS releases that record one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -230,7 +233,8 @@ impl Writer {
         }
     }
 
-    /// Stores `value` at `<owner>/<kind>/<name>`. It replaces an existing value.
+    /// Stores `value` at `<owner>/<kind>/<name>`. It replaces a secret. A KBS that records
+    /// fingerprints keeps the first image key under a name.
     pub async fn put(
         &self,
         ticket: &str,
@@ -324,6 +328,18 @@ fn never_sent(e: &reqwest::Error) -> bool {
     e.is_connect() || e.is_builder()
 }
 
+/// The KBS answered 412: it holds another image key under the name and keeps it.
+#[derive(Debug)]
+pub struct ImageKeyTaken;
+
+impl std::fmt::Display for ImageKeyTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the KBS already holds another key under this name")
+    }
+}
+
+impl std::error::Error for ImageKeyTaken {}
+
 /// A change that was sent and got no answer. The KBS can still apply it after this run.
 #[derive(Debug)]
 pub struct UnknownOutcome;
@@ -385,6 +401,7 @@ async fn check(
             "the KBS answered 404 for {method} {what}: this KBS release may not accept writes \
              or this resource type"
         ),
+        StatusCode::PRECONDITION_FAILED if kind == Kind::ImageKey => Err(ImageKeyTaken.into()),
         StatusCode::BAD_REQUEST => bail!("the KBS refused {what}: the value is empty"),
         StatusCode::PAYLOAD_TOO_LARGE => {
             bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
@@ -720,11 +737,13 @@ mod tests {
             vec![
                 Resource {
                     kind: "registry".into(),
-                    tag: "auth".into()
+                    tag: "auth".into(),
+                    fingerprint: None,
                 },
                 Resource {
                     kind: "secret".into(),
-                    tag: "db".into()
+                    tag: "db".into(),
+                    fingerprint: None,
                 }
             ]
         );

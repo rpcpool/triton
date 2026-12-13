@@ -4,7 +4,7 @@
 
 mod store;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -32,8 +32,8 @@ pub struct KeyArgs {
         verbatim_doc_comment
     )]
     pub image_key: String,
-    /// Use the image key in this file: exactly 32 raw bytes, mode 0600. Push reads the key from
-    /// this file only. Use it in CI, or on a computer that has no copy of the key.
+    /// Use the image key in this file: exactly 32 raw bytes, mode 0600. Use it in CI, or on a
+    /// computer that has no copy of the key. A key that matches the KBS is saved locally too.
     #[arg(
         long = "image-key-file",
         env = "TRITON_IMAGE_KEY_FILE",
@@ -77,6 +77,8 @@ pub enum Outcome {
     Present,
     /// The local key was stored in the KBS.
     Stored,
+    /// The key file matched the KBS fingerprint and was saved on this computer.
+    Saved(Place),
     /// A new key was saved on this computer and stored in the KBS.
     Created(Place),
 }
@@ -169,18 +171,40 @@ async fn lock(root: &Path, owner: &str) -> anyhow::Result<std::fs::File> {
     .await?
 }
 
-/// The image-key tags that the KBS lists for `owner`.
-async fn listed(writer: &Writer, ticket: &str, owner: &str) -> anyhow::Result<BTreeSet<String>> {
+/// The domain prefix of [`fingerprint`].
+const FINGERPRINT_DOMAIN: &[u8] = b"triton image key fingerprint v1";
+
+/// The first 16 hex characters of SHA-384 over the domain and the key, as the KBS lists them.
+pub fn fingerprint(kek: &Kek) -> String {
+    use sha2::{Digest as _, Sha384};
+    let digest = Sha384::new()
+        .chain_update(FINGERPRINT_DOMAIN)
+        .chain_update(kek.as_bytes())
+        .finalize();
+    hex::encode(&digest[..8])
+}
+
+/// The image-key tags that the KBS lists for `owner`, with the fingerprint of each.
+async fn listed(
+    writer: &Writer,
+    ticket: &str,
+    owner: &str,
+) -> anyhow::Result<BTreeMap<String, Option<String>>> {
     let all = writer.list(ticket, owner).await?;
     Ok(all
         .into_iter()
         .filter(|r| r.kind == Kind::ImageKey.as_str())
-        .map(|r| r.tag)
+        .map(|r| (r.tag, r.fingerprint))
         .collect())
 }
 
-/// Finds or creates the key for `tag` and makes sure the KBS holds it. It never replaces a key
-/// that the KBS lists. `file` replaces the local key store.
+/// The two ways forward when the key of `tag` cannot be used.
+const WAYS_OUT: &str = "Run one of these:\n  \
+    triton machine image push --image-key-file <file-with-the-key> <image>\n  \
+    triton machine image push --image-key <new-name> <image>";
+
+/// Finds or creates the key for `tag` and makes sure the KBS holds it. It pushes only with a
+/// key that matches the KBS fingerprint. `file` replaces the local key store.
 pub async fn ensure(
     keys: &Keys,
     writer: &Writer,
@@ -195,28 +219,53 @@ pub async fn ensure(
         Some(f) => Some(read_key(f)?),
         None => keys.get(owner, tag)?.map(|(kek, _)| kek),
     };
-    let in_kbs = listed(writer, ticket, owner).await?.contains(tag);
     let put = |kek: &Kek| {
         let value = kek.as_bytes().to_vec();
         writer.put(ticket, owner, Kind::ImageKey, tag, value)
     };
-    match (local, in_kbs) {
-        (Some(kek), true) => Ok((kek, id, Outcome::Present)),
-        (Some(kek), false) => {
-            put(&kek).await.context("store the image key in the KBS")?;
-            Ok((kek, id, Outcome::Stored))
-        }
-        (None, true) => bail!(
-            "the KBS holds image key {tag:?}, and this computer has no copy of it. Run one of \
-             these:\n  \
-             triton machine image push --image-key-file <file-with-the-key> <image>\n  \
+    let taken = |e: anyhow::Error| match e.downcast_ref::<write::ImageKeyTaken>() {
+        Some(_) => anyhow::anyhow!(
+            "the KBS already holds another key under the name {tag:?}: another computer \
+             created it first. {WAYS_OUT}"
+        ),
+        None => e,
+    };
+    let source = match file {
+        Some(f) => format!("in {}", f.display()),
+        None => "on this computer".to_owned(),
+    };
+    match (listed(writer, ticket, owner).await?.remove(tag), local) {
+        (Some(None), _) => bail!(
+            "the KBS stored image key {tag:?} before it recorded key fingerprints, so the CLI \
+             cannot check that your key matches it. Choose a new key name:\n  \
              triton machine image push --image-key <new-name> <image>"
         ),
-        (None, false) => {
+        (Some(Some(fp)), Some(kek)) if fingerprint(&kek) != fp => bail!(
+            "the image key {tag:?} {source} differs from the key that the KBS holds under that \
+             name. {WAYS_OUT}"
+        ),
+        (Some(Some(_)), Some(kek)) => match file {
+            Some(_) if keys.get(owner, tag)?.is_none() => {
+                let place = keys.put(owner, tag, &kek)?;
+                Ok((kek, id, Outcome::Saved(place)))
+            }
+            _ => Ok((kek, id, Outcome::Present)),
+        },
+        (Some(Some(_)), None) => bail!(
+            "the KBS holds image key {tag:?}, and this computer has no copy of it. {WAYS_OUT}"
+        ),
+        (None, Some(kek)) => {
+            put(&kek)
+                .await
+                .map_err(taken)
+                .context("store the image key in the KBS")?;
+            Ok((kek, id, Outcome::Stored))
+        }
+        (None, None) => {
             // The local copy comes first, so a failed KBS write is retried with the same key.
             let kek = Kek::generate()?;
             let place = keys.put(owner, tag, &kek)?;
-            put(&kek).await.with_context(|| {
+            put(&kek).await.map_err(taken).with_context(|| {
                 format!(
                     "store the new image key in the KBS. The key is saved {place}; run the push \
                      again to store it"
@@ -244,6 +293,7 @@ pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey
     match outcome {
         Outcome::Present => {}
         Outcome::Stored => eprintln!("stored image key {id} in KBS series {}", s.series),
+        Outcome::Saved(place) => eprintln!("saved image key {id} {place}"),
         Outcome::Created(place) => eprintln!(
             "created image key {id}, saved it {place} and stored it in KBS series {}. Later \
              pushes use the saved key. Keep it: the KBS gives its copy to machines only",
@@ -257,7 +307,7 @@ pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey
     })
 }
 
-/// One key tag: whether this computer and the KBS hold it.
+/// One key tag: whether this computer and the KBS hold it, and whether the two keys match.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Listed {
     pub tag: String,
@@ -266,6 +316,10 @@ pub struct Listed {
     /// The store of the local copy: `keyring` or `file`.
     pub store: Option<&'static str>,
     pub kbs: bool,
+    /// The fingerprint that the KBS lists.
+    pub fingerprint: Option<String>,
+    /// `match`, `differs`, `no local key`, or `unknown` without a fingerprint. None outside the KBS.
+    pub check: Option<&'static str>,
 }
 
 /// The local key tags of `owner` and the image-key tags that the KBS lists.
@@ -276,18 +330,28 @@ pub async fn list(
     owner: &str,
 ) -> anyhow::Result<Vec<Listed>> {
     let remote = listed(writer, ticket, owner).await?;
-    let local = {
-        let _lock = lock(keys.root(), owner).await?;
-        keys.tags(owner)?
-    };
-    let all: BTreeSet<&String> = remote.iter().chain(local.keys()).collect();
+    let _lock = lock(keys.root(), owner).await?;
+    let local = keys.tags(owner)?;
+    let all: BTreeSet<&String> = remote.keys().chain(local.keys()).collect();
     all.into_iter()
         .map(|tag| {
+            let listed_fp = remote.get(tag).cloned().flatten();
+            let check = match (remote.contains_key(tag), &listed_fp) {
+                (false, _) => None,
+                (true, None) => Some("unknown"),
+                (true, Some(fp)) => Some(match keys.get(owner, tag)? {
+                    None => "no local key",
+                    Some((kek, _)) if fingerprint(&kek) == *fp => "match",
+                    Some(_) => "differs",
+                }),
+            };
             Ok(Listed {
                 id: key_id(owner, tag)?.to_string(),
                 local: local.contains_key(tag),
                 store: local.get(tag).copied(),
-                kbs: remote.contains(tag),
+                kbs: remote.contains_key(tag),
+                fingerprint: listed_fp,
+                check,
                 tag: tag.clone(),
             })
         })
@@ -351,15 +415,90 @@ mod tests {
         Kek::from_slice(&[b; 32]).unwrap()
     }
 
-    fn stored(store: &double::Store, tag: &str) -> Option<Vec<u8>> {
-        let key = (A.to_owned(), "image-key".to_owned(), tag.to_owned());
-        store.lock().unwrap().get(&key).cloned()
+    /// What the fake KBS holds: `(type, tag)` → value, and whether it has a fingerprint.
+    type Kbs = Arc<std::sync::Mutex<BTreeMap<(String, String), (Vec<u8>, bool)>>>;
+
+    async fn kbs() -> (Writer, Kbs) {
+        kbs_with(false).await
+    }
+
+    /// A KBS writer for one owner that keeps image keys create-only and lists fingerprints.
+    /// `hide` empties the listing, as when another computer writes after this one listed.
+    async fn kbs_with(hide: bool) -> (Writer, Kbs) {
+        use axum::extract::{Path as P, State};
+        use axum::http::StatusCode;
+        use axum::routing::{get, put};
+        let held = Kbs::default();
+        let app = axum::Router::new()
+            .route(
+                "/triton/v1/resource/{owner}/{kind}/{tag}",
+                put(
+                    |State(h): State<Kbs>,
+                     P((_, k, t)): P<(String, String, String)>,
+                     body: axum::body::Bytes| async move {
+                        let mut h = h.lock().unwrap();
+                        let key = (k.clone(), t);
+                        match h.get(&key) {
+                            Some((v, true)) if k == "image-key" && v[..] == body[..] => {}
+                            Some(_) if k == "image-key" => return StatusCode::PRECONDITION_FAILED,
+                            _ => {
+                                h.insert(key, (body.to_vec(), true));
+                            }
+                        }
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .route(
+                "/triton/v1/resource/{owner}",
+                get(move |State(h): State<Kbs>| async move {
+                    let h = h.lock().unwrap();
+                    let list: Vec<_> = h
+                        .iter()
+                        .filter(|_| !hide)
+                        .map(|((k, t), (v, fp))| match k == "image-key" && *fp {
+                            true => serde_json::json!({"type": k, "tag": t,
+                                "fingerprint": fingerprint(&Kek::from_slice(v).unwrap())}),
+                            false => serde_json::json!({"type": k, "tag": t}),
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({ "resources": list }))
+                }),
+            )
+            .with_state(held.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let w = Writer::with_client(&format!("http://{addr}"), reqwest::Client::new());
+        (w, held)
+    }
+
+    /// Puts a resource in the fake KBS, with or without a recorded fingerprint.
+    fn hold(kbs: &Kbs, kind: &str, tag: &str, b: u8, fingerprint: bool) {
+        let key = (kind.to_owned(), tag.to_owned());
+        kbs.lock().unwrap().insert(key, (vec![b; 32], fingerprint));
+    }
+
+    fn stored(kbs: &Kbs, tag: &str) -> Option<Vec<u8>> {
+        let key = ("image-key".to_owned(), tag.to_owned());
+        kbs.lock().unwrap().get(&key).map(|(v, _)| v.clone())
+    }
+
+    #[test]
+    fn the_fingerprint_matches_the_kbs_vector() {
+        // python3: hashlib.sha384(b"triton image key fingerprint v1" + key).hexdigest()[:16]
+        assert_eq!(fingerprint(&kek(7)), "e191b4cb135aa45d");
+        let k: Vec<u8> = (0..32).collect();
+        assert_eq!(
+            fingerprint(&Kek::from_slice(&k).unwrap()),
+            "ac2b539e440e0508"
+        );
     }
 
     #[tokio::test]
     async fn a_first_push_creates_saves_and_stores_the_key() {
         let root = tempfile::tempdir().unwrap();
-        let (w, store) = double::writer().await;
+        let (w, store) = kbs().await;
         let t = double::ticket(A);
         let keys = files(root.path());
         let (kek, id, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
@@ -375,20 +514,72 @@ mod tests {
             assert_eq!(mode(&path), 0o600);
             assert_eq!(mode(&root.path().join(A)), 0o700);
         }
-        // The next push finds both copies and writes nothing.
-        store.lock().unwrap().clear();
-        let key = (A.to_owned(), "image-key".to_owned(), "default".to_owned());
-        store.lock().unwrap().insert(key, vec![9; 32]);
+        // The next push finds the same key in both places and writes nothing.
         let (again, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
         assert_eq!(outcome, Outcome::Present);
         assert_eq!(again.as_bytes(), kek.as_bytes());
-        assert_eq!(stored(&store, "default").unwrap(), vec![9; 32]);
+    }
+
+    #[tokio::test]
+    async fn a_local_key_that_differs_from_the_kbs_stops_the_push() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store) = kbs().await;
+        let t = double::ticket(A);
+        save_new(&key_path(root.path(), A, DEFAULT_TAG).unwrap(), &kek(1)).unwrap();
+        hold(&store, "image-key", DEFAULT_TAG, 9, true);
+        let keys = files(root.path());
+        let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await;
+        let e = e.err().unwrap().to_string();
+        assert!(
+            e.contains("\"default\" on this computer differs from the key"),
+            "{e}"
+        );
+        assert!(e.contains("<file-with-the-key>") && e.contains("--image-key <new-name>"));
+        // A key file with another key stops the push too.
+        let file = root.path().join("other.key");
+        save_new(&file, &kek(2)).unwrap();
+        let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file)).await;
+        let e = e.err().unwrap().to_string();
+        assert!(e.contains(&format!("in {} differs", file.display())), "{e}");
+        assert_eq!(stored(&store, DEFAULT_TAG).unwrap(), vec![9; 32]);
+    }
+
+    #[tokio::test]
+    async fn a_kbs_key_without_a_fingerprint_stops_the_push() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store) = kbs().await;
+        let t = double::ticket(A);
+        save_new(&key_path(root.path(), A, DEFAULT_TAG).unwrap(), &kek(4)).unwrap();
+        hold(&store, "image-key", DEFAULT_TAG, 4, false);
+        let e = ensure(&files(root.path()), &w, &t, A, DEFAULT_TAG, None).await;
+        let e = e.err().unwrap().to_string();
+        assert!(e.contains("before it recorded key fingerprints"), "{e}");
+        assert!(e.contains("--image-key <new-name>") && !e.contains("--image-key-file"));
+    }
+
+    #[tokio::test]
+    async fn a_lost_race_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store) = kbs_with(true).await;
+        let t = double::ticket(A);
+        hold(&store, "image-key", DEFAULT_TAG, 6, true);
+        // The bare 412 of an image-key PUT is its own error.
+        let e = w.put(&t, A, Kind::ImageKey, DEFAULT_TAG, vec![1; 32]).await;
+        assert!(e.err().unwrap().is::<write::ImageKeyTaken>());
+        let e = ensure(&files(root.path()), &w, &t, A, DEFAULT_TAG, None).await;
+        let e = format!("{:#}", e.err().unwrap());
+        assert!(e.contains("another computer created it first"), "{e}");
+        assert!(
+            e.contains("<file-with-the-key>") && e.contains("<new-name>"),
+            "{e}"
+        );
+        assert_eq!(stored(&store, DEFAULT_TAG).unwrap(), vec![6; 32]);
     }
 
     #[tokio::test]
     async fn a_local_key_missing_from_the_kbs_is_stored() {
         let root = tempfile::tempdir().unwrap();
-        let (w, store) = double::writer().await;
+        let (w, store) = kbs().await;
         let t = double::ticket(A);
         let path = key_path(root.path(), A, "v2").unwrap();
         save_new(&path, &kek(7)).unwrap();
@@ -402,10 +593,9 @@ mod tests {
     #[tokio::test]
     async fn a_key_made_elsewhere_is_never_overwritten() {
         let root = tempfile::tempdir().unwrap();
-        let (w, store) = double::writer().await;
+        let (w, store) = kbs().await;
         let t = double::ticket(A);
-        let key = (A.to_owned(), "image-key".to_owned(), "default".to_owned());
-        store.lock().unwrap().insert(key, vec![5; 32]);
+        hold(&store, "image-key", DEFAULT_TAG, 5, true);
         let keys = files(root.path());
         let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, None)
             .await
@@ -420,19 +610,25 @@ mod tests {
         );
         assert_eq!(stored(&store, "default").unwrap(), vec![5; 32]);
         assert!(!root.path().join(A).join("default.key").exists());
-        // The holder of that key passes it as a file, and nothing is written.
+        // The holder of that key passes it as a file. Push saves it locally and writes no KBS.
         let file = root.path().join("ci.key");
         save_new(&file, &kek(5)).unwrap();
         let (kek, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
             .await
             .unwrap();
-        assert_eq!((outcome, kek.as_bytes()), (Outcome::Present, &[5; 32]));
+        let path = root.path().join(A).join("default.key");
+        assert_eq!(outcome, Outcome::Saved(Place::File(path.clone())));
+        assert_eq!(kek.as_bytes(), &[5; 32]);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![5; 32]);
+        // Later pushes use the saved copy.
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        assert_eq!(outcome, Outcome::Present);
     }
 
     #[tokio::test]
     async fn a_key_file_replaces_the_local_store() {
         let root = tempfile::tempdir().unwrap();
-        let (w, store) = double::writer().await;
+        let (w, store) = kbs().await;
         let t = double::ticket(A);
         let file = root.path().join("ci.key");
         save_new(&file, &kek(3)).unwrap();
@@ -451,7 +647,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_uses_the_keyring() {
         let root = tempfile::tempdir().unwrap();
-        let (w, store) = double::writer().await;
+        let (w, store) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
         let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
@@ -475,8 +671,7 @@ mod tests {
         let (k, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
         assert_eq!((outcome, k.as_bytes()), (Outcome::Stored, &[8; 32]));
         // A KBS key with no local copy stops the push, and nothing is written.
-        let key = (A.to_owned(), "image-key".to_owned(), "v3".to_owned());
-        store.lock().unwrap().insert(key, vec![5; 32]);
+        hold(&store, "image-key", "v3", 5, true);
         assert!(ensure(&keys, &w, &t, A, "v3", None).await.is_err());
         assert!(!fake.keys.lock().unwrap().contains_key(&format!("{A}/v3")));
         assert!(warnings.lock().unwrap().is_empty());
@@ -485,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn ensure_falls_back_to_a_file_without_a_keyring() {
         let root = tempfile::tempdir().unwrap();
-        let (w, store) = double::writer().await;
+        let (w, store) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake {
             unavailable: true,
@@ -582,29 +777,34 @@ mod tests {
     #[tokio::test]
     async fn list_shows_local_and_kbs_tags() {
         let root = tempfile::tempdir().unwrap();
-        let (w, store) = double::writer().await;
+        let (w, store) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
         let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
         ensure(&keys, &w, &t, A, "both", None).await.unwrap();
         save_new(&key_path(root.path(), A, "local").unwrap(), &kek(1)).unwrap();
-        for (kind, tag) in [("image-key", "remote"), ("secret", "db")] {
-            let key = (A.to_owned(), kind.to_owned(), tag.to_owned());
-            store.lock().unwrap().insert(key, vec![1; 32]);
-        }
+        save_new(&key_path(root.path(), A, "other").unwrap(), &kek(2)).unwrap();
+        hold(&store, "image-key", "other", 3, true);
+        hold(&store, "image-key", "old", 1, false);
+        hold(&store, "image-key", "remote", 1, true);
+        hold(&store, "secret", "db", 1, false);
         let got = list(&keys, &w, &t, A).await.unwrap();
         let got: Vec<_> = got
             .iter()
-            .map(|l| (l.tag.as_str(), l.store, l.kbs))
+            .map(|l| (l.tag.as_str(), l.store, l.kbs, l.check))
             .collect();
         assert_eq!(
             got,
             [
-                ("both", Some("keyring"), true),
-                ("local", Some("file"), false),
-                ("remote", None, true)
+                ("both", Some("keyring"), true, Some("match")),
+                ("local", Some("file"), false, None),
+                ("old", None, true, Some("unknown")),
+                ("other", Some("file"), true, Some("differs")),
+                ("remote", None, true, Some("no local key"))
             ]
         );
+        let remote = list(&keys, &w, &t, A).await.unwrap().pop().unwrap();
+        assert_eq!(remote.fingerprint.unwrap(), fingerprint(&kek(1)));
     }
 
     #[test]

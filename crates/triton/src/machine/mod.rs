@@ -180,10 +180,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             } else if keys.is_empty() {
                 println!("no image keys in KBS series {series} or on this computer");
             } else {
-                println!("{:<24}  {:<7}  {:<3}  ID", "TAG", "STORE", "KBS");
+                println!(
+                    "{:<24}  {:<7}  {:<3}  {:<16}  {:<12}  ID",
+                    "TAG", "STORE", "KBS", "FINGERPRINT", "CHECK"
+                );
                 for k in &keys {
                     let (store, kbs) = (k.store.unwrap_or("-"), if k.kbs { "yes" } else { "no" });
-                    println!("{:<24}  {store:<7}  {kbs:<3}  {}", k.tag, k.id);
+                    let fp = k.fingerprint.as_deref().unwrap_or("-");
+                    let check = k.check.unwrap_or("-");
+                    println!(
+                        "{:<24}  {store:<7}  {kbs:<3}  {fp:<16}  {check:<12}  {}",
+                        k.tag, k.id
+                    );
                 }
             }
         }

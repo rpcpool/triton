@@ -55,11 +55,12 @@ triton machine image key list
 - Your computer keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux.
 - Without a credential store, as on a headless Linux server, push saves the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/default.key`. It prints a warning, because the file holds the key unencrypted.
 - `--image-key-store` (or `TRITON_IMAGE_KEY_STORE`) selects `auto`, `keyring` or `file`. `auto` is the default.
-- Later pushes reuse the saved key.
+- Later pushes reuse the saved key. Before each push, the CLI checks its key against the fingerprint that the KBS lists.
+- A key name holds one key forever. A new key needs a new name.
 - The KBS keeps its copy for your machines only and does not return it. Back up the saved key.
-- A push on a new computer stops when the KBS has the key and the computer has no copy. Then pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`). The file holds the 32 raw bytes with mode 0600. CI uses this flag too.
+- A push on a new computer stops when the KBS has the key and the computer has no copy. Then pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`). The file holds the 32 raw bytes with mode 0600. Push checks the key against the KBS fingerprint and saves it on the computer. CI uses this flag too.
 - Or choose a new key name with `--image-key <name>`. Push then creates a new key with that name. Images that you pushed with the old key keep using the old key.
-- `triton machine image key list` shows each key name, where your computer stores the key, and whether the KBS has it.
+- `triton machine image key list` shows each key name, where your computer stores the key, the KBS fingerprint, and whether your key matches it.
 - The key goes to the KBS series that `--kbs-series` selects. Push again with another series to store the key there too.
 - Layers must be gzip or uncompressed. Rebuild zstd images with gzip layers.
 - A machine unpacks the image in guest memory, so guest memory bounds the image size.
