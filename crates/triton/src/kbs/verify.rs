@@ -288,6 +288,9 @@ pub struct Live {
     pub generation: u64,
     pub chain_head: String,
     pub grants: u64,
+    /// The grants of this instance that no chain record shows, from the fresh evidence when it
+    /// answered through this leaf: handoffs granted and not complete, or under way.
+    pub open_grants: u64,
     /// The hash of the handoff authority descriptor of the build that serves.
     pub handoff_authority: String,
     /// Whether that hash is the descriptor of this CLI build.
@@ -328,6 +331,9 @@ pub struct Checked {
     /// The genesis CA certificate, PEM. Its key is the genesis `ca_pub`.
     pub ca_certificate: String,
     pub pin: String,
+    /// The ID of the approval key of this triton build. None: the build names no key and
+    /// reads no signed trust document.
+    pub approval_key: Option<String>,
     /// The DER of every leaf this run verified. The writer connects only to one of them.
     #[serde(skip)]
     pub leaves: Vec<Vec<u8>>,
@@ -401,10 +407,7 @@ impl Target {
 
 /// `establish` for the KBS in `wanted`. A KBS that is not the target is refused.
 pub async fn establish_at(args: &TrustArgs, wanted: &Target) -> anyhow::Result<Checked> {
-    let dir = match &args.measurements {
-        Some(d) => d.clone(),
-        None => release::default_dir()?,
-    };
+    let dir = release::dir_or_default(args.measurements.as_deref())?;
     let net = super::establish::Live::new(dir)?;
     super::establish::run(args, wanted, &net, &super::establish::Ground::compiled()?).await
 }
@@ -456,6 +459,7 @@ pub fn check(
     let known = triton_attest::authority::known()?;
     let end = walk(session, &record.doc, &genesis, &known, policy, roots)
         .context("verify the handoff chain from genesis")?;
+    let marks = Marks::of(&session.handoffs)?;
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
     }
@@ -466,11 +470,18 @@ pub fn check(
         policy
             .check(&v)
             .context("verify the live RA-TLS certificate")?;
-        check_chain_end(&end, &v, &binding).context("the live RA-TLS certificate")?;
-        live.push(live_leaf(v, binding, &record.doc, &own_authority));
+        let open = check_live(&end, &marks, &v, &binding).context("the live RA-TLS certificate")?;
+        live.push(live_leaf(v, binding, &record.doc, &own_authority, open));
     }
-    let evidence = check_evidence(session, &record.doc, policy, roots, &end)
+    let fresh = check_evidence(session, &record.doc, policy, roots, &end, &marks)
+        .and_then(|fresh| {
+            fresh_grants(live[fresh.at].grants, fresh.grants)?;
+            Ok(fresh)
+        })
         .context("verify the evidence answer to a fresh nonce")?;
+    // The evidence is the fresher attestation of its instance, so its count is the report.
+    live[fresh.at].open_grants = fresh.open_grants;
+    let evidence = fresh.verified;
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
         url: String::new(),
@@ -503,6 +514,7 @@ pub fn check(
         evidence_tcb: evidence.tcb.to_string(),
         ca_certificate,
         pin: String::new(),
+        approval_key: None,
         leaves: session.leaves.clone(),
     })
 }
@@ -515,7 +527,8 @@ fn check_evidence(
     policy: &Policy<'_>,
     roots: &Roots,
     end: &End,
-) -> anyhow::Result<Verified> {
+    marks: &Marks,
+) -> anyhow::Result<Fresh> {
     let answer: EvidenceResponse =
         serde_json::from_slice(&session.evidence).context("parse the evidence answer")?;
     let report = STANDARD
@@ -526,7 +539,7 @@ fn check_evidence(
         .to_der()?;
     let expect = policy.expectations();
     let mut last = None;
-    for leaf in &session.leaves {
+    for (at, leaf) in session.leaves.iter().enumerate() {
         match verify_evidence(
             &report,
             &vcek,
@@ -539,8 +552,13 @@ fn check_evidence(
             Ok((v, binding)) => {
                 check_binding_keys(&binding, doc)?;
                 policy.check(&v)?;
-                check_chain_end(end, &v, &binding)?;
-                return Ok(v);
+                let open_grants = check_live(end, marks, &v, &binding)?;
+                return Ok(Fresh {
+                    verified: v,
+                    at,
+                    grants: binding.grants,
+                    open_grants,
+                });
             }
             Err(e) => last = Some(e),
         }
@@ -549,6 +567,58 @@ fn check_evidence(
         || anyhow::anyhow!("the session has no leaf"),
         anyhow::Error::new,
     ))
+}
+
+/// A verified evidence answer: the leaf it answered through, and the grants it names.
+struct Fresh {
+    verified: Verified,
+    at: usize,
+    grants: u64,
+    open_grants: u64,
+}
+
+/// The fresh evidence names at least the grants of the leaf it answered through. Fewer is
+/// rolled-back state.
+fn fresh_grants(leaf: u64, evidence: u64) -> anyhow::Result<()> {
+    ensure!(
+        evidence >= leaf,
+        "the fresh evidence names {evidence} grants, below the {leaf} grants of the RA-TLS \
+         certificate that it answered through: the instance runs rolled-back state"
+    );
+    Ok(())
+}
+
+/// What the linked chain fixes beside its end: the grant count.
+pub(super) struct Marks {
+    pub(super) grants: u64,
+}
+
+impl Marks {
+    pub(super) fn of(chain: &[u8]) -> anyhow::Result<Self> {
+        let chain = Chain::from_json(chain).context("parse the handoff chain")?;
+        let records = chain.linked()?;
+        let grants = records.last().map_or(0, |r| r.grants);
+        Ok(Self { grants })
+    }
+
+    /// The grants of a live instance beyond the chain end: grants without a recorded handoff.
+    /// A count below the chain end is refused.
+    fn open_grants(&self, binding: &BindingDoc) -> anyhow::Result<u64> {
+        binding.grants.checked_sub(self.grants).with_context(|| {
+            format!(
+                "it names {} grants, below the {} grants at the end of the chain: the instance \
+                 runs rolled-back state or the state of another chain",
+                binding.grants, self.grants
+            )
+        })
+    }
+}
+
+/// A live report and its binding doc are the instance at the end of the chain. Returns its
+/// grants without a recorded handoff.
+fn check_live(end: &End, marks: &Marks, v: &Verified, binding: &BindingDoc) -> anyhow::Result<u64> {
+    check_chain_end(end, v, binding)?;
+    marks.open_grants(binding)
 }
 
 /// The release tags of the successor entries in a chain.
@@ -602,6 +672,7 @@ pub(super) fn walk(
         genesis: doc,
         genesis_measurement: genesis.measurement,
         genesis_chip,
+        genesis_policy: genesis.policy,
         roots,
         authorities,
         release: &release,
@@ -723,6 +794,7 @@ fn live_leaf(
     binding: BindingDoc,
     doc: &triton_attest::GenesisDoc,
     own_authority: &str,
+    open_grants: u64,
 ) -> Live {
     Live {
         release: v.release,
@@ -731,6 +803,7 @@ fn live_leaf(
         generation: binding.generation,
         chain_head: binding.chain_head,
         grants: binding.grants,
+        open_grants,
         handoff_authority_known: binding.handoff_authority == own_authority,
         handoff_authority_rotated: binding.handoff_authority != doc.handoff_authority,
         handoff_authority: binding.handoff_authority,
@@ -781,6 +854,12 @@ pub fn render(c: &Checked) -> String {
             "live         {} measurement {} tcb {} generation {} chain head {} grants {}: signed by the genesis CA\n",
             l.release, l.measurement, l.tcb, l.generation, l.chain_head, l.grants
         ));
+        if l.open_grants > 0 {
+            out.push_str(&format!(
+                "grants       {} of this instance without a recorded handoff\n",
+                l.open_grants
+            ));
+        }
         out.push_str(&format!(
             "authority    {} live ({}): {}\n",
             l.handoff_authority,
@@ -797,6 +876,14 @@ pub fn render(c: &Checked) -> String {
         c.evidence_release, c.evidence_tcb, c.nonce
     ));
     out.push_str(&format!("pin          {}\n", c.pin));
+    out.push_str(&match &c.approval_key {
+        Some(id) => {
+            format!("trust        the signed trust document, under the approval key {id}\n")
+        }
+        None => "trust        this triton build names no approval key: it reads no signed trust \
+                 document, and the pin comes from --genesis or the config file\n"
+            .to_owned(),
+    });
     out
 }
 
@@ -878,7 +965,7 @@ static SIGNATURES: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
 };
 
 /// The rustls provider for the KBS connection. It agrees keys on secp384r1 only.
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+pub(super) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
         signature_verification_algorithms: SIGNATURES,
         kx_groups: vec![rustls::crypto::ring::kx_group::SECP384R1],
@@ -1155,7 +1242,7 @@ pub(crate) mod tests {
             tcb: testing::TCB,
             chip_id: Vec::new(),
         };
-        let live = live_leaf(verified(&c), rotated, &record.doc, &own);
+        let live = live_leaf(verified(&c), rotated, &record.doc, &own, 0);
         assert_eq!(live.generation, 1);
         assert_eq!(live.handoff_authority, other);
         assert!(live.handoff_authority_rotated);
@@ -1173,7 +1260,7 @@ pub(crate) mod tests {
             generation: 1,
             ..genesis_binding
         };
-        let live = live_leaf(verified(&c), same, &record.doc, &own);
+        let live = live_leaf(verified(&c), same, &record.doc, &own, 2);
         assert!(!live.handoff_authority_rotated && live.handoff_authority_known);
     }
 
@@ -1228,6 +1315,115 @@ pub(crate) mod tests {
         assert!(
             format!("{err:#}").contains("the chain ends at generation 0"),
             "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_live_instance_names_at_least_the_grant_count_of_the_chain_end() {
+        // At generation 0 the chain is empty and holds no grant.
+        let s = session(GENESIS, &[LEAF]);
+        let mut marks = Marks::of(&s.handoffs).unwrap();
+        assert_eq!(marks.grants, 0);
+        let binding = RaTlsEvidence::from_certificate(LEAF).unwrap().binding;
+        let mut binding = BindingDoc::from_canonical_json(&binding).unwrap();
+        assert_eq!(marks.open_grants(&binding).unwrap(), 0);
+        // A leaf of an instance whose grants did not complete names a higher count.
+        binding.grants = 3;
+        assert_eq!(marks.open_grants(&binding).unwrap(), 3);
+        // A leaf below the count of the record that made its instance is refused.
+        marks.grants = 4;
+        let err = marks.open_grants(&binding).unwrap_err().to_string();
+        assert!(
+            err.starts_with("it names 3 grants, below the 4 grants at the end of the chain"),
+            "{err}"
+        );
+        // The leaf path and the evidence path run the same check on the binding doc.
+        let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        let end = End {
+            generation: 0,
+            head: GenesisRecord::from_json(GENESIS).unwrap().hash().unwrap(),
+            release: c.live[0].release.clone(),
+            measurement: c.live[0].measurement.clone(),
+            chip_id: c.chip_id.clone(),
+            handoff_authority: c.handoff_authority.clone(),
+            steps: Vec::new(),
+        };
+        let v = triton_attest::Verified {
+            product: Product::Milan,
+            release: c.live[0].release.clone(),
+            measurement: testing::ReportFields::default().measurement,
+            policy: triton_attest::GuestPolicy(0x30000),
+            tcb: testing::TCB,
+            chip_id: hex::decode(&c.chip_id).unwrap(),
+        };
+        let err = check_live(&end, &marks, &v, &binding).unwrap_err();
+        assert!(err.to_string().contains("below the 4 grants"), "{err}");
+        marks.grants = 0;
+        assert_eq!(check_live(&end, &marks, &v, &binding).unwrap(), 3);
+        // A verified run carries the count, and the report shows it only above 0.
+        let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        assert_eq!(c.live[0].open_grants, 0);
+        assert!(!render(&c).contains("\ngrants "));
+        c.live[0].open_grants = 3;
+        assert!(
+            render(&c).contains("\ngrants       3 of this instance without a recorded handoff\n")
+        );
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["live"][0]["open_grants"],
+            3
+        );
+    }
+
+    #[test]
+    fn the_fresh_evidence_gives_the_open_grants_of_its_instance() {
+        // The leaf names 0 grants. Evidence that names as many reports none open.
+        let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        assert_eq!((c.live[0].grants, c.live[0].open_grants), (0, 0));
+        // Evidence with a grant after the leaf was made: the fresher count is the report.
+        let mut open = session(GENESIS, &[LEAF]);
+        open.evidence = evidence_with(LEAF, NONCE, |b| b.grants = 1);
+        let c = run_with(&open, &good_releases(), test_floor).unwrap();
+        assert_eq!(c.live[0].open_grants, 1);
+        assert!(
+            render(&c).contains("\ngrants       1 of this instance without a recorded handoff\n")
+        );
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["live"][0]["open_grants"],
+            1
+        );
+        // Without a verified evidence answer there is no report at all.
+        let mut none = session(GENESIS, &[LEAF]);
+        none.evidence = b"{}".to_vec();
+        assert!(run_with(&none, &good_releases(), test_floor).is_err());
+    }
+
+    #[test]
+    fn evidence_with_fewer_grants_than_its_leaf_is_rolled_back_state() {
+        fresh_grants(2, 2).unwrap();
+        fresh_grants(2, 3).unwrap();
+        let err = fresh_grants(2, 1).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "the fresh evidence names 1 grants, below the 2 grants of the RA-TLS certificate \
+             that it answered through: the instance runs rolled-back state"
+        );
+    }
+
+    #[test]
+    fn the_report_says_whether_the_build_reads_a_signed_trust_document() {
+        let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
+        assert!(render(&c).ends_with(
+            "trust        this triton build names no approval key: it reads no signed trust \
+             document, and the pin comes from --genesis or the config file\n"
+        ));
+        assert!(serde_json::to_value(&c).unwrap()["approval_key"].is_null());
+        c.approval_key = Some("test-only:v1".into());
+        assert!(render(&c).ends_with(
+            "trust        the signed trust document, under the approval key test-only:v1\n"
+        ));
+        assert_eq!(
+            serde_json::to_value(&c).unwrap()["approval_key"],
+            "test-only:v1"
         );
     }
 

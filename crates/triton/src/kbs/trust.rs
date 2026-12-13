@@ -67,6 +67,9 @@ pub struct Signed {
     /// The genesis hash of each series, 128 hex characters.
     #[serde(default)]
     pub genesis: BTreeMap<String, String>,
+    /// The SHA-256 of `SHA256SUMS` of the genesis release of a series, 64 hex characters.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub genesis_release_sums: BTreeMap<String, String>,
     /// The lowest generation that the KBS of each series may present.
     #[serde(default)]
     pub min_generation: BTreeMap<String, u64>,
@@ -106,6 +109,16 @@ impl Signed {
             triton_attest::genesis::parse_pin(hash)
                 .with_context(|| format!("genesis of series {label}"))?;
         }
+        for (label, sums) in &self.genesis_release_sums {
+            ensure!(
+                self.genesis.contains_key(label),
+                "genesis_release_sums names series {label}, and genesis does not"
+            );
+            ensure!(
+                sums.len() == 64 && sums.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "genesis_release_sums of series {label} is not 64 lowercase hex characters"
+            );
+        }
         for label in self.min_generation.keys() {
             triton_attest::series::check_label(label).context("min_generation")?;
         }
@@ -135,6 +148,7 @@ impl Signed {
     pub fn none() -> Self {
         Self {
             genesis: BTreeMap::new(),
+            genesis_release_sums: BTreeMap::new(),
             min_generation: BTreeMap::new(),
             min_tcb: BTreeMap::new(),
             not_after: None,
@@ -222,7 +236,11 @@ pub struct Document {
 /// Why a body carries no signed part.
 struct Unreadable(String);
 
+/// The date of a time, or the number for a time after the year 9999.
 fn date(unix: u64) -> String {
+    if unix > MAX_NOT_AFTER {
+        return format!("unix time {unix}");
+    }
     humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(unix)).to_string()
 }
 
@@ -302,6 +320,12 @@ pub fn check_successor(previous: &Signed, next: &Signed) -> anyhow::Result<()> {
         ensure!(
             next.genesis.get(label) == Some(hash),
             "the genesis of series {label} is changed or missing: the previous document gives {hash}"
+        );
+    }
+    for (label, sums) in &previous.genesis_release_sums {
+        ensure!(
+            next.genesis_release_sums.get(label) == Some(sums),
+            "genesis_release_sums of series {label} is changed or missing: the previous document gives {sums}"
         );
     }
     for (label, min) in &previous.min_generation {
@@ -415,6 +439,37 @@ pub(crate) mod tests {
         s.not_after = Some(MAX_NOT_AFTER);
         s.validate().unwrap();
         assert_eq!(date(MAX_NOT_AFTER), "9999-12-31T23:59:59Z");
+        // The hash of the genesis release files sits after the genesis hash of its series.
+        let mut bound = signed(1);
+        bound.genesis.insert("a".into(), G1.into());
+        bound
+            .genesis_release_sums
+            .insert("a".into(), "0a".repeat(32));
+        let json = bound.canonical_json().unwrap();
+        assert_eq!(
+            String::from_utf8(json.clone()).unwrap(),
+            format!(
+                r#"{{"genesis":{{"a":"{G1}"}},"genesis_release_sums":{{"a":"{}"}},"min_generation":{{}},"min_tcb":{{}},"seq":1,"v":1}}"#,
+                "0a".repeat(32)
+            )
+        );
+        assert_eq!(Signed::from_canonical_json(&json).unwrap(), bound);
+        // A hash needs the genesis of its series and 64 lowercase hex characters.
+        for (label, sums) in [
+            ("b", "0a".repeat(32)),
+            ("a", "0A".repeat(32)),
+            ("a", "0a".repeat(31)),
+        ] {
+            let mut bad = bound.clone();
+            bad.genesis_release_sums = BTreeMap::from([(label.to_owned(), sums)]);
+            assert!(bad.canonical_json().is_err(), "{label}");
+        }
+        let empty = String::from_utf8(signed(1).canonical_json().unwrap()).unwrap();
+        let empty = empty.replace(
+            "\"min_generation\"",
+            "\"genesis_release_sums\":{},\"min_generation\"",
+        );
+        assert!(Signed::from_canonical_json(empty.as_bytes()).is_err());
         // Without an expiry the key is absent.
         let plain = signed(1).canonical_json().unwrap();
         assert_eq!(
@@ -460,6 +515,8 @@ pub(crate) mod tests {
         // Each read stands on its own document: a later one with less replaces the data.
         let mut next = signed(2);
         next.genesis.insert("b".into(), G2.into());
+        next.genesis_release_sums
+            .insert("b".into(), "0a".repeat(32));
         let read = read_at(Some(body(&next)), NOW).unwrap();
         assert_eq!(read, next);
         assert!(read.min_generation.is_empty() && read.minimums().unwrap().is_empty());
