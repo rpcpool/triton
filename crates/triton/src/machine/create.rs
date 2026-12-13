@@ -55,17 +55,30 @@ async fn run_at(
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
 ) -> anyhow::Result<Created> {
-    let kbs = args.kbs.resolve().await?;
-    // The init-data names the owner, and the KBS releases secrets only to that owner.
-    let owner = client.account().await.context("look up your account")?;
     let registry = std::env::var("TRITON_REGISTRY")
         .ok()
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
-    push::check_owner_image(&args.image, &owner, &registry)?;
+    run_in(client, args, term, genpolicy, &registry).await
+}
+
+/// `run_at` for the machine registry `registry`.
+async fn run_in(
+    client: &Client,
+    args: Args,
+    term: &mut dyn Terminal,
+    genpolicy: &impl render::Render,
+    registry: &str,
+) -> anyhow::Result<Created> {
+    let kbs = args.kbs.resolve().await?;
+    // The init-data names the owner, and the KBS releases secrets only to that owner.
+    let owner = client.account().await.context("look up your account")?;
+    push::check_owner_image(&args.image, &owner, registry)?;
     let id = template::new_id()?;
     let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?;
-    let own = Reference::parse(&args.image).is_ok_and(|r| push::in_registry(&r, &registry));
+    // The API issues pull tokens for the default registry only.
+    let own =
+        Reference::parse(&args.image).is_ok_and(|r| push::in_registry(&r, push::DEFAULT_REGISTRY));
     let pull = local_pull(client, own).await?;
     let resolver = Resolver::new()?;
     let (image, _) = resolver
@@ -343,6 +356,34 @@ mod tests {
             assert!(err.contains(want), "{flags:?}: {err}");
             assert!(pods.is_empty(), "{flags:?}: {pods:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_image_in_another_machine_registry_needs_no_pull_token_of_the_api() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        // The API issues tokens for its own host, which `mint_local_pull` refuses.
+        let (api, seen) = mock::serve("registry.example").await;
+        let digest = "0".repeat(64);
+        let image = format!("registry.example/{}/app@sha256:{digest}", mock::OWNER);
+        let hash = served_hash();
+        let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
+        let cli = Cli::try_parse_from(flags).unwrap();
+        let genpolicy = Recorder::default();
+        let mut term = Script::default();
+        let run = run_in(&api, cli.args, &mut term, &genpolicy, "registry.example").await;
+        // Docker credentials serve: the run reaches genpolicy and asks the API for no token.
+        let err = format!("{:#}", run.err().unwrap());
+        assert!(err.contains("stand-in"), "{err}");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().all(|(what, _)| what != "registry-token"),
+            "{seen:?}"
+        );
     }
 
     #[test]
