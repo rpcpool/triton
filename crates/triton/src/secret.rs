@@ -53,7 +53,7 @@ pub enum Command {
 pub struct PutArgs {
     /// Secret name: [a-z0-9][a-z0-9._-]{0,62}.
     name: String,
-    /// Read the value from this file instead of stdin. At most 64 KiB.
+    /// Read the value from this file instead of stdin. At most 256 KiB.
     #[arg(long, value_name = "PATH")]
     from_file: Option<PathBuf>,
     #[command(flatten)]
@@ -173,7 +173,7 @@ fn check_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Reads the value from `file` or stdin. It must hold 1 to 64 KiB.
+/// Reads a value of 1 byte to 256 KiB from `file` or stdin.
 fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
     let mut value = Vec::new();
     let limit = MAX_VALUE as u64 + 1;

@@ -417,21 +417,10 @@ fn write_in(dir: &Path) -> std::io::Result<()> {
     fs::remove_file(&file)
 }
 
-/// Makes and removes one entry under the open directory `dir`, and lists it.
-fn write_under(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
-    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, unlinkat};
-    mkdirat(dir, ".sandbox-probe", Mode::RWXU)?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let made = openat(dir, ".sandbox-probe", flags, Mode::empty())?;
-    rustix::fs::Dir::read_from(&made)?.count();
-    Ok(unlinkat(dir, ".sandbox-probe", AtFlags::REMOVEDIR)?)
-}
-
 /// Runs inside the sandbox of the service of `user`: its identity, its Landlock rules and the
 /// seccomp filter that it inherits. Returns the exit code. A child of the front or the writer
 /// then enters that program's own layer and ends at a call that kills it.
-fn sandboxed(user: User, args: &[String]) -> i32 {
-    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+fn sandboxed(user: User) -> i32 {
     let name = user.name;
     let mut failures = 0;
     let mut fail = |what: String| {
@@ -458,13 +447,6 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
             other => fail(format!("open {}: {other:?}", path.display())),
         }
     }
-    // The writer reaches its index through the descriptor, as the state directory is closed.
-    let index = match args.first().and_then(|a| a.parse().ok()) {
-        // SAFETY: the key holder passed this descriptor to this process alone.
-        Some(fd) if user == confine::WRITER && fd >= 3 => Some(unsafe { OwnedFd::from_raw_fd(fd) }),
-        _ if user == confine::WRITER => return 2,
-        _ => None,
-    };
     let mut opened = 0;
     for path in &rules.read {
         match open(path) {
@@ -483,11 +465,7 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
         }
     }
     for path in &rules.write {
-        let wrote = match &index {
-            Some(index) => write_under(index.as_fd()),
-            None => open(path).and_then(|()| write_in(path)),
-        };
-        match wrote {
+        match open(path).and_then(|()| write_in(path)) {
             Ok(()) => opened += 1,
             Err(e) => fail(format!("write in {}: {e}", path.display())),
         }
@@ -510,11 +488,11 @@ fn sandboxed(user: User, args: &[String]) -> i32 {
          outside its rules denied, {opened} of its own paths open; {} system calls refused",
         calls.len()
     );
-    let own = match &index {
-        Some(index) => own_layer_of_the_writer(index.as_fd()),
-        None if user == confine::FRONT => own_layer_of_the_front(),
-        None if user == confine::RELVERIFY => own_layer_of_the_verifier(),
-        None => return 0,
+    let own = match user {
+        confine::WRITER => own_layer_of_the_writer(),
+        confine::FRONT => own_layer_of_the_front(),
+        confine::RELVERIFY => own_layer_of_the_verifier(),
+        _ => return 0,
     };
     match own {
         Ok(summary) => console!("triton-kbs-keyd: test: sandboxed {name}: own layer: {summary}"),
@@ -576,10 +554,8 @@ fn own_layer_of_the_front() -> std::result::Result<String, String> {
 }
 
 /// Enters the writer's own rules and filter, as the writer does after its start.
-fn own_layer_of_the_writer(
-    index: std::os::fd::BorrowedFd<'_>,
-) -> std::result::Result<String, String> {
-    triton_kbs_writer::sandbox::fence(index).map_err(|e| format!("Landlock: {e}"))?;
+fn own_layer_of_the_writer() -> std::result::Result<String, String> {
+    triton_kbs_writer::sandbox::fence().map_err(|e| format!("Landlock: {e}"))?;
     // The admin key was readable for the start. It is closed now.
     match open(&writer_key()) {
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
@@ -588,9 +564,8 @@ fn own_layer_of_the_writer(
     let rules = triton_kbs_writer::sandbox::rules();
     let summary = ports(&rules.bind, &rules.connect)?;
     triton_kbs_writer::sandbox::seal().map_err(|e| format!("seccomp: {e}"))?;
-    write_under(index).map_err(|e| format!("index: {e}"))?;
     Ok(format!(
-        "the admin key is closed, the index is open; {summary}; any call outside its list kills it"
+        "the admin key is closed, no file is open; {summary}; any call outside its list kills it"
     ))
 }
 
@@ -604,7 +579,7 @@ fn child(name: &str, args: &[String]) -> i32 {
         return 2;
     };
     if args.first().map(String::as_str) == Some(SANDBOXED) {
-        return sandboxed(user, &args[1..]);
+        return sandboxed(user);
     }
     let mut failures = 0;
     let mut fail = |what: String| {

@@ -23,7 +23,7 @@ use super::http;
 use super::verify::{Checked, check_url};
 
 /// The largest value the KBS stores.
-pub const MAX_VALUE: usize = 64 * 1024;
+pub const MAX_VALUE: usize = 256 * 1024;
 /// The most resources that the KBS stores for one account.
 pub const MAX_RESOURCES: usize = 1000;
 /// The issuer that the KBS writer requires in a write ticket.
@@ -62,6 +62,7 @@ pub struct Resource {
 #[derive(Deserialize)]
 struct List {
     resources: Vec<Resource>,
+    next: Option<String>,
 }
 
 /// Resource names: `[a-z0-9][a-z0-9._-]{0,62}`.
@@ -261,11 +262,37 @@ impl Writer {
 
     /// The names of every resource the owner stored.
     pub async fn list(&self, ticket: &str, owner: &str) -> anyhow::Result<Vec<Resource>> {
-        let path = resource_path(owner, None)?;
-        let resp = self.send(Method::GET, &path, ticket, None).await?;
-        let body = check(resp, Method::GET, Kind::Secret, "").await?;
-        let list: List = serde_json::from_slice(&body).context("decode the KBS resource list")?;
-        Ok(list.resources)
+        let base_path = resource_path(owner, None)?;
+        let mut after: Option<String> = None;
+        let mut resources = Vec::new();
+        loop {
+            let path = after.as_ref().map_or_else(
+                || base_path.clone(),
+                |cursor| format!("{base_path}?after={cursor}"),
+            );
+            let resp = self.send(Method::GET, &path, ticket, None).await?;
+            let body = check(resp, Method::GET, Kind::Secret, "").await?;
+            let page: List =
+                serde_json::from_slice(&body).context("decode the KBS resource list")?;
+            let Some(next) = page.next else {
+                resources.extend(page.resources);
+                return Ok(resources);
+            };
+            let cursor = next
+                .split_once('/')
+                .filter(|(kind, tag)| valid_name(kind) && valid_name(tag));
+            let last = page
+                .resources
+                .last()
+                .map(|r| (r.kind.as_str(), r.tag.as_str()));
+            let previous = after.as_deref().and_then(|s| s.split_once('/'));
+            ensure!(
+                cursor.is_some() && cursor == last && cursor > previous,
+                "the KBS returned an invalid resource list cursor"
+            );
+            resources.extend(page.resources);
+            after = Some(next);
+        }
     }
 
     async fn send(
@@ -362,9 +389,10 @@ async fn check(
              or this resource type"
         ),
         StatusCode::BAD_REQUEST => bail!("the KBS refused {what}: the value is empty"),
-        StatusCode::PAYLOAD_TOO_LARGE => {
-            bail!("the KBS refused {what}: the value is larger than {MAX_VALUE} bytes")
-        }
+        StatusCode::PAYLOAD_TOO_LARGE => bail!(
+            "the KBS refused {what} with HTTP 413 (Payload Too Large). The maximum value size is {} KiB",
+            MAX_VALUE / 1024
+        ),
         StatusCode::CONFLICT => bail!(
             "the KBS refused {what}: your account already stores {MAX_RESOURCES} resources, \
              the most the KBS keeps for one account. Delete one with `triton secret rm` first"
@@ -746,6 +774,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_follows_pages_and_rejects_a_repeated_cursor() {
+        use axum::extract::RawQuery;
+        use serde_json::json;
+
+        let first = json!({"resources": [{"type": "a", "tag": "db"}], "next": "a/db"});
+        let second = json!({"resources": [{"type": "a.b", "tag": "db"}], "next": "a.b/db"});
+        let last = json!({"resources": [{"type": "secret", "tag": "x"}]});
+        let app = axum::Router::new().fallback(move |RawQuery(query): RawQuery| {
+            let page = match query.as_deref() {
+                None => first.clone(),
+                Some("after=a/db") => second.clone(),
+                Some("after=a.b/db") => last.clone(),
+                _ => panic!("unexpected query {query:?}"),
+            };
+            async move { axum::Json(page) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let ticket = double::ticket(A);
+        let resources = writer.list(&ticket, A).await.unwrap();
+        assert_eq!(
+            resources
+                .iter()
+                .map(|r| r.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "a.b", "secret"]
+        );
+
+        let app = axum::Router::new().fallback(|| async {
+            axum::Json(json!({"resources": [{"type": "a", "tag": "db"}], "next": "a/db"}))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let error = tokio::time::timeout(Duration::from_secs(5), writer.list(&ticket, A))
+            .await
+            .expect("the list kept following the repeated cursor")
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid resource list cursor"));
+    }
+
+    #[tokio::test]
     async fn writer_errors_are_plain() {
         let (w, _) = double::writer().await;
         let e = w
@@ -908,7 +981,7 @@ mod tests {
         let t = double::ticket(A);
         let big = vec![0u8; MAX_VALUE + 1];
         let e = w.put(&t, A, Kind::Secret, "db", big).await.unwrap_err();
-        assert!(e.to_string().contains("at most 65536"), "{e}");
+        assert!(e.to_string().contains("at most 262144"), "{e}");
         let e = w.put(&t, A, Kind::Secret, "db", vec![]).await.unwrap_err();
         assert!(e.to_string().contains("empty"), "{e}");
         let e = w
@@ -920,12 +993,40 @@ mod tests {
             let e = w.list(&t, other).await.unwrap_err();
             assert!(e.to_string().contains("lowercase UUID"), "{e}");
         }
-        // The largest value passes the local check.
-        let e = w
-            .put(&t, A, Kind::Secret, "db", vec![0u8; MAX_VALUE])
+    }
+
+    #[tokio::test]
+    async fn put_sends_a_256_kib_value() {
+        let (writer, store) = double::writer().await;
+        let value = vec![0xAB; 256 * 1024];
+        writer
+            .put(&double::ticket(A), A, Kind::Secret, "db", value.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
+            value
+        );
+    }
+
+    #[tokio::test]
+    async fn put_reports_the_kbs_http_413() {
+        let app = axum::Router::new().route(
+            "/triton/v1/resource/{owner}/secret/db",
+            axum::routing::put(|| async { StatusCode::PAYLOAD_TOO_LARGE }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let writer = Writer::with_client(&base, reqwest::Client::new());
+        let error = writer
+            .put(&double::ticket(A), A, Kind::Secret, "db", vec![1])
             .await
             .unwrap_err();
-        assert!(e.to_string().contains("PUT"), "{e}");
+        assert_eq!(
+            error.to_string(),
+            "the KBS refused secret db with HTTP 413 (Payload Too Large). The maximum value size is 256 KiB"
+        );
     }
 
     #[test]
