@@ -5,14 +5,16 @@ Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b).
 `LocalFs::set` writes the value to a temporary file in the same directory,
 syncs it, renames it over the key's file and syncs the directory. A crash or a
 power loss leaves the old value or the new one. `LocalFs::delete` syncs the
-directory after it removes the file. The expiry index already works this way.
+directory after it removes the file, and also when the file is already gone,
+so a delete that follows a failed sync does not succeed early. The expiry
+index already works this way.
 
 The temporary file is `#value.tmp`. `#` is not allowed in keys, so `get`,
 `list` and `delete` ignore a file that a crash left behind, and the next `set`
 replaces it.
 
 diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
-index ce22521..5fc52ea 100644
+index ce22521..66f29ae 100644
 --- a/deps/key-value-storage/src/local_fs/mod.rs
 +++ b/deps/key-value-storage/src/local_fs/mod.rs
 @@ -28,6 +28,11 @@ use crate::{
@@ -65,7 +67,17 @@ index ce22521..5fc52ea 100644
              .await
              .map_err(|e| set_failed(e.into()))?;
  
-@@ -291,6 +311,9 @@ impl KeyValueStorage for LocalFs {
+@@ -274,6 +294,9 @@ impl KeyValueStorage for LocalFs {
+         if !file_path.exists() {
+             if expires_at.is_some() {
+                 self.save_expiries(&expiries).await.map_err(delete_failed)?;
++            } else {
++                // An earlier delete may have removed the file and failed to sync.
++                self.sync_dir().await.map_err(|e| delete_failed(e.into()))?;
+             }
+             return Ok(None);
+         }
+@@ -291,6 +314,9 @@ impl KeyValueStorage for LocalFs {
              .map_err(|e| delete_failed(e.into()))?;
          if expires_at.is_some() {
              self.save_expiries(&expiries).await.map_err(delete_failed)?;
@@ -75,7 +87,7 @@ index ce22521..5fc52ea 100644
          }
  
          let live = expires_at.is_none_or(|at| at > now_millis());
-@@ -469,6 +492,64 @@ mod tests {
+@@ -469,6 +495,95 @@ mod tests {
          assert!(!local_fs.dir_path.join(EXPIRY_INDEX).exists());
      }
  
@@ -106,6 +118,37 @@ index ce22521..5fc52ea 100644
 +        assert_eq!(local_fs.get("a/b").await.unwrap(), Some(b"v2".to_vec()));
 +        assert!(!local_fs.dir_path.join(VALUE_TMP).exists());
 +        assert_eq!(local_fs.list().await.unwrap(), vec!["a/b"]);
++    }
++
++    #[tokio::test]
++    async fn test_local_fs_delete_retries_a_failed_sync() {
++        use std::os::unix::fs::PermissionsExt;
++
++        let work_dir = tempfile::tempdir().unwrap();
++        let local_fs = new_local_fs(&work_dir);
++        let no_ttl = SetParameters {
++            overwrite: true,
++            ttl: None,
++        };
++        local_fs.set("key", b"value", no_ttl).await.unwrap();
++
++        // Without read permission the directory still loses the file, but it
++        // cannot be opened for the sync. A privileged user opens it anyway.
++        let dir = &local_fs.dir_path;
++        fs::set_permissions(dir, fs::Permissions::from_mode(0o300)).unwrap();
++        if fs::File::open(dir).is_ok() {
++            return;
++        }
++        assert!(local_fs.delete("key").await.is_err());
++        assert!(!local_fs.file_path("key").exists());
++        // The file is gone, and the removal is still not synced: no success yet.
++        assert!(local_fs.delete("key").await.is_err());
++        assert!(local_fs.delete("missing").await.is_err());
++
++        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
++        assert_eq!(local_fs.delete("key").await.unwrap(), None);
++        assert_eq!(local_fs.delete("missing").await.unwrap(), None);
++        assert_eq!(local_fs.list().await.unwrap(), Vec::<String>::new());
 +    }
 +
 +    #[tokio::test]

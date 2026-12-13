@@ -16,7 +16,7 @@ let
   # The source patches with their SHA-256. The KBS workflow checks the hashes and applies them to `rev`.
   pinned = [
     { name = "es384-token-signer.patch"; sha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3"; }
-    { name = "local-fs-atomic-set.patch"; sha256 = "d923c1c1912b84c6f472f7278fc8fd408efb2d0df93ba559377219a78a7e95be"; }
+    { name = "local-fs-atomic-set.patch"; sha256 = "2adab17164cdb138c00625b4c3ef314f83fffed77814e58ea57e6d675488a344"; }
   ];
   file = patch: ./. + "/${patch.name}";
 

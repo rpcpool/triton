@@ -230,6 +230,7 @@ jobs:
           cargo test --locked -p key-value-storage --lib local_fs 2>&1 | tee local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_overwrite_replaces_the_file ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_ignores_a_leftover_value_tmp ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_delete_retries_a_failed_sync ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
 
   plan:
