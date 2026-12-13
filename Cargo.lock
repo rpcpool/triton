@@ -5854,6 +5854,7 @@ dependencies = [
  "clap",
  "cmw",
  "ear",
+ "env_logger",
  "flate2",
  "futures-util",
  "genpolicy",

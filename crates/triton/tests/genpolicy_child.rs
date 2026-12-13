@@ -86,3 +86,36 @@ fn the_child_runs_genpolicy_over_the_files_of_its_folder() {
         text(&out.stderr)
     );
 }
+
+/// The stderr of a child that `machine create` starts with `parent_env` and that succeeds.
+fn child_log(parent_env: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("in.yaml"), CONFIG_MAP).unwrap();
+    std::fs::write(dir.path().join("rules.rego"), RULES).unwrap();
+    std::fs::write(dir.path().join("settings.json"), SETTINGS).unwrap();
+    let cli = Path::new(env!("CARGO_BIN_EXE_triton"));
+    let env = parent_env.iter().map(|(k, v)| (k.into(), v.into()));
+    let mut command = child::command(cli, dir.path(), env.collect::<Vec<_>>().into_iter());
+    let out = command.args(FLAGS).arg("in.yaml").output().unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stderr)
+}
+
+#[test]
+fn the_child_logs_what_rust_log_asks_for() {
+    // genpolicy logs the settings path at debug level and nothing at error level here.
+    let debug = child_log(&[("RUST_LOG", "debug")]);
+    assert!(
+        debug.contains("Loading settings from: settings.json"),
+        "{debug}"
+    );
+    let scoped = child_log(&[("RUST_LOG", "genpolicy::settings=debug")]);
+    assert!(scoped.contains("Loading settings from"), "{scoped}");
+    for quiet in [
+        &[][..],
+        &[("RUST_LOG", "error")],
+        &[("RUST_LOG", "other=debug")],
+    ] {
+        assert_eq!(child_log(quiet), "", "{quiet:?}");
+    }
+}

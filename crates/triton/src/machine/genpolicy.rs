@@ -36,7 +36,9 @@ pub fn other_images() -> anyhow::Result<Vec<String>> {
 }
 
 /// The genpolicy entry point: the upstream program over this process's arguments.
+/// `RUST_LOG` selects what it logs to stderr, as upstream does.
 pub async fn child_main() -> ExitCode {
+    env_logger::init();
     let config = ::genpolicy::utils::Config::new();
     if config.version {
         println!("genpolicy from Kata {KATA_VERSION}");
