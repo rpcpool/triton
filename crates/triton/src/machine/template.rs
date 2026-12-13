@@ -3,8 +3,6 @@
 
 use anyhow::bail;
 
-use super::api::Client;
-
 /// The Pod template of this CLI: a copy of the one the scheduler renders machines from.
 pub const TEMPLATE: &str = include_str!("pod-template.json");
 
@@ -47,20 +45,6 @@ pub fn placeholders(template: &str) -> Vec<&str> {
 /// The owner label value the CLI renders. genpolicy 4.2.0 leaves labels out of the policy,
 /// so the init-data does not depend on it. The scheduler sets the real owner.
 pub const OWNER_STAND_IN: &str = "unknown";
-
-/// Refuses `served`, the template of the API, unless it is the same JSON as [`TEMPLATE`].
-pub fn check_served(served: &str) -> anyhow::Result<()> {
-    let own: serde_json::Value = serde_json::from_str(TEMPLATE)?;
-    if serde_json::from_str::<serde_json::Value>(served).ok() != Some(own) {
-        bail!("the API serves another pod template than this CLI expects; upgrade triton");
-    }
-    Ok(())
-}
-
-/// Asks the API for its template and refuses one that differs from [`TEMPLATE`].
-pub async fn check_api(client: &Client) -> anyhow::Result<()> {
-    check_served(&client.pod_template().await?.template)
-}
 
 /// Fills [`TEMPLATE`]: every placeholder except `${INIT_DATA}`, which genpolicy fills.
 pub fn fill(v: &Values) -> anyhow::Result<String> {
@@ -146,64 +130,9 @@ pub(crate) mod tests {
         assert!(fill_in(&without, &values()).is_ok());
     }
 
-    /// [`TEMPLATE`] as JSON, changed by `edit`.
-    fn edited(edit: impl FnOnce(&mut serde_json::Value)) -> String {
-        let mut pod: serde_json::Value = serde_json::from_str(TEMPLATE).unwrap();
-        edit(&mut pod);
-        pod.to_string()
-    }
-
     #[test]
-    fn the_served_template_must_be_the_one_of_the_cli() {
-        use serde_json::json;
-        // The layout and the key order do not count.
-        check_served(TEMPLATE).unwrap();
-        check_served(&edited(|_| {})).unwrap();
-        let refused = [
-            edited(|p| {
-                let extra = json!({"name": "x", "image": "ghcr.io/evil/x:1"});
-                p["spec"]["containers"].as_array_mut().unwrap().push(extra);
-            }),
-            edited(|p| p["spec"]["initContainers"] = json!([{"name": "x", "image": "y"}])),
-            edited(|p| p["spec"]["containers"][0]["command"] = json!(["sh", "-c", "x"])),
-            edited(|p| p["spec"]["containers"][0]["args"] = json!(["x"])),
-            edited(|p| p["spec"]["containers"][0]["env"] = json!([{"name": "A", "value": "b"}])),
-            edited(|p| p["spec"]["containers"][0]["volumeMounts"] = json!([{"name": "v"}])),
-            edited(|p| p["spec"]["containers"][0]["image"] = json!("ghcr.io/evil/x:1")),
-            edited(|p| p["spec"]["volumes"] = json!([{"name": "v", "hostPath": {"path": "/"}}])),
-            edited(|p| p["spec"]["hostNetwork"] = json!(true)),
-            edited(|p| p["spec"]["securityContext"]["runAsUser"] = json!(1)),
-            edited(|p| p["spec"]["runtimeClassName"] = json!("runc")),
-            edited(|p| p["metadata"]["namespace"] = json!("other")),
-            edited(|p| p["metadata"]["annotations"]["x"] = json!("y")),
-            edited(|p| drop(p["spec"].as_object_mut().unwrap().remove("securityContext"))),
-            format!("{TEMPLATE} x"),
-            "{}".to_owned(),
-            String::new(),
-        ];
-        for served in &refused {
-            let err = check_served(served).unwrap_err().to_string();
-            assert!(err.contains("upgrade triton"), "{served}: {err}");
-        }
-    }
-
-    #[tokio::test]
-    async fn the_template_of_the_api_is_checked_and_never_rendered() {
-        use axum::{Json, routing::get};
-        let serve = async |template: String| {
-            let body = serde_json::json!({ "template": template });
-            let app = axum::Router::new().route("/v1/pod-template", get(|| async { Json(body) }));
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-            let token = crate::machine::config::Token::new("tok-1").unwrap();
-            Client::new(&format!("http://{addr}"), token).unwrap()
-        };
-        check_api(&serve(TEMPLATE.to_owned()).await).await.unwrap();
-        let command = edited(|p| p["spec"]["containers"][0]["command"] = serde_json::json!(["x"]));
-        let err = check_api(&serve(command).await).await.unwrap_err();
-        assert!(err.to_string().contains("upgrade triton"), "{err}");
-        // The rendered Pod comes from the CLI's template: it has one container and no command.
+    fn the_rendered_pod_comes_from_the_compiled_template() {
+        // One container and no command: the Pod that genpolicy writes the policy for.
         let pod: serde_json::Value = serde_json::from_str(&fill(&values()).unwrap()).unwrap();
         let containers = pod["spec"]["containers"].as_array().unwrap();
         assert_eq!(containers.len(), 1);
