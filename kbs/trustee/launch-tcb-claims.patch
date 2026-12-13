@@ -1,0 +1,40 @@
+verifier: add the launch TCB to the SNP claims
+
+Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b).
+
+The SNP claims carry the reported TCB only. A guest that was launched under
+older firmware reports the newer TCB after a firmware update. A policy that
+needs the firmware at launch has nothing to check.
+
+`parse_tee_evidence` adds `launch_tcb_bootloader`, `launch_tcb_tee`,
+`launch_tcb_snp` and `launch_tcb_microcode` from the signed report, next to
+the `reported_tcb_*` claims.
+
+diff --git a/deps/verifier/src/snp/mod.rs b/deps/verifier/src/snp/mod.rs
+index 5e67634..dc2b063 100644
+--- a/deps/verifier/src/snp/mod.rs
++++ b/deps/verifier/src/snp/mod.rs
+@@ -648,6 +648,10 @@ pub(crate) fn parse_tee_evidence(report: &AttestationReport) -> TeeEvidenceParse
+         "reported_tcb_tee": report.reported_tcb.tee,
+         "reported_tcb_snp": report.reported_tcb.snp,
+         "reported_tcb_microcode": report.reported_tcb.microcode,
++        "launch_tcb_bootloader": report.launch_tcb.bootloader,
++        "launch_tcb_tee": report.launch_tcb.tee,
++        "launch_tcb_snp": report.launch_tcb.snp,
++        "launch_tcb_microcode": report.launch_tcb.microcode,
+ 
+         // platform info
+         "platform_tsme_enabled": report.plat_info.tsme_enabled(),
+@@ -1117,6 +1121,12 @@ mod tests {
+             "chip_id should only contain hex digits"
+         );
+ 
++        // The launch TCB is reported next to the reported TCB
++        assert_eq!(
++            claims.get("launch_tcb_snp").and_then(|v| v.as_u64()),
++            Some(attestation_report.launch_tcb.snp as u64)
++        );
++
+         // Verify we can decode them back to bytes (confirms valid hex encoding)
+         hex::decode(measurement).expect("measurement should be valid hex");
+         hex::decode(report_data).expect("report_data should be valid hex");

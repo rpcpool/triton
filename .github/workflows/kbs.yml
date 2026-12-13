@@ -163,19 +163,19 @@ jobs:
           git -C trustee checkout -q FETCH_HEAD
           # The patches are the pinned files, there is no other, and they apply to the pinned commit.
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch)"
+          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch)"
           echo "$pinned" | sha256sum -c -
           test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}')"
           grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
           grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
           test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
-          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 2
+          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 3
           touched=
           for patch in $(echo "$pinned" | awk '{print $2}'); do
             git -C trustee apply --check "../$patch"
             touched="$touched$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')"
           done
-          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs "
+          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs "
           ls trustee/attestation-service/src/ear_token/*.rego
           if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
@@ -184,7 +184,7 @@ jobs:
   trustee-patch:
     name: Patched Trustee token signer tests
     # The Nix build of Trustee runs no tests. This job runs the broker tests of the patched source,
-    # so a real ES384 token from a P-384 signer is issued and verified, and the LocalFs tests.
+    # so a real ES384 token from a P-384 signer is issued and verified, the LocalFs tests and the SNP claims test.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -199,7 +199,7 @@ jobs:
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 2
+          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 3
           echo "$pinned" | sha256sum -c -
           git init -q trustee
           for attempt in 1 2 3; do
@@ -232,6 +232,17 @@ jobs:
           grep -Fx 'test local_fs::tests::test_local_fs_ignores_a_leftover_value_tmp ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_delete_retries_a_failed_sync ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
+
+      - name: Run the SNP claims test
+        # The feature set is the one the image builds the AS with. The claims hold the launch TCB.
+        working-directory: trustee
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          grep -c 'report\.launch_tcb\.' deps/verifier/src/snp/mod.rs | grep -Fx 4
+          cargo test --locked -p verifier --no-default-features --features snp-verifier --lib snp::tests 2>&1 | tee snp-claims-tests.log
+          grep -Fx 'test snp::tests::test_hex_encoding_in_parsed_claims ... ok' snp-claims-tests.log
 
   plan:
     name: Plan parts
@@ -906,7 +917,8 @@ jobs:
             grep -Fx "triton-kbs-keyd: test: the writer restarted and lists Trustee's store" console.log
             # The AS holds the P-384 token key for ES384. The KBS takes its tokens under ES384 alone.
             grep -Fx 'triton-kbs-keyd: test: the AS signs ES384 with the P-384 token key alone' console.log
-            for line in 'a foreign signer: 401' 'a signer on another curve: 401' 'the token key under another algorithm: 401' 'another owner: 403' 'the owner: 404'; do
+            for line in 'a foreign signer: 401' 'a signer on another curve: 401' 'the token key under another algorithm: 401' 'another owner: 403' \
+              'a guest launched below the floor: 403' 'a guest without a launch TCB: 403' 'the owner: 404'; do
               grep -Fx "triton-kbs-keyd: test: resource with a token from $line" console.log
             done
             # The writer's secret through Trustee's policy, with tokens shaped as the AS issues them.

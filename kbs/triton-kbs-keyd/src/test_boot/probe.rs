@@ -470,6 +470,18 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let forged = token::self_signed(&forged_key, keys.epoch)?;
     let other = "00000000-0000-4000-8000-000000000001";
     let ours = |alg, claim_owner| mint(&keys.token, &trusted, &ear(claim_owner)?, alg);
+    // The owner's claims with a firmware at launch below the floor, and with no launch TCB.
+    let launched = |low: bool| {
+        let mut claims = ear(owner)?;
+        let snp = &mut claims["submods"]["cpu0"]["ear_attester_claims"]["claims"];
+        let floor = snp["launch_tcb_bootloader"].as_u64().unwrap_or(0);
+        match (low, snp.as_object_mut()) {
+            (true, _) => snp["launch_tcb_bootloader"] = serde_json::json!(floor.saturating_sub(1)),
+            (false, Some(snp)) => snp.retain(|k, _| !k.starts_with("launch_tcb_")),
+            (false, None) => {}
+        }
+        mint(&keys.token, &trusted, &claims, "ES384")
+    };
     for (what, jwt, want) in [
         (
             "a foreign signer",
@@ -487,6 +499,8 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
             401,
         ),
         ("another owner", ours("ES384", other)?, 403),
+        ("a guest launched below the floor", launched(true)?, 403),
+        ("a guest without a launch TCB", launched(false)?, 403),
         ("the owner", ours("ES384", owner)?, 404),
     ] {
         let bearer = format!("Bearer {jwt}");
@@ -663,6 +677,10 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
                 "reported_tcb_tee": f.tee,
                 "reported_tcb_snp": f.snp,
                 "reported_tcb_microcode": f.microcode,
+                "launch_tcb_bootloader": f.bootloader,
+                "launch_tcb_tee": f.tee,
+                "launch_tcb_snp": f.snp,
+                "launch_tcb_microcode": f.microcode,
             }},
             "ear_verifier_claims": {"init_data": {"triton.owner": owner}},
         }},

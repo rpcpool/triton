@@ -46,6 +46,10 @@ fn claims(generation: &str, product: Product) -> Value {
                         "reported_tcb_tee": f.tee,
                         "reported_tcb_snp": f.snp,
                         "reported_tcb_microcode": f.microcode,
+                        "launch_tcb_bootloader": f.bootloader,
+                        "launch_tcb_tee": f.tee,
+                        "launch_tcb_snp": f.snp,
+                        "launch_tcb_microcode": f.microcode,
                         "platform_tsme_enabled": false,
                         "platform_smt_enabled": true,
                         "measurement": measurement(),
@@ -230,6 +234,61 @@ fn a_tcb_below_the_generation_floor_is_denied() {
     let mut c = genoa();
     snp(&mut c)["reported_tcb_bootloader"] = json!(turin.bootloader);
     assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+/// The firmware at launch meets the floor too. A guest that was launched below the floor is
+/// denied when its reported TCB is at the floor or above it.
+#[test]
+fn a_launch_tcb_below_the_generation_floor_is_denied() {
+    let path = [OWNER, "registry", "auth"];
+    for (generation, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
+        assert!(allow(&claims(generation, product), &path), "{generation}");
+        for part in ["bootloader", "tee", "snp", "microcode"] {
+            let (launch, reported) = (format!("launch_tcb_{part}"), format!("reported_tcb_{part}"));
+            let mut c = claims(generation, product);
+            let v = snp(&mut c)[&launch].as_u64().unwrap();
+            snp(&mut c)[&launch] = json!(v + 1);
+            assert!(allow(&c, &path), "{generation} {launch}");
+            // The claim is a number. An absent one, a string or any other value fails.
+            for bad in [
+                json!(v.to_string()),
+                json!("999"),
+                json!(null),
+                json!(true),
+                json!([v]),
+                json!({}),
+            ] {
+                for key in [&launch, &reported] {
+                    let mut c = claims(generation, product);
+                    snp(&mut c)[key] = bad.clone();
+                    assert!(!allow(&c, &path), "{generation} {key} {bad}");
+                }
+            }
+            let mut c = claims(generation, product);
+            snp(&mut c).as_object_mut().unwrap().remove(&launch);
+            assert!(!allow(&c, &path), "{generation} {launch} absent");
+            if v == 0 {
+                continue;
+            }
+            let mut c = claims(generation, product);
+            snp(&mut c)[&launch] = json!(v - 1);
+            assert!(!allow(&c, &path), "{generation} {launch}");
+            snp(&mut c)[&reported] = json!(v + 10);
+            assert!(!allow(&c, &path), "{generation} {launch} after an update");
+        }
+    }
+    // No launch claim at all, as an AS without the claims issues them.
+    let mut c = genoa();
+    snp(&mut c)
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| !k.starts_with("launch_tcb_"));
+    assert!(!allow(&c, &path));
+    // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
+    let turin = tcb::guest_floor(Product::Turin);
+    let mut c = genoa();
+    snp(&mut c)["launch_tcb_bootloader"] = json!(turin.bootloader);
+    assert!(!allow(&c, &path));
 }
 
 #[test]
