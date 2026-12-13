@@ -44,6 +44,14 @@ pub fn default_dir() -> anyhow::Result<PathBuf> {
         .join("kbs-releases"))
 }
 
+/// The release folder: `dir`, or [`default_dir`] when it is unset or empty.
+pub fn dir_or_default(dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+    match dir.filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => Ok(d.to_owned()),
+        None => default_dir(),
+    }
+}
+
 /// One allowed MEASUREMENT: the release that publishes it and the CPU product it runs on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Measured {
@@ -286,6 +294,17 @@ fn verifies(folder: &Path, tag: &str, root: &TrustedRoot) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_empty_folder_value_is_the_default_folder() {
+        let default = default_dir().unwrap();
+        assert_eq!(dir_or_default(None).unwrap(), default);
+        assert_eq!(dir_or_default(Some(Path::new(""))).unwrap(), default);
+        assert_eq!(
+            dir_or_default(Some(Path::new("/m"))).unwrap(),
+            Path::new("/m")
+        );
+    }
+
     use super::*;
     use sha2::Sha256;
     use triton_attest::testing;
