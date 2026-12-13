@@ -28,6 +28,9 @@ getrandom = "0.3"
 hex = "0.4"
 humantime = "2"
 jsonwebtoken = { version = "10", default-features = false }
+# The OS credential store: Keychain, Windows Credential Manager, or Secret Service in pure Rust.
+keyring = "4"
+keyring-core = "1"
 p384 = { version = "0.14", features = ["ecdsa", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

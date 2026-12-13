@@ -1,0 +1,747 @@
+//! Where this computer keeps image keys: the OS credential store, or a 0600 file at
+//! `image-keys/<owner>/<tag>.key`. `image-keys/<owner>/index.json` names the keys in the
+//! credential store, because not every credential store can list its entries.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use triton_machine_image::encrypt::Kek;
+use zeroize::Zeroizing;
+
+use super::{key_path, read_key};
+
+/// The credential store service name. The account is `<owner>/<tag>`.
+pub const SERVICE: &str = "triton-image-key";
+/// The longest wait for one credential store call, unlock prompt included.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// A failed store call. `Unavailable` means the store cannot work on this computer.
+#[derive(Debug)]
+pub enum StoreError {
+    Unavailable(String),
+    Fatal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for StoreError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Fatal(e)
+    }
+}
+
+/// One place that holds image keys.
+pub trait KeyStore: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn get(&self, owner: &str, tag: &str) -> Result<Option<Kek>, StoreError>;
+    fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError>;
+}
+
+/// Which store a command uses. `auto` uses the OS credential store, or a file without one.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Auto,
+    Keyring,
+    File,
+}
+
+/// Key files with mode 0600 under `root`.
+pub struct FileStore {
+    root: PathBuf,
+}
+
+impl FileStore {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    pub fn path(&self, owner: &str, tag: &str) -> anyhow::Result<PathBuf> {
+        key_path(&self.root, owner, tag)
+    }
+}
+
+impl KeyStore for FileStore {
+    fn name(&self) -> &'static str {
+        "file"
+    }
+
+    fn get(&self, owner: &str, tag: &str) -> Result<Option<Kek>, StoreError> {
+        let path = self.path(owner, tag)?;
+        match path.try_exists() {
+            Ok(true) => Ok(Some(read_key(&path)?)),
+            Ok(false) => Ok(None),
+            Err(e) => Err(anyhow!(e)
+                .context(format!("check {}", path.display()))
+                .into()),
+        }
+    }
+
+    fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
+        let path = self.path(owner, tag)?;
+        let kept = save_new(&path, kek)?;
+        if kept.as_bytes() != kek.as_bytes() {
+            return Err(anyhow!("{} already holds another image key", path.display()).into());
+        }
+        Ok(())
+    }
+}
+
+/// Saves `kek` at `path` with mode 0600. An existing file wins: its key comes back instead.
+pub(super) fn save_new(path: &Path, kek: &Kek) -> anyhow::Result<Kek> {
+    let dir = path.parent().context("the key path has no folder")?;
+    crate::machine::store::create_private_dir(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create a file in {}", dir.display()))?;
+    tmp.write_all(kek.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    match tmp.persist_noclobber(path) {
+        Ok(_) => Ok(Kek::from_slice(kek.as_bytes())?),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => read_key(path),
+        Err(e) => Err(e.error).with_context(|| format!("write {}", path.display())),
+    }
+}
+
+type Open = dyn Fn(&str, &str) -> keyring_core::Result<keyring_core::Entry> + Send + Sync;
+
+/// The OS credential store through the `keyring` crate. The key is stored as padded base64.
+pub struct KeyringStore {
+    open: Arc<Open>,
+    /// Set after the first call that reached the store. Later failures are fatal.
+    reached: AtomicBool,
+    wait: Duration,
+}
+
+impl KeyringStore {
+    /// Keychain on macOS, Credential Manager on Windows, Secret Service elsewhere.
+    pub fn os() -> Self {
+        Self::with(
+            Arc::new(|s, a| keyring::Entry::new(s, a).map(|e| e.inner)),
+            WAIT,
+        )
+    }
+
+    fn with(open: Arc<Open>, wait: Duration) -> Self {
+        Self {
+            open,
+            reached: AtomicBool::new(false),
+            wait,
+        }
+    }
+
+    /// Runs `f` on its own thread: a Secret Service can block without end on an unlock prompt.
+    fn call<T: Send + 'static>(
+        &self,
+        owner: &str,
+        tag: &str,
+        f: impl FnOnce(&keyring_core::Entry) -> keyring_core::Result<T> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let (open, account) = (self.open.clone(), format!("{owner}/{tag}"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open(SERVICE, &account).and_then(|e| f(&e)));
+        });
+        let result = match rx.recv_timeout(self.wait) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(StoreError::Fatal(anyhow!(
+                    "the OS credential store gave no answer in {} seconds. Unlock it and run the \
+                     command again, or pass --image-key-store file",
+                    self.wait.as_secs()
+                )));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(StoreError::Fatal(anyhow!(
+                    "the OS credential store call stopped"
+                )));
+            }
+        };
+        match result {
+            Ok(v) => {
+                self.reached.store(true, Ordering::Relaxed);
+                Ok(v)
+            }
+            Err(e) => Err(self.classify(e)),
+        }
+    }
+
+    fn classify(&self, e: keyring_core::Error) -> StoreError {
+        use keyring_core::Error as E;
+        let first = !self.reached.load(Ordering::Relaxed);
+        match e {
+            E::NoDefaultStore | E::PlatformFailure(_) | E::NoStorageAccess(_) if first => {
+                StoreError::Unavailable(e.to_string())
+            }
+            // Display only: the Debug form of some variants holds the stored bytes.
+            e => StoreError::Fatal(anyhow!("the OS credential store failed: {e}")),
+        }
+    }
+}
+
+impl KeyStore for KeyringStore {
+    fn name(&self) -> &'static str {
+        "keyring"
+    }
+
+    fn get(&self, owner: &str, tag: &str) -> Result<Option<Kek>, StoreError> {
+        let text = self.call(owner, tag, |e| match e.get_password() {
+            Ok(s) => Ok(Some(Zeroizing::new(s))),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e),
+        })?;
+        let Some(text) = text else { return Ok(None) };
+        let bytes = Zeroizing::new(STANDARD.decode(text.as_bytes()).unwrap_or_default());
+        match Kek::from_slice(&bytes) {
+            Ok(kek) => Ok(Some(kek)),
+            Err(_) => Err(StoreError::Fatal(anyhow!(
+                "the OS credential store entry {SERVICE} {owner}/{tag} is no base64 image key of \
+                 {} bytes",
+                Kek::LEN
+            ))),
+        }
+    }
+
+    fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
+        let text = Zeroizing::new(STANDARD.encode(kek.as_bytes()));
+        self.call(owner, tag, move |e| e.set_password(&text))
+    }
+}
+
+/// Where a key is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Keyring,
+    File(PathBuf),
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Place::Keyring => f.write_str("in the OS credential store"),
+            Place::File(p) => write!(f, "at {}", p.display()),
+        }
+    }
+}
+
+type Warn = dyn Fn(&str) + Send + Sync;
+
+/// The stores of one command, chosen by [`Mode`]. Callers hold the owner lock.
+pub struct Keys {
+    mode: Mode,
+    root: PathBuf,
+    keyring: Box<dyn KeyStore>,
+    file: FileStore,
+    warn: Box<Warn>,
+    /// Set when the keyring was unavailable in `auto` mode.
+    no_keyring: AtomicBool,
+}
+
+impl Keys {
+    /// The stores for a command, with warnings on stderr.
+    pub fn os(root: PathBuf, mode: Mode) -> Self {
+        let warn = Box::new(|w: &str| eprintln!("warning: {w}"));
+        Self::new(root, mode, Box::new(KeyringStore::os()), warn)
+    }
+
+    pub fn new(root: PathBuf, mode: Mode, keyring: Box<dyn KeyStore>, warn: Box<Warn>) -> Self {
+        Self {
+            mode,
+            file: FileStore::new(root.clone()),
+            root,
+            keyring,
+            warn,
+            no_keyring: AtomicBool::new(false),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Asks the keyring. `None` means use the file store.
+    fn keyring_get(&self, owner: &str, tag: &str) -> anyhow::Result<Option<Option<Kek>>> {
+        if self.mode == Mode::File || self.no_keyring.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        match self.keyring.get(owner, tag) {
+            Ok(k) => Ok(Some(k)),
+            Err(StoreError::Unavailable(why)) => self.unavailable(why).map(|()| None),
+            Err(StoreError::Fatal(e)) => Err(e),
+        }
+    }
+
+    fn unavailable(&self, why: String) -> anyhow::Result<()> {
+        if self.mode == Mode::Keyring {
+            bail!(
+                "the OS credential store is unavailable, and --image-key-store keyring needs it: {why}"
+            );
+        }
+        self.no_keyring.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The local key of `owner` and `tag`: from the keyring first, then from the key file.
+    pub fn get(&self, owner: &str, tag: &str) -> anyhow::Result<Option<(Kek, Place)>> {
+        match self.keyring_get(owner, tag)? {
+            Some(Some(kek)) => {
+                index::set(&self.root, owner, tag, Some(self.keyring.name()))?;
+                return Ok(Some((kek, Place::Keyring)));
+            }
+            Some(None) => {
+                index::set(&self.root, owner, tag, None)?;
+                if self.mode == Mode::Keyring {
+                    return Ok(None);
+                }
+            }
+            None => {}
+        }
+        let path = self.file.path(owner, tag)?;
+        Ok(self
+            .file
+            .get(owner, tag)
+            .map_err(fatal)?
+            .map(|k| (k, Place::File(path))))
+    }
+
+    /// Saves a new key: in the keyring, or in a file with a warning when no keyring works.
+    pub fn put(&self, owner: &str, tag: &str, kek: &Kek) -> anyhow::Result<Place> {
+        let use_keyring = self.mode != Mode::File && !self.no_keyring.load(Ordering::Relaxed);
+        if use_keyring {
+            match self.keyring.put(owner, tag, kek) {
+                Ok(()) => return self.check_saved(owner, tag, kek),
+                Err(StoreError::Unavailable(why)) => self.unavailable(why)?,
+                Err(StoreError::Fatal(e)) => return Err(e),
+            }
+        }
+        let path = self.file.path(owner, tag)?;
+        if self.mode == Mode::Auto {
+            (self.warn)(&format!(
+                "no OS credential store is available, so the image key is stored unencrypted at {}",
+                path.display()
+            ));
+        }
+        self.file.put(owner, tag, kek).map_err(fatal)?;
+        Ok(Place::File(path))
+    }
+
+    /// Reads a new keyring entry back before anything relies on it.
+    fn check_saved(&self, owner: &str, tag: &str, kek: &Kek) -> anyhow::Result<Place> {
+        let back = self.keyring.get(owner, tag).map_err(fatal);
+        let back = back.context("read the new image key back from the OS credential store")?;
+        if back.is_none_or(|b| b.as_bytes() != kek.as_bytes()) {
+            bail!(
+                "the OS credential store returned another value for the new image key {owner}/{tag}"
+            );
+        }
+        index::set(&self.root, owner, tag, Some(self.keyring.name()))?;
+        Ok(Place::Keyring)
+    }
+
+    /// The local key tags of `owner` and the store of each. A keyring entry wins over a file.
+    pub fn tags(&self, owner: &str) -> anyhow::Result<BTreeMap<String, &'static str>> {
+        let mut tags: BTreeMap<String, &'static str> = BTreeMap::new();
+        if self.mode != Mode::Keyring {
+            for tag in super::local_tags(&self.root, owner)? {
+                tags.insert(tag, self.file.name());
+            }
+        }
+        let name = self.keyring.name();
+        if self.mode == Mode::File {
+            return Ok(tags);
+        }
+        for (tag, _) in index::read(&self.root, owner)?
+            .keys
+            .into_iter()
+            .filter(|(_, s)| s == name)
+        {
+            match self.keyring_get(owner, &tag)? {
+                Some(Some(_)) => {
+                    tags.insert(tag, name);
+                }
+                Some(None) => index::set(&self.root, owner, &tag, None)?,
+                None => {
+                    (self.warn)(
+                        "the OS credential store is unavailable, so this list leaves out the keys in it",
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(tags)
+    }
+}
+
+fn fatal(e: StoreError) -> anyhow::Error {
+    match e {
+        StoreError::Fatal(e) => e,
+        StoreError::Unavailable(why) => anyhow!("the key store is unavailable: {why}"),
+    }
+}
+
+/// `image-keys/<owner>/index.json`: the tags whose key is in a store that cannot list them.
+mod index {
+    use super::*;
+
+    #[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Index {
+        /// Tag to store name.
+        pub keys: BTreeMap<String, String>,
+    }
+
+    fn path(root: &Path, owner: &str) -> anyhow::Result<PathBuf> {
+        anyhow::ensure!(
+            crate::kbs::write::valid_owner(owner),
+            "owner {owner:?} is not a valid account ID"
+        );
+        Ok(root.join(owner).join("index.json"))
+    }
+
+    pub fn read(root: &Path, owner: &str) -> anyhow::Result<Index> {
+        let path = path(root, owner)?;
+        match std::fs::read(&path) {
+            Ok(b) => {
+                serde_json::from_slice(&b).with_context(|| format!("parse {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Index::default()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// Records `tag` as held by `store`, or drops it. Writes only on a change.
+    pub fn set(root: &Path, owner: &str, tag: &str, store: Option<&str>) -> anyhow::Result<()> {
+        let mut index = read(root, owner)?;
+        let changed = match store {
+            Some(s) => index.keys.insert(tag.to_owned(), s.to_owned()).as_deref() != Some(s),
+            None => index.keys.remove(tag).is_some(),
+        };
+        if !changed {
+            return Ok(());
+        }
+        let path = path(root, owner)?;
+        let dir = path.parent().context("the index path has no folder")?;
+        crate::machine::store::create_private_dir(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            .with_context(|| format!("create a file in {}", dir.display()))?;
+        serde_json::to_writer_pretty(&mut tmp, &index)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path)
+            .with_context(|| format!("write {}", path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    pub const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+
+    /// An in-memory keyring that can fail on demand.
+    #[derive(Default)]
+    pub struct Fake {
+        pub keys: Mutex<BTreeMap<String, [u8; 32]>>,
+        pub unavailable: bool,
+        pub fail_get: Mutex<Option<StoreError>>,
+        /// Read back this value instead of the stored one.
+        pub read_back: Mutex<Option<[u8; 32]>>,
+    }
+
+    impl KeyStore for Arc<Fake> {
+        fn name(&self) -> &'static str {
+            "keyring"
+        }
+
+        fn get(&self, owner: &str, tag: &str) -> Result<Option<Kek>, StoreError> {
+            if self.unavailable {
+                return Err(StoreError::Unavailable("no bus".into()));
+            }
+            if let Some(e) = self.fail_get.lock().unwrap().take() {
+                return Err(e);
+            }
+            if let Some(b) = self.read_back.lock().unwrap().take() {
+                return Ok(Some(Kek::from_slice(&b).unwrap()));
+            }
+            let keys = self.keys.lock().unwrap();
+            Ok(keys
+                .get(&format!("{owner}/{tag}"))
+                .map(|b| Kek::from_slice(b).unwrap()))
+        }
+
+        fn put(&self, owner: &str, tag: &str, kek: &Kek) -> Result<(), StoreError> {
+            if self.unavailable {
+                return Err(StoreError::Unavailable("no bus".into()));
+            }
+            let mut keys = self.keys.lock().unwrap();
+            keys.insert(format!("{owner}/{tag}"), *kek.as_bytes());
+            Ok(())
+        }
+    }
+
+    pub type Warnings = Arc<Mutex<Vec<String>>>;
+
+    pub fn keys(root: &Path, mode: Mode, fake: &Arc<Fake>) -> (Keys, Warnings) {
+        let warnings = Warnings::default();
+        let w = warnings.clone();
+        let warn = Box::new(move |s: &str| w.lock().unwrap().push(s.to_owned()));
+        let keys = Keys::new(root.to_owned(), mode, Box::new(fake.clone()), warn);
+        (keys, warnings)
+    }
+
+    fn kek(b: u8) -> Kek {
+        Kek::from_slice(&[b; 32]).unwrap()
+    }
+
+    #[test]
+    fn the_keyring_comes_first() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/default"), [1; 32]);
+        save_new(&key_path(root.path(), A, "default").unwrap(), &kek(2)).unwrap();
+        let (keys, warnings) = keys(root.path(), Mode::Auto, &fake);
+        let (k, place) = keys.get(A, "default").unwrap().unwrap();
+        assert_eq!((k.as_bytes(), place), (&[1; 32], Place::Keyring));
+        assert!(warnings.lock().unwrap().is_empty());
+        let index = index::read(root.path(), A).unwrap();
+        assert_eq!(index.keys["default"], "keyring");
+    }
+
+    #[test]
+    fn a_key_file_is_used_when_the_keyring_has_no_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let path = key_path(root.path(), A, "default").unwrap();
+        save_new(&path, &kek(2)).unwrap();
+        let (keys, warnings) = keys(root.path(), Mode::Auto, &fake);
+        let (k, place) = keys.get(A, "default").unwrap().unwrap();
+        assert_eq!((k.as_bytes(), place), (&[2; 32], Place::File(path)));
+        assert!(warnings.lock().unwrap().is_empty());
+        // The file stays, and nothing moves into the keyring.
+        assert!(fake.keys.lock().unwrap().is_empty());
+        assert!(keys.get(A, "other").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_new_key_goes_to_the_keyring_and_is_read_back() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = keys(root.path(), Mode::Auto, &fake);
+        assert_eq!(keys.put(A, "v2", &kek(3)).unwrap(), Place::Keyring);
+        assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/v2")], [3; 32]);
+        assert!(!key_path(root.path(), A, "v2").unwrap().exists());
+        assert!(warnings.lock().unwrap().is_empty());
+        assert_eq!(keys.tags(A).unwrap()["v2"], "keyring");
+    }
+
+    #[test]
+    fn without_a_keyring_a_new_key_goes_to_a_file_with_one_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        let (keys, warnings) = keys(root.path(), Mode::Auto, &fake);
+        assert!(keys.get(A, "default").unwrap().is_none());
+        let path = key_path(root.path(), A, "default").unwrap();
+        assert_eq!(
+            keys.put(A, "default", &kek(4)).unwrap(),
+            Place::File(path.clone())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), vec![4; 32]);
+        let warnings = warnings.lock().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("unencrypted")
+                && warnings[0].contains(&path.display().to_string())
+        );
+    }
+
+    #[test]
+    fn a_forced_keyring_never_falls_back() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        save_new(&key_path(root.path(), A, "default").unwrap(), &kek(2)).unwrap();
+        let (keys, _) = keys(root.path(), Mode::Keyring, &fake);
+        let e = keys.get(A, "default").err().unwrap().to_string();
+        assert!(e.contains("unavailable"), "{e}");
+        assert!(keys.put(A, "v2", &kek(5)).is_err());
+        assert!(!key_path(root.path(), A, "v2").unwrap().exists());
+    }
+
+    #[test]
+    fn file_mode_never_asks_the_keyring() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/default"), [1; 32]);
+        let (keys, warnings) = keys(root.path(), Mode::File, &fake);
+        index::set(root.path(), A, "default", Some("keyring")).unwrap();
+        assert!(keys.get(A, "default").unwrap().is_none());
+        assert!(keys.tags(A).unwrap().is_empty());
+        let path = key_path(root.path(), A, "default").unwrap();
+        assert_eq!(keys.put(A, "default", &kek(6)).unwrap(), Place::File(path));
+        assert!(warnings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_keyring_error_is_fatal() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        save_new(&key_path(root.path(), A, "default").unwrap(), &kek(2)).unwrap();
+        *fake.fail_get.lock().unwrap() = Some(StoreError::Fatal(anyhow!("ambiguous")));
+        let (keys, _) = keys(root.path(), Mode::Auto, &fake);
+        let e = keys.get(A, "default").err().unwrap().to_string();
+        assert!(e.contains("ambiguous"), "{e}");
+    }
+
+    #[test]
+    fn a_read_back_mismatch_is_fatal() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        *fake.read_back.lock().unwrap() = Some([9; 32]);
+        let (keys, _) = keys(root.path(), Mode::Auto, &fake);
+        assert!(keys.put(A, "default", &kek(7)).is_err());
+        assert!(!key_path(root.path(), A, "default").unwrap().exists());
+        // A failed read-back is fatal too, never a fallback to a file.
+        *fake.fail_get.lock().unwrap() = Some(StoreError::Unavailable("locked".into()));
+        assert!(keys.put(A, "v2", &kek(7)).is_err());
+        assert!(!key_path(root.path(), A, "v2").unwrap().exists());
+    }
+
+    #[test]
+    fn the_index_drops_entries_the_keyring_lost() {
+        let root = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = keys(root.path(), Mode::Auto, &fake);
+        keys.put(A, "gone", &kek(1)).unwrap();
+        keys.put(A, "kept", &kek(2)).unwrap();
+        fake.keys.lock().unwrap().remove(&format!("{A}/gone"));
+        let tags: Vec<_> = keys.tags(A).unwrap().into_iter().collect();
+        assert_eq!(tags, [("kept".to_owned(), "keyring")]);
+        let index = index::read(root.path(), A).unwrap();
+        assert_eq!(index.keys.keys().collect::<Vec<_>>(), ["kept"]);
+    }
+
+    #[test]
+    fn list_leaves_out_keyring_keys_when_the_keyring_is_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        index::set(root.path(), A, "remote", Some("keyring")).unwrap();
+        save_new(&key_path(root.path(), A, "local").unwrap(), &kek(1)).unwrap();
+        let fake = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        let (keys, warnings) = keys(root.path(), Mode::Auto, &fake);
+        let tags: Vec<_> = keys.tags(A).unwrap().into_iter().collect();
+        assert_eq!(tags, [("local".to_owned(), "file")]);
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+        // The index keeps the entry for a later run.
+        assert!(
+            index::read(root.path(), A)
+                .unwrap()
+                .keys
+                .contains_key("remote")
+        );
+    }
+
+    fn mock_keyring() -> (KeyringStore, Arc<keyring_core::mock::Store>) {
+        let store = keyring_core::mock::Store::new().unwrap();
+        let s = store.clone();
+        let open: Arc<Open> = Arc::new(move |svc, acct| {
+            let store: Arc<keyring_core::CredentialStore> = s.clone();
+            keyring_core::Entry::new_in_store(&store, svc, acct)
+        });
+        (KeyringStore::with(open, WAIT), store)
+    }
+
+    fn mock_entry(store: &Arc<keyring_core::mock::Store>, tag: &str) -> keyring_core::Entry {
+        let store: Arc<keyring_core::CredentialStore> = store.clone();
+        keyring_core::Entry::new_in_store(&store, SERVICE, &format!("{A}/{tag}")).unwrap()
+    }
+
+    fn fail_next(entry: &keyring_core::Entry, e: keyring_core::Error) {
+        let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
+        cred.set_error(e);
+    }
+
+    #[test]
+    fn the_keyring_adapter_stores_padded_base64() {
+        let (kr, store) = mock_keyring();
+        assert!(kr.get(A, "default").unwrap().is_none());
+        kr.put(A, "default", &kek(0xfb)).unwrap();
+        let text = mock_entry(&store, "default").get_password().unwrap();
+        assert_eq!(text, STANDARD.encode([0xfb; 32]));
+        assert!(text.ends_with('='));
+        assert_eq!(
+            kr.get(A, "default").unwrap().unwrap().as_bytes(),
+            &[0xfb; 32]
+        );
+        // A value of another length is an error, never a key.
+        mock_entry(&store, "short")
+            .set_password(&STANDARD.encode([1; 31]))
+            .unwrap();
+        mock_entry(&store, "junk")
+            .set_password("not base64!")
+            .unwrap();
+        for tag in ["short", "junk"] {
+            match kr.get(A, tag) {
+                Err(StoreError::Fatal(e)) => assert!(e.to_string().contains("base64"), "{e}"),
+                other => panic!("{tag}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyring_adapter_maps_errors() {
+        let (kr, store) = mock_keyring();
+        let platform = || keyring_core::Error::PlatformFailure("no bus".into());
+        // Before the store answers once, a platform failure means unavailable.
+        fail_next(&mock_entry(&store, "a"), platform());
+        assert!(matches!(kr.get(A, "a"), Err(StoreError::Unavailable(_))));
+        kr.get(A, "a").unwrap();
+        fail_next(&mock_entry(&store, "a"), platform());
+        assert!(matches!(kr.get(A, "a"), Err(StoreError::Fatal(_))));
+        // Ambiguous and malformed entries are fatal at any time.
+        let (kr, store) = mock_keyring();
+        fail_next(
+            &mock_entry(&store, "b"),
+            keyring_core::Error::BadEncoding(vec![1; 32]),
+        );
+        match kr.get(A, "b") {
+            Err(StoreError::Fatal(e)) => assert!(!format!("{e:?}").contains("[1, 1"), "{e:?}"),
+            other => panic!("{other:?}"),
+        }
+        fail_next(
+            &mock_entry(&store, "b"),
+            keyring_core::Error::Ambiguous(vec![]),
+        );
+        assert!(matches!(kr.get(A, "b"), Err(StoreError::Fatal(_))));
+    }
+
+    #[test]
+    fn a_silent_keyring_times_out() {
+        let open: Arc<Open> = Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_secs(5));
+            Err(keyring_core::Error::NoDefaultStore)
+        });
+        let kr = KeyringStore::with(open, Duration::from_millis(50));
+        match kr.get(A, "default") {
+            Err(StoreError::Fatal(e)) => assert!(e.to_string().contains("no answer"), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

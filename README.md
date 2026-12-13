@@ -51,9 +51,15 @@ triton machine image key list
 
 - The source is a local Docker image or an OCI layout. Run `docker pull` first to push a public image.
 - Push encrypts the layer contents. The manifest and the image config stay readable, including the entrypoint, the environment and the labels.
-- Your image key is 32 random bytes. Push creates it on first use and saves it at `~/.config/triton/image-keys/<account>/default.key` with mode 0600. It also stores it in the KBS at `kbs:///<account>/image-key/default`, where only attested machines read it.
-- The KBS never returns the key to the CLI, so keep the local file. Without it, new pushes need a new key: pass `--image-key <tag>` to start one. Images that you pushed before keep working.
-- `--image-key-file` (or `TRITON_IMAGE_KEY_FILE`) reads the key from another file, for CI. Push never replaces a key that the KBS already holds.
+- Your image key is 32 random bytes. The first push creates the key, saves it on your computer and uploads it to the KBS at `kbs:///<account>/image-key/default`.
+- Your computer keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux.
+- Without a credential store, as on a headless Linux server, push saves the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/default.key`. It prints a warning, because the file holds the key unencrypted.
+- `--image-key-store` (or `TRITON_IMAGE_KEY_STORE`) selects `auto`, `keyring` or `file`. `auto` is the default.
+- Later pushes reuse the saved key.
+- The KBS keeps its copy for your machines only and does not return it. Back up the saved key.
+- A push on a new computer stops when the KBS has the key and the computer has no copy. Then pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`). The file holds the 32 raw bytes with mode 0600. CI uses this flag too.
+- Or choose a new key name with `--image-key <name>`. Push then creates a new key with that name. Images that you pushed with the old key keep using the old key.
+- `triton machine image key list` shows each key name, where your computer stores the key, and whether the KBS has it.
 - The key goes to the KBS series that `--kbs-series` selects. Push again with another series to store the key there too.
 - Layers must be gzip or uncompressed. Rebuild zstd images with gzip layers.
 - A machine unpacks the image in guest memory, so guest memory bounds the image size.

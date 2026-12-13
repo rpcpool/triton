@@ -86,7 +86,8 @@ pub enum ImageCommand {
 
 #[derive(clap::Subcommand)]
 pub enum KeyCommand {
-    /// List your image key tags: on this computer, in the KBS, or both. Never the keys.
+    /// List your image key names, where this computer stores each key, and whether the KBS has it.
+    /// It never prints a key.
     #[command(visible_alias = "ls")]
     List(imagekey::ListArgs),
 }
@@ -179,11 +180,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             } else if keys.is_empty() {
                 println!("no image keys in KBS series {series} or on this computer");
             } else {
-                let yes = |b: bool| if b { "yes" } else { "no" };
-                println!("{:<24}  {:<5}  {:<3}  ID", "TAG", "LOCAL", "KBS");
+                println!("{:<24}  {:<7}  {:<3}  ID", "TAG", "STORE", "KBS");
                 for k in &keys {
-                    let (local, kbs) = (yes(k.local), yes(k.kbs));
-                    println!("{:<24}  {local:<5}  {kbs:<3}  {}", k.tag, k.id);
+                    let (store, kbs) = (k.store.unwrap_or("-"), if k.kbs { "yes" } else { "no" });
+                    println!("{:<24}  {store:<7}  {kbs:<3}  {}", k.tag, k.id);
                 }
             }
         }
