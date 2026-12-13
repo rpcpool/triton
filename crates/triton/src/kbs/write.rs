@@ -331,6 +331,18 @@ impl std::fmt::Display for Unconfirmed {
 
 impl std::error::Error for Unconfirmed {}
 
+/// The KBS answered 503 to a change: it had too many changes in flight and did nothing.
+#[derive(Debug)]
+pub struct Busy(String);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Busy {}
+
 /// A change that was sent and got no answer. The KBS can still apply it after this run.
 #[derive(Debug)]
 pub struct UnknownOutcome;
@@ -405,6 +417,14 @@ async fn check(
         StatusCode::BAD_GATEWAY => Err(Unconfirmed(format!(
             "{method} {what}: the KBS did not confirm the write; the value may or may not be \
              stored; run the command again"
+        ))
+        .into()),
+        StatusCode::SERVICE_UNAVAILABLE if method == Method::DELETE => Err(Busy(format!(
+            "{method} {what}: the KBS is busy and deleted nothing; run the command again"
+        ))
+        .into()),
+        StatusCode::SERVICE_UNAVAILABLE if method == Method::PUT => Err(Busy(format!(
+            "{method} {what}: the KBS is busy and stored nothing; run the command again"
         ))
         .into()),
         s => bail!("{method} {what}: the KBS answered with the unexpected status {s}"),
@@ -531,9 +551,11 @@ pub(crate) mod double {
     /// The PUTs that reached the double, as `(type, tag, value)`.
     pub(crate) type Puts = Arc<Mutex<Vec<(String, String, Vec<u8>)>>>;
 
-    /// The next PUTs that answer 502, whether such a PUT stores its value anyway, and every PUT.
+    /// The next PUTs that answer 502, whether such a PUT stores its value anyway, the next PUTs
+    /// that answer 503 and store nothing, and every PUT.
     #[derive(Clone, Default)]
     pub(crate) struct Faults {
+        pub(crate) busy: Arc<AtomicUsize>,
         pub(crate) bad_gateway: Arc<AtomicUsize>,
         pub(crate) lands: Arc<AtomicBool>,
         pub(crate) puts: Puts,
@@ -610,6 +632,12 @@ pub(crate) mod double {
                             return Err(StatusCode::PAYLOAD_TOO_LARGE);
                         }
                         let f = &d.faults;
+                        let busy = f
+                            .busy
+                            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+                        if busy.is_ok() {
+                            return Err(StatusCode::SERVICE_UNAVAILABLE);
+                        }
                         let put = (k.clone(), t.clone(), body.to_vec());
                         f.puts.lock().unwrap().push(put);
                         let mut store = d.store.lock().unwrap();
@@ -942,7 +970,20 @@ mod tests {
         assert!(e.to_string().contains("did not confirm the delete"), "{e}");
         let e = w.list(&t, A).await.unwrap_err();
         assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
-        for other in [400, 409, 412, 500, 503] {
+        // A 503 means nothing happened, for a PUT and for a DELETE.
+        let w = answering(503).await;
+        let e = put(&w).await.unwrap_err();
+        assert!(e.is::<Busy>() && !e.is::<Unconfirmed>(), "{e:#}");
+        assert!(e.to_string().contains("busy and stored nothing"), "{e}");
+        let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
+        assert!(e.is::<Busy>(), "{e:#}");
+        assert!(e.to_string().contains("busy and deleted nothing"), "{e}");
+        let e = w.list(&t, A).await.unwrap_err();
+        assert!(
+            !e.is::<Busy>() && e.to_string().contains("unexpected status"),
+            "{e:#}"
+        );
+        for other in [400, 409, 412, 500] {
             let e = put(&answering(other).await).await.unwrap_err().to_string();
             assert!(e.contains("unexpected status"), "{other}: {e}");
         }

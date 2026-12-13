@@ -780,6 +780,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_busy_kbs_gives_no_unknown_outcome_hint() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(G1).await;
+        let (writer, store, faults) = double::faulty_writer().await;
+        s.writer = writer;
+        faults.busy.store(1, Ordering::Release);
+        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("busy and stored nothing"), "{e}");
+        assert!(
+            !e.contains("triton secret ls") && !e.contains("unknown"),
+            "{e}"
+        );
+        assert!(store.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_reminder_stays_until_the_restore_is_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let (old, _) = session(G1).await;
