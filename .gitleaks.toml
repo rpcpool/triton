@@ -1,6 +1,7 @@
 # The golden ticket is signed by a fixed, public test key that only test builds trust.
 # The P-256 token is signed by a fixed, public test key that no build trusts.
 # A measurement key names a firmware, kernel and command line of the SNP check matrix.
+# The index test marks a key with a counting hex string as its fingerprint.
 [extend]
 useDefault = true
 
@@ -10,4 +11,7 @@ paths = [
     'kbs/triton-kbs-keyd/src/test_boot/p256-token\.jwt',
 ]
 regexTarget = "line"
-regexes = ['measurement-key=(ours|kata)/']
+regexes = [
+    'measurement-key=(ours|kata)/',
+    'mark_noted\(&key, "(0123456789abcdef|fedcba9876543210)"\)',
+]
