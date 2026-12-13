@@ -42,7 +42,7 @@ fn key() -> SigningKey {
 
 fn sign(key: &SigningKey, entry: &SuccessorEntry) -> Vec<u8> {
     let signature: Signature = key.sign(&entry.approval_message().unwrap());
-    signature.to_bytes().to_vec()
+    signature.normalize_s().to_bytes().to_vec()
 }
 
 #[test]
@@ -360,9 +360,31 @@ fn the_approval_covers_the_whole_entry() {
     // A signature over the bare entry, without the prefix, fails.
     let bare: Signature = key.sign(&e.canonical_json().unwrap());
     assert!(
-        e.verify_approval(key.verifying_key(), &bare.to_bytes())
+        e.verify_approval(key.verifying_key(), &bare.normalize_s().to_bytes())
             .is_err()
     );
+}
+
+#[test]
+fn an_approval_has_one_encoding() {
+    use p384::ecdsa::signature::Verifier as _;
+
+    let key = key();
+    let e = entry();
+    let low = Signature::from_slice(&sign(&key, &e)).unwrap();
+    let high = Signature::from_scalars(low.r(), -*low.s()).unwrap();
+    assert_ne!(low, high);
+    assert_eq!(high.normalize_s(), low);
+    // The other S is a valid ECDSA signature over the same bytes.
+    key.verifying_key()
+        .verify(&e.approval_message().unwrap(), &high)
+        .unwrap();
+    e.verify_approval(key.verifying_key(), &low.to_bytes())
+        .unwrap();
+    let err = e
+        .verify_approval(key.verifying_key(), &high.to_bytes())
+        .unwrap_err();
+    assert!(err.to_string().contains("high S"), "{err}");
 }
 
 #[test]

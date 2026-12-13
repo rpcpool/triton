@@ -24,7 +24,10 @@ pub const MAX_VALUE: usize = 64 * 1024;
 /// The most resources that one owner may store. A put of a new name beyond it gets 409.
 pub const MAX_RESOURCES_PER_OWNER: usize = 1000;
 /// The resource types that the writer accepts.
-pub const TYPES: [&str; 2] = ["registry", "secret"];
+pub const TYPES: [&str; 3] = [IMAGE_KEY, "registry", "secret"];
+/// The type of an image key. Its value is exactly [`IMAGE_KEY_LEN`] raw bytes.
+pub const IMAGE_KEY: &str = "image-key";
+pub const IMAGE_KEY_LEN: usize = 32;
 
 /// One resource: `kbs:///<owner>/<type>/<tag>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +45,27 @@ impl Resource {
             kind: kind.into(),
             tag: tag.into(),
         })
+    }
+
+    /// The longest value of the type: [`IMAGE_KEY_LEN`] for an image key, [`MAX_VALUE`] for the rest.
+    pub fn max_value(&self) -> usize {
+        match self.kind.as_str() {
+            IMAGE_KEY => IMAGE_KEY_LEN,
+            _ => MAX_VALUE,
+        }
+    }
+
+    /// The answer to a longer value: 400 for an image key, whose length is fixed, 413 for the rest.
+    fn too_long(&self) -> StatusCode {
+        match self.kind.as_str() {
+            IMAGE_KEY => StatusCode::BAD_REQUEST,
+            _ => StatusCode::PAYLOAD_TOO_LARGE,
+        }
+    }
+
+    /// True when a value of `len` bytes may be stored under this name.
+    pub fn value_len_ok(&self, len: usize) -> bool {
+        len > 0 && (self.kind != IMAGE_KEY || len == IMAGE_KEY_LEN)
     }
 
     /// A name from Trustee's list, `<owner>/<type>/<tag>`. `None` for any other name.
@@ -148,12 +172,18 @@ impl Default for Writes {
 impl Writes {
     pub const LOCKS: usize = 64;
 
-    /// The number of the lock that `owner` takes.
+    /// The number of the lock that `owner` takes. The hash key is random in each run, so no
+    /// account can choose a name that shares the lock of another one.
     pub fn lock_of(owner: &str) -> usize {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        owner.hash(&mut hasher);
-        (hasher.finish() % Self::LOCKS as u64) as usize
+        static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+            std::sync::OnceLock::new();
+        Self::lock_under(KEY.get_or_init(Default::default), owner)
+    }
+
+    /// The number of the lock that `owner` takes under the hash key `key`.
+    fn lock_under(key: &std::collections::hash_map::RandomState, owner: &str) -> usize {
+        use std::hash::BuildHasher as _;
+        (key.hash_one(owner) % Self::LOCKS as u64) as usize
     }
 
     /// The lock of one owner's puts and deletes.
@@ -572,24 +602,27 @@ async fn store(
         Ok(t) => t,
         Err(denied) => return denied.respond("put", &owner, Some(&resource)),
     };
-    let value = match to_bytes(body, MAX_VALUE).await {
-        Ok(v) if v.is_empty() => {
+    // A body that declares more than the cap of its type is refused unread. Any other body is
+    // read to the first frame that passes the cap.
+    let cap = resource.max_value();
+    let declared = headers.get(header::CONTENT_LENGTH);
+    let declared = declared.and_then(|n| n.to_str().ok()?.parse::<u64>().ok());
+    let read = match declared {
+        Some(n) if n > cap as u64 => None,
+        _ => to_bytes(body, cap).await.ok(),
+    };
+    let value = match read {
+        Some(v) if !resource.value_len_ok(v.len()) => {
             let s = StatusCode::BAD_REQUEST;
-            audit("put", &owner, Some(&resource), 0, &ticket.jti, None, s);
+            let jti = &ticket.jti;
+            audit("put", &owner, Some(&resource), v.len(), jti, None, s);
             return s.into_response();
         }
-        Ok(v) => v,
-        Err(_) => {
-            let s = StatusCode::PAYLOAD_TOO_LARGE;
-            audit(
-                "put",
-                &owner,
-                Some(&resource),
-                MAX_VALUE + 1,
-                &ticket.jti,
-                None,
-                s,
-            );
+        Some(v) => v,
+        None => {
+            let s = resource.too_long();
+            let jti = &ticket.jti;
+            audit("put", &owner, Some(&resource), cap + 1, jti, None, s);
             return s.into_response();
         }
     };
@@ -611,8 +644,13 @@ async fn store(
             Ok(false) => (StatusCode::CONFLICT, Some(Box::new("owner limit reached"))),
             Ok(true) => match app.trustee.put(&resource, value, now).await {
                 Ok(()) => {
+                    // Trustee's file reaches the disk before the name is listed or acknowledged.
                     let stored = resource.clone();
-                    match app.index(move |index| index.confirm(&stored)).await {
+                    let listed = move |index: &Index| {
+                        index.settle()?;
+                        index.confirm(&stored)
+                    };
+                    match app.index(listed).await {
                         Ok(()) => (StatusCode::NO_CONTENT, None),
                         Err(e) => index_failed(e),
                     }
@@ -659,8 +697,13 @@ async fn remove(
                 // marker stays as it is, so a stored name stays listed. A second delete ends it.
                 Ok(true) => match app.trustee.delete(&resource, now).await {
                     Ok(()) => {
+                        // The removal reaches the disk before the marker goes.
                         let marked = resource.clone();
-                        match app.index(move |index| index.unmark(&marked)).await {
+                        let unlisted = move |index: &Index| {
+                            index.settle()?;
+                            index.unmark(&marked)
+                        };
+                        match app.index(unlisted).await {
                             Ok(_) => (StatusCode::NO_CONTENT, None),
                             Err(e) => index_failed(e),
                         }

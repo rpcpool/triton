@@ -124,6 +124,7 @@ pub fn run(
             &state,
             adopt.as_ref().map(|a| &a.chain),
             &testing::roots(),
+            &crate::handoff::adopt::Approvers::of(&record.doc)?,
         )?;
         console!(
             "triton-kbs-keyd: generation {} with {} grants",
@@ -240,6 +241,7 @@ fn boot_once(
             &min,
             adopt,
             &testing::roots(),
+            &triton_attest::authority::known()?,
             series,
         )?,
     };

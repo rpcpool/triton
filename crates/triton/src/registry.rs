@@ -17,8 +17,9 @@ use crate::machine::api::{
     RegistryScope, RegistryToken,
 };
 use crate::machine::apicred::{ApiCredential, authority, same_host};
+use crate::machine::registry::{docker_config_path, read_capped};
 use crate::machine::store::create_private_dir;
-use crate::machine::{self, registry::docker_config_path};
+use crate::machine::{self};
 
 /// The registry host before the API names one.
 pub const DEFAULT_REGISTRY: &str = "registry.ontriton.io";
@@ -29,6 +30,8 @@ const HELPER_BIN: &str = "docker-credential-triton";
 const NOT_FOUND: &str = "credentials not found in native keychain";
 /// The pull token for a usage request lives five minutes.
 const USAGE_TOKEN_TTL: u64 = 300;
+/// The usage answer is one small JSON object.
+const MAX_USAGE_ANSWER: usize = 1024 * 1024;
 
 const EXAMPLES: &str = "\
 Examples:
@@ -138,9 +141,10 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
         503 => bail!("the usage store is unavailable; try again later (503)"),
         n => bail!("the registry answered HTTP {n} for the usage request"),
     }
-    resp.json()
+    let body = read_capped(resp, MAX_USAGE_ANSWER, "the usage answer")
         .await
-        .context("read the registry's usage answer")
+        .context("read the registry's usage answer")?;
+    serde_json::from_slice(&body).context("read the registry's usage answer")
 }
 
 /// `registry` as its HTTPS origin writes it: lower case, without `:443`. It must be `host` or

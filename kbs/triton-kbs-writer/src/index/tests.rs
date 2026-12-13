@@ -73,11 +73,18 @@ fn markers_are_empty_files_under_owner_and_type() {
     assert_eq!(mode(&dir.0.join(OWNER).join("secret")), 0o700);
     assert!(store(&index, &resource(OWNER, "registry", "auth")));
     assert!(store(&index, &resource(OWNER, "secret", "a")));
+    assert!(store(&index, &resource(OWNER, "image-key", "default")));
     assert_eq!(
         tags(&index, OWNER),
-        ["registry/auth", "secret/a", "secret/db.password-1"]
+        [
+            "image-key/default",
+            "registry/auth",
+            "secret/a",
+            "secret/db.password-1"
+        ]
     );
-    assert_eq!(index.all().unwrap().len(), 3);
+    assert_eq!(index.all().unwrap().len(), 4);
+    assert_eq!(index.held(OWNER).unwrap().len(), 4);
 }
 
 #[test]

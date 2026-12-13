@@ -573,13 +573,13 @@ impl Sender {
         product: Product,
         vcek: &Vcek,
     ) -> std::result::Result<Accept<'_>, Refused> {
-        let chip = vcek.hw_id();
+        let chip = vcek.chip_id(product).map_err(deny)?;
         let compiled = self
             .build
             .chips
             .iter()
-            .any(|(p, c)| *p == product && c.as_slice() == chip);
-        let own = product == self.me.product && chip == self.me.chip_id.as_slice();
+            .any(|(p, c)| *p == product && *c == chip);
+        let own = product == self.me.product && chip == self.me.chip_id;
         if !compiled && !own {
             return denied("the chip is not in the chip list of this build");
         }
@@ -611,8 +611,13 @@ impl Sender {
         let Some(named) = entry.product(product) else {
             return denied(format!("the entry has no MEASUREMENT for {product}"));
         };
-        if !named.chips.iter().any(|c| c.as_slice() == vcek.hw_id()) {
+        if !named.chips.contains(&vcek.chip_id(product).map_err(deny)?) {
             return denied("the chip is not in the entry");
+        }
+        // The receiver and every verifier need the sender's chip in the entry too.
+        let mine = entry.product(self.me.product);
+        if !mine.is_some_and(|p| p.chips.contains(&self.me.chip_id)) {
+            return denied("the entry does not name this chip, the sender");
         }
         let Some(entry_floor) = named.min_tcb else {
             return denied("the entry has no TCB floor for the chip");
@@ -638,7 +643,7 @@ impl Sender {
     }
 
     /// The receiver's report: the VCEK chain, the signature, `REPORT_DATA` over the offer, the
-    /// MEASUREMENT, the policy, VMPL 0, zero HOST_DATA and both TCB values.
+    /// MEASUREMENT, the policy, VMPL 0, zero HOST_DATA, and the reported, launch and committed TCB.
     fn check_evidence(
         &self,
         request: &Grant,
