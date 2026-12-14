@@ -218,7 +218,11 @@ fn approval_key(path: &Option<PathBuf>) -> anyhow::Result<VerifyingKey> {
         return VerifyingKey::from_public_key_pem(&pem)
             .with_context(|| format!("{} is not a P-384 public key", path.display()));
     }
-    let descriptor = triton_attest::authority::descriptor();
+    key_of(&triton_attest::authority::descriptor())
+}
+
+/// The approval key of `descriptor`.
+fn key_of(descriptor: &triton_attest::authority::Descriptor) -> anyhow::Result<VerifyingKey> {
     let Some(key) = descriptor.approval_key()? else {
         bail!("this triton build names no approval key; pass --public-key");
     };
@@ -304,6 +308,17 @@ mod tests {
     }
 
     const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// With no key file named, the tool takes the key of the build's descriptor. A descriptor
+    /// without a key has none to take.
+    #[test]
+    fn a_descriptor_without_a_key_needs_a_key_file() {
+        use triton_attest::authority::{APPROVAL_KEY, descriptor, descriptor_with};
+        let err = key_of(&descriptor_with(None)).unwrap_err();
+        assert!(err.to_string().contains("pass --public-key"), "{err}");
+        assert_eq!(key_of(&descriptor()).is_ok(), APPROVAL_KEY.is_some());
+        assert_eq!(approval_key(&None).is_ok(), APPROVAL_KEY.is_some());
+    }
 
     #[test]
     fn approve_writes_an_entry_that_round_trips() {

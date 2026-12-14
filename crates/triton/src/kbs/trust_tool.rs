@@ -92,6 +92,11 @@ fn write(path: &Path, data: &[u8]) -> anyhow::Result<()> {
 
 /// The approval key: the PEM file, or the key of this build.
 fn key(path: &Option<PathBuf>) -> anyhow::Result<Key> {
+    key_of(path, &super::domain::OFFICIAL)
+}
+
+/// The approval key: the PEM file, or the key of `domain`.
+fn key_of(path: &Option<PathBuf>, domain: &super::domain::Domain) -> anyhow::Result<Key> {
     if let Some(path) = path {
         let pem = String::from_utf8(read(path)?).context("the public key is not PEM text")?;
         let key = p384::ecdsa::VerifyingKey::from_public_key_pem(&pem)
@@ -99,7 +104,7 @@ fn key(path: &Option<PathBuf>) -> anyhow::Result<Key> {
         let id = path.display().to_string();
         return Ok(Key { id, key });
     }
-    super::domain::OFFICIAL
+    domain
         .key()?
         .context("this triton build names no approval key; pass --public-key")
 }
@@ -432,21 +437,24 @@ fmc = 1
         )
         .unwrap();
         bench.build(&dropped, Some("ok.json")).unwrap();
-        // A build without a key refuses `--previous` when no key is named.
-        if crate::kbs::domain::OFFICIAL.approval_key.is_none() {
-            std::fs::write(bench.path("in.toml"), &next).unwrap();
-            let err = build(
-                &BuildArgs {
-                    input: bench.path("in.toml"),
-                    previous: Some(bench.path("live.json")),
-                    public_key: None,
-                    out: bench.dir.path().to_owned(),
-                },
-                NOW,
-            )
-            .unwrap_err();
-            assert!(format!("{err:#}").contains("pass --public-key"), "{err:#}");
-        }
+        // With no key named, `--previous` is checked under the key of the build. The test
+        // signer is another key, so the document is refused.
+        std::fs::write(bench.path("in.toml"), &next).unwrap();
+        let err = build(
+            &BuildArgs {
+                input: bench.path("in.toml"),
+                previous: Some(bench.path("live.json")),
+                public_key: None,
+                out: bench.dir.path().to_owned(),
+            },
+            NOW,
+        )
+        .unwrap_err();
+        let want = match crate::kbs::domain::OFFICIAL.approval_key {
+            Some(_) => "--previous and the approval key",
+            None => "pass --public-key",
+        };
+        assert!(format!("{err:#}").contains(want), "{err:#}");
         // The hash of the genesis release files may be added, and then never changes.
         let sums = |hex: &str| {
             format!(
@@ -495,5 +503,29 @@ fmc = 1
         let want = "not_after 2027-04-15T08:00:01Z is more than 90 days after now, \
                     2027-01-15T08:00:00Z, the longest validity that this tool writes";
         assert!(format!("{err:#}").ends_with(want), "{err:#}");
+    }
+
+    /// With no key file named, the tool takes the key of the build. A build without a key
+    /// has none to take.
+    #[test]
+    fn the_tool_takes_the_key_of_the_build_or_stops() {
+        use crate::kbs::domain::{Domain, OFFICIAL};
+        let keyless = Domain {
+            approval_key: None,
+            ..OFFICIAL
+        };
+        let err = key_of(&None, &keyless).err().unwrap();
+        assert!(format!("{err:#}").contains("pass --public-key"), "{err:#}");
+        use p384::pkcs8::EncodePublicKey as _;
+        let der = signer().verifying_key().to_public_key_der().unwrap();
+        let (id, spki) = ("test-only:v1", URL_SAFE_NO_PAD.encode(der.as_bytes()));
+        let with = Domain {
+            approval_key: Some((id, spki.leak())),
+            ..OFFICIAL
+        };
+        assert_eq!(key_of(&None, &with).unwrap().id, id);
+        if let Some((id, _)) = OFFICIAL.approval_key {
+            assert_eq!(super::key(&None).unwrap().id, id);
+        }
     }
 }

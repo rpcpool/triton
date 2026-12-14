@@ -997,7 +997,7 @@ jobs:
             test "$(grep -c '^triton-kbs-relverify: refused: ' console.log)" -eq 2
             # A handoff through the public listener: no upgrade without signatures, the identity moves to the same build, no replay.
             grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without signatures refused 403' console.log
-            grep -xE 'triton-kbs-keyd: handoff: no grant: .*no approval key.*' console.log
+            grep -xE 'triton-kbs-keyd: handoff: no grant: .*the approval signature is not 96 bytes.*' console.log
             grep -xE 'triton-kbs-keyd: test: handoff: a receiver of the same build got the identity: generation 1 after 0, the record and the sender.s report verified' console.log
             grep -xE 'triton-kbs-keyd: handoff: granted \{"ca_epoch":0,.*' console.log
             grep -Fx 'triton-kbs-keyd: test: handoff: a replayed request refused 403' console.log

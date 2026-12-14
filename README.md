@@ -14,7 +14,7 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - Each series is served at `https://kbs-<series>.ontriton.io`. `triton kbs verify --series a` selects one.
 - The trust document at `https://kbs.ontriton.io/.well-known/triton-kbs/v1.json` names the current series. Its signed part holds the genesis hash of each series and the minimums. The offline approval key signs it, and `triton kbs trust` builds it.
 - Each signed part ends at `not_after`, at most 90 days after the tool builds it. A client refuses a document without `not_after`, after it, or with a `not_after` more than 91 days after its own clock. Sign a new document before the live one ends.
-- The signed part of the trust document is the only source of a genesis pin. A `triton` build without an approval key cannot verify a KBS. A config file that still holds `kbs_genesis` is refused.
+- The signed part of the trust document is the only source of a genesis pin. A `triton` build without an approval key cannot verify a KBS. `crates/triton-attest/src/authority/approval-key.json` holds the key of a build, and the build reads no other source. A config file that still holds `kbs_genesis` is refused.
 - Each `triton` run reads and verifies the trust document again and uses only what it says. A build with an approval key stops when it cannot read the document. The client keeps no copy of it and no record of the generations it saw. Older builds wrote `trust/` and `<genesis>/generation.json` under `~/.local/share/triton/kbs/`. This build ignores them.
 
 ## Machines
