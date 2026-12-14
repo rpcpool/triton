@@ -148,7 +148,9 @@ jobs:
       - name: Build the image
         run: |
           set -euo pipefail
-          nix build -L --no-update-lock-file .#kbs-image .#kbs
+          # result is the image and the only out-link. Git ignores it.
+          nix build -L --no-update-lock-file .#kbs-image
+          nix build -L --no-update-lock-file --no-link .#kbs
           nix build -L --no-update-lock-file --no-link .#kbs-tests .#kbs-relverify-tests
           # The Python reference tool gives every MEASUREMENT that triton-kbs-check wrote.
           cat "$(nix build -L --no-update-lock-file --no-link --print-out-paths .#kbs-measurements-check)"
@@ -183,6 +185,13 @@ jobs:
           GORELEASER_CURRENT_TAG: ${{ env.TAG }}
         run: |
           set -euo pipefail
+          # GoReleaser stops a tag run on any file that git reports. This check stops a dry run on the same files.
+          dirty=$(git status --porcelain)
+          if [ -n "$dirty" ]; then
+            echo "::error::the checkout holds files that git reports before GoReleaser runs"
+            echo "$dirty"
+            exit 1
+          fi
           # A tag run validates the git state. A dry run has no tag to validate against.
           skip=publish
           if [ "$PUBLISH" != true ]; then skip=publish,validate; fi
