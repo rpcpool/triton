@@ -64,7 +64,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Verify(args) => verify::run(args).await,
         Command::Entry(command) => entry::run(command).await,
-        Command::Trust(command) => trust_tool::run(command),
+        Command::Trust(command) => trust_tool::run(command).await,
         Command::FetchRelease(args) => {
             let dir = release::dir_or_default(args.measurements.as_deref())?;
             for m in release::fetch(&dir, &args.tag).await? {
