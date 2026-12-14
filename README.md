@@ -17,6 +17,18 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 - The signed part of the trust document is the only source of a genesis pin. A `triton` build without an approval key cannot verify a KBS. `crates/triton-attest/src/authority/approval-key.json` holds the key of a build, and the build reads no other source. A config file that still holds `kbs_genesis` is refused.
 - Each `triton` run reads and verifies the trust document again and uses only what it says. A build with an approval key stops when it cannot read the document. The client keeps no copy of it and no record of the generations it saw. Older builds wrote `trust/` and `<genesis>/generation.json` under `~/.local/share/triton/kbs/`. This build ignores them.
 
+### KBS diagnostics
+
+```bash
+triton debug kbs tls --series a
+triton debug kbs evidence --series a --json
+triton debug kbs verify --series a
+```
+
+`tls` shows the leaf certificate's identity, validity dates and fingerprints. `evidence` also decodes the SNP report and KBS binding embedded in that leaf. Both commands accept an explicit `--series` or `--url` and connect using the KBS P-384 TLS profile. The handshake checks that the peer holds the certificate's private key. Both commands send only TLS handshake traffic and label their output unverified.
+
+`verify` runs the same trust and attestation checks as `triton kbs verify` and shows which checks passed or failed. It checks the signed trust document, genesis identity, authorized handoffs, live leaf and a fresh nonce-bound report.
+
 ## Machines
 
 `triton machine create` runs your image in the Pod that the machine API builds. The API serves the Pod template, and the CLI holds no copy of it.

@@ -9,7 +9,7 @@ use triton_attest::{GenesisRecord, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
 use super::release::{self, Loaded, Releases};
-use super::verify::{self, Checked, Policy, Session, TrustArgs};
+use super::verify::{self, Checked, Policy, Session, Stage, TrustArgs};
 use super::{domain, series, trust};
 use crate::machine::config;
 
@@ -110,10 +110,9 @@ fn release_failure(tag: &str) -> String {
 }
 
 /// The release tags that the KBS names: the genesis release, then each successor in its chain.
-fn named_releases(session: &Session) -> anyhow::Result<Vec<String>> {
-    let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
-    let mut tags = vec![record.doc.release];
-    for tag in verify::entry_releases(&session.handoffs)? {
+fn named_releases(genesis_release: &str, handoffs: &[u8]) -> anyhow::Result<Vec<String>> {
+    let mut tags = vec![genesis_release.to_owned()];
+    for tag in verify::entry_releases(handoffs)? {
         if !tags.contains(&tag) {
             tags.push(tag);
         }
@@ -130,8 +129,11 @@ async fn accepted(
     session: &mut Session,
     only: &[String],
     net: &impl Net,
-) -> anyhow::Result<Releases> {
-    let tags = named_releases(session)?;
+    advance: &mut impl FnMut(Stage),
+) -> anyhow::Result<(Releases, GenesisRecord)> {
+    advance(Stage::ReleaseNames);
+    let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
+    let tags = named_releases(&record.doc.release, &session.handoffs)?;
     if let Some(tag) = tags.iter().find(|t| !only.is_empty() && !only.contains(t)) {
         bail!(
             "this KBS names the release {tag}, and --release accepts only {}",
@@ -144,6 +146,7 @@ async fn accepted(
          reads at most {MAX_RELEASES}. Nothing was fetched",
         tags.len()
     );
+    advance(Stage::ReleaseAssets);
     let mut loaded = Vec::new();
     for tag in tags {
         let one = net
@@ -153,7 +156,7 @@ async fn accepted(
         session.signed.insert(tag.clone(), one.signed.clone());
         loaded.push((tag, one));
     }
-    Ok(Releases::of(&loaded))
+    Ok((Releases::of(&loaded), record))
 }
 
 /// Runs every check against the KBS of the resolved series, then the pin of that series.
@@ -161,6 +164,7 @@ pub(super) async fn run(
     args: &TrustArgs,
     net: &impl Net,
     ground: &Ground,
+    advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<Checked> {
     let mut args = args.clone();
     // An empty flag or environment value is an unset one.
@@ -183,9 +187,11 @@ pub(super) async fn run(
         args.url.as_deref(),
         file.kbs_series.as_deref(),
     )?;
+    advance(Stage::TrustDocument);
     let trust_url = ground.trust_url.as_str();
     let fetched = net.trust_document(trust_url).await;
     let (signed, hint) = trust::read(fetched, key, trust_url, ground.now)?;
+    advance(Stage::KbsTarget);
     let target = match local {
         Some(target) => target,
         None => {
@@ -194,13 +200,17 @@ pub(super) async fn run(
         }
     };
     let url = target.url.clone();
+    advance(Stage::KbsSession);
     let mut session = net.session(&url).await?;
+    advance(Stage::TlsHostname);
     verify::check_host(&url, &session.leaves)?;
-    let releases = accepted(&mut session, &args.releases, net).await?;
-    let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
+    let (releases, record) = accepted(&mut session, &args.releases, net, advance).await?;
     let kds = match record.vcek {
         Some(_) => None,
-        None => Some(net.kds_vcek(&record.report).await?),
+        None => {
+            advance(Stage::AmdVcek);
+            Some(net.kds_vcek(&record.report).await?)
+        }
     };
     let minimums = signed.minimums()?;
     let policy = Policy {
@@ -209,7 +219,8 @@ pub(super) async fn run(
         signed: &minimums,
         raise: args.min_tcb.unwrap_or_default(),
     };
-    let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots)?;
+    let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots, advance)?;
+    advance(Stage::SignedPolicy);
     checked.url = url.clone();
     series::check_target(&target, &checked.series)?;
     if let Some(named) = signed.genesis_release_sums.get(&checked.series) {
@@ -393,7 +404,79 @@ mod tests {
     }
 
     async fn run_fixture(args: &TrustArgs, net: &Fake, ground: &Ground) -> anyhow::Result<Checked> {
-        run(args, net, ground).await
+        run(args, net, ground, &mut |_| {}).await
+    }
+
+    async fn accepted_fixture(
+        session: &mut Session,
+        only: &[String],
+        net: &Fake,
+    ) -> anyhow::Result<Releases> {
+        accepted(session, only, net, &mut |_| {})
+            .await
+            .map(|(releases, _)| releases)
+    }
+
+    #[tokio::test]
+    async fn tracks_the_stages_reached_by_production_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let ground = ground(dir.path());
+        let args = series_a();
+        let mut stages = Vec::new();
+        let mut net = Fake::fixture();
+        let checked = run(&args, &net, &ground, &mut |stage| stages.push(stage))
+            .await
+            .unwrap();
+        assert_eq!(checked.pin, "matched");
+        assert_eq!(
+            stages,
+            [
+                Stage::TrustDocument,
+                Stage::KbsTarget,
+                Stage::KbsSession,
+                Stage::TlsHostname,
+                Stage::ReleaseNames,
+                Stage::ReleaseAssets,
+                Stage::Genesis,
+                Stage::HandoffChain,
+                Stage::LiveRaTls,
+                Stage::FreshEvidence,
+                Stage::GenesisCa,
+                Stage::SignedPolicy,
+            ]
+        );
+
+        stages.clear();
+        net.session.evidence.clear();
+        let err = run(&args, &net, &ground, &mut |stage| stages.push(stage))
+            .await
+            .unwrap_err();
+        assert_eq!(stages.last(), Some(&Stage::FreshEvidence));
+        assert!(format!("{err:#}").contains("parse the evidence answer"));
+
+        stages.clear();
+        net.releases.clear();
+        let err = run(&args, &net, &ground, &mut |stage| stages.push(stage))
+            .await
+            .unwrap_err();
+        assert_eq!(stages.last(), Some(&Stage::ReleaseAssets));
+        assert!(format!("{err:#}").contains("404 Not Found"));
+
+        stages.clear();
+        net.session.genesis.clear();
+        let err = run(&args, &net, &ground, &mut |stage| stages.push(stage))
+            .await
+            .unwrap_err();
+        assert_eq!(stages.last(), Some(&Stage::ReleaseNames));
+        assert!(format!("{err:#}").contains("parse the genesis record"));
+
+        stages.clear();
+        net.document.replace(None);
+        let err = run(&args, &net, &ground, &mut |stage| stages.push(stage))
+            .await
+            .unwrap_err();
+        assert_eq!(stages, [Stage::TrustDocument]);
+        assert!(format!("{err:#}").contains("connection refused"));
     }
 
     #[tokio::test]
@@ -777,7 +860,7 @@ mod tests {
     async fn an_upgrade_under_an_earlier_listed_descriptor_verifies() {
         let mut u = upgraded();
         let net = Fake::with(u.session.clone(), &[(V1, 0x11), (V2, 0x22)]);
-        let releases = accepted(&mut u.session, &[], &net).await.unwrap();
+        let releases = accepted_fixture(&mut u.session, &[], &net).await.unwrap();
         let known = known_with_approval();
         assert_ne!(
             known[0], known[1],
@@ -798,7 +881,7 @@ mod tests {
     async fn a_chain_with_an_upgrade_needs_no_release_flag() {
         let mut u = upgraded();
         let net = Fake::with(u.session.clone(), &[(V1, 0x11), (V2, 0x22)]);
-        let releases = accepted(&mut u.session, &[], &net).await.unwrap();
+        let releases = accepted_fixture(&mut u.session, &[], &net).await.unwrap();
         // The genesis release, then the successor that the chain names.
         assert_eq!(
             net.calls(),
@@ -814,13 +897,17 @@ mod tests {
         // The signed files of the successor must be the ones that the approved entry names.
         let mut other = upgraded();
         let net = Fake::with(other.session.clone(), &[(V1, 0x11), (V2, 0x33)]);
-        let releases = accepted(&mut other.session, &[], &net).await.unwrap();
+        let releases = accepted_fixture(&mut other.session, &[], &net)
+            .await
+            .unwrap();
         let err = walk_upgraded(&other, &releases, &known_with_approval()).unwrap_err();
         assert!(format!("{err:#}").contains("another SHA256SUMS"), "{err:#}");
         // A successor without signed files stops the run with the release message.
         let mut missing = upgraded();
         let net = Fake::with(missing.session.clone(), &[(V1, 0x11)]);
-        let err = accepted(&mut missing.session, &[], &net).await.unwrap_err();
+        let err = accepted_fixture(&mut missing.session, &[], &net)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
     }
 
@@ -849,7 +936,7 @@ mod tests {
         // The genesis release and 15 successors are read.
         let mut session = naming(MAX_RELEASES - 1);
         let net = Fake::with(session.clone(), &[(V1, 0x11)]);
-        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        let err = accepted_fixture(&mut session, &[], &net).await.unwrap_err();
         assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
         assert_eq!(
             net.calls(),
@@ -858,7 +945,7 @@ mod tests {
         // One more stops the run before any read.
         let mut session = naming(MAX_RELEASES);
         let net = Fake::with(session.clone(), &[(V1, 0x11)]);
-        let err = accepted(&mut session, &[], &net).await.unwrap_err();
+        let err = accepted_fixture(&mut session, &[], &net).await.unwrap_err();
         assert_eq!(
             err.to_string(),
             "this KBS names 17 releases in its genesis record and handoff chain, and this \
@@ -881,7 +968,7 @@ mod tests {
         let both = [(V1, 0x11), (V2, 0x22)];
         let mut u = upgraded();
         let net = Fake::with(u.session.clone(), &both);
-        let err = accepted(&mut u.session, &[V1.into()], &net)
+        let err = accepted_fixture(&mut u.session, &[V1.into()], &net)
             .await
             .unwrap_err();
         assert_eq!(
@@ -890,7 +977,7 @@ mod tests {
         );
         assert!(net.calls().is_empty());
         // The live release alone is not enough either: every holder must be in the list.
-        let err = accepted(&mut u.session, &[V2.into()], &net)
+        let err = accepted_fixture(&mut u.session, &[V2.into()], &net)
             .await
             .unwrap_err();
         assert!(
@@ -898,7 +985,7 @@ mod tests {
             "{err}"
         );
         let only = [V1.to_owned(), V2.to_owned()];
-        let releases = accepted(&mut u.session, &only, &net).await.unwrap();
+        let releases = accepted_fixture(&mut u.session, &only, &net).await.unwrap();
         walk_upgraded(&u, &releases, &known_with_approval()).unwrap();
     }
     /// A ground whose build names the test key, and a network that serves `signed`.

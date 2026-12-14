@@ -1,5 +1,6 @@
 //! `triton kbs`: check the confidential KBS before you trust it with secrets.
 
+pub mod debug;
 mod domain;
 pub mod entry;
 mod establish;
