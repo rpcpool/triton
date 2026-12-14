@@ -152,6 +152,8 @@ fn sync_dirs(_dir: &Path, _created: &[PathBuf]) -> anyhow::Result<()> {
 }
 
 type Open = dyn Fn(&str, &str) -> keyring_core::Result<keyring_core::Entry> + Send + Sync;
+/// The result of the one setup of the platform store.
+type Status = fn() -> &'static keyring_core::Result<()>;
 
 /// The OS credential store through the `keyring` crate. The key is stored as padded base64.
 pub struct KeyringStore {
@@ -159,22 +161,28 @@ pub struct KeyringStore {
     wait: Duration,
     /// Set after a call got no answer. Later calls fail at once.
     stalled: AtomicBool,
+    status: Status,
 }
 
 impl KeyringStore {
     /// Keychain on macOS, Credential Manager on Windows, Secret Service elsewhere.
     pub fn os() -> Self {
-        Self::with(
-            Arc::new(|s, a| keyring::Entry::new(s, a).map(|e| e.inner)),
-            WAIT,
-        )
+        Self {
+            status: keyring::Entry::store_status,
+            ..Self::with(
+                Arc::new(|s, a| keyring::Entry::new(s, a).map(|e| e.inner)),
+                WAIT,
+            )
+        }
     }
 
     fn with(open: Arc<Open>, wait: Duration) -> Self {
+        static OPENED: keyring_core::Result<()> = Ok(());
         Self {
             open,
             wait,
             stalled: AtomicBool::new(false),
+            status: || &OPENED,
         }
     }
 
@@ -224,12 +232,70 @@ impl KeyringStore {
                 )));
             }
         };
-        result.map_err(classify)
+        result.map_err(|e| match (e, (self.status)()) {
+            (keyring_core::Error::NoDefaultStore, Err(init)) => not_opened(init),
+            (e, _) => classify(e),
+        })
     }
 }
 
-/// `keyring` returns `NoDefaultStore` when it cannot open the platform store, such as a Secret
-/// Service without a session bus. A store that opened and then fails, locked or not, is fatal.
+/// Why the platform store did not open. Only a store that is not there allows the file store:
+/// no supported platform, no session bus, or no Secret Service on it.
+fn not_opened(init: &keyring_core::Error) -> StoreError {
+    use keyring_core::Error as E;
+    let absent = match init {
+        E::Invalid(what, _) => what == "platform",
+        E::PlatformFailure(e) | E::NoStorageAccess(e) => no_secret_service(e.as_ref()),
+        _ => false,
+    };
+    if absent {
+        return StoreError::Unavailable(init.to_string());
+    }
+    StoreError::Fatal(anyhow!(
+        "the OS credential store did not open: {init}. Unlock it or fix it and run the command \
+         again, or pass --image-key-store file"
+    ))
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+fn no_secret_service(e: &(dyn std::error::Error + 'static)) -> bool {
+    use secret_service::Error as Ss;
+    use zbus::fdo::Error as Fdo;
+    let no_owner = |name: &str| {
+        let names = ["ServiceUnknown", "NameHasNoOwner"];
+        names
+            .map(|n| format!("org.freedesktop.DBus.Error.{n}"))
+            .contains(&name.to_owned())
+    };
+    let fdo = |e: &Fdo| matches!(e, Fdo::ServiceUnknown(_) | Fdo::NameHasNoOwner(_));
+    match e.downcast_ref::<Ss>() {
+        Some(Ss::Unavailable) => true,
+        Some(Ss::ZbusFdo(e)) => fdo(e),
+        Some(Ss::Zbus(e)) => match e {
+            zbus::Error::Connection(io, _) | zbus::Error::InputOutput(io) => {
+                io.kind() == std::io::ErrorKind::NotFound
+            }
+            zbus::Error::MethodError(name, _, _) => no_owner(name.as_str()),
+            zbus::Error::FDO(e) => fdo(e),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+)))]
+fn no_secret_service(_: &(dyn std::error::Error + 'static)) -> bool {
+    false
+}
+
+/// A store that opened and then fails, locked or not, is fatal. The adapter reads the setup error
+/// behind `NoDefaultStore` with [`not_opened`].
 fn classify(e: keyring_core::Error) -> StoreError {
     use keyring_core::Error as E;
     match e {
@@ -1070,6 +1136,100 @@ pub(super) mod tests {
                 other => panic!("{tag}: {other:?}"),
             }
         }
+    }
+
+    /// The setup errors of a Secret Service store, as `keyring` keeps them.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    mod secret_service_setup {
+        use super::*;
+        use secret_service::Error as Ss;
+        use std::io::{Error as Io, ErrorKind};
+        use std::sync::LazyLock;
+
+        fn wrap(e: Ss) -> keyring_core::Error {
+            keyring_core::Error::PlatformFailure(Box::new(e))
+        }
+
+        /// The reply of a session bus to a call for a name that nobody owns.
+        fn bus_error(name: &str) -> Ss {
+            let call = zbus::Message::method_call("/org/freedesktop/secrets", "OpenSession");
+            let call = call.unwrap().build(&()).unwrap();
+            let reply = zbus::Message::error(&call.header(), name).unwrap();
+            Ss::from(zbus::Error::from(reply.build(&"no owner").unwrap()))
+        }
+
+        #[test]
+        fn only_a_missing_session_bus_or_service_falls_back() {
+            // What a computer without a session bus gets: the bus socket is not there.
+            let address = "unix:path=/nonexistent/triton-test/bus";
+            let builder = zbus::blocking::connection::Builder::address(address).unwrap();
+            let no_socket = Ss::from(builder.build().err().unwrap());
+            let fdo = zbus::fdo::Error::ServiceUnknown("no .service file".into());
+            for absent in [
+                Ss::Unavailable,
+                no_socket,
+                bus_error("org.freedesktop.DBus.Error.ServiceUnknown"),
+                bus_error("org.freedesktop.DBus.Error.NameHasNoOwner"),
+                Ss::ZbusFdo(fdo),
+            ] {
+                let shown = absent.to_string();
+                match not_opened(&wrap(absent)) {
+                    StoreError::Unavailable(_) => {}
+                    StoreError::Fatal(e) => panic!("{shown}: {e}"),
+                }
+            }
+            let io = |kind| Arc::new(Io::from(kind));
+            let refused =
+                zbus::Error::Connection(io(ErrorKind::ConnectionRefused), address.parse().unwrap());
+            for broken in [
+                bus_error("org.freedesktop.DBus.Error.AccessDenied"),
+                bus_error("org.freedesktop.DBus.Error.NoReply"),
+                Ss::from(refused),
+                Ss::from(zbus::Error::InputOutput(io(ErrorKind::PermissionDenied))),
+                Ss::Crypto("bad session key"),
+            ] {
+                let shown = broken.to_string();
+                match not_opened(&wrap(broken)) {
+                    StoreError::Fatal(e) => {
+                        assert!(e.to_string().contains("--image-key-store file"), "{e}")
+                    }
+                    StoreError::Unavailable(w) => panic!("{shown} fell back: {w}"),
+                }
+            }
+        }
+
+        #[test]
+        fn the_adapter_reads_the_setup_error_behind_no_default_store() {
+            static LOCKED: LazyLock<keyring_core::Result<()>> =
+                LazyLock::new(|| Err(wrap(bus_error("org.freedesktop.DBus.Error.AccessDenied"))));
+            static ABSENT: LazyLock<keyring_core::Result<()>> =
+                LazyLock::new(|| Err(wrap(Ss::Unavailable)));
+            let none: Arc<Open> = Arc::new(|_, _| Err(keyring_core::Error::NoDefaultStore));
+            let broken = KeyringStore {
+                status: || &LOCKED,
+                ..KeyringStore::with(none.clone(), WAIT)
+            };
+            assert!(matches!(broken.get(A, "a"), Err(StoreError::Fatal(_))));
+            let absent = KeyringStore {
+                status: || &ABSENT,
+                ..KeyringStore::with(none, WAIT)
+            };
+            assert!(matches!(
+                absent.get(A, "a"),
+                Err(StoreError::Unavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_store_on_no_supported_platform_is_unavailable() {
+        let e = keyring_core::Error::Invalid("platform".into(), "must be macOS".into());
+        assert!(matches!(not_opened(&e), StoreError::Unavailable(_)));
+        let other = keyring_core::Error::PlatformFailure("keychain broke".into());
+        assert!(matches!(not_opened(&other), StoreError::Fatal(_)));
     }
 
     #[test]
