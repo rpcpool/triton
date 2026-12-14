@@ -1,0 +1,46 @@
+name: Guest decrypt
+# Pulls images encrypted by the push engine through the guest's Confidential Data Hub. See tests/guest-decrypt/README.md.
+on:
+  pull_request:
+    paths:
+      - crates/triton-machine-image/**
+      - tests/guest-decrypt/**
+      - .github/workflows/guest-decrypt.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guest-decrypt:
+    name: Guest decrypt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler pkg-config libssl-dev
+
+      - uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ${{ runner.temp }}/guest-decrypt/target-cdh
+            ${{ runner.temp }}/guest-decrypt/target-seal
+          key: guest-decrypt-${{ hashFiles('rust-toolchain.toml', 'tests/guest-decrypt/run.sh', 'tests/guest-decrypt/seal/Cargo.lock') }}
+
+      - name: Pull and decrypt
+        run: tests/guest-decrypt/run.sh "$RUNNER_TEMP/guest-decrypt"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: guest-decrypt-logs
+          path: ${{ runner.temp }}/guest-decrypt/logs

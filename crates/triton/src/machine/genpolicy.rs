@@ -169,6 +169,7 @@ pub fn annotation(yaml: &str) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::ffi::OsStr;
 
     use sha2::{Digest as _, Sha384};
@@ -204,6 +205,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn only_the_exact_name_genpolicy_is_the_child() {
         let child = |arg0: &str| child::is_child_name(Some(OsStr::new(arg0)));

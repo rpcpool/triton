@@ -30,14 +30,16 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 
 ## Registry
 
-`triton registry` gives Docker access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.
+`triton registry` gives Docker and other registry tools access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.
 
 ```bash
 ln -s "$(command -v triton)" "$(dirname "$(command -v triton)")/docker-credential-triton"
 triton registry login
-docker push registry.ontriton.io/<account>/app:v1
+docker manifest inspect registry.ontriton.io/<account>/app:v1
 ```
 
+- `docker manifest inspect` reads an image's manifest with these credentials. Stock Docker cannot unpack the encrypted layers, so `docker pull` of an image here fails. Machines decrypt and unpack the image in the guest.
+- Push images with `triton machine image push`, which encrypts them first. See [Image push](#image-push). The registry refuses a `docker push` of a plain image.
 - `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key. It replaces the registry's `credHelpers` and `auths` entries under every spelling the config already has, such as `registry.ontriton.io:443` or another letter case. A different port is another registry. Each edit holds a lock on `config.json.lock` next to the real config file.
 - `docker-credential-triton` is the `triton` binary under another name. Docker runs it for each push and pull. It mints a short-lived push token and never writes it to disk.
 - `login` first checks that the API issues a token and that `docker-credential-triton` is on `PATH`. If the helper is missing, it prints the `ln -s` command and leaves the Docker config as it is. It refuses a registry other than `registry.ontriton.io`.
@@ -50,6 +52,37 @@ docker push registry.ontriton.io/<account>/app:v1
 ```bash
 triton registry token | docker login registry.ontriton.io -u <account> --password-stdin
 ```
+
+## Image push
+
+`triton machine image push` encrypts an image on your computer and pushes it to `registry.ontriton.io/<account>/`. A machine decrypts it inside the guest, after attestation.
+
+```bash
+docker pull nginx:1.27
+triton machine image push nginx:1.27
+triton machine image key list
+```
+
+- The source is a local Docker image or an OCI layout. Run `docker pull` first to push a public image.
+- Push encrypts the layer contents. The manifest and the image config stay readable, including the entrypoint, the environment and the labels.
+- On Windows, encrypted push stops before it creates or uploads an image key.
+- Your image key is 32 random bytes. Your computer keeps it under a short name, `default` unless you pass `--image-key <name>`. A name has 1 to 46 characters of `a-z`, `0-9`, `.`, `_` and `-`, and starts with a letter or a digit.
+- `--image-key-store` (or `TRITON_IMAGE_KEY_STORE`) selects where your computer keeps image keys: `keyring` or `file`. `keyring` is the default.
+- `keyring` keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux. A credential store that is locked, missing or failing stops the command, and no file is written.
+- `file` keeps the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/<name>.key`. The file holds the key unencrypted, so push prints a warning when it saves one.
+- A headless computer has no credential store. Pass `--image-key-store file` or set `TRITON_IMAGE_KEY_STORE=file` there.
+- Each command reads and writes the selected store only.
+- The first push creates the key and saves it on your computer. Then it stores the key in the KBS under a name that ends in the key's fingerprint, such as `image-key/default.0123456789abcdef`.
+- Each image records the name of its key, such as `kbs:///<account>/image-key/default.0123456789abcdef`. The KBS gives the key to your machines only and never returns it to you. Back up the saved key.
+- Later pushes reuse the saved key. Push skips the upload when the KBS already lists the key's name.
+- On a new computer, push stops when the KBS holds a key with the name and the computer has no copy. Pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`), and add `--image-key <name>` for a key other than `default`. The file holds the 32 raw bytes with mode 0600. Push saves the key in the selected store when that store has no key with the name. It never replaces another local key. CI uses this flag too.
+- Or choose a new name with `--image-key <name>`. Push then creates a new key with that name. Images that you pushed with the old key keep using the old key.
+- Two computers can each create a different key with the same name. The keys get different KBS names, because each name ends in its own fingerprint. Both keys work, and each image uses the key it was pushed with. Push prints a note when it finds the other key.
+- `triton machine image key list` shows each key name and fingerprint, whether the selected store holds the key, and whether the KBS holds it. It never prints a key.
+- The key goes to the KBS series that `--kbs-series` selects. Push again with another series to store the key there too.
+- Layers must be gzip or uncompressed. Rebuild zstd images with gzip layers.
+- A machine unpacks the image in guest memory, so guest memory bounds the image size.
+- `--no-encrypt` pushes a plain image to a local development registry. The machine registry refuses it.
 
 ## Build
 

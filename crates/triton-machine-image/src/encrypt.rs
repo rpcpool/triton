@@ -8,18 +8,27 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+#[cfg(unix)]
 use aes_gcm::aead::{Aead, KeyInit};
+#[cfg(unix)]
 use aes_gcm::{Aes256Gcm, Nonce};
+#[cfg(unix)]
 use base64::Engine as _;
+#[cfg(unix)]
 use base64::engine::general_purpose::STANDARD;
-use ocicrypt_rs::blockcipher::rand::rand_bytes;
+#[cfg(unix)]
 use ocicrypt_rs::blockcipher::{
     AES256CTR, EncryptionFinalizer, LayerBlockCipherHandler, LayerBlockCipherOptions,
 };
+use ring::rand::{SecureRandom, SystemRandom};
+#[cfg(unix)]
 use serde::Serialize;
 use serde_json::{Map, Value};
+#[cfg(unix)]
 use sha2::{Digest as _, Sha256};
-use zeroize::{Zeroize, Zeroizing};
+#[cfg(unix)]
+use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::{Digest, DigestError, Verifier};
 
@@ -40,6 +49,7 @@ pub const ANNOTATION_KEY_PACKET: &str =
     "org.opencontainers.image.enc.keys.provider.attestation-agent";
 const ANNOTATION_ENC_PREFIX: &str = "org.opencontainers.image.enc.";
 
+#[cfg(unix)]
 const WRAP_TYPE: &str = "A256GCM";
 const MAX_MANIFEST: u64 = 4 << 20;
 const CHUNK: usize = 1 << 20;
@@ -113,12 +123,15 @@ fn io_err(context: impl fmt::Display) -> impl FnOnce(io::Error) -> EncryptError 
     }
 }
 
+#[cfg(unix)]
 fn cipher_err(e: impl fmt::Display) -> EncryptError {
     EncryptError::Cipher(e.to_string())
 }
 
 fn fill_random(out: &mut [u8]) -> Result<()> {
-    rand_bytes(out).map_err(|e| EncryptError::Rng(e.to_string()))
+    SystemRandom::new()
+        .fill(out)
+        .map_err(|e| EncryptError::Rng(e.to_string()))
 }
 
 /// A 32-byte key-encryption key. The KBS stores it as raw bytes. It is zeroized on drop.
@@ -205,6 +218,7 @@ struct SealedLayer {
 }
 
 /// The Confidential Containers annotation packet that CDH unwraps with the KEK from the KBS.
+#[cfg(unix)]
 #[derive(Serialize)]
 struct KeyPacket<'a> {
     kid: &'a str,
@@ -214,6 +228,7 @@ struct KeyPacket<'a> {
 }
 
 /// Wraps the private options JSON with AES-256-GCM under the KEK, tag appended and no AAD.
+#[cfg(unix)]
 fn key_packet(kid: &KeyId, kek: &Kek, iv: &[u8; 12], privopts: &[u8]) -> Result<Vec<u8>> {
     let wrapped = Aes256Gcm::new(kek.as_bytes().into())
         .encrypt(Nonce::from_slice(iv), privopts)
@@ -228,12 +243,14 @@ fn key_packet(kid: &KeyId, kek: &Kek, iv: &[u8; 12], privopts: &[u8]) -> Result<
 }
 
 /// Feeds the plaintext to the layer cipher and checks it against the descriptor as it passes.
+#[cfg(unix)]
 struct Checked<'a, R> {
     inner: R,
     verifier: &'a mut Verifier,
     read: &'a mut u64,
 }
 
+#[cfg(unix)]
 impl<R: Read> Read for Checked<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
@@ -244,6 +261,7 @@ impl<R: Read> Read for Checked<'_, R> {
 }
 
 /// Encrypts one blob as it streams with the ocicrypt-rs `AES_256_CTR_HMAC_SHA256` cipher.
+#[cfg(unix)]
 fn seal_layer<R: Read, W: Write>(
     src: R,
     mut dst: W,
@@ -313,6 +331,18 @@ fn seal_layer<R: Read, W: Write>(
             (ANNOTATION_PUBOPTS, STANDARD.encode(pubopts)),
         ],
     })
+}
+
+#[cfg(not(unix))]
+fn seal_layer<R: Read, W: Write>(
+    _src: R,
+    _dst: W,
+    _expected: Digest,
+    _size: u64,
+    _kek: &Kek,
+    _kid: &KeyId,
+) -> Result<SealedLayer> {
+    Err(EncryptError::NoAtomicPublish)
 }
 
 /// The encrypted image manifest in the output layout.
@@ -624,7 +654,7 @@ fn publish(staging: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Whether this target can publish the layout without replacing an existing path.
-const ATOMIC_PUBLISH: bool = cfg!(any(
+pub const ATOMIC_PUBLISH: bool = cfg!(any(
     target_os = "linux",
     target_os = "android",
     target_vendor = "apple"
@@ -643,5 +673,5 @@ fn rename_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

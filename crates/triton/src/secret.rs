@@ -152,9 +152,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             check_name(&a.name)?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
-            if !rm(&s, &root, &a.name).await? {
-                bail!("secret {} does not exist", a.name);
-            }
+            rm(&s, &root, &a.name).await?;
             if json {
                 print_json(&json!({ "name": a.name, "deleted": true }))?;
             } else {
@@ -258,12 +256,12 @@ async fn record_put(s: &Session, root: &Path, name: &str) -> anyhow::Result<BTre
 
 /// Says what to do after a change with an unknown outcome: repeat it.
 fn hint_unknown(e: anyhow::Error) -> anyhow::Error {
-    match e.downcast_ref::<write::UnknownOutcome>() {
-        Some(_) => e.context(
+    match e.is::<write::UnknownOutcome>() || e.is::<write::Unconfirmed>() {
+        true => e.context(
             "run this command again: a repeated put or rm is safe. `triton secret ls` shows \
              the names that the KBS holds, not their values, so it cannot confirm an overwrite",
         ),
-        None => e,
+        false => e,
     }
 }
 
@@ -310,13 +308,18 @@ pub async fn ls(s: &Session, root: &Path) -> anyhow::Result<(BTreeSet<String>, B
 }
 
 /// Deletes the secret and forgets its name under every identity of this KBS URL and account.
-/// False when the KBS had no such secret.
-pub async fn rm(s: &Session, root: &Path, name: &str) -> anyhow::Result<bool> {
+/// A name that the KBS does not list is an error, and no DELETE goes out. The local record of
+/// that name goes either way.
+pub async fn rm(s: &Session, root: &Path, name: &str) -> anyhow::Result<()> {
     let _lock = lock(root).await?;
+    if !remote_names(s).await?.contains(name) {
+        noted(Names::forget(root, s, name));
+        bail!("no secret named {name} in the KBS");
+    }
     let deleted = s.writer.delete(&s.ticket, &s.owner, Kind::Secret, name);
-    let existed = deleted.await.map_err(hint_unknown)?;
+    deleted.await.map_err(hint_unknown)?;
     noted(Names::forget(root, s, name));
-    Ok(existed)
+    Ok(())
 }
 
 /// Takes the exclusive lock that serialises every change of the secret names under `root`.
@@ -532,8 +535,9 @@ mod tests {
         let (names, missing) = ls(&s, dir.path()).await.unwrap();
         assert_eq!(names, BTreeSet::from(["api-key".into(), "db".into()]));
         assert!(missing.is_empty());
-        assert!(rm(&s, dir.path(), "db").await.unwrap());
-        assert!(!rm(&s, dir.path(), "db").await.unwrap());
+        rm(&s, dir.path(), "db").await.unwrap();
+        let e = rm(&s, dir.path(), "db").await.unwrap_err();
+        assert_eq!(e.to_string(), "no secret named db in the KBS");
         let local = Names::load(dir.path(), G1, &s).unwrap();
         assert_eq!(local.secrets, BTreeSet::from(["api-key".into()]));
         assert_eq!(local.owner, mock::OWNER);
@@ -580,12 +584,12 @@ mod tests {
             .unwrap();
         let (new, _) = session(G2).await;
         put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        assert!(rm(&new, dir.path(), "db").await.unwrap());
+        rm(&new, dir.path(), "db").await.unwrap();
         let (names, missing) = ls(&new, dir.path()).await.unwrap();
         assert!(names.is_empty());
         assert_eq!(missing, BTreeSet::from(["api-key".into()]));
-        // Deleting a name that only an earlier identity held clears its reminder too.
-        assert!(!rm(&new, dir.path(), "api-key").await.unwrap());
+        // Deleting a name that only an earlier identity held fails and clears its reminder.
+        assert!(rm(&new, dir.path(), "api-key").await.is_err());
         assert!(ls(&new, dir.path()).await.unwrap().1.is_empty());
     }
 
@@ -600,7 +604,7 @@ mod tests {
         put(&b, dir.path(), "api-key", b"k".to_vec()).await.unwrap();
         // B's list replaces only B's names, and B's delete leaves A's name alone.
         ls(&b, dir.path()).await.unwrap();
-        assert!(!rm(&b, dir.path(), "db").await.unwrap());
+        assert!(rm(&b, dir.path(), "db").await.is_err());
         let names = |s: &Session| Names::load(dir.path(), G1, s).unwrap().secrets;
         assert_eq!(names(&a), BTreeSet::from(["db".into()]));
         assert_eq!(names(&b), BTreeSet::from(["api-key".into()]));
@@ -670,7 +674,7 @@ mod tests {
         assert_eq!(names(&store), ["old"]);
         drop(held);
         putting.await.unwrap().unwrap();
-        assert!(removing.await.unwrap().unwrap());
+        removing.await.unwrap().unwrap();
         assert_eq!(names(&store), ["new"]);
         let local = Names::load(dir.path(), G1, &s).unwrap().secrets;
         assert_eq!(local, BTreeSet::from(["new".into()]));
@@ -688,9 +692,9 @@ mod tests {
         assert!(missing.is_empty());
         let key = |name: &str| (s.owner.clone(), "secret".to_owned(), name.to_owned());
         assert_eq!(store.lock().unwrap()[&key("db")], b"pw");
-        assert!(rm(&s, dir.path(), "old").await.unwrap());
+        rm(&s, dir.path(), "old").await.unwrap();
         assert!(!store.lock().unwrap().contains_key(&key("old")));
-        assert!(!rm(&s, dir.path(), "old").await.unwrap());
+        assert!(rm(&s, dir.path(), "old").await.is_err());
         // A KBS error is still the result.
         let big = vec![0u8; MAX_VALUE + 1];
         assert!(put(&s, dir.path(), "db", big).await.is_err());
@@ -739,10 +743,11 @@ mod tests {
         let text = format!("{unknown:#}");
         assert!(text.contains("run this command again"), "{text}");
         assert!(text.contains("`triton secret ls`") && text.contains("not their values"));
+
         assert!(text.contains("outcome is unknown"), "{text}");
         let plain = format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused")));
         assert_eq!(plain, "connection refused");
-        // `put` and `rm` give the hint when the KBS takes the request and never answers.
+        // `put` gives the hint when the KBS takes the request and never answers.
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let silent = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
@@ -758,8 +763,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
         assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
-        let e = rm(&s, dir.path(), "db").await.unwrap_err();
-        assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn rm_of_a_name_the_kbs_does_not_hold_fails_and_clears_the_local_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, store) = session(G1).await;
+        put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        // Another computer deleted `db`, so the local record is stale.
+        store.lock().unwrap().clear();
+        let e = rm(&s, dir.path(), "dbb").await.unwrap_err();
+        assert_eq!(e.to_string(), "no secret named dbb in the KBS");
+        assert!(
+            Names::load(dir.path(), G1, &s)
+                .unwrap()
+                .secrets
+                .contains("db")
+        );
+        assert!(rm(&s, dir.path(), "db").await.is_err());
+        assert!(Names::load(dir.path(), G1, &s).unwrap().secrets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_put_that_the_kbs_did_not_confirm_says_to_run_it_again() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(G1).await;
+        let (writer, store, faults) = double::faulty_writer().await;
+        s.writer = writer;
+        faults.bad_gateway.store(1, Ordering::Release);
+        faults.lands.store(true, Ordering::Release);
+        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("run this command again") && e.contains("may or may not"),
+            "{e}"
+        );
+        assert_eq!(store.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_busy_kbs_gives_no_unknown_outcome_hint() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(G1).await;
+        let (writer, store, faults) = double::faulty_writer().await;
+        s.writer = writer;
+        faults.busy.store(1, Ordering::Release);
+        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("busy and stored nothing"), "{e}");
+        assert!(
+            !e.contains("triton secret ls") && !e.contains("unknown"),
+            "{e}"
+        );
+        assert!(store.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

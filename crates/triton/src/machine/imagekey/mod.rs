@@ -1,0 +1,1448 @@
+//! The image key: a 32-byte key that wraps the layer keys of the images you push. This computer
+//! keeps it in a [`store`] under a short name, and the KBS keeps it for attested machines at
+//! `kbs:///<owner>/image-key/<name>.<fingerprint>`. The KBS gives its copy to machines only.
+
+mod store;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context as _, bail, ensure};
+use triton_machine_image::encrypt::{Kek, KeyId};
+use zeroize::Zeroizing;
+
+use crate::kbs::verify::TrustArgs;
+use crate::kbs::write::{self, Kind, Writer};
+use crate::machine::api::Client;
+pub use store::{Keys, Malformed, Mode, Place};
+
+/// The key name that a push uses without `--image-key`.
+pub const DEFAULT_TAG: &str = "default";
+/// The longest key name: the KBS name adds `.` and 16 fingerprint characters, 63 in all.
+const MAX_LABEL: usize = 46;
+/// The pauses before the second and the third upload of a key the KBS did not confirm.
+#[cfg(not(test))]
+const PAUSES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
+#[cfg(test)]
+const PAUSES: [Duration; 2] = [Duration::from_millis(10), Duration::from_millis(10)];
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct KeyArgs {
+    /// The name of the image key: 1 to 46 characters of [a-z0-9._-], starting with [a-z0-9].
+    /// A new name creates a new key. Images pushed with another key keep that key.
+    #[arg(
+        long = "image-key",
+        env = "TRITON_IMAGE_KEY",
+        value_name = "NAME",
+        default_value = DEFAULT_TAG,
+        verbatim_doc_comment
+    )]
+    pub image_key: String,
+    /// Use the image key in this file: exactly 32 raw bytes, mode 0600. For CI, or a computer
+    /// with no copy. The key is also saved in the selected image key store.
+    #[arg(
+        long = "image-key-file",
+        env = "TRITON_IMAGE_KEY_FILE",
+        value_name = "PATH",
+        verbatim_doc_comment
+    )]
+    pub image_key_file: Option<PathBuf>,
+    #[command(flatten)]
+    pub store: StoreArgs,
+    #[command(flatten)]
+    pub trust: TrustArgs,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct StoreArgs {
+    /// Where this computer keeps image keys: keyring is the OS credential store, and file is an
+    /// unencrypted file with mode 0600. A computer without a credential store needs file.
+    #[arg(
+        long = "image-key-store",
+        env = "TRITON_IMAGE_KEY_STORE",
+        value_name = "STORE",
+        value_enum,
+        default_value_t = Mode::Keyring,
+        verbatim_doc_comment
+    )]
+    pub image_key_store: Mode,
+}
+
+/// The key that a push encrypts with, and the KBS resource that holds it.
+pub struct ImageKey {
+    pub kek: Kek,
+    pub id: KeyId,
+    /// The KBS series that holds the key.
+    pub series: String,
+}
+
+/// What [`ensure`] did besides returning the key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The KBS already listed the key. Nothing was written.
+    Present,
+    /// The key was stored in the KBS. A key file was also saved here, if any.
+    Stored(Option<Place>),
+    /// The KBS listed the key from the key file, and this computer saved it here.
+    Saved(Place),
+    /// A new key was saved on this computer and stored in the KBS.
+    Created(Place),
+}
+
+/// `$XDG_CONFIG_HOME/triton/image-keys`, or `~/.config/triton/image-keys`.
+pub fn root() -> anyhow::Result<PathBuf> {
+    let config = super::config::path()?;
+    Ok(config
+        .parent()
+        .context("the config path has no folder")?
+        .join("image-keys"))
+}
+
+/// The local key file of `owner` and the key name `label` under `root`.
+pub fn key_path(root: &Path, owner: &str, label: &str) -> anyhow::Result<PathBuf> {
+    ensure!(
+        write::valid_owner(owner),
+        "owner {owner:?} is not a valid account ID"
+    );
+    check_label(label)?;
+    Ok(root.join(owner).join(format!("{label}.key")))
+}
+
+/// Key names: 1 to 46 characters of `[a-z0-9._-]`, starting with `[a-z0-9]`.
+fn valid_label(label: &str) -> bool {
+    label.len() <= MAX_LABEL && write::valid_name(label)
+}
+
+fn check_label(label: &str) -> anyhow::Result<()> {
+    ensure!(
+        valid_label(label),
+        "the image key name {label:?} must be 1 to {MAX_LABEL} characters of [a-z0-9._-] and \
+         start with a letter or a digit"
+    );
+    Ok(())
+}
+
+/// Reads a key file: exactly 32 bytes, and on Unix no access for group or others.
+pub fn read_key(path: &Path) -> anyhow::Result<Kek> {
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    check_private(&file, path)?;
+    let mut buf = Zeroizing::new(Vec::with_capacity(Kek::LEN + 1));
+    file.take(Kek::LEN as u64 + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        buf.len() == Kek::LEN,
+        "{} must hold exactly {} raw bytes",
+        path.display(),
+        Kek::LEN
+    );
+    Ok(Kek::from_slice(&buf)?)
+}
+
+#[cfg(unix)]
+fn check_private(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    if meta.permissions().mode() & 0o077 != 0 {
+        bail!(
+            "{} holds an image key and must not be readable by others; run chmod 600 on it",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Takes the lock that serialises key resolution for `owner` on this computer.
+async fn lock(root: &Path, owner: &str) -> anyhow::Result<std::fs::File> {
+    let dir = root.join(owner);
+    store::create_synced_dirs(&dir)?;
+    let path = dir.join(".lock");
+    tokio::task::spawn_blocking(move || lock_file(&path)).await?
+}
+
+/// Creates the lock file `path` with mode 0600 in 0700 folders, and waits for its lock.
+fn lock_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    let dir = path.parent().context("the lock path has no folder")?;
+    store::create_synced_dirs(dir)?;
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    let file = open
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
+/// The domain prefix of [`fingerprint`].
+const FINGERPRINT_DOMAIN: &[u8] = b"triton image key fingerprint v1";
+/// The length of [`fingerprint`] in hex characters.
+const FINGERPRINT_LEN: usize = 16;
+
+/// The first 16 hex characters of SHA-384 over the domain and the key.
+pub fn fingerprint(kek: &Kek) -> String {
+    use sha2::{Digest as _, Sha384};
+    let digest = Sha384::new()
+        .chain_update(FINGERPRINT_DOMAIN)
+        .chain_update(kek.as_bytes())
+        .finalize();
+    hex::encode(&digest[..FINGERPRINT_LEN / 2])
+}
+
+/// The KBS name of the key: `<label>.<fingerprint>`.
+pub fn tag(label: &str, kek: &Kek) -> String {
+    format!("{label}.{}", fingerprint(kek))
+}
+
+/// The key ID that encrypted layers name: `kbs:///<owner>/image-key/<label>.<fingerprint>`.
+pub fn key_id(owner: &str, label: &str, kek: &Kek) -> anyhow::Result<KeyId> {
+    check_label(label)?;
+    Ok(KeyId::new(
+        owner,
+        Kind::ImageKey.as_str(),
+        &tag(label, kek),
+    )?)
+}
+
+/// Splits a KBS name into the key name and the fingerprint. None for other names.
+fn parse_tag(tag: &str) -> Option<(&str, &str)> {
+    let (label, fp) = tag.rsplit_once('.')?;
+    let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    let fp_ok = fp.len() == FINGERPRINT_LEN && fp.bytes().all(hex);
+    (fp_ok && valid_label(label)).then_some((label, fp))
+}
+
+/// The image-key names that the KBS lists for `owner`.
+async fn listed(writer: &Writer, ticket: &str, owner: &str) -> anyhow::Result<BTreeSet<String>> {
+    let all = writer.list(ticket, owner).await?;
+    Ok(all
+        .into_iter()
+        .filter(|r| r.kind == Kind::ImageKey.as_str())
+        .map(|r| r.tag)
+        .collect())
+}
+
+/// The two ways forward when this computer has no copy of the key `label`.
+fn ways_out(label: &str) -> String {
+    let name = match label {
+        DEFAULT_TAG => String::new(),
+        l => format!("--image-key {l} "),
+    };
+    format!(
+        "Run one of these:\n  \
+         triton machine image push {name}--image-key-file <file-with-the-key> <image>\n  \
+         triton machine image push --image-key <new-name> <image>"
+    )
+}
+
+/// Saves a stored `--image-key-file` key in the selected store when that store has no copy. It
+/// never replaces a local key, so another local key only gets a warning.
+fn save_file_key(
+    keys: &Keys,
+    owner: &str,
+    label: &str,
+    kek: &Kek,
+) -> anyhow::Result<Option<Place>> {
+    let later = "Later pushes with this name need --image-key-file again, or use a new name";
+    match keys.get(owner, label) {
+        Ok(None) => keys.put(owner, label, kek).map(Some),
+        Ok(Some((k, _))) if k.as_bytes() == kek.as_bytes() => Ok(None),
+        Ok(Some((_, place))) => {
+            keys.warn(&format!(
+                "this computer holds a different image key under the name {label:?} {place}. \
+                 {later}"
+            ));
+            Ok(None)
+        }
+        Err(e) if !e.is::<Malformed>() => Err(e),
+        Err(e) => {
+            keys.warn(&format!(
+                "this computer holds an image key under the name {label:?} that the CLI cannot \
+                 read ({e:#}). {later}"
+            ));
+            Ok(None)
+        }
+    }
+}
+
+/// The only PUT of an image key. The name comes from the key's own fingerprint, so a PUT never
+/// replaces another key, and `ensure` skips it when the KBS lists that name.
+async fn upload(
+    writer: &Writer,
+    ticket: &str,
+    owner: &str,
+    label: &str,
+    kek: &Kek,
+) -> anyhow::Result<()> {
+    let name = tag(label, kek);
+    let mut pauses = PAUSES.iter();
+    // Set once a try may have stored the key; a later answer never clears it.
+    let mut unsure = false;
+    let failed = loop {
+        let value = kek.as_bytes().to_vec();
+        let e = match writer
+            .put(ticket, owner, Kind::ImageKey, &name, value)
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let busy = e.is::<write::Busy>();
+        let unknown = e.is::<write::Unconfirmed>() || e.is::<write::UnknownOutcome>();
+        unsure |= unknown;
+        if !busy && !unknown {
+            break Some(e);
+        }
+        match pauses.next() {
+            Some(pause) => tokio::time::sleep(*pause).await,
+            None if unsure => break None,
+            None => bail!("the KBS is busy and did not store the key; run the push again"),
+        }
+    };
+    let failed = match (failed, unsure) {
+        (Some(e), false) => return Err(e),
+        (f, _) => f,
+    };
+    // One list settles an unknown outcome when the KBS already holds the name.
+    if listed(writer, ticket, owner)
+        .await
+        .is_ok_and(|n| n.contains(&name))
+    {
+        return Ok(());
+    }
+    let unknown = "the KBS did not confirm that it stored the key, and it may still store it; run \
+                   the push again";
+    match failed {
+        Some(e) => Err(e.context(unknown)),
+        None => bail!("{unknown}"),
+    }
+}
+
+/// Finds or creates the key named `label` and makes sure the KBS holds it under the name that
+/// ends in its fingerprint. `file` replaces the local key store.
+pub async fn ensure(
+    keys: &Keys,
+    writer: &Writer,
+    ticket: &str,
+    owner: &str,
+    label: &str,
+    file: Option<&Path>,
+) -> anyhow::Result<(Kek, KeyId, Outcome)> {
+    check_label(label)?;
+    let _lock = lock(keys.root(), owner).await?;
+    let in_hand = match file {
+        Some(f) => Some(read_key(f)?),
+        None => keys.get(owner, label)?.map(|(kek, _)| kek),
+    };
+    let names = listed(writer, ticket, owner).await?;
+    let same_label = names
+        .iter()
+        .any(|n| parse_tag(n).is_some_and(|(l, _)| l == label));
+    let Some(kek) = in_hand else {
+        if same_label {
+            bail!(
+                "the KBS holds image key {label:?} and this computer has no copy. {}",
+                ways_out(label)
+            );
+        }
+        // The local copy comes first, so a failed upload is retried with the same key.
+        let kek = Kek::generate()?;
+        let place = keys.put(owner, label, &kek)?;
+        upload(writer, ticket, owner, label, &kek)
+            .await
+            .with_context(|| {
+                format!("store the new image key in the KBS. The key is saved {place}")
+            })?;
+        let id = key_id(owner, label, &kek)?;
+        return Ok((kek, id, Outcome::Created(place)));
+    };
+    let id = key_id(owner, label, &kek)?;
+    let ours = tag(label, &kek);
+    let missing = !names.contains(&ours);
+    if missing {
+        if same_label {
+            let source = match file {
+                Some(f) => format!("the key in {}", f.display()),
+                None => "this computer's key".to_owned(),
+            };
+            keys.warn(&format!(
+                "another key named {label:?} already exists in the KBS (created on another \
+                 computer); this push uses {source}; images pushed with either key keep working"
+            ));
+        }
+        upload(writer, ticket, owner, label, &kek)
+            .await
+            .context("store the image key in the KBS")?;
+    }
+    let saved = match file {
+        Some(_) => save_file_key(keys, owner, label, &kek)?,
+        None => None,
+    };
+    let outcome = match (missing, saved) {
+        (true, saved) => Outcome::Stored(saved),
+        (false, Some(place)) => Outcome::Saved(place),
+        (false, None) => Outcome::Present,
+    };
+    Ok((kek, id, outcome))
+}
+
+/// Opens a verified KBS session and resolves the key that a push encrypts with.
+pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey> {
+    check_label(&args.image_key)?;
+    let s = crate::secret::Session::open(client, &args.trust).await?;
+    let keys = Keys::os(root()?, args.store.image_key_store);
+    let (kek, id, outcome) = ensure(
+        &keys,
+        &s.writer,
+        &s.ticket,
+        &s.owner,
+        &args.image_key,
+        args.image_key_file.as_deref(),
+    )
+    .await?;
+    match outcome {
+        Outcome::Present => {}
+        Outcome::Stored(None) => eprintln!("stored image key {id} in KBS series {}", s.series),
+        Outcome::Stored(Some(place)) => eprintln!(
+            "stored image key {id} in KBS series {} and saved it {place}",
+            s.series
+        ),
+        Outcome::Saved(place) => eprintln!("saved image key {id} {place}"),
+        Outcome::Created(place) => eprintln!(
+            "created image key {id}, saved it {place} and stored it in KBS series {}. Later \
+             pushes use the saved key. Keep it: the KBS gives its copy to machines only",
+            s.series
+        ),
+    }
+    Ok(ImageKey {
+        kek,
+        id,
+        series: s.series,
+    })
+}
+
+/// One image key: its name, its fingerprint, and whether this computer and the KBS hold it.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Listed {
+    /// The key name, or the whole KBS name of an image-key resource that has no fingerprint.
+    pub name: String,
+    /// None for a local key that the CLI cannot read, and for a KBS name without one.
+    pub fingerprint: Option<String>,
+    /// The KBS resource of the key. None for a local key that the CLI cannot read.
+    pub id: Option<String>,
+    pub local: bool,
+    /// The store of the local copy: `keyring` or `file`.
+    pub store: Option<&'static str>,
+    pub kbs: bool,
+}
+
+/// One row per local key and per image-key name in the KBS, joined on name and fingerprint.
+pub async fn list(
+    keys: &Keys,
+    writer: &Writer,
+    ticket: &str,
+    owner: &str,
+) -> anyhow::Result<Vec<Listed>> {
+    // The lock comes first, so no local push runs between the two snapshots.
+    let _lock = lock(keys.root(), owner).await?;
+    let remote = listed(writer, ticket, owner).await?;
+    let uri = |tag: &str| write::uri(owner, Kind::ImageKey, tag);
+    let mut rows: BTreeMap<(String, Option<String>), Listed> = BTreeMap::new();
+    // Keyring entries outlive the index and other configuration roots, so KBS names are probed.
+    let probe = remote
+        .iter()
+        .filter_map(|t| parse_tag(t))
+        .map(|(l, _)| l.to_owned());
+    for (label, entry) in keys.entries(owner, &probe.collect())? {
+        let store = entry.store;
+        let fp = match &entry.key {
+            Ok(kek) => Some(fingerprint(kek)),
+            Err(why) => {
+                keys.warn(&format!("cannot read image key {label:?} ({why})"));
+                None
+            }
+        };
+        let id = fp.as_ref().map(|f| uri(&format!("{label}.{f}")));
+        let row = Listed {
+            name: label.clone(),
+            fingerprint: fp.clone(),
+            id,
+            local: true,
+            store: Some(store),
+            kbs: false,
+        };
+        rows.insert((label, fp), row);
+    }
+    for tag in remote {
+        let (name, fp) = match parse_tag(&tag) {
+            Some((l, f)) => (l.to_owned(), Some(f.to_owned())),
+            None => (tag.clone(), None),
+        };
+        let row = rows.entry((name.clone(), fp.clone())).or_insert(Listed {
+            name,
+            fingerprint: fp,
+            id: Some(uri(&tag)),
+            local: false,
+            store: None,
+            kbs: false,
+        });
+        row.kbs = true;
+    }
+    Ok(rows.into_values().collect())
+}
+
+fn local_tags(root: &Path, owner: &str) -> anyhow::Result<BTreeSet<String>> {
+    ensure!(
+        write::valid_owner(owner),
+        "owner {owner:?} is not a valid account ID"
+    );
+    let dir = root.join(owner);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
+    let mut tags = BTreeSet::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        if let Some(tag) = name.to_str().and_then(|n| n.strip_suffix(".key"))
+            && valid_label(tag)
+        {
+            tags.insert(tag.to_owned());
+        }
+    }
+    Ok(tags)
+}
+
+#[derive(clap::Args)]
+pub struct ListArgs {
+    #[command(flatten)]
+    pub store: StoreArgs,
+    #[command(flatten)]
+    pub trust: TrustArgs,
+}
+
+/// `triton machine image key list`.
+pub async fn run_list(client: &Client, args: &ListArgs) -> anyhow::Result<(String, Vec<Listed>)> {
+    let s = crate::secret::Session::open(client, &args.trust).await?;
+    let keys = Keys::os(root()?, args.store.image_key_store);
+    let keys = list(&keys, &s.writer, &s.ticket, &s.owner).await?;
+    Ok((s.series, keys))
+}
+
+/// The table that `key list` prints. It never shows a key.
+pub fn render(keys: &[Listed]) -> String {
+    let width = keys.iter().map(|k| k.name.len()).max().unwrap_or(0).max(4);
+    let mut out = format!(
+        "{:<width$}  {:<16}  {:<7}  KBS\n",
+        "NAME", "FINGERPRINT", "LOCAL"
+    );
+    for k in keys {
+        let fp = k.fingerprint.as_deref().unwrap_or("-");
+        let kbs = if k.kbs { "yes" } else { "no" };
+        let line = format!(
+            "{:<width$}  {fp:<16}  {:<7}  {kbs}",
+            k.name,
+            k.store.unwrap_or("-")
+        );
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kbs::write::double;
+    use std::io::Write as _;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use store::save_new;
+    use store::tests::{A, Fake};
+
+    /// The file store only, so no test reaches the OS credential store.
+    fn files(root: &Path) -> Keys {
+        store::tests::keys(root, Mode::File, &Arc::new(Fake::default())).0
+    }
+
+    fn kek(b: u8) -> Kek {
+        Kek::from_slice(&[b; 32]).unwrap()
+    }
+
+    /// The writer double: a PUT stores or replaces, the list holds names, and 502s on demand.
+    async fn kbs() -> (Writer, double::Store, double::Faults) {
+        double::faulty_writer().await
+    }
+
+    /// Puts an image key in the KBS double under `<label>.<fingerprint>`.
+    fn hold(kbs: &double::Store, label: &str, b: u8) -> String {
+        let name = tag(label, &kek(b));
+        let key = (A.to_owned(), "image-key".to_owned(), name.clone());
+        kbs.lock().unwrap().insert(key, vec![b; 32]);
+        name
+    }
+
+    fn stored(kbs: &double::Store, name: &str) -> Option<Vec<u8>> {
+        let key = (A.to_owned(), "image-key".to_owned(), name.to_owned());
+        kbs.lock().unwrap().get(&key).cloned()
+    }
+
+    fn image_keys(kbs: &double::Store) -> Vec<String> {
+        let kbs = kbs.lock().unwrap();
+        let keys = kbs.keys().filter(|(_, k, _)| k == "image-key");
+        keys.map(|(_, _, t)| t.clone()).collect()
+    }
+
+    #[test]
+    fn the_fingerprint_matches_the_kbs_vector() {
+        // python3: hashlib.sha384(b"triton image key fingerprint v1" + key).hexdigest()[:16]
+        assert_eq!(fingerprint(&kek(7)), "e191b4cb135aa45d");
+        let k: Vec<u8> = (0..32).collect();
+        assert_eq!(
+            fingerprint(&Kek::from_slice(&k).unwrap()),
+            "ac2b539e440e0508"
+        );
+        assert_eq!(tag("v2", &kek(7)), "v2.e191b4cb135aa45d");
+        let id = key_id(A, "v2", &kek(7)).unwrap();
+        assert_eq!(
+            id.as_str(),
+            format!("kbs:///{A}/image-key/v2.e191b4cb135aa45d")
+        );
+    }
+
+    #[test]
+    fn names_are_short_labels() {
+        let longest = "a".repeat(46);
+        for good in ["default", "v2", "2026.12", "a_b-c", "0", longest.as_str()] {
+            check_label(good).unwrap();
+            key_id(A, good, &kek(1)).unwrap();
+            assert!(write::valid_name(&tag(good, &kek(1))), "{good}");
+        }
+        let too_long = "a".repeat(47);
+        for bad in [
+            "", "Default", "dEfault", ".x", "-x", "_x", "a/b", "../x", &too_long,
+        ] {
+            let e = check_label(bad).unwrap_err().to_string();
+            assert!(e.contains("1 to 46 characters"), "{bad}: {e}");
+            assert!(key_id(A, bad, &kek(1)).is_err(), "{bad}");
+            assert!(key_path(Path::new("/r"), A, bad).is_err(), "{bad}");
+        }
+        assert!(key_path(Path::new("/r"), "../x", "default").is_err());
+    }
+
+    #[test]
+    fn kbs_names_split_into_label_and_fingerprint() {
+        let fp = "0123456789abcdef";
+        assert_eq!(parse_tag(&format!("default.{fp}")), Some(("default", fp)));
+        assert_eq!(parse_tag(&format!("a.b.{fp}")), Some(("a.b", fp)));
+        let long = format!("{}.{fp}", "a".repeat(46));
+        assert_eq!(parse_tag(&long).map(|(l, _)| l.len()), Some(46));
+        for other in [
+            "default".to_owned(),
+            format!("default{fp}"),
+            format!("default.{}", fp.to_uppercase()),
+            format!("default.{}", &fp[1..]),
+            format!("default.{fp}0"),
+            format!(".{fp}"),
+            format!("Default.{fp}"),
+            format!("{}.{fp}", "a".repeat(47)),
+        ] {
+            assert_eq!(parse_tag(&other), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_name_stops_before_any_request() {
+        let root = tempfile::tempdir().unwrap();
+        let w = Writer::with_client("http://127.0.0.1:1", reqwest::Client::new());
+        let e = ensure(&files(root.path()), &w, &double::ticket(A), A, "Big", None).await;
+        assert!(e.err().unwrap().to_string().contains("1 to 46"));
+    }
+
+    #[tokio::test]
+    async fn a_first_push_creates_saves_and_stores_the_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        let (kek, id, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        let path = root.path().join(A).join("default.key");
+        assert_eq!(outcome, Outcome::Created(Place::File(path.clone())));
+        let name = format!("default.{}", fingerprint(&kek));
+        assert_eq!(id.as_str(), format!("kbs:///{A}/image-key/{name}"));
+        assert_eq!(std::fs::read(&path).unwrap(), kek.as_bytes());
+        assert_eq!(stored(&store, &name).unwrap(), kek.as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(&root.path().join(A)), 0o700);
+        }
+        // The next push finds its name in the list and writes nothing.
+        let (again, id2, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        assert_eq!((again.as_bytes(), id2), (kek.as_bytes(), id));
+        assert_eq!(image_keys(&store), [name]);
+    }
+
+    #[tokio::test]
+    async fn a_local_key_missing_from_the_kbs_is_stored() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(7)).unwrap();
+        let keys = files(root.path());
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!((outcome, k.as_bytes()), (Outcome::Stored(None), &[7; 32]));
+        assert_eq!(image_keys(&store), ["v2.e191b4cb135aa45d"]);
+    }
+
+    #[tokio::test]
+    async fn a_502_is_retried_until_the_kbs_confirms() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        // Two lost writes, then a 204.
+        faults.bad_gateway.store(2, Ordering::Release);
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        assert!(matches!(outcome, Outcome::Created(_)));
+        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
+        assert_eq!(faults.bad_gateway.load(Ordering::Acquire), 0);
+        // A 502 whose value landed, then a 204 for the retry.
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
+        faults.bad_gateway.store(1, Ordering::Release);
+        faults.lands.store(true, Ordering::Release);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!(outcome, Outcome::Stored(None));
+        assert_eq!(stored(&store, &tag("v2", &kek(2))).unwrap(), vec![2; 32]);
+    }
+
+    #[tokio::test]
+    async fn a_503_is_retried_and_three_503s_keep_the_new_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        faults.busy.store(1, Ordering::Release);
+        let (k, _, _) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        assert_eq!(image_keys(&store).len(), 1);
+        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
+        faults.busy.store(3, Ordering::Release);
+        let e = ensure(&keys, &w, &t, A, "v2", None).await;
+        let e = format!("{:#}", e.err().unwrap());
+        assert!(
+            e.ends_with("the KBS is busy and did not store the key; run the push again"),
+            "{e}"
+        );
+        assert!(e.contains("The key is saved at "), "{e}");
+        assert_eq!(image_keys(&store).len(), 1);
+        assert!(read_key(&key_path(root.path(), A, "v2").unwrap()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_key_on_the_second_list_page_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        hold(&store, "v1", 1);
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
+        hold(&store, "v2", 2);
+        faults.page_size.store(1, Ordering::Release);
+        let puts = image_key_puts(&faults).len();
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        assert_eq!(image_key_puts(&faults).len(), puts);
+    }
+
+    #[tokio::test]
+    async fn three_502s_stop_the_push_and_keep_the_new_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        faults.bad_gateway.store(3, Ordering::Release);
+        let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await;
+        let e = format!("{:#}", e.err().unwrap());
+        assert!(
+            e.ends_with(
+                "the KBS did not confirm that it stored the key, and it may still store it; run \
+                 the push again"
+            ),
+            "{e}"
+        );
+        assert!(e.contains("The key is saved at "), "{e}");
+        assert!(image_keys(&store).is_empty());
+        // The next push stores the saved key.
+        let saved = read_key(&key_path(root.path(), A, DEFAULT_TAG).unwrap()).unwrap();
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        assert_eq!(
+            (outcome, k.as_bytes()),
+            (Outcome::Stored(None), saved.as_bytes())
+        );
+        // A key in hand gets the same three tries.
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
+        faults.bad_gateway.store(3, Ordering::Release);
+        let e = ensure(&keys, &w, &t, A, "v2", None).await.err().unwrap();
+        assert!(format!("{e:#}").contains("run the push again"), "{e:#}");
+        assert_eq!(faults.bad_gateway.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn a_502_before_two_503s_keeps_the_outcome_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        // The 502 lost its write, so one list finds no key and the outcome stays unknown.
+        faults.bad_gateway.store(1, Ordering::Release);
+        faults.busy_after_gateway.store(2, Ordering::Release);
+        let e = ensure(&keys, &w, &t, A, "v1", None).await.err().unwrap();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("it may still store it; run the push again"),
+            "{e}"
+        );
+        assert!(!e.contains("did not store the key"), "{e}");
+        assert!(image_keys(&store).is_empty());
+        // The 502 stored the key, so the list settles the push as stored.
+        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
+        faults.bad_gateway.store(1, Ordering::Release);
+        faults.busy_after_gateway.store(2, Ordering::Release);
+        faults.lands.store(true, Ordering::Release);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!(outcome, Outcome::Stored(None));
+        assert_eq!(stored(&store, &tag("v2", &kek(2))).unwrap(), vec![2; 32]);
+        assert_eq!(faults.busy.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn three_landed_502s_are_settled_by_one_list() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        faults.bad_gateway.store(3, Ordering::Release);
+        faults.lands.store(true, Ordering::Release);
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        assert!(matches!(outcome, Outcome::Created(_)));
+        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_kbs_key_without_a_local_copy_stops_the_push() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let keys = files(root.path());
+        hold(&store, DEFAULT_TAG, 5);
+        let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await;
+        let e = e.err().unwrap().to_string();
+        assert!(
+            e.starts_with("the KBS holds image key \"default\" and this computer has no copy."),
+            "{e}"
+        );
+        assert!(
+            e.contains("push --image-key-file <file-with-the-key> <image>"),
+            "{e}"
+        );
+        assert!(e.contains("push --image-key <new-name> <image>"), "{e}");
+        // The commands keep a name other than the default.
+        hold(&store, "v2", 1);
+        let e = ensure(&keys, &w, &t, A, "v2", None).await;
+        let e = e.err().unwrap().to_string();
+        assert!(
+            e.contains("push --image-key v2 --image-key-file <file-with-the-key> <image>"),
+            "{e}"
+        );
+        // Nothing was created anywhere.
+        assert!(keys.entries(A, &Default::default()).unwrap().is_empty());
+        assert_eq!(image_keys(&store).len(), 2);
+        // Another name, or a KBS name without a fingerprint, is no reason to stop.
+        let key = (A.to_owned(), "image-key".to_owned(), "v3".to_owned());
+        store.lock().unwrap().insert(key, vec![3; 32]);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v3", None).await.unwrap();
+        assert!(matches!(outcome, Outcome::Created(_)));
+    }
+
+    #[tokio::test]
+    async fn a_key_that_another_computer_made_gets_a_note_and_both_work() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let theirs = hold(&store, DEFAULT_TAG, 9);
+        save_new(&key_path(root.path(), A, DEFAULT_TAG).unwrap(), &kek(1)).unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &fake);
+        let (k, id, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        assert_eq!((outcome, k.as_bytes()), (Outcome::Stored(None), &[1; 32]));
+        let ours = tag(DEFAULT_TAG, &kek(1));
+        assert!(id.as_str().ends_with(&ours));
+        assert_eq!(stored(&store, &theirs).unwrap(), vec![9; 32]);
+        assert_eq!(stored(&store, &ours).unwrap(), vec![1; 32]);
+        assert_eq!(
+            warnings.lock().unwrap().as_slice(),
+            [
+                "another key named \"default\" already exists in the KBS (created on another \
+              computer); this push uses this computer's key; images pushed with either key keep \
+              working"
+            ]
+        );
+        // The next push finds its own name and says nothing.
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+        // A key file with a third key gets the note too, and names the file.
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(4)).unwrap();
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!((outcome, k.as_bytes()), (Outcome::Stored(None), &[4; 32]));
+        let w1 = warnings.lock().unwrap()[1].clone();
+        assert!(
+            w1.contains(&format!("this push uses the key in {}", file.display())),
+            "{w1}"
+        );
+        assert_eq!(image_keys(&store).len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_key_file_is_never_blocked_by_the_local_store() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        hold(&store, DEFAULT_TAG, 5);
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(5)).unwrap();
+        // A malformed local key file gets a warning, and the push goes on.
+        let local = key_path(root.path(), A, DEFAULT_TAG).unwrap();
+        std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+        std::fs::write(&local, b"short").unwrap();
+        let (k, _, outcome) = ensure(&files(root.path()), &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!((outcome, k.as_bytes()), (Outcome::Present, &[5; 32]));
+        assert_eq!(std::fs::read(&local).unwrap(), b"short");
+        // So does a malformed keyring entry.
+        let fake = Arc::new(Fake::default());
+        fake.malformed.lock().unwrap().push(format!("{A}/default"));
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        assert!(warnings.lock().unwrap()[0].contains("cannot read"));
+        assert!(fake.keys.lock().unwrap().is_empty());
+        fake.malformed.lock().unwrap().clear();
+        // A different keyring entry stays as it is, with a warning.
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/default"), [7; 32]);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        let w0 = warnings.lock().unwrap()[0].clone();
+        assert!(
+            w0.contains("different image key") && w0.contains("credential store"),
+            "{w0}"
+        );
+        assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/default")], [7; 32]);
+        // An empty keyring gets the key.
+        fake.keys.lock().unwrap().clear();
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Saved(Place::Keyring));
+        assert!(warnings.lock().unwrap().is_empty());
+        // Later pushes use the saved key.
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        assert_eq!(outcome, Outcome::Present);
+    }
+
+    #[tokio::test]
+    async fn a_new_key_file_is_saved_in_the_keyring_after_the_upload() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(4)).unwrap();
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        // An upload that the KBS never confirms saves nothing.
+        faults.bad_gateway.store(3, Ordering::Release);
+        assert!(ensure(&keys, &w, &t, A, "v3", Some(&file)).await.is_err());
+        assert!(fake.keys.lock().unwrap().is_empty());
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v3", Some(&file)).await.unwrap();
+        assert_eq!(outcome, Outcome::Stored(Some(Place::Keyring)));
+        assert_eq!(stored(&store, &tag("v3", &kek(4))).unwrap(), vec![4; 32]);
+        assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/v3")], [4; 32]);
+        assert!(!key_path(root.path(), A, "v3").unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn a_key_file_is_saved_in_the_selected_store() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(3)).unwrap();
+        // File mode saves a copy in its own key file, with a warning.
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &fake);
+        let (kek, _, outcome) = ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
+        let saved = root.path().join(A).join("ci.key");
+        let want = Outcome::Stored(Some(Place::File(saved.clone())));
+        assert_eq!((outcome, kek.as_bytes()), (want, &[3; 32]));
+        assert_eq!(stored(&store, &tag("ci", &kek)).unwrap(), vec![3; 32]);
+        assert_eq!(read_key(&saved).unwrap().as_bytes(), &[3; 32]);
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+        assert!(fake.keys.lock().unwrap().is_empty());
+        // A missing key file is an error, never a new key.
+        let missing = root.path().join("missing.key");
+        assert!(
+            ensure(&keys, &w, &t, A, "ci2", Some(&missing))
+                .await
+                .is_err()
+        );
+        assert_eq!(image_keys(&store).len(), 1);
+        // A keyring that fails stops the push and writes no file.
+        let down = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &down);
+        assert!(ensure(&keys, &w, &t, A, "ci3", Some(&file)).await.is_err());
+        assert!(!root.path().join(A).join("ci3.key").exists());
+    }
+
+    #[tokio::test]
+    async fn ensure_uses_the_keyring() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        // A first push saves the new key in the keyring only.
+        let (kek, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        assert_eq!(outcome, Outcome::Created(Place::Keyring));
+        assert_eq!(
+            &fake.keys.lock().unwrap()[&format!("{A}/v1")],
+            kek.as_bytes()
+        );
+        assert_eq!(stored(&store, &tag("v1", &kek)).unwrap(), kek.as_bytes());
+        assert!(!root.path().join(A).join("v1.key").exists());
+        // The next push reads it back and writes nothing.
+        let (again, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        assert_eq!(
+            (outcome, again.as_bytes()),
+            (Outcome::Present, kek.as_bytes())
+        );
+        // A keyring key that the KBS lacks is stored there.
+        fake.keys.lock().unwrap().insert(format!("{A}/v2"), [8; 32]);
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!((outcome, k.as_bytes()), (Outcome::Stored(None), &[8; 32]));
+        assert!(warnings.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ensure_saves_a_new_key_in_a_file_only_in_file_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let down = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        // A keyring that fails stops the push before any key exists.
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &down);
+        assert!(ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.is_err());
+        assert!(!root.path().join(A).join("default.key").exists());
+        assert!(image_keys(&store).is_empty() && warnings.lock().unwrap().is_empty());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &down);
+        let (kek, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        let path = root.path().join(A).join("default.key");
+        assert_eq!(outcome, Outcome::Created(Place::File(path.clone())));
+        assert_eq!(std::fs::read(&path).unwrap(), kek.as_bytes());
+        assert_eq!(
+            stored(&store, &tag(DEFAULT_TAG, &kek)).unwrap(),
+            kek.as_bytes()
+        );
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn key_files_must_be_32_private_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("k");
+        for len in [0, 31, 33, 64] {
+            let mut f = std::fs::File::create(&p).unwrap();
+            f.write_all(&vec![1; len]).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let e = read_key(&p).err().unwrap().to_string();
+            assert!(e.contains("exactly 32"), "{len}: {e}");
+        }
+        std::fs::write(&p, [1; 32]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for mode in [0o644, 0o640, 0o604] {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+                let e = read_key(&p).err().unwrap().to_string();
+                assert!(e.contains("chmod 600"), "{mode:o}: {e}");
+            }
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(read_key(dir.path()).is_err());
+        }
+        assert_eq!(read_key(&p).unwrap().as_bytes(), &[1; 32]);
+    }
+
+    #[test]
+    fn a_saved_key_never_replaces_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("o").join("default.key");
+        save_new(&p, &kek(1)).unwrap();
+        let kept = save_new(&p, &kek(2)).unwrap();
+        assert_eq!(kept.as_bytes(), &[1; 32]);
+        assert_eq!(std::fs::read(&p).unwrap(), vec![1; 32]);
+    }
+
+    /// The image-key PUTs that reached the double, as `(tag, value)`.
+    fn image_key_puts(faults: &double::Faults) -> Vec<(String, Vec<u8>)> {
+        let puts = faults.puts.lock().unwrap();
+        let keys = puts.iter().filter(|(k, _, _)| k == "image-key");
+        keys.map(|(_, t, v)| (t.clone(), v.clone())).collect()
+    }
+
+    #[tokio::test]
+    async fn every_put_is_named_by_the_fingerprint_of_its_own_key() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        // A new key, a local key the KBS lacks, another computer's key and a key file.
+        ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        fake.keys.lock().unwrap().insert(format!("{A}/v2"), [8; 32]);
+        ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        hold(&store, "v3", 9);
+        fake.keys.lock().unwrap().insert(format!("{A}/v3"), [3; 32]);
+        ensure(&keys, &w, &t, A, "v3", None).await.unwrap();
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek(4)).unwrap();
+        faults.bad_gateway.store(2, Ordering::Release);
+        ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
+        let puts = image_key_puts(&faults);
+        assert_eq!(puts.len(), 6);
+        for (name, value) in &puts {
+            let k = Kek::from_slice(value).unwrap();
+            let (_, fp) = parse_tag(name).unwrap();
+            assert_eq!(fp, fingerprint(&k), "{name}");
+        }
+        // A listed name gets no PUT, with or without a key file.
+        for (label, file) in [(DEFAULT_TAG, None), ("v2", None), ("ci", Some(&file))] {
+            let (_, _, outcome) = ensure(&keys, &w, &t, A, label, file.map(|f| f.as_path()))
+                .await
+                .unwrap();
+            assert!(matches!(outcome, Outcome::Present | Outcome::Saved(_)));
+        }
+        assert_eq!(image_key_puts(&faults).len(), 6);
+    }
+
+    #[tokio::test]
+    async fn list_joins_local_and_kbs_keys_on_name_and_fingerprint() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        let (both, _, _) = ensure(&keys, &w, &t, A, "both", None).await.unwrap();
+        keys.put(A, "local", &kek(1)).unwrap();
+        keys.put(A, "other", &kek(2)).unwrap();
+        // A key file is not in the keyring store, so the list leaves it out.
+        save_new(&key_path(root.path(), A, "stray").unwrap(), &kek(4)).unwrap();
+        hold(&store, "other", 3);
+        hold(&store, "remote", 1);
+        for (kind, name) in [("image-key", "old"), ("secret", "db")] {
+            let key = (A.to_owned(), kind.to_owned(), name.to_owned());
+            store.lock().unwrap().insert(key, vec![1; 32]);
+        }
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.name.as_str(), l.fingerprint.clone(), l.store, l.kbs))
+            .collect();
+        let fp = |k: &Kek| Some(fingerprint(k));
+        assert_eq!(
+            rows,
+            [
+                ("both", fp(&both), Some("keyring"), true),
+                ("local", fp(&kek(1)), Some("keyring"), false),
+                ("old", None, None, true),
+                ("other", fp(&kek(2)), Some("keyring"), false),
+                ("other", fp(&kek(3)), None, true),
+                ("remote", fp(&kek(1)), None, true),
+            ]
+        );
+        let remote = got.last().unwrap();
+        let name = format!("remote.{}", fingerprint(&kek(1)));
+        assert_eq!(remote.id, Some(write::uri(A, Kind::ImageKey, &name)));
+        let json = serde_json::to_value(remote).unwrap();
+        let fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(
+            fields,
+            ["fingerprint", "id", "kbs", "local", "name", "store"]
+        );
+        let table = render(&got);
+        let lines: Vec<_> = table.lines().collect();
+        assert_eq!(lines[0], "NAME    FINGERPRINT       LOCAL    KBS");
+        assert_eq!(
+            lines[2],
+            format!("local   {}  keyring  no", fingerprint(&kek(1)))
+        );
+        assert_eq!(lines[3], "old     -                 -        yes");
+        // The table never shows a key.
+        for k in [&both, &kek(1), &kek(2), &kek(3), &kek(4)] {
+            assert!(!table.contains(&hex::encode(k.as_bytes())));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_in_file_mode_shows_the_key_files_only() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (ring, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        ring.put(A, "v1", &kek(1)).unwrap();
+        save_new(&key_path(root.path(), A, "v1").unwrap(), &kek(2)).unwrap();
+        hold(&store, "v1", 2);
+        let (keys, _) = store::tests::keys(root.path(), Mode::File, &fake);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.fingerprint.clone().unwrap(), l.local, l.store, l.kbs))
+            .collect();
+        assert_eq!(rows, [(fingerprint(&kek(2)), true, Some("file"), true)]);
+    }
+
+    #[tokio::test]
+    async fn list_shows_an_unreadable_keyring_key_and_goes_on() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        ensure(&keys, &w, &t, A, "good", None).await.unwrap();
+        ensure(&keys, &w, &t, A, "bad", None).await.unwrap();
+        fake.malformed.lock().unwrap().push(format!("{A}/bad"));
+        hold(&store, "remote", 1);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.name.as_str(), l.fingerprint.is_some(), l.store, l.kbs))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("bad", false, Some("keyring"), false),
+                ("bad", true, None, true),
+                ("good", true, Some("keyring"), true),
+                ("remote", true, None, true),
+            ]
+        );
+        let w0 = warnings.lock().unwrap()[0].clone();
+        assert!(w0.starts_with("cannot read image key \"bad\""), "{w0}");
+    }
+
+    #[tokio::test]
+    async fn list_finds_keyring_keys_of_kbs_names_without_the_index() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        // Another configuration root saved these keys, so this root's index has no entry.
+        let (other, _) = store::tests::keys(one.path(), Mode::Keyring, &fake);
+        other.put(A, "same", &kek(1)).unwrap();
+        other.put(A, "split", &kek(2)).unwrap();
+        hold(&store, "same", 1);
+        hold(&store, "split", 3);
+        hold(&store, "remote", 4);
+        let (keys, warnings) = store::tests::keys(two.path(), Mode::Keyring, &fake);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.name.as_str(), l.fingerprint.clone(), l.store, l.kbs))
+            .collect();
+        let fp = |b| Some(fingerprint(&kek(b)));
+        assert_eq!(
+            rows,
+            [
+                ("remote", fp(4), None, true),
+                ("same", fp(1), Some("keyring"), true),
+                ("split", fp(2), Some("keyring"), false),
+                ("split", fp(3), None, true),
+            ]
+        );
+        assert!(warnings.lock().unwrap().is_empty());
+        // The probe put both names back in the index, so they stay listed without the KBS.
+        store.lock().unwrap().clear();
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let names: Vec<_> = got.iter().map(|l| (l.name.as_str(), l.store)).collect();
+        assert_eq!(
+            names,
+            [("same", Some("keyring")), ("split", Some("keyring"))]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_index_write_never_fails_the_list() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/same"), [1; 32]);
+        hold(&store, "same", 1);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        drop(lock(root.path(), A).await.unwrap());
+        let dir = root.path().join(A);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::write(dir.join("probe"), b"").is_ok() {
+            return; // Root writes to a read-only folder, so this check needs another user.
+        }
+        let got = list(&keys, &w, &t, A).await;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let got = got.unwrap();
+        assert!(got[0].local && got[0].kbs && got.len() == 1);
+        let warnings = warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("cannot record image key \"same\""),
+            "{warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_probed_key_is_listed_and_a_failing_keyring_stops_the_list() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        fake.malformed.lock().unwrap().push(format!("{A}/bad"));
+        fake.keys
+            .lock()
+            .unwrap()
+            .insert(format!("{A}/later"), [2; 32]);
+        hold(&store, "bad", 1);
+        hold(&store, "later", 2);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        let got = list(&keys, &w, &t, A).await.unwrap();
+        let rows: Vec<_> = got
+            .iter()
+            .map(|l| (l.name.as_str(), l.local, l.kbs))
+            .collect();
+        let want = [
+            ("bad", true, false),
+            ("bad", false, true),
+            ("later", true, true),
+        ];
+        assert_eq!(rows, want);
+        let warnings = warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("cannot read image key \"bad\""),
+            "{}",
+            warnings[0]
+        );
+        // A keyring that fails stops the list.
+        let down = Arc::new(Fake {
+            unavailable: true,
+            ..Fake::default()
+        });
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &down);
+        assert!(list(&keys, &w, &t, A).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn list_waits_for_a_push_before_it_asks_the_kbs() {
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, _) = kbs().await;
+        let t = double::ticket(A);
+        let fake = Arc::new(Fake::default());
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        let held = lock(root.path(), A).await.unwrap();
+        // A push that holds the lock saves and uploads a key while the list waits.
+        let push = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            keys.put(A, "new", &kek(5)).unwrap();
+            hold(&store, "new", 5);
+            drop(held);
+        };
+        let (got, ()) = tokio::join!(list(&keys, &w, &t, A), push);
+        let rows: Vec<_> = got
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.name, l.local, l.kbs))
+            .collect();
+        assert_eq!(rows, [("new".to_owned(), true, true)]);
+    }
+
+    #[test]
+    fn the_key_flags_default_to_the_default_name() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            key: KeyArgs,
+        }
+        if std::env::var_os("TRITON_IMAGE_KEY").is_none() {
+            assert_eq!(
+                Cli::try_parse_from(["t"]).unwrap().key.image_key,
+                DEFAULT_TAG
+            );
+        }
+        if std::env::var_os("TRITON_IMAGE_KEY_STORE").is_none() {
+            let cli = Cli::try_parse_from(["t"]).unwrap();
+            assert_eq!(cli.key.store.image_key_store, Mode::Keyring);
+        }
+        let cli = Cli::try_parse_from(["t", "--image-key-store", "file"]).unwrap();
+        assert_eq!(cli.key.store.image_key_store, Mode::File);
+        assert!(Cli::try_parse_from(["t", "--image-key-store", "sops"]).is_err());
+        assert!(Cli::try_parse_from(["t", "--image-key-store", "auto"]).is_err());
+        let cli = Cli::try_parse_from(["t", "--image-key", "v2", "--image-key-file", "/k"]);
+        let cli = cli.unwrap();
+        assert_eq!(cli.key.image_key, "v2");
+        assert_eq!(cli.key.image_key_file.as_deref(), Some(Path::new("/k")));
+    }
+}

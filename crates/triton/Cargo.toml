@@ -28,6 +28,9 @@ getrandom = "0.3"
 hex = "0.4"
 humantime = "2"
 jsonwebtoken = { version = "10", default-features = false }
+# The OS credential store: Keychain, Windows Credential Manager, or Secret Service in pure Rust.
+keyring = "4"
+keyring-core = "1"
 p384 = { version = "0.14", features = ["ecdsa", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
@@ -44,9 +47,11 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
 toml = "0.9"
 triton-attest = { path = "../triton-attest" }
-triton-machine-image.workspace = true
+triton-machine-image = { workspace = true, features = ["encrypt"] }
 triton-shreds = { workspace = true, optional = true }
 x509-cert = { version = "0.3.0", features = ["pem"] }
+zeroize = "1"
+zstd = "0.13"
 
 # genpolicy builds on Unix only, so other systems get a CLI without it.
 [target.'cfg(unix)'.dependencies]
@@ -63,6 +68,11 @@ tokio-util = { version = "0.7", optional = true }
 tracing = { version = "0.1", optional = true }
 tracing-journald = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# Decrypt pushed layers the way the guest does, in the push tests.
+aes-gcm = "0.10"
+ocicrypt-rs = { git = "https://github.com/confidential-containers/guest-components", rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a", default-features = false, features = ["async-io", "block-cipher-ring"] }
 
 [dev-dependencies]
 # Only the test that an ES256 token and a P-256 key are refused.
