@@ -11,6 +11,9 @@ pub const APPROVAL_KEY: Option<(&str, &str)> = match parse(include_str!("approva
 
 /// The length of the unpadded base64url of a 120-byte P-384 SubjectPublicKeyInfo.
 const SPKI_LEN: usize = 160;
+/// The first 24 bytes of that DER in base64url: the P-384 header and the byte of an
+/// uncompressed point.
+const SPKI_HEAD: &[u8] = b"MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE";
 
 /// Parses exactly `{"kid":"<id>","spki":"<key>"}` and one optional newline. Two empty values
 /// give no key. Any other text is an error, which stops the build.
@@ -39,6 +42,9 @@ const fn parse(text: &'static str) -> Result<Option<(&'static str, &'static str)
     }
     if spki.len() != SPKI_LEN || !all(spki, b"") {
         return Err("approval-key.json: spki is 160 characters of unpadded base64url");
+    }
+    if strip(spki, SPKI_HEAD).is_none() {
+        return Err("approval-key.json: spki is not a P-384 SubjectPublicKeyInfo");
     }
     match (str::from_utf8(kid), str::from_utf8(spki)) {
         (Ok(kid), Ok(spki)) => Ok(Some((kid, spki))),
@@ -151,6 +157,11 @@ mod tests {
             file("k:v1", &padded),
             file("k:v1", &standard),
             file("k:v1", &format!("{SPKI}A")),
+            // The right length and alphabet, and no P-384 SubjectPublicKeyInfo.
+            file("k:v1", &"A".repeat(160)),
+            file("k:v1", &SPKI.replacen("MHYw", "MFkw", 1)),
+            file("k:v1", &SPKI.replacen("ACIDYgAE", "ACIDYgAC", 1)),
+            file("k:v1", &format!("{}{}", &SPKI[32..], &SPKI[..32])),
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
@@ -159,6 +170,13 @@ mod tests {
     /// The committed file holds a P-384 key, and it is the key of this build.
     #[test]
     fn the_committed_file_is_the_key_of_this_build() {
+        // The header constant is the DER header of a P-384 key with an uncompressed point.
+        use base64::Engine as _;
+        let head = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(SPKI_HEAD);
+        assert_eq!(
+            hex::encode(head.unwrap()),
+            "3076301006072a8648ce3d020106052b8104002203620004"
+        );
         let committed = include_str!("approval-key.json");
         assert_eq!(parse(committed), Ok(APPROVAL_KEY));
         let Some((kid, spki)) = APPROVAL_KEY else {
