@@ -1,6 +1,6 @@
 name: KBS release
 # A kbs-v* tag builds the KBS image twice from source, compares the builds, then signs, attests and publishes them.
-# workflow_dispatch and pull requests run the same builds as a dry run. They never sign or publish.
+# Pull requests package sample files. Manual runs build twice and rehearse publication on the runner.
 on:
   push:
     tags: ["kbs-v*"]
@@ -8,11 +8,14 @@ on:
     branches: [main]
     paths:
       - .github/workflows/kbs-release.yml
+      - .goreleaser.kbs.yaml
+      - kbs/RELEASE
+      - kbs/release-artifacts.sh
       - kbs/release-notes.sh
   workflow_dispatch:
     inputs:
       tag:
-        description: Tag name for the dry run, such as kbs-v0.1.0. The run builds the selected branch and publishes nothing.
+        description: Tag from kbs/RELEASE on the selected branch. The dry run publishes nothing.
         required: true
         type: string
 
@@ -53,11 +56,15 @@ jobs:
           case $EVENT in
             push) tag=$REF_NAME publish=true ;;
             workflow_dispatch) tag=$INPUT_TAG publish=false ;;
-            *) tag=kbs-v0.0.0-dryrun publish=false ;;
+            *) tag=$(cat kbs/RELEASE) publish=false ;;
           esac
           re='^kbs-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
           if [[ ! $tag =~ $re ]]; then
             echo "::error::$tag is not kbs-vMAJOR.MINOR.PATCH with an optional -suffix"
+            exit 1
+          fi
+          if [ "$tag" != "$(cat kbs/RELEASE)" ]; then
+            echo "::error::$tag does not match kbs/RELEASE"
             exit 1
           fi
           prerelease=false
@@ -67,12 +74,6 @@ jobs:
               name=${v%%:*}
               if [ -z "${!name}" ]; then echo "::error::the repository variable ${v#*:} is not set"; exit 1; fi
             done
-            # The image names the tag in kbs/RELEASE, so the pushed tag must be that tag.
-            tree=$(cat kbs/RELEASE)
-            if [ "$tree" != "$tag" ]; then
-              echo "::error::$tag does not match the release tag $tree in kbs/RELEASE"
-              exit 1
-            fi
             # A release tag is an annotated tag with a signature that GitHub verifies, on the commit at the tip of main.
             ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag")
             echo "tag_object=$(jq -r .object.sha <<<"$ref")" >> "$GITHUB_OUTPUT"
@@ -105,7 +106,50 @@ jobs:
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
 
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        if: github.event_name == 'pull_request'
+
+      - name: Validate packaging with sample assets
+        if: github.event_name == 'pull_request'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          PUBLISH: ${{ steps.tag.outputs.publish }}
+        run: &package-kbs |
+          set -euo pipefail
+          # Dry runs create the selected tag only in this runner's checkout.
+          if [ "$PUBLISH" != true ]; then
+            git tag --no-sign "$TAG" "$GITHUB_SHA"
+          fi
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          # GoReleaser validates a SemVer tag at HEAD. Only this checkout needs the numeric alias.
+          export GORELEASER_CURRENT_TAG="${TAG#kbs-v}"
+          git tag --no-sign "$GORELEASER_CURRENT_TAG" "$GITHUB_SHA"
+          dirty=$(git status --porcelain)
+          if [ -n "$dirty" ]; then
+            echo "::error::the checkout holds files that git reports before GoReleaser runs"
+            echo "$dirty"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Sample assets take the place of the Nix build hook.
+            mkdir -p target/kbs/{bin,image}
+            printf 'keyd\n' > target/kbs/bin/triton-kbs-keyd
+            for f in OVMF.fd bzImage initrd.cpio cmdline kernel.config launch.json measurements.json SHA256SUMS; do
+              printf '%s\n' "$f" > "target/kbs/image/$f"
+            done
+            nix shell --inputs-from . nixpkgs#goreleaser -c goreleaser release --clean --skip=publish,before --config .goreleaser.kbs.yaml
+            expected=$(mktemp)
+            (cd target/kbs/bin && sha256sum triton-kbs-keyd) > "$expected"
+            (cd target/kbs/image && sha256sum -- *) >> "$expected"
+            diff -u <(sort "$expected") <(sort dist/triton-kbs-checksums.txt)
+          else
+            nix develop --no-update-lock-file -c goreleaser release --clean --skip=publish --config .goreleaser.kbs.yaml
+          fi
+          jq -e --arg v "$GORELEASER_CURRENT_TAG" --arg sha "$GITHUB_SHA" \
+            '.tag == $v and .version == $v and .commit == $sha' dist/metadata.json
+
   build:
+    if: github.event_name != 'pull_request'
     name: Build ${{ matrix.leg }}
     # Two clean runners build every KBS part from source. They use no GitHub Actions cache and no artifact of the KBS workflow.
     # Unmodified nixpkgs packages and toolchains may come from cache.nixos.org.
@@ -181,22 +225,7 @@ jobs:
           cp "$oci" vm/kbs-snp-check.tar.gz
 
       - name: Package with GoReleaser
-        env:
-          GORELEASER_CURRENT_TAG: ${{ env.TAG }}
-        run: |
-          set -euo pipefail
-          # GoReleaser stops a tag run on any file that git reports. This check stops a dry run on the same files.
-          dirty=$(git status --porcelain)
-          if [ -n "$dirty" ]; then
-            echo "::error::the checkout holds files that git reports before GoReleaser runs"
-            echo "$dirty"
-            exit 1
-          fi
-          # A tag run validates the git state. A dry run has no tag to validate against.
-          skip=publish
-          if [ "$PUBLISH" != true ]; then skip=publish,validate; fi
-          nix develop --no-update-lock-file -c goreleaser release --clean --skip="$skip" --config .goreleaser.kbs.yaml
-          jq -e --arg t "$TAG" '.tag == $t' dist/metadata.json
+        run: *package-kbs
 
       - name: Check that the initrd holds the released init and no test or diagnostic build
         run: |
@@ -248,18 +277,20 @@ jobs:
           sha256sum -c SHA256SUMS
           sha256sum -c triton-kbs-checksums.txt
           # triton-kbs-checksums.txt lists every asset, and every asset is in it.
-          diff -u <(ls | grep -vxF triton-kbs-checksums.txt) <(awk '{print $2}' triton-kbs-checksums.txt | sort)
+          diff -u <(printf '%s\n' * | grep -vxF triton-kbs-checksums.txt | sort) <(awk '{print $2}' triton-kbs-checksums.txt | sort)
           cmp launch.json ../../kbs/image/launch.json
 
       - name: Record output hashes
         # The NAR hash of each KBS output and of every path in their runtime closures, as the KBS workflow records them.
         run: |
           set -euo pipefail
+          outputs=()
           for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image kbs-launcher kbs-vm kbs-check kbs-kata kbs-kernel-earlycon kbs-diag-image kbs-diag-matrix kbs-snp-check-runner kbs-snp-check-oci; do
             path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
+            outputs+=("$path")
             echo "$p $(nix hash path "$path") $path"
           done > out/nar-hashes.txt
-          nix path-info -r $(awk '{print $3}' out/nar-hashes.txt) | sort -u > "$RUNNER_TEMP/closure.txt"
+          nix path-info -r "${outputs[@]}" | sort -u > "$RUNNER_TEMP/closure.txt"
           while read -r path; do
             echo "$path $(nix hash path "$path")"
           done < "$RUNNER_TEMP/closure.txt" > out/closure-hashes.txt
@@ -367,17 +398,20 @@ jobs:
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - &download-vm
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: kbs-vm-build
           path: vm
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - &download-build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: kbs-release-build-a
           path: build
 
-      - name: Check the images against the hashes both builds agreed on
+      - &check-images
+        name: Check the images against the hashes both builds agreed on
         run: |
           set -euo pipefail
           for p in kbs-vm kbs-snp-check-oci; do
@@ -411,9 +445,8 @@ jobs:
           commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$now" --jq .object.sha)
           test "$commit" = "$GITHUB_SHA"
 
-      - name: Push the images
+      - name: Log in to the registry
         # skopeo, cosign and the attestation action all read the registry login from ~/.docker/config.json.
-        id: push
         env:
           TOKEN: ${{ steps.auth.outputs.access_token }}
           XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
@@ -421,12 +454,25 @@ jobs:
           set -euo pipefail
           install -d -m 0700 "$XDG_RUNTIME_DIR"
           printf '%s' "$TOKEN" | docker login "${RELEASE_IMAGE_REPO%%/*}" -u oauth2accesstoken --password-stdin
+
+      - &push-images
+        name: Push the images by tag and record their digests
+        id: push
+        env:
+          XDG_RUNTIME_DIR: ${{ runner.temp }}/xdg-runtime
+        run: |
+          set -euo pipefail
+          auth=(--authfile "$HOME/.docker/config.json")
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
+            test "$RELEASE_IMAGE_REPO" = localhost:5000
+            auth=(--dest-tls-verify=false)
+          fi
           skopeo() { nix shell --inputs-from . nixpkgs#skopeo -c skopeo "$@"; }
           mkdir -p out
           echo "### Images" >> "$GITHUB_STEP_SUMMARY"
           for kind in vm snp-check; do
             image=$RELEASE_IMAGE_REPO/triton-kbs-$kind
-            skopeo copy --authfile "$HOME/.docker/config.json" --digestfile "$RUNNER_TEMP/digest" "docker-archive:vm/kbs-$kind.tar.gz" "docker://$image:$TAG"
+            skopeo copy "${auth[@]}" --digestfile "$RUNNER_TEMP/digest" "docker-archive:vm/kbs-$kind.tar.gz" "docker://$image:$TAG"
             digest=$(cat "$RUNNER_TEMP/digest")
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
             echo "$digest" > "out/kbs-$kind-image.txt"
@@ -434,7 +480,8 @@ jobs:
             echo "- \`$image@$digest\` (tag \`$TAG\`)" >> "$GITHUB_STEP_SUMMARY"
           done
 
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - &install-cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
 
@@ -506,7 +553,8 @@ jobs:
     env:
       TAG: ${{ needs.validate.outputs.tag }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - &download-release
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: kbs-release
           path: release
@@ -516,7 +564,8 @@ jobs:
           name: kbs-images
           path: vm
 
-      - name: Check the assets
+      - &check-assets
+        name: Check the assets
         working-directory: release/assets
         run: |
           set -euo pipefail
@@ -528,7 +577,7 @@ jobs:
         env:
           VM: ${{ needs.images.outputs.vm }}
           SNP_CHECK: ${{ needs.images.outputs.snp-check }}
-        run: |
+        run: &add-digests |
           set -euo pipefail
           for kind in vm snp-check; do
             grep -xE 'sha256:[0-9a-f]{64}' "vm/kbs-$kind-image.txt"
@@ -601,8 +650,7 @@ jobs:
           name: kbs-release-signed
           path: release
 
-      - name: Create the GitHub release
-        # --latest=false: a KBS release never becomes the latest release of the repository.
+      - name: Recheck the signed tag before publication
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -616,6 +664,97 @@ jobs:
           fi
           commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$now" --jq .object.sha)
           test "$commit" = "$GITHUB_SHA"
+
+      - name: Create the release from the checked assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: &release-command |
+          set -euo pipefail
+          test -s release/notes/release-notes.md
+          for asset in release/assets/*; do test -s "$asset"; done
+          # The repository reserves latest for CLI releases.
           flags=(--verify-tag --latest=false --title "$TAG" --notes-file release/notes/release-notes.md)
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          # The CLI parses the flags and exits before contacting GitHub in the rehearsal.
+          if [ "$GITHUB_EVENT_NAME" != push ]; then flags+=(--help); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" release/assets/*
+
+  rehearse:
+    name: Rehearse publication on the runner
+    needs: [validate, compare]
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      RELEASE_IMAGE_REPO: localhost:5000
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - *download-vm
+      - *download-build
+      - *check-images
+      - *download-release
+      - *check-assets
+      - *install-cosign
+
+      - name: Start a disposable registry on loopback
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$RUNNER_TEMP/registry" "$RUNNER_TEMP/xdg-runtime"
+          nix shell --inputs-from . nixpkgs#go-containerregistry -c crane registry serve \
+            --address "$RELEASE_IMAGE_REPO" --disk "$RUNNER_TEMP/registry" >"$RUNNER_TEMP/registry.log" 2>&1 &
+          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused "http://$RELEASE_IMAGE_REPO/v2/"
+
+      - *push-images
+
+      - name: Stage the image digest files
+        run: cp out/kbs-*-image.txt vm/
+
+      - name: Prepare the release notes with both image references
+        env:
+          VM: ${{ steps.push.outputs.vm }}
+          SNP_CHECK: ${{ steps.push.outputs.snp-check }}
+        run: *add-digests
+
+      - name: Sign, attest and verify locally with a disposable key
+        env:
+          REFS: ${{ steps.push.outputs.vm }} ${{ steps.push.outputs.snp-check }}
+          COSIGN_PASSWORD: ""
+        run: |
+          set -euo pipefail
+          keydir=$(mktemp -d)
+          trap 'rm -rf "$keydir"' EXIT
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$keydir/key.pem"
+          cosign import-key-pair --key "$keydir/key.pem" --output-key-prefix "$keydir/test"
+          # The empty service list keeps signatures and attestations on this runner.
+          cosign signing-config create --out "$keydir/local.json"
+          sign=(--yes --key "$keydir/test.key" --signing-config "$keydir/local.json")
+          verify=(--key "$keydir/test.pub" --insecure-ignore-tlog)
+          jq -n --arg commit "$GITHUB_SHA" --arg tag "$TAG" '{commit: $commit, tag: $tag}' > "$keydir/build.json"
+          for ref in $REFS; do
+            [[ "$ref" == localhost:5000/*@sha256:* ]]
+            cosign sign "${sign[@]}" "$ref"
+            cosign verify "${verify[@]}" "$ref"
+            cosign attest "${sign[@]}" --type custom --predicate "$keydir/build.json" "$ref"
+            cosign verify-attestation "${verify[@]}" --type custom "$ref" >/dev/null
+            grep -Fq "$ref" release/notes/release-notes.md
+          done
+          cd release/assets
+          for f in SHA256SUMS triton-kbs-checksums.txt; do
+            cosign sign-blob "${sign[@]}" --bundle "$f.sigstore.json" "$f"
+            cosign verify-blob "${verify[@]}" --bundle "$f.sigstore.json" "$f"
+          done
+          sha256sum -- * > "$keydir/assets"
+          bundle=triton-kbs-provenance.sigstore.json
+          cosign attest-blob "${sign[@]}" --type custom --predicate "$keydir/build.json" --bundle "$bundle" "$keydir/assets"
+          cosign verify-blob-attestation "${verify[@]}" --type custom --bundle "$bundle" "$keydir/assets"
+          sha256sum -c "$keydir/assets"
+
+      - name: Check the release files and parse the GitHub CLI flags
+        run: *release-command
