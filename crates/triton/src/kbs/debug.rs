@@ -17,10 +17,8 @@ use super::{series, verify};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Inspect the live TLS certificate. Output is unverified.
-    Tls(InspectArgs),
-    /// Inspect the RA-TLS evidence embedded in the live leaf. Output is unverified.
-    Evidence(InspectArgs),
+    /// Inspect the live TLS certificate and embedded RA-TLS evidence as unverified metadata.
+    Inspect(InspectArgs),
 }
 
 #[derive(clap::Args)]
@@ -38,19 +36,18 @@ pub struct InspectArgs {
 
 pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
-        Command::Tls(args) => inspect(args, false).await,
-        Command::Evidence(args) => inspect(args, true).await,
+        Command::Inspect(args) => inspect(args).await,
     }
 }
 
-async fn inspect(args: InspectArgs, include_evidence: bool) -> anyhow::Result<()> {
+async fn inspect(args: InspectArgs) -> anyhow::Result<()> {
     let url = match args.series {
         Some(label) => series::url_of(&label)?,
         None => args.url.context("select a KBS with --series or --url")?,
     };
     let target = inspection_url(&url)?;
     let leaf = tls_leaf(&target).await?;
-    let summary = Inspection::new(&target, &leaf, include_evidence)?;
+    let summary = Inspection::new(&target, &leaf)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&summary)?);
     } else {
@@ -120,13 +117,11 @@ struct Inspection {
     not_after: String,
     certificate_sha256: String,
     spki_sha256: String,
-    has_ratls_evidence: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    evidence: Option<Evidence>,
+    evidence: EmbeddedEvidence,
 }
 
 impl Inspection {
-    fn new(target: &Url, leaf: &[u8], include_evidence: bool) -> anyhow::Result<Self> {
+    fn new(target: &Url, leaf: &[u8]) -> anyhow::Result<Self> {
         let cert = Certificate::from_der(leaf).context("parse the TLS leaf")?;
         let tbs = cert.tbs_certificate();
         let dns_names = tbs
@@ -144,9 +139,18 @@ impl Inspection {
             .into_iter()
             .flatten()
             .any(|ext| ext.extn_id == triton_attest::ratls::OID_CMW);
-        let evidence = include_evidence
-            .then(|| Evidence::from_leaf(leaf))
-            .transpose()?;
+        let evidence = if has_ratls_evidence {
+            match Evidence::from_leaf(leaf) {
+                Ok(evidence) => EmbeddedEvidence::Decoded(evidence),
+                Err(error) => EmbeddedEvidence::Malformed {
+                    reason: format!("{error:#}"),
+                },
+            }
+        } else {
+            EmbeddedEvidence::Absent {
+                reason: "The leaf certificate has no CMW extension",
+            }
+        };
         Ok(Self {
             status: "unverified",
             url: target.to_string(),
@@ -158,7 +162,6 @@ impl Inspection {
             not_after: tbs.validity().not_after.to_string(),
             certificate_sha256: hex::encode(Sha256::digest(leaf)),
             spki_sha256: hex::encode(spki_sha256(leaf)?),
-            has_ratls_evidence,
             evidence,
         })
     }
@@ -172,18 +175,31 @@ impl Inspection {
         println!("Valid from {} to {}", self.not_before, self.not_after);
         println!("Certificate SHA-256 {}", self.certificate_sha256);
         println!("SPKI SHA-256 {}", self.spki_sha256);
-        println!("RA-TLS evidence present {}", self.has_ratls_evidence);
-        if let Some(evidence) = self.evidence {
-            println!("Embedded report version {}", evidence.report_version);
-            println!("Measurement {}", evidence.measurement);
-            println!("VMPL {}", evidence.vmpl);
-            println!("Reported TCB {}", evidence.reported_tcb);
-            println!("Launch TCB {}", evidence.launch_tcb);
-            println!("Claimed release {:?}", evidence.release);
-            println!("Generation {}", evidence.generation);
-            println!("Chain head {}", evidence.chain_head);
+        match self.evidence {
+            EmbeddedEvidence::Decoded(evidence) => {
+                println!("Embedded report version {}", evidence.report_version);
+                println!("Measurement {}", evidence.measurement);
+                println!("VMPL {}", evidence.vmpl);
+                println!("Reported TCB {}", evidence.reported_tcb);
+                println!("Launch TCB {}", evidence.launch_tcb);
+                println!("Claimed release {:?}", evidence.release);
+                println!("Generation {}", evidence.generation);
+                println!("Chain head {}", evidence.chain_head);
+            }
+            EmbeddedEvidence::Absent { reason } => println!("RA-TLS evidence absent. {reason}."),
+            EmbeddedEvidence::Malformed { reason } => {
+                println!("RA-TLS evidence malformed. {reason:?}");
+            }
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum EmbeddedEvidence {
+    Decoded(Evidence),
+    Absent { reason: &'static str },
+    Malformed { reason: String },
 }
 
 #[derive(Serialize)]
@@ -242,29 +258,57 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_tls_metadata_from_embedded_evidence() {
+    fn reports_certificate_metadata_with_decoded_evidence() {
         let target = inspection_url("https://kbs-a.ontriton.io").unwrap();
-        let tls = Inspection::new(&target, LEAF, false).unwrap();
-        assert_eq!(tls.dns_names, ["kbs-a.ontriton.io"]);
-        assert!(tls.has_ratls_evidence);
-        let json = serde_json::to_value(tls).unwrap();
+        let inspection = Inspection::new(&target, LEAF).unwrap();
+        assert_eq!(inspection.dns_names, ["kbs-a.ontriton.io"]);
+        let json = serde_json::to_value(inspection).unwrap();
         assert_eq!(json["status"], "unverified");
         assert_eq!(json["certificate_sha256"].as_str().unwrap().len(), 64);
         assert_eq!(json["spki_sha256"].as_str().unwrap().len(), 64);
-        assert!(json.get("evidence").is_none());
-
-        let evidence = Inspection::new(&target, LEAF, true).unwrap();
-        let json = serde_json::to_value(evidence).unwrap();
-        assert_eq!(json["status"], "unverified");
+        assert_eq!(json["evidence"]["status"], "decoded");
         assert_eq!(json["evidence"]["release"], "kbs-v0.1.0");
         assert_eq!(json["evidence"]["measurement"].as_str().unwrap().len(), 96);
+    }
 
+    #[test]
+    fn reports_certificate_metadata_without_evidence() {
+        let target = inspection_url("https://kbs-a.ontriton.io").unwrap();
+        let inspection = Inspection::new(&target, CA).unwrap();
+        let json = serde_json::to_value(inspection).unwrap();
+        assert_eq!(json["status"], "unverified");
+        assert_eq!(json["certificate_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(json["evidence"]["status"], "absent");
         assert!(
-            !Inspection::new(&target, CA, false)
+            json["evidence"]["reason"]
+                .as_str()
                 .unwrap()
-                .has_ratls_evidence
+                .contains("no CMW extension")
         );
-        let error = Inspection::new(&target, CA, true).err().unwrap();
-        assert!(format!("{error:#}").contains("has no CMW extension"));
+    }
+
+    #[test]
+    fn reports_certificate_metadata_with_malformed_evidence() {
+        let target = inspection_url("https://kbs-a.ontriton.io").unwrap();
+        let collection_type = triton_attest::ratls::COLLECTION_TYPE.as_bytes();
+        let mut leaf = LEAF.to_vec();
+        let offset = leaf
+            .windows(collection_type.len())
+            .position(|bytes| bytes == collection_type)
+            .unwrap();
+        leaf[offset] = b'x';
+
+        let inspection = Inspection::new(&target, &leaf).unwrap();
+        assert_eq!(inspection.dns_names, ["kbs-a.ontriton.io"]);
+        let json = serde_json::to_value(inspection).unwrap();
+        assert_eq!(json["status"], "unverified");
+        assert_eq!(json["certificate_sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(json["evidence"]["status"], "malformed");
+        assert!(
+            json["evidence"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("read embedded RA-TLS evidence")
+        );
     }
 }

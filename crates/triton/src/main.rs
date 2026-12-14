@@ -103,12 +103,14 @@ mod tests {
 
     #[test]
     fn debug_kbs_inspection_requires_one_target() {
-        let tls = ["triton", "debug", "kbs", "tls"];
-        assert!(Cli::try_parse_from(tls).is_err());
-        assert!(Cli::try_parse_from(tls.into_iter().chain(["--json"])).is_err());
-        assert!(Cli::try_parse_from(tls.into_iter().chain(["--series", "a", "--json"])).is_ok());
+        let inspect = ["triton", "debug", "kbs", "inspect"];
+        assert!(Cli::try_parse_from(inspect).is_err());
+        assert!(Cli::try_parse_from(inspect.into_iter().chain(["--json"])).is_err());
         assert!(
-            Cli::try_parse_from(tls.into_iter().chain([
+            Cli::try_parse_from(inspect.into_iter().chain(["--series", "a", "--json"])).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(inspect.into_iter().chain([
                 "--series",
                 "a",
                 "--url",
@@ -117,17 +119,19 @@ mod tests {
             .is_err()
         );
         assert!(
-            Cli::try_parse_from([
-                "triton",
-                "debug",
-                "kbs",
-                "evidence",
-                "--url",
-                "https://kbs-a.ontriton.io"
-            ])
+            Cli::try_parse_from(
+                inspect
+                    .into_iter()
+                    .chain(["--url", "https://kbs-a.ontriton.io"])
+            )
             .is_ok()
         );
-        assert!(Cli::try_parse_from(["triton", "debug", "kbs", "verify"]).is_err());
+        for command in ["tls", "evidence", "verify"] {
+            let error = Cli::try_parse_from(["triton", "debug", "kbs", command])
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
     }
 
     #[test]
