@@ -148,7 +148,9 @@ jobs:
       - name: Build the image
         run: |
           set -euo pipefail
-          nix build -L --no-update-lock-file .#kbs-image .#kbs
+          # result is the image and the only out-link. Git ignores it.
+          nix build -L --no-update-lock-file .#kbs-image
+          nix build -L --no-update-lock-file --no-link .#kbs
           nix build -L --no-update-lock-file --no-link .#kbs-tests .#kbs-relverify-tests
           # The Python reference tool gives every MEASUREMENT that triton-kbs-check wrote.
           cat "$(nix build -L --no-update-lock-file --no-link --print-out-paths .#kbs-measurements-check)"
