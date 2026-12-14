@@ -21,8 +21,6 @@ pub enum Command {
     Tls(InspectArgs),
     /// Inspect the RA-TLS evidence embedded in the live leaf. Output is unverified.
     Evidence(InspectArgs),
-    /// Verify the signed trust document, genesis, handoffs, live leaf and fresh evidence.
-    Verify(verify::Args),
 }
 
 #[derive(clap::Args)]
@@ -42,7 +40,6 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Tls(args) => inspect(args, false).await,
         Command::Evidence(args) => inspect(args, true).await,
-        Command::Verify(args) => verify::run_debug(args).await,
     }
 }
 

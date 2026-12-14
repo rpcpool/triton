@@ -47,7 +47,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum DebugCommand {
-    /// Inspect or verify a confidential KBS endpoint.
+    /// Inspect a confidential KBS endpoint.
     #[command(subcommand)]
     Kbs(kbs::debug::Command),
 }
@@ -127,6 +127,24 @@ mod tests {
             ])
             .is_ok()
         );
-        assert!(Cli::try_parse_from(["triton", "debug", "kbs", "verify"]).is_ok());
+        assert!(Cli::try_parse_from(["triton", "debug", "kbs", "verify"]).is_err());
+    }
+
+    #[test]
+    fn kbs_verify_verbose_accepts_json_and_trust_options() {
+        let verify = ["triton", "kbs", "verify"];
+        assert!(Cli::try_parse_from(verify).is_ok());
+        assert!(Cli::try_parse_from(verify.into_iter().chain(["--verbose"])).is_ok());
+        assert!(
+            Cli::try_parse_from(verify.into_iter().chain([
+                "--verbose",
+                "--json",
+                "--series",
+                "a",
+                "--min-tcb",
+                "ucode=230",
+            ]))
+            .is_ok()
+        );
     }
 }

@@ -22,12 +22,12 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 ```bash
 triton debug kbs tls --series a
 triton debug kbs evidence --series a --json
-triton debug kbs verify --series a
+triton kbs verify --series a --verbose
 ```
 
 `tls` shows the leaf certificate's identity, validity dates and fingerprints. `evidence` also decodes the SNP report and KBS binding embedded in that leaf. Both commands accept an explicit `--series` or `--url` and connect using the KBS P-384 TLS profile. The handshake checks that the peer holds the certificate's private key. Both commands send only TLS handshake traffic and label their output unverified.
 
-`verify` runs the same trust and attestation checks as `triton kbs verify` and shows which checks passed or failed. It checks the signed trust document, genesis identity, authorized handoffs, live leaf and a fresh nonce-bound report.
+`triton kbs verify --verbose` reports each completed stage and where verification fails. Add `--json` for a machine-readable stage report. Verification checks the signed trust document, genesis identity, authorized handoffs, live leaf and a fresh nonce-bound report.
 
 ## Machines
 

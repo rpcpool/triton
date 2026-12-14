@@ -97,9 +97,15 @@ pub struct Args {
     /// Print JSON instead of text.
     #[arg(long)]
     json: bool,
+    /// Report each completed verification stage and where verification fails.
+    #[arg(long)]
+    verbose: bool,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
+    if args.verbose {
+        return run_verbose(args).await;
+    }
     let checked = establish(&args.trust).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&checked)?);
@@ -170,7 +176,7 @@ enum Outcome<'a> {
     },
 }
 
-pub async fn run_debug(args: Args) -> anyhow::Result<()> {
+async fn run_verbose(args: Args) -> anyhow::Result<()> {
     let mut current = Stage::Configuration;
     let mut completed = Vec::new();
     let result = establish_with_progress(&args.trust, &mut |next| {

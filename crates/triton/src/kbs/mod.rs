@@ -31,6 +31,9 @@ Examples:
   # Verify KBS series a. The signed trust document pins its genesis
   triton kbs verify --series a
 
+  # Report each verification stage
+  triton kbs verify --series a --verbose
+
   # Download kbs-v0.1.0 and print its signed MEASUREMENTs
   triton kbs fetch-release kbs-v0.1.0";
 
