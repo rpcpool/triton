@@ -1,6 +1,6 @@
 name: KBS release
 # A kbs-v* tag builds the KBS image twice from source, compares the builds, then signs, attests and publishes them.
-# Dry runs package the same commit and use only runner-local tags and test keys.
+# Pull requests package sample files. Manual runs build twice and rehearse publication on the runner.
 on:
   push:
     tags: ["kbs-v*"]
@@ -106,7 +106,50 @@ jobs:
             echo "publish=$publish"
           } >> "$GITHUB_OUTPUT"
 
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        if: github.event_name == 'pull_request'
+
+      - name: Validate packaging with sample assets
+        if: github.event_name == 'pull_request'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          PUBLISH: ${{ steps.tag.outputs.publish }}
+        run: &package-kbs |
+          set -euo pipefail
+          # Dry runs create the selected tag only in this runner's checkout.
+          if [ "$PUBLISH" != true ]; then
+            git tag --no-sign "$TAG" "$GITHUB_SHA"
+          fi
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          # GoReleaser validates a SemVer tag at HEAD. Only this checkout needs the numeric alias.
+          export GORELEASER_CURRENT_TAG="${TAG#kbs-v}"
+          git tag --no-sign "$GORELEASER_CURRENT_TAG" "$GITHUB_SHA"
+          dirty=$(git status --porcelain)
+          if [ -n "$dirty" ]; then
+            echo "::error::the checkout holds files that git reports before GoReleaser runs"
+            echo "$dirty"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Sample assets take the place of the Nix build hook.
+            mkdir -p target/kbs/{bin,image}
+            printf 'keyd\n' > target/kbs/bin/triton-kbs-keyd
+            for f in OVMF.fd bzImage initrd.cpio cmdline kernel.config launch.json measurements.json SHA256SUMS; do
+              printf '%s\n' "$f" > "target/kbs/image/$f"
+            done
+            nix shell --inputs-from . nixpkgs#goreleaser -c goreleaser release --clean --skip=publish,before --config .goreleaser.kbs.yaml
+            expected=$(mktemp)
+            (cd target/kbs/bin && sha256sum triton-kbs-keyd) > "$expected"
+            (cd target/kbs/image && sha256sum -- *) >> "$expected"
+            diff -u <(sort "$expected") <(sort dist/triton-kbs-checksums.txt)
+          else
+            nix develop --no-update-lock-file -c goreleaser release --clean --skip=publish --config .goreleaser.kbs.yaml
+          fi
+          jq -e --arg v "$GORELEASER_CURRENT_TAG" --arg sha "$GITHUB_SHA" \
+            '.tag == $v and .version == $v and .commit == $sha' dist/metadata.json
+
   build:
+    if: github.event_name != 'pull_request'
     name: Build ${{ matrix.leg }}
     # Two clean runners build every KBS part from source. They use no GitHub Actions cache and no artifact of the KBS workflow.
     # Unmodified nixpkgs packages and toolchains may come from cache.nixos.org.
@@ -182,25 +225,7 @@ jobs:
           cp "$oci" vm/kbs-snp-check.tar.gz
 
       - name: Package with GoReleaser
-        run: |
-          set -euo pipefail
-          # Dry runs create the selected tag only in this runner's checkout.
-          if [ "$PUBLISH" != true ]; then
-            git tag --no-sign "$TAG" "$GITHUB_SHA"
-          fi
-          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
-          # GoReleaser validates a SemVer tag at HEAD. Only this checkout needs the numeric alias.
-          export GORELEASER_CURRENT_TAG="${TAG#kbs-v}"
-          git tag --no-sign "$GORELEASER_CURRENT_TAG" "$GITHUB_SHA"
-          dirty=$(git status --porcelain)
-          if [ -n "$dirty" ]; then
-            echo "::error::the checkout holds files that git reports before GoReleaser runs"
-            echo "$dirty"
-            exit 1
-          fi
-          nix develop --no-update-lock-file -c goreleaser release --clean --skip=publish --config .goreleaser.kbs.yaml
-          jq -e --arg v "$GORELEASER_CURRENT_TAG" --arg sha "$GITHUB_SHA" \
-            '.tag == $v and .version == $v and .commit == $sha' dist/metadata.json
+        run: *package-kbs
 
       - name: Check that the initrd holds the released init and no test or diagnostic build
         run: |
@@ -657,7 +682,7 @@ jobs:
   rehearse:
     name: Rehearse publication on the runner
     needs: [validate, compare]
-    if: needs.validate.outputs.publish == 'false'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
