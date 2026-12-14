@@ -53,7 +53,7 @@ jobs:
           case $EVENT in
             push) tag=$REF_NAME publish=true ;;
             workflow_dispatch) tag=$INPUT_TAG publish=false ;;
-            *) tag=kbs-v0.0.0-dryrun publish=false ;;
+            *) tag=$(cat kbs/RELEASE) publish=false ;;
           esac
           re='^kbs-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
           if [[ ! $tag =~ $re ]]; then
@@ -185,17 +185,17 @@ jobs:
           GORELEASER_CURRENT_TAG: ${{ env.TAG }}
         run: |
           set -euo pipefail
-          # GoReleaser stops a tag run on any file that git reports. This check stops a dry run on the same files.
+          # Dry runs create the selected tag only in this runner's checkout.
+          if [ "$PUBLISH" != true ]; then
+            git tag --no-sign "$TAG" "$GITHUB_SHA"
+          fi
           dirty=$(git status --porcelain)
           if [ -n "$dirty" ]; then
             echo "::error::the checkout holds files that git reports before GoReleaser runs"
             echo "$dirty"
             exit 1
           fi
-          # A tag run validates the git state. A dry run has no tag to validate against.
-          skip=publish
-          if [ "$PUBLISH" != true ]; then skip=publish,validate; fi
-          nix develop --no-update-lock-file -c goreleaser release --clean --skip="$skip" --config .goreleaser.kbs.yaml
+          nix develop --no-update-lock-file -c goreleaser release --clean --skip=publish --config .goreleaser.kbs.yaml
           jq -e --arg t "$TAG" '.tag == $t' dist/metadata.json
 
       - name: Check that the initrd holds the released init and no test or diagnostic build
