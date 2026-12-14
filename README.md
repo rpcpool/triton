@@ -35,9 +35,10 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 ```bash
 ln -s "$(command -v triton)" "$(dirname "$(command -v triton)")/docker-credential-triton"
 triton registry login
-docker pull registry.ontriton.io/<account>/app:v1
+docker manifest inspect registry.ontriton.io/<account>/app:v1
 ```
 
+- `docker manifest inspect` reads an image's manifest with these credentials. Stock Docker cannot unpack the encrypted layers, so `docker pull` of an image here fails. Machines decrypt and unpack the image in the guest.
 - Push images with `triton machine image push`, which encrypts them first. See [Image push](#image-push). The registry refuses a `docker push` of a plain image.
 - `login` sets `credHelpers` for the registry in `~/.docker/config.json` (or `$DOCKER_CONFIG/config.json`). It keeps every other key. It replaces the registry's `credHelpers` and `auths` entries under every spelling the config already has, such as `registry.ontriton.io:443` or another letter case. A different port is another registry. Each edit holds a lock on `config.json.lock` next to the real config file.
 - `docker-credential-triton` is the `triton` binary under another name. Docker runs it for each push and pull. It mints a short-lived push token and never writes it to disk.
