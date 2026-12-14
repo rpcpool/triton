@@ -38,7 +38,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// The resource types an owner can write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    Registry,
     Secret,
     /// A 32-byte key that wraps the layer keys of an encrypted image.
     ImageKey,
@@ -47,7 +46,6 @@ pub enum Kind {
 impl Kind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Kind::Registry => "registry",
             Kind::Secret => "secret",
             Kind::ImageKey => "image-key",
         }
@@ -807,7 +805,7 @@ mod tests {
         w.put(&t, A, Kind::Secret, "db", b"v2".to_vec())
             .await
             .unwrap();
-        w.put(&t, A, Kind::Registry, "auth", b"{}".to_vec())
+        w.put(&t, A, Kind::ImageKey, "wrap", vec![0; 32])
             .await
             .unwrap();
         assert_eq!(
@@ -819,7 +817,7 @@ mod tests {
             kind: kind.into(),
             tag: tag.into(),
         };
-        assert_eq!(l, [resource("registry", "auth"), resource("secret", "db")]);
+        assert_eq!(l, [resource("image-key", "wrap"), resource("secret", "db")]);
         // A delete succeeds whether or not the name exists.
         w.delete(&t, A, Kind::Secret, "db").await.unwrap();
         w.delete(&t, A, Kind::Secret, "db").await.unwrap();
