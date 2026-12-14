@@ -183,6 +183,13 @@ jobs:
           GORELEASER_CURRENT_TAG: ${{ env.TAG }}
         run: |
           set -euo pipefail
+          # GoReleaser stops a tag run on any file that git reports. This check stops a dry run on the same files.
+          dirty=$(git status --porcelain)
+          if [ -n "$dirty" ]; then
+            echo "::error::the checkout holds files that git reports before GoReleaser runs"
+            echo "$dirty"
+            exit 1
+          fi
           # A tag run validates the git state. A dry run has no tag to validate against.
           skip=publish
           if [ "$PUBLISH" != true ]; then skip=publish,validate; fi
