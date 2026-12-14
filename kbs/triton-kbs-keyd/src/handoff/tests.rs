@@ -505,7 +505,7 @@ fn offer_request(offer: &Offer, fields: &ReportFields) -> Grant {
 }
 
 #[test]
-fn the_compiled_build_is_pipeline_only_with_no_chip() {
+fn the_compiled_build_follows_the_key_file_and_has_no_chip() {
     let build = Build::compiled("kbs-v0.0.0-dev").unwrap();
     assert_eq!(build.floors, triton_attest::tcb::FLOORS);
     // Both states of the approval key constant are valid builds.

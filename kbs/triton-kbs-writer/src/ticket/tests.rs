@@ -39,6 +39,31 @@ const GOLDEN: &str = include_str!("../../tests/data/golden-ticket.txt");
 fn shipped_key_set_parses() {
     let keys = Keys::from_json(TICKET_KEYS).unwrap();
     assert!(keys.kids().all(|k| k != TEST_KID));
+    // One key: version 1 of the machine API's ticket signing key.
+    assert_eq!(
+        keys.kids().collect::<Vec<_>>(),
+        ["machine-scheduler-kbs-v1"]
+    );
+    // A ticket that another key signed under that key ID is refused.
+    let keys = keys.for_audience(testing::TEST_AUDIENCE).unwrap();
+    let forged = testing::sign(
+        &testing::test_key(),
+        &testing::header("machine-scheduler-kbs-v1"),
+        &claims().to_value(),
+    );
+    assert_eq!(keys.verify(&forged, NOW), Err(TicketError::Signature));
+    let unknown = testing::ticket(&claims());
+    assert_eq!(keys.verify(&unknown, NOW), Err(TicketError::UnknownKid));
+}
+
+/// A build without a ticket key verifies no ticket.
+#[test]
+fn an_empty_key_set_verifies_no_ticket() {
+    let keys = Keys::from_json(r#"{"keys":[]}"#).unwrap();
+    assert!(keys.is_empty());
+    let keys = keys.for_audience(testing::TEST_AUDIENCE).unwrap();
+    let ticket = testing::ticket(&claims());
+    assert_eq!(keys.verify(&ticket, NOW), Err(TicketError::UnknownKid));
 }
 
 #[test]

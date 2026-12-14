@@ -1,3 +1,16 @@
 {
-  "keys": []
+  "keys": [
+    {
+      "kid": "machine-scheduler-kbs-v1",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-384",
+        "alg": "ES384",
+        "use": "sig",
+        "kid": "machine-scheduler-kbs-v1",
+        "x": "0L0LPu45QVUas9kA9nscXLyUfu0QevaiVsQpLtNUiAMTGB6yVBwePe_gw0fkAUMD",
+        "y": "Eu8xzC1449MonLzWiFGLLMdIjQ1Yi3eqSl7Gj7-IJmWt-hMPnGUA9ice_AgGhHOq"
+      }
+    }
+  ]
 }

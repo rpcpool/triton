@@ -34,7 +34,7 @@ Trustee releases a resource to a guest on a listed chip whose reported TCB and l
 The writer stores customer resources in Trustee through its loopback admin API. Trustee's store is the only store. The writer keeps no name, no value and no file, and it has no way to read a value.
 
 - `PUT /triton/v1/resource/<owner>/<type>/<tag>` stores the body under that name. `DELETE` on the same path removes it. `GET /triton/v1/resource/<owner>` lists the owner's names: `{"resources":[{"type":"secret","tag":"db"}]}`, sorted by type and tag.
-- Every request carries a scheduler ticket for the owner in the path. A ticket of another owner gets 403.
+- Every request carries a scheduler ticket for the owner in the path. A ticket of another owner gets 403. `kbs/trustee/ticket-keys.json` holds the public ticket keys of the build: the machine API's ticket signing key.
 - `<owner>` is the lowercase account UUID. `<type>` and `<tag>` each match `[a-z0-9][a-z0-9._-]{0,62}`. Any other path gets 404. The KBS gives no meaning to a type, and it puts no rule on a value.
 - One bound applies to the request body: 256 KiB, in the front and in the writer. A larger body gets 413. Trustee refuses a request over 1 MiB.
 - A put stores the value under a free name and replaces the value of a stored name. Both get 204, for the same bytes too. A reader gets the old value or the new one whole, never a mix.
