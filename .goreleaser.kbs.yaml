@@ -4,7 +4,7 @@
 version: 2
 project_name: triton-kbs
 
-# kbs-v* tags are not semver; GoReleaser warns and goes on. Ignore CLI v* tags for the previous tag.
+# The workflow selects a local numeric tag for packaging. Fixed asset names keep it out of the checksums.
 git:
   ignore_tags:
     - "v*"

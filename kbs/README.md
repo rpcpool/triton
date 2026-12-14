@@ -71,6 +71,10 @@ The host supplies the sender address and the genesis id. The receiver trusts nei
 `kbs/RELEASE` holds the tag of the next release. The Nix build compiles it into every binary that has no test or diagnostic feature, so the MEASUREMENT binds the tag. A build outside Nix calls itself `kbs-v0.0.0-dev`.
 
 - A release candidate and its stable release are two builds with two MEASUREMENTs. Each one needs its own tag in `kbs/RELEASE`.
-- To release, merge a change that sets `kbs/RELEASE` to the tag. Then push a signed annotated tag of that name on the tip of main.
-- The release workflow stops when the pushed tag differs from `kbs/RELEASE`.
+- To release, merge a change that sets `kbs/RELEASE` to the tag.
+- The release workflow checks the tag against `kbs/RELEASE`. A dry run creates this tag only in the runner checkout.
+- Both modes create a local numeric tag at the same commit for GoReleaser. For example, `kbs-v0.2.2` yields `0.2.2`. GoReleaser validates that tag and writes it to its metadata. Its asset names are fixed. The measured binaries, image tags and release notes use the full KBS tag.
+- Before signing a tag, dispatch the KBS release workflow on the tip of main with the tag from `kbs/RELEASE`. Check that both builds match and that the dry run passed on the commit you plan to tag. Push a signed annotated tag on that commit while it is still the tip of main.
+- A dry run checks the archives, pushes the images to a local registry, and tests signatures and attestations with a temporary key. It checks the release files, digests, notes and CLI flags.
+- Only a tag push checks the remote tag and its signature, uses the release registry and workload identity, signs through Fulcio and Rekor, creates GitHub attestations and writes the GitHub release.
 - The build stops when a release binary holds `kbs-v0.0.0-dev`. A build with a test or diagnostic feature stops when `TRITON_KBS_RELEASE` is set.
