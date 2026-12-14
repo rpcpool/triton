@@ -523,9 +523,9 @@ mod tests {
                 .is_empty()
         );
         put(&s, dir.path(), "api-key", b"k".to_vec()).await.unwrap();
-        // The registry credentials are not a secret and stay out of the list.
+        // An image key is not a secret and stays out of the list.
         s.writer
-            .put(&s.ticket, &s.owner, Kind::Registry, "auth", b"{}".to_vec())
+            .put(&s.ticket, &s.owner, Kind::ImageKey, "wrap", vec![0; 32])
             .await
             .unwrap();
         assert_eq!(
