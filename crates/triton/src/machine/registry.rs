@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, AUTHORIZATION, WWW_AUTHENTICATE};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt as _;
 use triton_machine_image::Digest;
@@ -237,6 +237,12 @@ pub struct Resolver {
     triton: reqwest::Url,
 }
 
+pub(super) struct FetchedManifest {
+    pub digest: Digest,
+    pub media_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
 impl Resolver {
     pub fn new() -> anyhow::Result<Self> {
         Self::with_creds(Box::new(|host: &str| {
@@ -280,7 +286,7 @@ impl Resolver {
     }
 
     /// Whether `r` names the Triton registry, in any spelling [`same_host`] accepts.
-    fn is_triton(&self, r: &Reference) -> bool {
+    pub(super) fn is_triton(&self, r: &Reference) -> bool {
         super::apicred::authority(&self.triton).is_some_and(|t| same_host(&r.registry, &t))
     }
 
@@ -295,33 +301,62 @@ impl Resolver {
         if let Some(d) = r.digest {
             return Ok((r.pinned(&d), d));
         }
-        let tag = r.tag.as_deref().unwrap_or("latest");
+        let manifest = self
+            .fetch_manifest(&r, async |base, challenge| {
+                self.access(&r, base, challenge, api, None).await
+            })
+            .await?;
+        Ok((r.pinned(&manifest.digest), manifest.digest))
+    }
+
+    /// Downloads one manifest and checks the response hash against every known digest.
+    pub(super) async fn fetch_manifest<'a>(
+        &self,
+        r: &Reference,
+        authorize: impl AsyncFnOnce(&reqwest::Url, &str) -> anyhow::Result<Access<'a>>,
+    ) -> anyhow::Result<FetchedManifest> {
+        let selector = r.digest.map(|d| d.to_string());
+        let selector = selector.as_deref().or(r.tag.as_deref()).unwrap_or("latest");
         let base = reqwest::Url::parse(&r.base_url())?;
-        let url = base.join(&format!("/v2/{}/manifests/{tag}", r.repository))?;
+        let url = base.join(&format!("/v2/{}/manifests/{selector}", r.repository))?;
         let mut resp = self.get(&Access::Shared(None), &url).await?;
         if resp.status() == StatusCode::UNAUTHORIZED {
             let challenge = challenge_of(&resp);
-            let access = self.access(&r, &base, &challenge, api, None).await?;
+            let access = authorize(&base, &challenge).await?;
             resp = self.get(&access, &url).await?;
         }
         let status = resp.status();
         if !status.is_success() {
-            bail!("{image}: registry answered {status} for the manifest");
+            bail!("registry answered {status} for the manifest at {url}");
         }
         let header = resp
             .headers()
             .get("docker-content-digest")
+            .map(|v| v.to_str().map(str::to_owned))
+            .transpose()
+            .context("invalid registry digest header")?;
+        let media_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let body = read_capped(resp, MAX_MANIFEST, "manifest").await?;
-        // The digest is the hash of the bytes we got; the header must agree.
-        let digest = Digest::of(&body);
+            .and_then(|value| value.split(';').next())
+            .map(|value| value.trim().to_owned());
+        let bytes = read_capped(resp, MAX_MANIFEST, "manifest").await?;
+        let digest = Digest::of(&bytes);
         if let Some(h) = header
             && h.parse::<Digest>().ok() != Some(digest)
         {
-            bail!("{image}: registry digest header {h} does not match the manifest");
+            bail!("registry digest header does not match the manifest at {url}");
         }
-        Ok((r.pinned(&digest), digest))
+        ensure!(
+            r.digest.is_none_or(|expected| expected == digest),
+            "manifest digest {digest} does not match the pinned reference at {url}"
+        );
+        Ok(FetchedManifest {
+            digest,
+            media_type,
+            bytes,
+        })
     }
 
     async fn get(

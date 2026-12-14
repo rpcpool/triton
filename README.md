@@ -21,6 +21,8 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 
 `triton machine create` runs your image in the Pod that the machine API builds. The API serves the Pod template, and the CLI holds no copy of it.
 
+`triton machine plan --image <ref> --vcpus 2 --memory-mb 2048` previews the Pod with the pinned image and prints the template SHA-384 for `create --accept-pod`. Add `--json` for structured output. The command uses your authenticated account and the current scheduler template. A tag requires a registry manifest read, and a digest reference goes directly into the template. The output uses a sample ID and the init-data placeholder. `create` generates its own ID. The preview stops before genpolicy, layer pulls, or machine creation.
+
 - `create` fills the template for your image and sizes and shows you the Pod in `$PAGER`, or in `less`. It asks `Create the machine from this pod? [y/N]`, and only `y` goes on.
 - Your review is the check on what the API puts in the Pod besides your image: users, groups, volumes, environment, host access. The CLI itself checks only that the Pod has one container, with your image and your sizes.
 - The policy that `create` writes pins the Pod you accepted. The guest refuses any other Pod.
@@ -52,6 +54,17 @@ docker manifest inspect registry.ontriton.io/<account>/app:v1
 ```bash
 triton registry token | docker login registry.ontriton.io -u <account> --password-stdin
 ```
+
+## Image inspection
+
+```bash
+triton image inspect alpine:3.22
+triton image inspect registry.ontriton.io/<account>/app@sha256:<digest> --json
+```
+
+`inspect` reads OCI manifest metadata and reports the pinned digest, declared layer sizes and media types, and how many layers declare encryption. It shows recognized Triton KBS key resource names and fingerprints when the manifest includes them. On a multi-platform index it lists the declared platforms and inspects the Linux/amd64 manifest. A direct manifest leaves the platform unknown.
+
+Registry reads start anonymously. If the registry asks for credentials, Triton uses a short-lived pull credential from a configured API token for its own registry, or uses the Docker credential configuration. Inspection downloads only indexes and manifests. Compatibility still depends on the actual layers, the guest's KBS access, genpolicy and the runtime.
 
 ## Image push
 

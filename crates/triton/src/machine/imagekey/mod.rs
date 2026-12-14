@@ -220,7 +220,7 @@ pub fn key_id(owner: &str, label: &str, kek: &Kek) -> anyhow::Result<KeyId> {
 }
 
 /// Splits a KBS name into the key name and the fingerprint. None for other names.
-fn parse_tag(tag: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_tag(tag: &str) -> Option<(&str, &str)> {
     let (label, fp) = tag.rsplit_once('.')?;
     let hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
     let fp_ok = fp.len() == FINGERPRINT_LEN && fp.bytes().all(hex);
