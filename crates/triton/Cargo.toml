@@ -69,11 +69,6 @@ tracing = { version = "0.1", optional = true }
 tracing-journald = { version = "0.3", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
 
-# The error types of the Secret Service store that `keyring` opens, to tell a missing store apart.
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
-secret-service = { version = "5", default-features = false }
-zbus = { version = "5", default-features = false }
-
 [target.'cfg(unix)'.dev-dependencies]
 # Decrypt pushed layers the way the guest does, in the push tests.
 aes-gcm = "0.10"

@@ -66,17 +66,18 @@ triton machine image key list
 - Push encrypts the layer contents. The manifest and the image config stay readable, including the entrypoint, the environment and the labels.
 - On Windows, encrypted push stops before it creates or uploads an image key.
 - Your image key is 32 random bytes. Your computer keeps it under a short name, `default` unless you pass `--image-key <name>`. A name has 1 to 46 characters of `a-z`, `0-9`, `.`, `_` and `-`, and starts with a letter or a digit.
-- Your computer keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux.
-- Without a credential store, as on a headless Linux server, push saves the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/default.key`. It prints a warning, because the file holds the key unencrypted. On Linux this applies when the computer has no D-Bus session bus, or the bus has no Secret Service.
-- A locked credential store, or one that fails to open for another reason, stops the push. Unlock or fix it, or pass `--image-key-store file`.
-- `--image-key-store` (or `TRITON_IMAGE_KEY_STORE`) selects `auto`, `keyring` or `file`. `auto` is the default.
+- `--image-key-store` (or `TRITON_IMAGE_KEY_STORE`) selects where your computer keeps image keys: `keyring` or `file`. `keyring` is the default.
+- `keyring` keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux. A credential store that is locked, missing or failing stops the command, and no file is written.
+- `file` keeps the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/<name>.key`. The file holds the key unencrypted, so push prints a warning when it saves one.
+- A headless computer has no credential store. Pass `--image-key-store file` or set `TRITON_IMAGE_KEY_STORE=file` there.
+- Each command reads and writes the selected store only.
 - The first push creates the key and saves it on your computer. Then it stores the key in the KBS under a name that ends in the key's fingerprint, such as `image-key/default.0123456789abcdef`.
 - Each image records the name of its key, such as `kbs:///<account>/image-key/default.0123456789abcdef`. The KBS gives the key to your machines only and never returns it to you. Back up the saved key.
 - Later pushes reuse the saved key. Push skips the upload when the KBS already lists the key's name.
-- On a new computer, push stops when the KBS holds a key with the name and the computer has no copy. Pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`), and add `--image-key <name>` for a key other than `default`. The file holds the 32 raw bytes with mode 0600. Push saves the key in the OS credential store when that store has no key with the name. It never writes a second key file and never replaces another local key. CI uses this flag too.
+- On a new computer, push stops when the KBS holds a key with the name and the computer has no copy. Pass the key in a file with `--image-key-file <path>` (or `TRITON_IMAGE_KEY_FILE`), and add `--image-key <name>` for a key other than `default`. The file holds the 32 raw bytes with mode 0600. Push saves the key in the selected store when that store has no key with the name. It never replaces another local key. CI uses this flag too.
 - Or choose a new name with `--image-key <name>`. Push then creates a new key with that name. Images that you pushed with the old key keep using the old key.
 - Two computers can each create a different key with the same name. The keys get different KBS names, because each name ends in its own fingerprint. Both keys work, and each image uses the key it was pushed with. Push prints a note when it finds the other key.
-- `triton machine image key list` shows each key name and fingerprint, where your computer stores the key, and whether the KBS holds it. It never prints a key.
+- `triton machine image key list` shows each key name and fingerprint, whether the selected store holds the key, and whether the KBS holds it. It never prints a key.
 - The key goes to the KBS series that `--kbs-series` selects. Push again with another series to store the key there too.
 - Layers must be gzip or uncompressed. Rebuild zstd images with gzip layers.
 - A machine unpacks the image in guest memory, so guest memory bounds the image size.

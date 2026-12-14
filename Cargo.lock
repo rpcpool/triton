@@ -6889,7 +6889,6 @@ dependencies = [
  "reqwest 0.12.28",
  "rustls",
  "rustls-webpki",
- "secret-service",
  "serde",
  "serde_json",
  "serde_json_canonicalizer",
@@ -6907,7 +6906,6 @@ dependencies = [
  "triton-release",
  "triton-shreds",
  "x509-cert 0.3.0",
- "zbus",
  "zeroize",
  "zstd",
 ]

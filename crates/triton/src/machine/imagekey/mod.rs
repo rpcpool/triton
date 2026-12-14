@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::kbs::verify::TrustArgs;
 use crate::kbs::write::{self, Kind, Writer};
 use crate::machine::api::Client;
-pub use store::{KeyringUnavailable, Keys, Mode, Place};
+pub use store::{Keys, Malformed, Mode, Place};
 
 /// The key name that a push uses without `--image-key`.
 pub const DEFAULT_TAG: &str = "default";
@@ -41,7 +41,7 @@ pub struct KeyArgs {
     )]
     pub image_key: String,
     /// Use the image key in this file: exactly 32 raw bytes, mode 0600. For CI, or a computer
-    /// with no copy. The key is saved in the OS credential store when one is available.
+    /// with no copy. The key is also saved in the selected image key store.
     #[arg(
         long = "image-key-file",
         env = "TRITON_IMAGE_KEY_FILE",
@@ -57,14 +57,14 @@ pub struct KeyArgs {
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct StoreArgs {
-    /// Where this computer keeps image keys. auto uses the OS credential store, or a file with
-    /// a warning when no credential store is available.
+    /// Where this computer keeps image keys: keyring is the OS credential store, and file is an
+    /// unencrypted file with mode 0600. A computer without a credential store needs file.
     #[arg(
         long = "image-key-store",
         env = "TRITON_IMAGE_KEY_STORE",
         value_name = "STORE",
         value_enum,
-        default_value_t = Mode::Auto,
+        default_value_t = Mode::Keyring,
         verbatim_doc_comment
     )]
     pub image_key_store: Mode,
@@ -250,8 +250,8 @@ fn ways_out(label: &str) -> String {
     )
 }
 
-/// Saves a stored `--image-key-file` key in the OS credential store when that store has no
-/// copy. It never replaces a local key, so another local key only gets a warning.
+/// Saves a stored `--image-key-file` key in the selected store when that store has no copy. It
+/// never replaces a local key, so another local key only gets a warning.
 fn save_file_key(
     keys: &Keys,
     owner: &str,
@@ -260,7 +260,7 @@ fn save_file_key(
 ) -> anyhow::Result<Option<Place>> {
     let later = "Later pushes with this name need --image-key-file again, or use a new name";
     match keys.get(owner, label) {
-        Ok(None) => keys.put_keyring(owner, label, kek),
+        Ok(None) => keys.put(owner, label, kek).map(Some),
         Ok(Some((k, _))) if k.as_bytes() == kek.as_bytes() => Ok(None),
         Ok(Some((_, place))) => {
             keys.warn(&format!(
@@ -269,7 +269,7 @@ fn save_file_key(
             ));
             Ok(None)
         }
-        Err(e) if e.is::<KeyringUnavailable>() => Err(e),
+        Err(e) if !e.is::<Malformed>() => Err(e),
         Err(e) => {
             keys.warn(&format!(
                 "this computer holds an image key under the name {label:?} that the CLI cannot \
@@ -937,22 +937,28 @@ mod tests {
         let local = key_path(root.path(), A, DEFAULT_TAG).unwrap();
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, b"short").unwrap();
-        let fake = Arc::new(Fake::default());
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
-        let (k, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+        let (k, _, outcome) = ensure(&files(root.path()), &w, &t, A, DEFAULT_TAG, Some(&file))
             .await
             .unwrap();
         assert_eq!((outcome, k.as_bytes()), (Outcome::Present, &[5; 32]));
-        assert!(warnings.lock().unwrap()[0].contains("cannot read"));
         assert_eq!(std::fs::read(&local).unwrap(), b"short");
+        // So does a malformed keyring entry.
+        let fake = Arc::new(Fake::default());
+        fake.malformed.lock().unwrap().push(format!("{A}/default"));
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Present);
+        assert!(warnings.lock().unwrap()[0].contains("cannot read"));
         assert!(fake.keys.lock().unwrap().is_empty());
-        std::fs::remove_file(&local).unwrap();
+        fake.malformed.lock().unwrap().clear();
         // A different keyring entry stays as it is, with a warning.
         fake.keys
             .lock()
             .unwrap()
             .insert(format!("{A}/default"), [7; 32]);
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
             .await
             .unwrap();
@@ -965,7 +971,7 @@ mod tests {
         assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/default")], [7; 32]);
         // An empty keyring gets the key.
         fake.keys.lock().unwrap().clear();
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         let (_, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, Some(&file))
             .await
             .unwrap();
@@ -984,7 +990,7 @@ mod tests {
         let file = root.path().join("ci.key");
         save_new(&file, &kek(4)).unwrap();
         let fake = Arc::new(Fake::default());
-        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         // An upload that the KBS never confirms saves nothing.
         faults.bad_gateway.store(3, Ordering::Release);
         assert!(ensure(&keys, &w, &t, A, "v3", Some(&file)).await.is_err());
@@ -997,18 +1003,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_key_file_replaces_the_local_store() {
+    async fn a_key_file_is_saved_in_the_selected_store() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
         let file = root.path().join("ci.key");
         save_new(&file, &kek(3)).unwrap();
-        let keys = files(root.path());
+        // File mode saves a copy in its own key file, with a warning.
+        let fake = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &fake);
         let (kek, _, outcome) = ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
-        assert_eq!((outcome, kek.as_bytes()), (Outcome::Stored(None), &[3; 32]));
+        let saved = root.path().join(A).join("ci.key");
+        let want = Outcome::Stored(Some(Place::File(saved.clone())));
+        assert_eq!((outcome, kek.as_bytes()), (want, &[3; 32]));
         assert_eq!(stored(&store, &tag("ci", &kek)).unwrap(), vec![3; 32]);
-        // File mode writes no second key file.
-        assert!(!root.path().join(A).join("ci.key").exists());
+        assert_eq!(read_key(&saved).unwrap().as_bytes(), &[3; 32]);
+        assert_eq!(warnings.lock().unwrap().len(), 1);
+        assert!(fake.keys.lock().unwrap().is_empty());
         // A missing key file is an error, never a new key.
         let missing = root.path().join("missing.key");
         assert!(
@@ -1017,18 +1028,14 @@ mod tests {
                 .is_err()
         );
         assert_eq!(image_keys(&store).len(), 1);
-        // Without a keyring, push uses the file key and warns about nothing.
+        // A keyring that fails stops the push and writes no file.
         let down = Arc::new(Fake {
             unavailable: true,
             ..Fake::default()
         });
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &down);
-        let (_, _, outcome) = ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
-        assert_eq!(outcome, Outcome::Present);
-        assert!(warnings.lock().unwrap().is_empty());
-        // A forced keyring that is unavailable is an error.
         let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &down);
-        assert!(ensure(&keys, &w, &t, A, "ci", Some(&file)).await.is_err());
+        assert!(ensure(&keys, &w, &t, A, "ci3", Some(&file)).await.is_err());
+        assert!(!root.path().join(A).join("ci3.key").exists());
     }
 
     #[tokio::test]
@@ -1037,7 +1044,7 @@ mod tests {
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         // A first push saves the new key in the keyring only.
         let (kek, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
         assert_eq!(outcome, Outcome::Created(Place::Keyring));
@@ -1061,15 +1068,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_falls_back_to_a_file_without_a_keyring() {
+    async fn ensure_saves_a_new_key_in_a_file_only_in_file_mode() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
-        let fake = Arc::new(Fake {
+        let down = Arc::new(Fake {
             unavailable: true,
             ..Fake::default()
         });
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        // A keyring that fails stops the push before any key exists.
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &down);
+        assert!(ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.is_err());
+        assert!(!root.path().join(A).join("default.key").exists());
+        assert!(image_keys(&store).is_empty() && warnings.lock().unwrap().is_empty());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &down);
         let (kek, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
         let path = root.path().join(A).join("default.key");
         assert_eq!(outcome, Outcome::Created(Place::File(path.clone())));
@@ -1134,7 +1146,7 @@ mod tests {
         let (w, store, faults) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
-        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         // A new key, a local key the KBS lacks, another computer's key and a key file.
         ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
         fake.keys.lock().unwrap().insert(format!("{A}/v2"), [8; 32]);
@@ -1169,10 +1181,12 @@ mod tests {
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
-        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         let (both, _, _) = ensure(&keys, &w, &t, A, "both", None).await.unwrap();
-        save_new(&key_path(root.path(), A, "local").unwrap(), &kek(1)).unwrap();
-        save_new(&key_path(root.path(), A, "other").unwrap(), &kek(2)).unwrap();
+        keys.put(A, "local", &kek(1)).unwrap();
+        keys.put(A, "other", &kek(2)).unwrap();
+        // A key file is not in the keyring store, so the list leaves it out.
+        save_new(&key_path(root.path(), A, "stray").unwrap(), &kek(4)).unwrap();
         hold(&store, "other", 3);
         hold(&store, "remote", 1);
         for (kind, name) in [("image-key", "old"), ("secret", "db")] {
@@ -1189,9 +1203,9 @@ mod tests {
             rows,
             [
                 ("both", fp(&both), Some("keyring"), true),
-                ("local", fp(&kek(1)), Some("file"), false),
+                ("local", fp(&kek(1)), Some("keyring"), false),
                 ("old", None, None, true),
-                ("other", fp(&kek(2)), Some("file"), false),
+                ("other", fp(&kek(2)), Some("keyring"), false),
                 ("other", fp(&kek(3)), None, true),
                 ("remote", fp(&kek(1)), None, true),
             ]
@@ -1210,36 +1224,32 @@ mod tests {
         assert_eq!(lines[0], "NAME    FINGERPRINT       LOCAL    KBS");
         assert_eq!(
             lines[2],
-            format!("local   {}  file     no", fingerprint(&kek(1)))
+            format!("local   {}  keyring  no", fingerprint(&kek(1)))
         );
         assert_eq!(lines[3], "old     -                 -        yes");
         // The table never shows a key.
-        for k in [&both, &kek(1), &kek(2), &kek(3)] {
+        for k in [&both, &kek(1), &kek(2), &kek(3), &kek(4)] {
             assert!(!table.contains(&hex::encode(k.as_bytes())));
         }
     }
 
     #[tokio::test]
-    async fn list_shows_a_file_key_and_a_keyring_key_under_one_name() {
+    async fn list_in_file_mode_shows_the_key_files_only() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
-        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
-        keys.put(A, "v1", &kek(1)).unwrap();
+        let (ring, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
+        ring.put(A, "v1", &kek(1)).unwrap();
         save_new(&key_path(root.path(), A, "v1").unwrap(), &kek(2)).unwrap();
         hold(&store, "v1", 2);
+        let (keys, _) = store::tests::keys(root.path(), Mode::File, &fake);
         let got = list(&keys, &w, &t, A).await.unwrap();
         let rows: Vec<_> = got
             .iter()
             .map(|l| (l.fingerprint.clone().unwrap(), l.local, l.store, l.kbs))
             .collect();
-        let mut want = [
-            (fingerprint(&kek(1)), true, Some("keyring"), false),
-            (fingerprint(&kek(2)), true, Some("file"), true),
-        ];
-        want.sort();
-        assert_eq!(rows, want);
+        assert_eq!(rows, [(fingerprint(&kek(2)), true, Some("file"), true)]);
     }
 
     #[tokio::test]
@@ -1248,7 +1258,7 @@ mod tests {
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         ensure(&keys, &w, &t, A, "good", None).await.unwrap();
         ensure(&keys, &w, &t, A, "bad", None).await.unwrap();
         fake.malformed.lock().unwrap().push(format!("{A}/bad"));
@@ -1278,13 +1288,13 @@ mod tests {
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
         // Another configuration root saved these keys, so this root's index has no entry.
-        let (other, _) = store::tests::keys(one.path(), Mode::Auto, &fake);
+        let (other, _) = store::tests::keys(one.path(), Mode::Keyring, &fake);
         other.put(A, "same", &kek(1)).unwrap();
         other.put(A, "split", &kek(2)).unwrap();
         hold(&store, "same", 1);
         hold(&store, "split", 3);
         hold(&store, "remote", 4);
-        let (keys, warnings) = store::tests::keys(two.path(), Mode::Auto, &fake);
+        let (keys, warnings) = store::tests::keys(two.path(), Mode::Keyring, &fake);
         let got = list(&keys, &w, &t, A).await.unwrap();
         let rows: Vec<_> = got
             .iter()
@@ -1324,7 +1334,7 @@ mod tests {
             .unwrap()
             .insert(format!("{A}/same"), [1; 32]);
         hold(&store, "same", 1);
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         drop(lock(root.path(), A).await.unwrap());
         let dir = root.path().join(A);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1344,7 +1354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_keyring_probe_of_a_kbs_name_never_fails_the_list() {
+    async fn an_unreadable_probed_key_is_listed_and_a_failing_keyring_stops_the_list() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
@@ -1356,14 +1366,18 @@ mod tests {
             .insert(format!("{A}/later"), [2; 32]);
         hold(&store, "bad", 1);
         hold(&store, "later", 2);
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         let got = list(&keys, &w, &t, A).await.unwrap();
-        // The first failed probe stops the others, so a silent store costs one wait only.
         let rows: Vec<_> = got
             .iter()
             .map(|l| (l.name.as_str(), l.local, l.kbs))
             .collect();
-        assert_eq!(rows, [("bad", false, true), ("later", false, true)]);
+        let want = [
+            ("bad", true, false),
+            ("bad", false, true),
+            ("later", true, true),
+        ];
+        assert_eq!(rows, want);
         let warnings = warnings.lock().unwrap().clone();
         assert_eq!(warnings.len(), 1);
         assert!(
@@ -1371,15 +1385,13 @@ mod tests {
             "{}",
             warnings[0]
         );
-        // An unavailable keyring in auto mode leaves the KBS rows and one warning.
+        // A keyring that fails stops the list.
         let down = Arc::new(Fake {
             unavailable: true,
             ..Fake::default()
         });
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::Auto, &down);
-        let got = list(&keys, &w, &t, A).await.unwrap();
-        assert!(got.iter().all(|l| !l.local && l.kbs) && got.len() == 2);
-        assert_eq!(warnings.lock().unwrap().len(), 1);
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &down);
+        assert!(list(&keys, &w, &t, A).await.is_err());
     }
 
     #[tokio::test]
@@ -1388,7 +1400,7 @@ mod tests {
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
-        let (keys, _) = store::tests::keys(root.path(), Mode::Auto, &fake);
+        let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
         let held = lock(root.path(), A).await.unwrap();
         // A push that holds the lock saves and uploads a key while the list waits.
         let push = async {
@@ -1422,11 +1434,12 @@ mod tests {
         }
         if std::env::var_os("TRITON_IMAGE_KEY_STORE").is_none() {
             let cli = Cli::try_parse_from(["t"]).unwrap();
-            assert_eq!(cli.key.store.image_key_store, Mode::Auto);
+            assert_eq!(cli.key.store.image_key_store, Mode::Keyring);
         }
         let cli = Cli::try_parse_from(["t", "--image-key-store", "file"]).unwrap();
         assert_eq!(cli.key.store.image_key_store, Mode::File);
         assert!(Cli::try_parse_from(["t", "--image-key-store", "sops"]).is_err());
+        assert!(Cli::try_parse_from(["t", "--image-key-store", "auto"]).is_err());
         let cli = Cli::try_parse_from(["t", "--image-key", "v2", "--image-key-file", "/k"]);
         let cli = cli.unwrap();
         assert_eq!(cli.key.image_key, "v2");
