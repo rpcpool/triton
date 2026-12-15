@@ -6,6 +6,7 @@ mod establish;
 mod http;
 pub mod release;
 pub mod series;
+mod transit;
 pub mod trust;
 mod trust_tool;
 pub mod verify;

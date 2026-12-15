@@ -2,23 +2,23 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p384::pkcs8::DecodePublicKey as _;
 use sha2::{Digest as _, Sha512};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use super::transit::Transit;
 use super::trust::{self, Document, Key, Signed};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Write the canonical signed part and the bytes to sign from an input file.
     Build(BuildArgs),
-    /// Sign a canonical trust policy through an authenticated Transit CLI.
+    /// Sign a canonical trust policy through the Transit API.
+    ///
+    /// Set VAULT_ADDR to the HTTPS server. Authentication uses VAULT_TOKEN or ~/.vault-token.
     Sign(SignArgs),
     /// Check a signature over the bytes to sign and write the trust document.
     Assemble(AssembleArgs),
@@ -69,10 +69,7 @@ pub struct SignArgs {
     /// The canonical signed part, as `build` writes it.
     #[arg(long)]
     signed: PathBuf,
-    /// Executable for the authenticated Transit client.
-    #[arg(long)]
-    transit_cli: PathBuf,
-    /// Approval key name in the client's transit mount.
+    /// Approval key name in the server's transit mount.
     #[arg(long, value_parser = parse_transit_key)]
     transit_key: String,
     /// Exact version of the approval key.
@@ -102,7 +99,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         .as_secs();
     let text = match command {
         Command::Build(a) => build(&a, now)?,
-        Command::Sign(a) => sign(&a, &key(&None)?, now).await?,
+        Command::Sign(a) => sign(&a, &key(&None)?, now, Transit::from_environment).await?,
         Command::Assemble(a) => assemble(&a)?,
         Command::Verify(a) => verify(&a)?,
     };
@@ -261,12 +258,20 @@ fn parse_transit_key(name: &str) -> Result<String, String> {
     }
 }
 
-async fn sign(a: &SignArgs, key: &Key, now: u64) -> anyhow::Result<String> {
+async fn sign(
+    a: &SignArgs,
+    key: &Key,
+    now: u64,
+    connect: impl FnOnce() -> anyhow::Result<Transit>,
+) -> anyhow::Result<String> {
     let (canonical, signed) = read_signed(&a.signed)?;
     ensure!(signed.not_after > now, "the trust policy has expired");
     check_max_validity(&signed, now)?;
     check_series(a.series.as_deref())?;
-    let signature = transit_signature(a, &trust::message(&canonical)).await?;
+    let signature = connect()?
+        .sign(&a.transit_key, a.key_version, &trust::message(&canonical))
+        .await?;
+    let signature = decode_transit_signature(&signature, a.key_version)?;
     let bytes = verified_document(&canonical, &signature, a.series.as_deref(), key)?;
     let dir = a
         .out
@@ -280,57 +285,6 @@ async fn sign(a: &SignArgs, key: &Key, now: u64) -> anyhow::Result<String> {
     file.persist(&a.out)
         .with_context(|| format!("write {}", a.out.display()))?;
     Ok(document_summary(&signed, &canonical, &a.out))
-}
-
-async fn transit_signature(a: &SignArgs, message: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut child = tokio::process::Command::new(&a.transit_cli)
-        .args([
-            "write",
-            "-field=signature",
-            &format!("transit/sign/{}", a.transit_key),
-            "input=-",
-            "hash_algorithm=sha2-384",
-            "marshaling_algorithm=jws",
-            "prehashed=false",
-            &format!("key_version={}", a.key_version),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start the Transit client")?;
-    let mut stdin = child.stdin.take().context("open Transit client input")?;
-    let stdout = child.stdout.take().context("open Transit client output")?;
-    const MAX_ANSWER: u64 = 256;
-    let response = tokio::time::timeout(Duration::from_secs(30), async {
-        let write_input = async move {
-            stdin
-                .write_all(STANDARD.encode(message).as_bytes())
-                .await
-                .context("write to the Transit client")
-        };
-        let read_output = async move {
-            let mut bytes = Vec::new();
-            stdout
-                .take(MAX_ANSWER + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .context("read from the Transit client")?;
-            ensure!(
-                bytes.len() as u64 <= MAX_ANSWER,
-                "the Transit client returned too much output"
-            );
-            Ok(bytes)
-        };
-        let (_, bytes) = tokio::try_join!(write_input, read_output)?;
-        let status = child.wait().await.context("wait for the Transit client")?;
-        ensure!(status.success(), "the Transit client failed ({status})");
-        String::from_utf8(bytes).context("the Transit response is not UTF-8")
-    })
-    .await
-    .context("the Transit client timed out")??;
-    decode_transit_signature(response.trim(), a.key_version)
 }
 
 fn decode_transit_signature(response: &str, version: u32) -> anyhow::Result<Vec<u8>> {
@@ -353,7 +307,7 @@ fn decode_transit_signature(response: &str, version: u32) -> anyhow::Result<Vec<
     );
     let raw = URL_SAFE_NO_PAD
         .decode(encoded)
-        .context("the Transit signature is not unpadded base64url")?;
+        .map_err(|_| anyhow::anyhow!("the Transit signature is not unpadded base64url"))?;
     ensure!(
         raw.len() == triton_attest::handoff::APPROVAL_LEN,
         "the Transit response is not a 96-byte P-384 signature"
@@ -496,11 +450,9 @@ fmc = 1
             })
         }
 
-        #[cfg(unix)]
         fn sign_args(&self) -> SignArgs {
             SignArgs {
                 signed: self.path("trust.json"),
-                transit_cli: self.path("transit-client"),
                 transit_key: "example-approval".to_owned(),
                 key_version: 7,
                 series: Some("a".to_owned()),
@@ -508,24 +460,42 @@ fmc = 1
             }
         }
 
-        #[cfg(unix)]
-        fn mock_client(&self, response: &str, status: u8) {
-            use std::os::unix::fs::PermissionsExt as _;
+        async fn mock_transit(&self, response: String, status: u16) -> Transit {
+            use axum::http::{HeaderMap, StatusCode};
 
-            let input = STANDARD.encode(std::fs::read(self.path("trust.tbs")).unwrap());
-            let script = format!(
-                "#!/bin/sh\nset -eu\n\
-                 test \"$#\" = 8\n\
-                 test \"$*\" = 'write -field=signature transit/sign/example-approval input=- hash_algorithm=sha2-384 marshaling_algorithm=jws prehashed=false key_version=7'\n\
-                 test \"$(cat)\" = '{input}'\n\
-                 printf '%s\\n' 'private client detail' >&2\n\
-                 printf '%s\\n' '{response}'\n\
-                 exit {status}\n"
+            let tbs = std::fs::read(self.path("trust.tbs")).unwrap();
+            let want = serde_json::json!({
+                "input": base64::engine::general_purpose::STANDARD.encode(tbs),
+                "key_version": 7,
+                "marshaling_algorithm": "jws",
+                "prehashed": false,
+            });
+            let app = axum::Router::new().route(
+                "/v1/transit/sign/example-approval/sha2-384",
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+                        let want = want.clone();
+                        let response = response.clone();
+                        async move {
+                            assert_eq!(headers["x-vault-token"], "fixture-token");
+                            assert_eq!(headers["x-vault-namespace"], "test-namespace");
+                            assert_eq!(body, want);
+                            (StatusCode::from_u16(status).unwrap(), response)
+                        }
+                    },
+                ),
             );
-            let path = self.path("transit-client");
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Transit::at_fixture(address, "fixture-token", "test-namespace").unwrap()
         }
+    }
+
+    fn signature_response(signature: &str) -> String {
+        serde_json::json!({"data": {"signature": signature}}).to_string()
     }
 
     #[test]
@@ -539,21 +509,22 @@ fmc = 1
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn transit_signs_the_domain_message_and_writes_the_verified_document() {
         let bench = Bench::new();
         bench.build(INPUT, None).unwrap();
         let tbs = std::fs::read(bench.path("trust.tbs")).unwrap();
         let signature: p384::ecdsa::Signature = signer().sign(&tbs);
-        bench.mock_client(
-            &format!(
-                "transit:v7:{}",
-                URL_SAFE_NO_PAD.encode(signature.to_bytes())
-            ),
-            0,
+        let signature = format!(
+            "transit:v7:{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
         );
-        sign(&bench.sign_args(), &key(), NOW).await.unwrap();
+        let transit = bench
+            .mock_transit(signature_response(&signature), 200)
+            .await;
+        sign(&bench.sign_args(), &key(), NOW, || Ok(transit))
+            .await
+            .unwrap();
         assert!(
             bench
                 .verify("v1.json")
@@ -566,7 +537,6 @@ fmc = 1
         assert_eq!(series.as_deref(), Some("a"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn transit_sign_preserves_output_when_verification_fails() {
         let bench = Bench::new();
@@ -579,34 +549,44 @@ fmc = 1
         let wrong_key: p384::ecdsa::Signature = other.sign(&tbs);
         for (reply, status, message) in [
             (
-                format!(
+                signature_response(&format!(
                     "transit:v8:{}",
                     URL_SAFE_NO_PAD.encode(signature.to_bytes())
-                ),
-                0,
+                )),
+                200,
                 "does not match key version 7",
             ),
             (
-                format!(
+                signature_response(&format!(
                     "transit:v7:{}",
                     URL_SAFE_NO_PAD.encode(wrong_key.to_bytes())
-                ),
-                0,
+                )),
+                200,
                 "not a signature of this signed part by the approval key",
             ),
-            ("transit:v7:YQ".into(), 0, "not a 96-byte P-384 signature"),
-            ("x".repeat(257), 0, "too much output"),
-            ("".into(), 9, "Transit client failed"),
+            (
+                signature_response("transit:v7:YQ"),
+                200,
+                "not a 96-byte P-384 signature",
+            ),
+            ("x".repeat(17 * 1024), 200, "within 16384 bytes"),
+            ("private response detail".into(), 403, "HTTP 403"),
+            (
+                r#"{"data":{"signature":{"private response detail":true}}}"#.into(),
+                200,
+                "no valid signature field",
+            ),
         ] {
-            bench.mock_client(&reply, status);
-            let err = sign(&args, &key(), NOW).await.unwrap_err().to_string();
+            let transit = bench.mock_transit(reply, status).await;
+            let err = sign(&args, &key(), NOW, || Ok(transit)).await.unwrap_err();
+            let err = format!("{err:#}");
             assert!(err.contains(message), "{err}");
-            assert!(!err.contains("private client detail"), "{err}");
+            assert!(!err.contains("private response detail"), "{err}");
+            assert!(!err.contains("fixture-token"), "{err}");
             assert_eq!(std::fs::read(&args.out).unwrap(), b"existing document");
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn invalid_trust_input_stops_before_the_client_runs() {
         let bench = Bench::new();
@@ -614,10 +594,11 @@ fmc = 1
         let mut args = bench.sign_args();
         let canonical = std::fs::read(&args.signed).unwrap();
         std::fs::write(&args.out, b"existing document").unwrap();
+        let no_connection = || panic!("invalid input reached the Transit setup");
 
         args.series = Some("not/a/series".into());
         assert!(
-            sign(&args, &key(), NOW)
+            sign(&args, &key(), NOW, no_connection)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -625,7 +606,7 @@ fmc = 1
         );
         args.series = Some("a".into());
         assert!(
-            sign(&args, &key(), NOW + 86_401)
+            sign(&args, &key(), NOW + 86_401, no_connection)
                 .await
                 .unwrap_err()
                 .to_string()
@@ -633,13 +614,12 @@ fmc = 1
         );
         std::fs::write(&args.signed, [&canonical[..], b"\n"].concat()).unwrap();
         assert!(
-            sign(&args, &key(), NOW)
+            sign(&args, &key(), NOW, no_connection)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("not a canonical signed part")
         );
-        assert!(!args.transit_cli.exists());
         assert_eq!(std::fs::read(&args.out).unwrap(), b"existing document");
     }
 

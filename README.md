@@ -23,12 +23,12 @@ Build the canonical policy and review its summary before signing. Use `--previou
 
 ```bash
 triton kbs trust build --input policy.toml --previous current.json
-triton kbs trust sign --signed trust.json --transit-cli /path/to/client \
+triton kbs trust sign --signed trust.json \
   --transit-key example-approval --key-version 1 --series a
 triton kbs trust verify --document v1.json
 ```
 
-The compatible Transit client uses your existing authenticated session. Give it the name and exact version of the P-384 approval key in its `transit` mount. Triton writes `v1.json` after it verifies the returned signature against its compiled approval public key. The document is ready for review and publication.
+Set `VAULT_ADDR` to the HTTPS origin of the Transit server that issued your session token. Triton uses `VAULT_TOKEN` or looks in `~/.vault-token`. Set `VAULT_NAMESPACE` for a namespaced mount and `VAULT_CACERT` for a PEM bundle of additional CA certificates. Pass the name and exact version of the P-384 approval key in the `transit` mount. Triton verifies the returned signature against its compiled approval public key before writing `v1.json`.
 
 ## Machines
 
