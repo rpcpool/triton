@@ -1,6 +1,6 @@
-//! `triton kbs trust`: build the signed part of the trust document, wrap a signature made
-//! elsewhere, and check a document. The approval key stays offline. This command never signs.
+//! `triton kbs trust`: prepare, sign, assemble, or check a trust document.
 
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
@@ -9,12 +9,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p384::pkcs8::DecodePublicKey as _;
 use sha2::{Digest as _, Sha512};
 
+use super::transit::Transit;
 use super::trust::{self, Document, Key, Signed};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
     /// Write the canonical signed part and the bytes to sign from an input file.
     Build(BuildArgs),
+    /// Sign a canonical trust policy through the Transit API.
+    ///
+    /// Set VAULT_ADDR to the HTTPS server. Authentication uses VAULT_TOKEN or ~/.vault-token.
+    Sign(SignArgs),
     /// Check a signature over the bytes to sign and write the trust document.
     Assemble(AssembleArgs),
     /// Check the signed part of a trust document.
@@ -60,6 +65,25 @@ pub struct AssembleArgs {
 }
 
 #[derive(clap::Args)]
+pub struct SignArgs {
+    /// The canonical signed part, as `build` writes it.
+    #[arg(long)]
+    signed: PathBuf,
+    /// Approval key name in the server's transit mount.
+    #[arg(long, value_parser = parse_transit_key)]
+    transit_key: String,
+    /// Exact version of the approval key.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    key_version: u32,
+    /// The unsigned production series hint.
+    #[arg(long)]
+    series: Option<String>,
+    /// The trust document to write after verifying the signature.
+    #[arg(long, default_value = "v1.json")]
+    out: PathBuf,
+}
+
+#[derive(clap::Args)]
 pub struct VerifyArgs {
     /// The trust document.
     #[arg(long)]
@@ -69,12 +93,13 @@ pub struct VerifyArgs {
     public_key: Option<PathBuf>,
 }
 
-pub fn run(command: Command) -> anyhow::Result<()> {
+pub async fn run(command: Command) -> anyhow::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let text = match command {
         Command::Build(a) => build(&a, now)?,
+        Command::Sign(a) => sign(&a, &key(&None)?, now, Transit::from_environment).await?,
         Command::Assemble(a) => assemble(&a)?,
         Command::Verify(a) => verify(&a)?,
     };
@@ -165,13 +190,7 @@ fn build(a: &BuildArgs, now: u64) -> anyhow::Result<String> {
     let signed: Signed =
         toml::from_str(&input).with_context(|| format!("parse {}", a.input.display()))?;
     let canonical = signed.canonical_json()?;
-    ensure!(
-        signed.not_after <= now.saturating_add(trust::MAX_VALIDITY),
-        "not_after {} is more than {} days after now, {}, the longest validity that this tool writes",
-        date(signed.not_after),
-        trust::MAX_VALIDITY / 86_400,
-        date(now)
-    );
+    check_max_validity(&signed, now)?;
     if let Some(previous) = &a.previous {
         let key = key(&a.public_key)?;
         let (bytes, previous, raw) = signed_of(previous)?;
@@ -193,20 +212,134 @@ fn build(a: &BuildArgs, now: u64) -> anyhow::Result<String> {
     Ok(text)
 }
 
-fn assemble(a: &AssembleArgs) -> anyhow::Result<String> {
-    let canonical = read(&a.signed)?;
+fn check_max_validity(signed: &Signed, now: u64) -> anyhow::Result<()> {
+    ensure!(
+        signed.not_after <= now.saturating_add(trust::MAX_VALIDITY),
+        "not_after {} is more than {} days after now, {}, the longest validity that this tool writes",
+        date(signed.not_after),
+        trust::MAX_VALIDITY / 86_400,
+        date(now)
+    );
+    Ok(())
+}
+
+fn read_signed(path: &Path) -> anyhow::Result<(Vec<u8>, Signed)> {
+    let mut canonical = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| {
+            f.take(trust::MAX_SIGNED_LEN as u64 + 1)
+                .read_to_end(&mut canonical)
+        })
+        .with_context(|| format!("read {}", path.display()))?;
     let signed = Signed::from_canonical_json(&canonical)
-        .with_context(|| format!("{} is not a canonical signed part", a.signed.display()))?;
-    let raw = super::entry::raw_signature(&read(&a.signature)?)?;
-    key(&a.public_key)?
-        .verify(&canonical, &raw)
-        .context("the signature is not a signature of this signed part by the approval key")?;
-    if let Some(series) = &a.series {
+        .with_context(|| format!("{} is not a canonical signed part", path.display()))?;
+    Ok((canonical, signed))
+}
+
+fn check_series(series: Option<&str>) -> anyhow::Result<()> {
+    if let Some(series) = series {
         triton_attest::series::check_label(series).context("--series")?;
     }
+    Ok(())
+}
+
+fn parse_transit_key(name: &str) -> Result<String, String> {
+    if name
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        Ok(name.to_owned())
+    } else {
+        Err("the key name must start with a letter or digit and use letters, digits, dots, dashes or underscores".into())
+    }
+}
+
+async fn sign(
+    a: &SignArgs,
+    key: &Key,
+    now: u64,
+    connect: impl FnOnce() -> anyhow::Result<Transit>,
+) -> anyhow::Result<String> {
+    let (canonical, signed) = read_signed(&a.signed)?;
+    ensure!(signed.not_after > now, "the trust policy has expired");
+    check_max_validity(&signed, now)?;
+    check_series(a.series.as_deref())?;
+    let signature = connect()?
+        .sign(&a.transit_key, a.key_version, &trust::message(&canonical))
+        .await?;
+    let signature = decode_transit_signature(&signature, a.key_version)?;
+    let bytes = verified_document(&canonical, &signature, a.series.as_deref(), key)?;
+    let dir = a
+        .out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create a temporary file in {}", dir.display()))?;
+    file.write_all(&bytes)
+        .with_context(|| format!("prepare {}", a.out.display()))?;
+    file.persist(&a.out)
+        .with_context(|| format!("write {}", a.out.display()))?;
+    Ok(document_summary(&signed, &canonical, &a.out))
+}
+
+fn decode_transit_signature(response: &str, version: u32) -> anyhow::Result<Vec<u8>> {
+    let (provider, rest) = response
+        .split_once(':')
+        .context("the Transit response has no signature envelope")?;
+    ensure!(
+        !provider.is_empty()
+            && provider
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+        "the Transit response has an invalid signature envelope"
+    );
+    let (received, encoded) = rest
+        .split_once(':')
+        .context("the Transit response has no signature version")?;
+    ensure!(
+        received == format!("v{version}"),
+        "the Transit response does not match key version {version}"
+    );
+    let raw = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| anyhow::anyhow!("the Transit signature is not unpadded base64url"))?;
+    ensure!(
+        raw.len() == triton_attest::handoff::APPROVAL_LEN,
+        "the Transit response is not a 96-byte P-384 signature"
+    );
+    Ok(raw)
+}
+
+fn assemble(a: &AssembleArgs) -> anyhow::Result<String> {
+    let (canonical, signed) = read_signed(&a.signed)?;
+    check_series(a.series.as_deref())?;
+    let bytes = verified_document(
+        &canonical,
+        &read(&a.signature)?,
+        a.series.as_deref(),
+        &key(&a.public_key)?,
+    )?;
+    write(&a.out, &bytes)?;
+    Ok(document_summary(&signed, &canonical, &a.out))
+}
+
+fn verified_document(
+    canonical: &[u8],
+    signature: &[u8],
+    series: Option<&str>,
+    key: &Key,
+) -> anyhow::Result<Vec<u8>> {
+    let raw = super::entry::raw_signature(signature)?;
+    key.verify(canonical, &raw)
+        .context("the signature is not a signature of this signed part by the approval key")?;
     let document = Document {
-        series: a.series.clone(),
-        signed: Some(URL_SAFE_NO_PAD.encode(&canonical)),
+        series: series.map(str::to_owned),
+        signed: Some(URL_SAFE_NO_PAD.encode(canonical)),
         signature: Some(URL_SAFE_NO_PAD.encode(raw)),
     };
     let bytes = serde_json::to_vec(&document)?;
@@ -216,10 +349,13 @@ fn assemble(a: &AssembleArgs) -> anyhow::Result<String> {
         bytes.len(),
         super::series::MAX_TRUST_LEN
     );
-    write(&a.out, &bytes)?;
-    let mut text = summary(&signed, &canonical);
-    text += &format!("document        {}\n", a.out.display());
-    Ok(text)
+    Ok(bytes)
+}
+
+fn document_summary(signed: &Signed, canonical: &[u8], out: &Path) -> String {
+    let mut text = summary(signed, canonical);
+    text += &format!("document        {}\n", out.display());
+    text
 }
 
 fn verify(a: &VerifyArgs) -> anyhow::Result<String> {
@@ -313,6 +449,178 @@ fmc = 1
                 public_key: Some(self.pem.clone()),
             })
         }
+
+        fn sign_args(&self) -> SignArgs {
+            SignArgs {
+                signed: self.path("trust.json"),
+                transit_key: "example-approval".to_owned(),
+                key_version: 7,
+                series: Some("a".to_owned()),
+                out: self.path("v1.json"),
+            }
+        }
+
+        async fn mock_transit(&self, response: String, status: u16) -> Transit {
+            use axum::http::{HeaderMap, StatusCode};
+
+            let tbs = std::fs::read(self.path("trust.tbs")).unwrap();
+            let want = serde_json::json!({
+                "input": base64::engine::general_purpose::STANDARD.encode(tbs),
+                "key_version": 7,
+                "marshaling_algorithm": "jws",
+                "prehashed": false,
+            });
+            let app = axum::Router::new().route(
+                "/v1/transit/sign/example-approval/sha2-384",
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
+                        let want = want.clone();
+                        let response = response.clone();
+                        async move {
+                            assert_eq!(headers["x-vault-token"], "fixture-token");
+                            assert_eq!(headers["x-vault-namespace"], "test-namespace");
+                            assert_eq!(body, want);
+                            (StatusCode::from_u16(status).unwrap(), response)
+                        }
+                    },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Transit::at_fixture(address, "fixture-token", "test-namespace").unwrap()
+        }
+    }
+
+    fn signature_response(signature: &str) -> String {
+        serde_json::json!({"data": {"signature": signature}}).to_string()
+    }
+
+    #[test]
+    fn transit_key_is_one_path_segment() {
+        assert_eq!(
+            parse_transit_key("example.key-v1").unwrap(),
+            "example.key-v1"
+        );
+        for name in ["", "..", "/example", "a/b", "a%2fb", "a b", "-a"] {
+            assert!(parse_transit_key(name).is_err(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transit_signs_the_domain_message_and_writes_the_verified_document() {
+        let bench = Bench::new();
+        bench.build(INPUT, None).unwrap();
+        let tbs = std::fs::read(bench.path("trust.tbs")).unwrap();
+        let signature: p384::ecdsa::Signature = signer().sign(&tbs);
+        let signature = format!(
+            "transit:v7:{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        );
+        let transit = bench
+            .mock_transit(signature_response(&signature), 200)
+            .await;
+        sign(&bench.sign_args(), &key(), NOW, || Ok(transit))
+            .await
+            .unwrap();
+        assert!(
+            bench
+                .verify("v1.json")
+                .unwrap()
+                .contains("the approval key signed")
+        );
+        let body = std::fs::read(bench.path("v1.json")).unwrap();
+        let (signed, series) = trust::read(Ok(body), &key(), URL, NOW).unwrap();
+        assert_eq!(signed.seq, 2);
+        assert_eq!(series.as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn transit_sign_preserves_output_when_verification_fails() {
+        let bench = Bench::new();
+        bench.build(INPUT, None).unwrap();
+        let args = bench.sign_args();
+        std::fs::write(&args.out, b"existing document").unwrap();
+        let tbs = std::fs::read(bench.path("trust.tbs")).unwrap();
+        let signature: p384::ecdsa::Signature = signer().sign(&tbs);
+        let other = p384::ecdsa::SigningKey::from_slice(&[3; 48]).unwrap();
+        let wrong_key: p384::ecdsa::Signature = other.sign(&tbs);
+        for (reply, status, message) in [
+            (
+                signature_response(&format!(
+                    "transit:v8:{}",
+                    URL_SAFE_NO_PAD.encode(signature.to_bytes())
+                )),
+                200,
+                "does not match key version 7",
+            ),
+            (
+                signature_response(&format!(
+                    "transit:v7:{}",
+                    URL_SAFE_NO_PAD.encode(wrong_key.to_bytes())
+                )),
+                200,
+                "not a signature of this signed part by the approval key",
+            ),
+            (
+                signature_response("transit:v7:YQ"),
+                200,
+                "not a 96-byte P-384 signature",
+            ),
+            ("x".repeat(17 * 1024), 200, "within 16384 bytes"),
+            ("private response detail".into(), 403, "HTTP 403"),
+            (
+                r#"{"data":{"signature":{"private response detail":true}}}"#.into(),
+                200,
+                "no valid signature field",
+            ),
+        ] {
+            let transit = bench.mock_transit(reply, status).await;
+            let err = sign(&args, &key(), NOW, || Ok(transit)).await.unwrap_err();
+            let err = format!("{err:#}");
+            assert!(err.contains(message), "{err}");
+            assert!(!err.contains("private response detail"), "{err}");
+            assert!(!err.contains("fixture-token"), "{err}");
+            assert_eq!(std::fs::read(&args.out).unwrap(), b"existing document");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_trust_input_stops_before_the_client_runs() {
+        let bench = Bench::new();
+        bench.build(INPUT, None).unwrap();
+        let mut args = bench.sign_args();
+        let canonical = std::fs::read(&args.signed).unwrap();
+        std::fs::write(&args.out, b"existing document").unwrap();
+        let no_connection = || panic!("invalid input reached the Transit setup");
+
+        args.series = Some("not/a/series".into());
+        assert!(
+            sign(&args, &key(), NOW, no_connection)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("--series")
+        );
+        args.series = Some("a".into());
+        assert!(
+            sign(&args, &key(), NOW + 86_401, no_connection)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("expired")
+        );
+        std::fs::write(&args.signed, [&canonical[..], b"\n"].concat()).unwrap();
+        assert!(
+            sign(&args, &key(), NOW, no_connection)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("not a canonical signed part")
+        );
+        assert_eq!(std::fs::read(&args.out).unwrap(), b"existing document");
     }
 
     #[test]
