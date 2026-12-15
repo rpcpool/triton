@@ -32,6 +32,9 @@ enum Command {
     Shreds(Shreds),
     /// Create and manage Triton machines.
     Machine(machine::Args),
+    /// Inspect registry images.
+    #[command(subcommand)]
+    Image(machine::inspect::Command),
     /// Verify the confidential KBS and pin its genesis identity.
     #[command(subcommand, after_help = kbs::EXAMPLES)]
     Kbs(kbs::Command),
@@ -77,6 +80,7 @@ async fn main() -> ExitCode {
         #[cfg(feature = "shreds")]
         Command::Shreds(Shreds::Status(args)) => status::run(args).await,
         Command::Machine(args) => machine::run(args).await,
+        Command::Image(command) => machine::inspect::run(command).await,
         Command::Kbs(command) => kbs::run(command).await,
         Command::Debug(DebugCommand::Kbs(command)) => kbs::debug::run(command).await,
         Command::Registry(args) => registry::run(args).await,
@@ -99,6 +103,13 @@ mod tests {
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn image_inspect_is_a_top_level_command() {
+        assert!(Cli::try_parse_from(["triton", "image", "inspect", "alpine", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["triton", "image", "inspect"]).is_err());
+        assert!(Cli::try_parse_from(["triton", "machine", "image", "key", "list"]).is_ok());
     }
 
     #[test]

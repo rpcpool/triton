@@ -13,6 +13,17 @@ use super::{genpolicy, kbs, push, render, store, template};
 
 #[derive(clap::Args)]
 pub struct Args {
+    #[command(flatten)]
+    input: Input,
+    /// Accept the pod without a prompt when the canonical JSON of the API template has this SHA-384.
+    #[arg(long, value_name = "SHA384", value_parser = accept::parse_hash)]
+    accept_pod: Option<String>,
+    #[command(flatten)]
+    kbs: kbs::KbsArgs,
+}
+
+#[derive(clap::Args)]
+pub struct Input {
     /// Image to run. A tag is resolved to its sha256 digest first.
     #[arg(long)]
     image: String,
@@ -22,11 +33,14 @@ pub struct Args {
     /// Memory in MiB.
     #[arg(long, default_value_t = 1024)]
     memory_mb: u32,
-    /// Accept the pod without a prompt when the canonical JSON of the API template has this SHA-384.
-    #[arg(long, value_name = "SHA384", value_parser = accept::parse_hash)]
-    accept_pod: Option<String>,
-    #[command(flatten)]
-    kbs: kbs::KbsArgs,
+}
+
+#[derive(serde::Serialize)]
+pub struct Plan {
+    pub image: String,
+    pub template_sha384: String,
+    pub preview_id: &'static str,
+    pub pod: serde_json::Value,
 }
 
 /// What create made, for the output.
@@ -49,12 +63,103 @@ async fn local_pull(
     Ok(Some(kbs::mint_local_pull_at(client, origin).await?))
 }
 
-/// The registries of one `create` run.
-struct Site<'a> {
+/// The registries for a machine.
+struct Site {
     /// The machine registry, where an image must be under the owner's prefix.
-    registry: &'a str,
+    registry: String,
     /// The origin of the registry that the API issues pull tokens for.
     tokens: reqwest::Url,
+}
+
+impl Site {
+    fn configured() -> anyhow::Result<Self> {
+        let registry = std::env::var("TRITON_REGISTRY")
+            .ok()
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
+        Ok(Self {
+            registry,
+            tokens: kbs::default_registry_origin()?,
+        })
+    }
+
+    async fn owner(&self, client: &Client, image: &str) -> anyhow::Result<String> {
+        let owner = client.account().await.context("look up your account")?;
+        push::check_owner_image(image, &owner, &self.registry)?;
+        Ok(owner)
+    }
+
+    async fn pull(&self, client: &Client, image: &str) -> anyhow::Result<Option<ApiCredential>> {
+        let tokens = super::apicred::authority(&self.tokens).context("the registry has no host")?;
+        let own = Reference::parse(image).is_ok_and(|r| push::in_registry(&r, &tokens));
+        local_pull(client, own, &self.tokens).await
+    }
+}
+
+struct PreparedPod {
+    spec: Spec,
+    pod: String,
+    template_sha384: String,
+}
+
+async fn prepare_pod(
+    client: &Client,
+    input: &Input,
+    id: &str,
+    owner: &str,
+    resolver: &Resolver,
+    pull: Option<&ApiCredential>,
+) -> anyhow::Result<PreparedPod> {
+    let (image, _) = resolver
+        .resolve(&input.image, pull)
+        .await
+        .context("resolve the image digest")?;
+    let served = client
+        .pod_template()
+        .await
+        .context("read the pod template")?;
+    let spec = Spec {
+        image,
+        vcpus: input.vcpus,
+        memory_mb: input.memory_mb,
+    };
+    let values = template::Values {
+        id,
+        owner,
+        image: &spec.image,
+        vcpus: spec.vcpus,
+        memory_mb: spec.memory_mb,
+    };
+    let template = template::Template::new(&served)?;
+    Ok(PreparedPod {
+        pod: template.fill(&values)?,
+        template_sha384: template.sha384(),
+        spec,
+    })
+}
+
+pub async fn plan(client: &Client, input: Input) -> anyhow::Result<Plan> {
+    plan_in(client, input, &Site::configured()?).await
+}
+
+async fn plan_in(client: &Client, input: Input, site: &Site) -> anyhow::Result<Plan> {
+    const PREVIEW_ID: &str = "0000000000000000";
+    let owner = site.owner(client, &input.image).await?;
+    let reference = Reference::parse(&input.image).context("resolve the image digest")?;
+    let pull = if reference.digest.is_none() {
+        site.pull(client, &input.image).await?
+    } else {
+        None
+    };
+    let resolver = Resolver::new()?;
+    let prepared =
+        prepare_pod(client, &input, PREVIEW_ID, &owner, &resolver, pull.as_ref()).await?;
+    Ok(Plan {
+        image: prepared.spec.image,
+        template_sha384: prepared.template_sha384,
+        preview_id: PREVIEW_ID,
+        pod: serde_json::from_str(&prepared.pod)?,
+    })
 }
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
@@ -67,15 +172,7 @@ async fn run_at(
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
 ) -> anyhow::Result<Created> {
-    let registry = std::env::var("TRITON_REGISTRY")
-        .ok()
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
-    let site = Site {
-        registry: &registry,
-        tokens: kbs::default_registry_origin()?,
-    };
-    run_in(client, args, term, genpolicy, &site).await
+    run_in(client, args, term, genpolicy, &Site::configured()?).await
 }
 
 /// `run_at` for the registries of `site`.
@@ -84,59 +181,37 @@ async fn run_in(
     args: Args,
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
-    site: &Site<'_>,
+    site: &Site,
 ) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
-    let owner = client.account().await.context("look up your account")?;
-    push::check_owner_image(&args.image, &owner, site.registry)?;
+    let owner = site.owner(client, &args.input.image).await?;
     let id = template::new_id()?;
     let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?;
-    // The API issues pull tokens for one registry only.
-    let tokens = super::apicred::authority(&site.tokens).context("the registry has no host")?;
-    let own = Reference::parse(&args.image).is_ok_and(|r| push::in_registry(&r, &tokens));
-    let pull = local_pull(client, own, &site.tokens).await?;
+    let pull = site.pull(client, &args.input.image).await?;
     let resolver = Resolver::new()?;
-    let (image, _) = resolver
-        .resolve(&args.image, pull.as_ref())
-        .await
-        .context("resolve the image digest")?;
     // The scheduler renders the Pod from its template, so the customer accepts that Pod first.
-    let served = client
-        .pod_template()
-        .await
-        .context("read the pod template")?;
-    let values = template::Values {
-        id: &id,
-        owner: &owner,
-        image: &image,
-        vcpus: args.vcpus,
-        memory_mb: args.memory_mb,
-    };
-    let template = template::Template::new(&served)?;
-    let pod = template.fill(&values)?;
-    let hash = template.sha384();
+    let PreparedPod {
+        spec,
+        pod,
+        template_sha384,
+    } = prepare_pod(client, &args.input, &id, &owner, &resolver, pull.as_ref()).await?;
     let review = accept::Review {
         pod: &pod,
-        template_sha384: &hash,
+        template_sha384: &template_sha384,
     };
     accept::decide(&review, args.accept_pod.as_deref(), term)?;
     // genpolicy pulls the image too, so it gets the short credential when Docker has none.
     let others = genpolicy::other_images()?;
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
     let auth = resolver
-        .for_genpolicy(&image, pull.as_ref(), &others)
+        .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
     // The Pod that genpolicy pins is the string that the customer accepted.
     let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
     let render::Rendered { init, pod_yaml } = rendered;
     let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
 
-    let spec = Spec {
-        image,
-        vcpus: args.vcpus,
-        memory_mb: args.memory_mb,
-    };
     let machine = client
         .create(&CreateRequest {
             id: &id,
@@ -263,6 +338,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_of_a_pinned_owned_image_only_reads_the_machine_api() {
+        let site = Site {
+            registry: push::DEFAULT_REGISTRY.to_owned(),
+            tokens: kbs::default_registry_origin().unwrap(),
+        };
+        let (api, seen) = mock::serve(push::DEFAULT_REGISTRY).await;
+        let image = format!(
+            "{}/{}/app@sha256:{}",
+            site.registry,
+            mock::OWNER,
+            "0".repeat(64)
+        );
+        let plan = plan_in(
+            &api,
+            Input {
+                image: image.clone(),
+                vcpus: 3,
+                memory_mb: 2048,
+            },
+            &site,
+        )
+        .await
+        .unwrap();
+        let output = serde_json::to_value(&plan).unwrap();
+        let pod = &output["pod"];
+        assert_eq!(output["image"], image);
+        assert_eq!(output["template_sha384"], served_hash());
+        assert_eq!(plan.preview_id, "0000000000000000");
+        assert_eq!(pod["metadata"]["name"], "m-0000000000000000");
+        assert_eq!(pod["metadata"]["labels"]["example/owner"], mock::OWNER);
+        assert_eq!(
+            pod["metadata"]["annotations"]["io.katacontainers.config.hypervisor.cc_init_data"],
+            "${INIT_DATA}"
+        );
+        let container = &pod["spec"]["containers"][0];
+        assert_eq!(container["image"], image);
+        assert_eq!(container["resources"]["requests"]["cpu"], "3");
+        assert_eq!(container["resources"]["limits"]["memory"], "2048Mi");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("pod-template".into(), serde_json::Value::Null)]
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_of_a_tag_fetches_only_the_manifest() {
+        use axum::http::Method;
+        use triton_machine_image::Digest;
+
+        const MANIFEST: &str = r#"{"schemaVersion":2}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().route(
+            "/v2/example/app/manifests/latest",
+            axum::routing::get(move |method: Method| async move {
+                send.send(method).unwrap();
+                MANIFEST
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (api, seen) = mock::serve(push::DEFAULT_REGISTRY).await;
+        let plan = plan_in(
+            &api,
+            Input {
+                image: format!("{host}/example/app:latest"),
+                vcpus: 1,
+                memory_mb: 1024,
+            },
+            &Site {
+                registry: push::DEFAULT_REGISTRY.to_owned(),
+                tokens: kbs::default_registry_origin().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receive.try_recv().unwrap(), Method::GET);
+        assert_eq!(
+            plan.image,
+            format!("{host}/example/app@{}", Digest::of(MANIFEST.as_bytes()))
+        );
+        assert_eq!(plan.pod["spec"]["containers"][0]["image"], plan.image);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("pod-template".into(), serde_json::Value::Null)]
+        );
+    }
+
+    #[tokio::test]
     async fn create_shows_the_filled_pod_of_the_api_and_stops_without_a_yes() {
         let mut term = Script {
             interactive: true,
@@ -332,7 +496,7 @@ mod tests {
         let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
         let cli = Cli::try_parse_from(flags).unwrap();
         let site = Site {
-            registry: &host,
+            registry: host.clone(),
             tokens: reqwest::Url::parse(&format!("http://{host}")).unwrap(),
         };
         // The run goes past the review and stops at the stand-in for genpolicy.
@@ -425,7 +589,7 @@ mod tests {
         let genpolicy = Recorder::default();
         let mut term = Script::default();
         let site = Site {
-            registry: "registry.example",
+            registry: "registry.example".to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
         };
         let run = run_in(&api, cli.args, &mut term, &genpolicy, &site).await;
