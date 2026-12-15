@@ -35,11 +35,21 @@ enum Command {
     /// Verify the confidential KBS and pin its genesis identity.
     #[command(subcommand, after_help = kbs::EXAMPLES)]
     Kbs(kbs::Command),
+    /// Diagnose Triton services.
+    #[command(subcommand)]
+    Debug(DebugCommand),
     /// Log Docker in to the machine registry and print registry tokens.
     Registry(registry::Args),
     /// Store, list and delete secrets in the confidential KBS for your machines.
     #[command(after_help = secret::EXAMPLES)]
     Secret(secret::Args),
+}
+
+#[derive(Subcommand)]
+enum DebugCommand {
+    /// Inspect a confidential KBS endpoint.
+    #[command(subcommand)]
+    Kbs(kbs::debug::Command),
 }
 
 #[cfg(feature = "shreds")]
@@ -68,6 +78,7 @@ async fn main() -> ExitCode {
         Command::Shreds(Shreds::Status(args)) => status::run(args).await,
         Command::Machine(args) => machine::run(args).await,
         Command::Kbs(command) => kbs::run(command).await,
+        Command::Debug(DebugCommand::Kbs(command)) => kbs::debug::run(command).await,
         Command::Registry(args) => registry::run(args).await,
         Command::Secret(args) => secret::run(args).await,
     };
@@ -88,5 +99,56 @@ mod tests {
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn debug_kbs_inspection_requires_one_target() {
+        let inspect = ["triton", "debug", "kbs", "inspect"];
+        assert!(Cli::try_parse_from(inspect).is_err());
+        assert!(Cli::try_parse_from(inspect.into_iter().chain(["--json"])).is_err());
+        assert!(
+            Cli::try_parse_from(inspect.into_iter().chain(["--series", "a", "--json"])).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(inspect.into_iter().chain([
+                "--series",
+                "a",
+                "--url",
+                "https://kbs-a.ontriton.io"
+            ]))
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(
+                inspect
+                    .into_iter()
+                    .chain(["--url", "https://kbs-a.ontriton.io"])
+            )
+            .is_ok()
+        );
+        for command in ["tls", "evidence", "verify"] {
+            let error = Cli::try_parse_from(["triton", "debug", "kbs", command])
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
+    }
+
+    #[test]
+    fn kbs_verify_verbose_accepts_json_and_trust_options() {
+        let verify = ["triton", "kbs", "verify"];
+        assert!(Cli::try_parse_from(verify).is_ok());
+        assert!(Cli::try_parse_from(verify.into_iter().chain(["--verbose"])).is_ok());
+        assert!(
+            Cli::try_parse_from(verify.into_iter().chain([
+                "--verbose",
+                "--json",
+                "--series",
+                "a",
+                "--min-tcb",
+                "ucode=230",
+            ]))
+            .is_ok()
+        );
     }
 }
