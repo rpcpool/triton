@@ -30,9 +30,22 @@ triton kbs trust verify --document v1.json
 
 Set `VAULT_ADDR` to the HTTPS origin of the Transit server that issued your session token. Triton uses `VAULT_TOKEN` or looks in `~/.vault-token`. Set `VAULT_NAMESPACE` for a namespaced mount and `VAULT_CACERT` for a PEM bundle of additional CA certificates. Pass the name and exact version of the P-384 approval key in the `transit` mount. Triton verifies the returned signature against its compiled approval public key before writing `v1.json`.
 
+### KBS diagnostics
+
+```bash
+triton debug kbs inspect --series a --json
+triton kbs verify --series a --verbose
+```
+
+`triton debug kbs inspect` shows the leaf certificate's identity, validity dates and fingerprints. It also decodes the embedded SNP report and KBS binding when present. If evidence is absent or malformed, inspection still reports the certificate and gives the reason. The command accepts an explicit `--series` or `--url`, makes one connection using the KBS P-384 TLS profile and sends only TLS handshake traffic. The handshake checks that the peer holds the certificate's private key. Inspection labels both text and JSON output unverified.
+
+`triton kbs verify --verbose` reports each completed stage and where verification fails. Add `--json` for a machine-readable stage report. Verification checks the signed trust document, genesis identity, authorized handoffs, live leaf and a fresh nonce-bound report.
+
 ## Machines
 
 `triton machine create` runs your image in the Pod that the machine API builds. The API serves the Pod template, and the CLI holds no copy of it.
+
+`triton machine plan --image <ref> --vcpus 2 --memory-mb 2048` previews the Pod with the pinned image and prints the template SHA-384 for `create --accept-pod`. Add `--json` for structured output. The command uses your authenticated account and the current scheduler template. A tag requires a registry manifest read, and a digest reference goes directly into the template. The output uses a sample ID and the init-data placeholder. `create` generates its own ID. The preview stops before genpolicy, layer pulls, or machine creation.
 
 - `create` fills the template for your image and sizes and shows you the Pod in `$PAGER`, or in `less`. It asks `Create the machine from this pod? [y/N]`, and only `y` goes on.
 - Your review is the check on what the API puts in the Pod besides your image: users, groups, volumes, environment, host access. The CLI itself checks only that the Pod has one container, with your image and your sizes.
@@ -65,6 +78,17 @@ docker manifest inspect registry.ontriton.io/<account>/app:v1
 ```bash
 triton registry token | docker login registry.ontriton.io -u <account> --password-stdin
 ```
+
+## Image inspection
+
+```bash
+triton image inspect alpine:3.22
+triton image inspect registry.ontriton.io/<account>/app@sha256:<digest> --json
+```
+
+`inspect` reads OCI manifest metadata and reports the pinned digest, declared layer sizes and media types, and how many layers declare encryption. It shows recognized Triton KBS key resource names and fingerprints when the manifest includes them. On a multi-platform index it lists the declared platforms and inspects the Linux/amd64 manifest. A direct manifest leaves the platform unknown.
+
+Registry reads start anonymously. If the registry asks for credentials, Triton uses a short-lived pull credential from a configured API token for its own registry, or uses the Docker credential configuration. Inspection downloads only indexes and manifests. Compatibility still depends on the actual layers, the guest's KBS access, genpolicy and the runtime.
 
 ## Image push
 

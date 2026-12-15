@@ -35,7 +35,7 @@ pub const EVIDENCE_PATH: &str = "/.well-known/triton-kbs/evidence";
 /// The path where the KBS serves its handoff chain from genesis.
 pub const CHAIN_PATH: &str = "/.well-known/triton-kbs/chain";
 const MAX_EVIDENCE_LEN: usize = 64 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How to reach and trust the KBS. `triton kbs verify` and `triton machine` share these flags.
 #[derive(clap::Args, Debug, Clone)]
@@ -97,9 +97,15 @@ pub struct Args {
     /// Print JSON instead of text.
     #[arg(long)]
     json: bool,
+    /// Report each completed verification stage and where verification fails.
+    #[arg(long)]
+    verbose: bool,
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
+    if args.verbose {
+        return run_verbose(args).await;
+    }
     let checked = establish(&args.trust).await?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&checked)?);
@@ -107,6 +113,113 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         print!("{}", render(&checked));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Stage {
+    Configuration,
+    TrustDocument,
+    KbsTarget,
+    KbsSession,
+    TlsHostname,
+    ReleaseNames,
+    ReleaseAssets,
+    AmdVcek,
+    Genesis,
+    HandoffChain,
+    LiveRaTls,
+    FreshEvidence,
+    GenesisCa,
+    SignedPolicy,
+}
+
+impl Stage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Configuration => "Local configuration",
+            Self::TrustDocument => "Signed trust document",
+            Self::KbsTarget => "KBS target selection",
+            Self::KbsSession => "KBS session fetch",
+            Self::TlsHostname => "TLS hostname check",
+            Self::ReleaseNames => "Genesis and handoff release names",
+            Self::ReleaseAssets => "Signed release assets",
+            Self::AmdVcek => "AMD VCEK fetch",
+            Self::Genesis => "Genesis attestation",
+            Self::HandoffChain => "Handoff chain",
+            Self::LiveRaTls => "Live RA-TLS attestation",
+            Self::FreshEvidence => "Fresh nonce evidence",
+            Self::GenesisCa => "Genesis CA match",
+            Self::SignedPolicy => "Signed policy and genesis pin",
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    completed: Vec<Stage>,
+    #[serde(flatten)]
+    outcome: Outcome<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Outcome<'a> {
+    Verified {
+        series: &'a str,
+        generation: u64,
+        release: &'a str,
+    },
+    Failed {
+        stage: Stage,
+        error: String,
+    },
+}
+
+async fn run_verbose(args: Args) -> anyhow::Result<()> {
+    let mut current = Stage::Configuration;
+    let mut completed = Vec::new();
+    let result = establish_with_progress(&args.trust, &mut |next| {
+        completed.push(std::mem::replace(&mut current, next));
+    })
+    .await;
+    let outcome = match &result {
+        Ok(checked) => {
+            completed.push(current);
+            Outcome::Verified {
+                series: &checked.series,
+                generation: checked.generation,
+                release: &checked.evidence_release,
+            }
+        }
+        Err(err) => Outcome::Failed {
+            stage: current,
+            error: format!("{err:#}"),
+        },
+    };
+    let report = Report { completed, outcome };
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return result
+            .map(drop)
+            .map_err(|_| anyhow::anyhow!("KBS verification failed. See the JSON diagnostics"));
+    }
+    for stage in report.completed {
+        println!("Complete  {}", stage.label());
+    }
+    match report.outcome {
+        Outcome::Verified {
+            series,
+            generation,
+            release,
+        } => {
+            println!("Verified KBS series {series}, generation {generation}, release {release}");
+            Ok(())
+        }
+        Outcome::Failed { stage, .. } => result
+            .map(drop)
+            .with_context(|| format!("{} failed", stage.label())),
+    }
 }
 
 /// TCB components that `--min-tcb` raises above the per-product floor.
@@ -336,9 +449,16 @@ pub struct Checked {
 /// Resolves the series once, runs every check against its KBS and handles the pin of that
 /// series. The result holds the genesis CA that `triton machine` hands to the guest.
 pub async fn establish(args: &TrustArgs) -> anyhow::Result<Checked> {
+    establish_with_progress(args, &mut |_| {}).await
+}
+
+async fn establish_with_progress(
+    args: &TrustArgs,
+    advance: &mut impl FnMut(Stage),
+) -> anyhow::Result<Checked> {
     let dir = release::dir_or_default(args.measurements.as_deref())?;
     let net = super::establish::Live::new(dir)?;
-    super::establish::run(args, &net, &super::establish::Ground::compiled()?).await
+    super::establish::run(args, &net, &super::establish::Ground::compiled()?, advance).await
 }
 
 /// Trims the URL and requires https://.
@@ -357,12 +477,14 @@ pub fn check_url(url: &str) -> anyhow::Result<String> {
 
 /// Verifies the genesis record, every leaf and the evidence answer against the genesis identity,
 /// and finds the genesis CA certificate. `kds_vcek` is the AMD KDS VCEK for a record without one.
-pub fn check(
+pub(super) fn check(
     session: &Session,
     kds_vcek: Option<&[u8]>,
     policy: &Policy<'_>,
     roots: &Roots,
+    advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<Checked> {
+    advance(Stage::Genesis);
     let expect = policy.expectations();
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
     let (vcek, vcek_source) = match (&record.vcek, kds_vcek) {
@@ -376,12 +498,14 @@ pub fn check(
     policy
         .check(&genesis)
         .context("verify the genesis record")?;
+    advance(Stage::HandoffChain);
     let own = triton_attest::authority::descriptor();
     let own_authority = hex::encode(own.hash()?);
     let known = triton_attest::authority::known()?;
     let end = walk(session, &record.doc, &genesis, &known, policy, roots)
         .context("verify the handoff chain from genesis")?;
     let marks = Marks::of(&session.handoffs)?;
+    advance(Stage::LiveRaTls);
     if session.leaves.is_empty() {
         bail!("the KBS presented no TLS certificate");
     }
@@ -395,6 +519,7 @@ pub fn check(
         let open = check_live(&end, &marks, &v, &binding).context("the live RA-TLS certificate")?;
         live.push(live_leaf(v, binding, &record.doc, &own_authority, open));
     }
+    advance(Stage::FreshEvidence);
     let fresh = check_evidence(session, &record.doc, policy, roots, &end, &marks)
         .and_then(|fresh| {
             fresh_grants(live[fresh.at].grants, fresh.grants)?;
@@ -404,6 +529,7 @@ pub fn check(
     // The evidence is the fresher attestation of its instance, so its count is the report.
     live[fresh.at].open_grants = fresh.open_grants;
     let evidence = fresh.verified;
+    advance(Stage::GenesisCa);
     let ca_certificate = find_ca(&session.chain, &session.leaves, &record.doc.ca_pub)?;
     Ok(Checked {
         url: String::new(),
@@ -894,13 +1020,13 @@ type Seen = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 /// each recorded leaf against the attested genesis identity before it trusts the answer.
 /// Handshake signatures are still checked against the presented key, which must be P-384.
 #[derive(Debug)]
-struct CaptureLeaves {
+pub(super) struct CaptureLeaves {
     seen: Mutex<Seen>,
     algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl CaptureLeaves {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             seen: Mutex::new((Vec::new(), Vec::new())),
             algorithms: SIGNATURES,
@@ -1069,7 +1195,7 @@ pub(crate) mod tests {
             signed: &[],
             raise: TcbRaise::default(),
         };
-        check(s, None, &policy, &testing::roots())
+        check(s, None, &policy, &testing::roots(), &mut |_| {})
     }
 
     fn run_check(record: &[u8], leaves: &[&[u8]], r: &Releases) -> anyhow::Result<Checked> {
@@ -1357,9 +1483,9 @@ pub(crate) mod tests {
             signed: &[],
             raise: TcbRaise::default(),
         };
-        check(&s, None, &policy, &testing::roots()).unwrap();
+        check(&s, None, &policy, &testing::roots(), &mut |_| {}).unwrap();
         policy.raise = parse_tcb_raise(&format!("ucode={}", testing::TCB.microcode + 1)).unwrap();
-        assert!(check(&s, None, &policy, &testing::roots()).is_err());
+        assert!(check(&s, None, &policy, &testing::roots(), &mut |_| {}).is_err());
         policy.floor = triton_attest::tcb::floor;
         policy.raise = TcbRaise::default();
         for p in Product::ALL {
@@ -1502,6 +1628,7 @@ pub(crate) mod tests {
             None,
             &policy,
             &Roots::pinned().unwrap(),
+            &mut |_| {},
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("VCEK"), "{err:#}");
@@ -1597,13 +1724,13 @@ pub(crate) mod tests {
         };
         let roots = testing::roots();
         let s = session(&record, &[LEAF]);
-        let err = check(&s, None, &policy, &roots).unwrap_err();
+        let err = check(&s, None, &policy, &roots, &mut |_| {}).unwrap_err();
         assert!(format!("{err:#}").contains("KDS"), "{err:#}");
-        let c = check(&s, Some(testing::VCEK_DER), &policy, &roots).unwrap();
+        let c = check(&s, Some(testing::VCEK_DER), &policy, &roots, &mut |_| {}).unwrap();
         assert_eq!(c.vcek_source, "AMD KDS");
         // A VCEK for another chip fails the report checks.
         let other = include_bytes!("../../../triton-attest/tests/data/vcek_milan.der");
-        assert!(check(&s, Some(other), &policy, &roots).is_err());
+        assert!(check(&s, Some(other), &policy, &roots, &mut |_| {}).is_err());
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod create;
 mod genpolicy;
 mod imagekey;
 pub mod initdata;
+pub(crate) mod inspect;
 mod kbs;
 mod policy;
 mod push;
@@ -42,7 +43,7 @@ pub struct Opts {
     /// Triton Machines API base URL. The config file may also set `api`.
     #[arg(long, env = "TRITON_API", global = true)]
     pub api: Option<String>,
-    /// Print JSON instead of a table.
+    /// Print the result as JSON.
     #[arg(long, global = true)]
     pub json: bool,
 }
@@ -51,6 +52,8 @@ pub struct Opts {
 pub enum Command {
     /// Create a machine: pin the image, run genpolicy locally, and start it.
     Create(create::Args),
+    /// Preview the Pod and template hash for a machine.
+    Plan(create::Input),
     /// List your machines.
     List,
     /// Show one machine.
@@ -127,6 +130,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 print!("{}", table(std::slice::from_ref(&c.machine)));
                 println!("host-data  {}", c.host_data);
                 println!("files      {}", c.dir.display());
+            }
+        }
+        Command::Plan(a) => {
+            let plan = create::plan(&client, a).await?;
+            if json {
+                print_json(&plan)?;
+            } else {
+                println!("image                  {}", plan.image);
+                println!("pod template SHA-384   {}", plan.template_sha384);
+                println!("preview ID             {}", plan.preview_id);
+                print_json(&plan.pod)?;
             }
         }
         Command::List => {
