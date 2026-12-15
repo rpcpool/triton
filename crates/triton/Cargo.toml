@@ -44,7 +44,8 @@ triton-release = { path = "../triton-release" }
 sha2 = "0.10"
 tar = "0.4"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 toml = "0.9"
 triton-attest = { path = "../triton-attest" }
 triton-machine-image = { workspace = true, features = ["encrypt"] }
