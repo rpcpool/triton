@@ -58,6 +58,8 @@ zstd = "0.13"
 [target.'cfg(unix)'.dependencies]
 # The logger of upstream genpolicy, in the version that it locks.
 env_logger = "0.10"
+# The TOML writer of upstream genpolicy, in the version that it locks. It writes canonical init-data.
+genpolicy-toml = { package = "toml", version = "1.2" }
 # genpolicy of Kata 4.2.0, by the commit of that tag. `src/machine/kata/` holds its data files.
 genpolicy = { git = "https://github.com/kata-containers/kata-containers", rev = "c7351e797efff8bfc6bd73da0eb1909be12e2cfe" }
 

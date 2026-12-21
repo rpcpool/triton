@@ -129,8 +129,14 @@ impl Tools {
                 tail.join("\n")
             );
         }
-        let pod = std::fs::read_to_string(work.join("pod.yaml"))?;
-        initdata::check(&annotation(&pod)?).context("genpolicy wrote bad init-data")
+        let pod_path = work.join("pod.yaml");
+        let pod = std::fs::read_to_string(&pod_path)?;
+        let written =
+            initdata::check(&annotation(&pod)?).context("genpolicy wrote bad init-data")?;
+        // The canonical form gives the same bytes, and so the same HOST_DATA, for the same content.
+        let encoded = initdata::encode(&initdata::canonical(&written.toml)?);
+        std::fs::write(&pod_path, set_annotation(&pod, &encoded)?)?;
+        initdata::check(&encoded)
     }
 }
 
@@ -167,8 +173,23 @@ pub fn annotation(yaml: &str) -> anyhow::Result<String> {
     }
 }
 
+/// `yaml` with the value of its one init-data annotation replaced by `encoded`.
+fn set_annotation(yaml: &str, encoded: &str) -> anyhow::Result<String> {
+    annotation(yaml)?;
+    let key = format!("{ANNOTATION}:");
+    let line = |l: &str| match l.trim_start().starts_with(&key) {
+        true => format!("{}{key} {encoded}", &l[..l.len() - l.trim_start().len()]),
+        false => l.to_owned(),
+    };
+    let mut out: Vec<String> = yaml.lines().map(line).collect();
+    if yaml.ends_with('\n') {
+        out.push(String::new());
+    }
+    Ok(out.join("\n"))
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[cfg(unix)]
     use std::ffi::OsStr;
 
@@ -188,6 +209,19 @@ mod tests {
         assert_eq!(annotation(&quoted).unwrap(), init);
         assert!(annotation("kind: Pod\n").is_err());
         assert!(annotation(&format!("{yaml}{yaml}")).is_err());
+    }
+
+    #[test]
+    fn sets_the_annotation_and_keeps_the_rest() {
+        let yaml = format!(
+            "kind: Pod\nmetadata:\n  annotations:\n    {ANNOTATION}: 'old'\n    other: x\n  name: m-x\n"
+        );
+        let want = format!(
+            "kind: Pod\nmetadata:\n  annotations:\n    {ANNOTATION}: new\n    other: x\n  name: m-x\n"
+        );
+        assert_eq!(set_annotation(&yaml, "new").unwrap(), want);
+        assert!(set_annotation("kind: Pod\n", "new").is_err());
+        assert!(set_annotation(&format!("{yaml}{yaml}"), "new").is_err());
     }
 
     #[test]
@@ -330,6 +364,75 @@ mod tests {
         assert!(!vars.contains("TRITON_"), "{vars}");
     }
 
+    /// Init-data TOML with `[data]` in the order of `data`, as genpolicy writes it.
+    pub(crate) fn doc(data: &[(&str, &str)]) -> String {
+        let entries = data.iter().map(|(k, v)| {
+            let v = toml::Value::String((*v).to_owned());
+            format!("\"{k}\" = {v}\n")
+        });
+        let data: String = entries.collect();
+        format!("version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\n{data}")
+    }
+
+    /// A stand-in genpolicy that writes `toml` as the init-data annotation of the Pod.
+    #[cfg(unix)]
+    pub(crate) fn writes(dir: &Path, name: &str, toml: &str) -> Tools {
+        let out = dir.join(format!("{name}.yaml"));
+        let init = encode(toml.as_bytes());
+        let yaml = format!(
+            "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    {ANNOTATION}: {init}\n  name: m-0123456789abcdef\n"
+        );
+        std::fs::write(&out, yaml).unwrap();
+        let bin = dir.join(name);
+        write_script(
+            &bin,
+            &format!("#!/bin/sh\ncp '{}' pod.yaml\n", out.display()),
+        );
+        Tools { program: bin }
+    }
+
+    /// Runs `tools` over a Pod in a fresh folder; returns the init-data and the Pod it wrote.
+    #[cfg(unix)]
+    pub(crate) async fn run_in_temp(tools: &Tools, base: &str) -> (InitData, String) {
+        let work = tempfile::tempdir().unwrap();
+        std::fs::write(work.path().join("pod.yaml"), "kind: Pod\n").unwrap();
+        let init = tools.run(work.path(), base, None).await.unwrap();
+        let pod = std::fs::read_to_string(work.path().join("pod.yaml")).unwrap();
+        (init, pod)
+    }
+
+    /// genpolicy writes `[data]` in hash order, which differs from run to run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_same_init_data_in_any_key_order_gives_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = [
+            ("triton.machine", "0123456789abcdef"),
+            ("triton.owner", "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"),
+            (
+                "aa.toml",
+                "[token_configs.kbs]\nurl = \"https://kbs-a.ontriton.io\"\n",
+            ),
+            (
+                "policy.rego",
+                "package agent_policy\n\ndefault A := \"it's\"\n'''\n",
+            ),
+        ];
+        let mut reversed = data;
+        reversed.reverse();
+        let (first, second) = (doc(&data), doc(&reversed));
+        assert_ne!(first, second);
+        let (a, pod_a) = run_in_temp(&writes(dir.path(), "a", &first), "").await;
+        let (b, pod_b) = run_in_temp(&writes(dir.path(), "b", &second), "").await;
+        assert_eq!(a.toml, b.toml);
+        assert_eq!(a.host_data_hex(), b.host_data_hex());
+        assert_eq!((&a.encoded, &pod_a), (&b.encoded, &pod_b));
+        // The Pod carries the init-data that the run returns, with the same content.
+        assert_eq!(annotation(&pod_a).unwrap(), a.encoded);
+        let parse = |t: &str| t.parse::<toml::Table>().unwrap();
+        assert_eq!(parse(&a.toml), parse(&first));
+    }
+
     #[test]
     fn genpolicy_pulls_the_pause_image_too() {
         assert_eq!(
@@ -404,9 +507,7 @@ mod tests {
         assert!(data.contains_key("aa.toml") && data.contains_key("cdh.toml"));
         // The owner label must not reach the policy, so `machine policy` needs no owner.
         let other = run_real(&tools, &machine(&image, "unknown")).await;
-        // genpolicy writes `[data]` keys in hash order, so compare the parsed documents.
-        let parse = |t: &str| t.parse::<toml::Table>().unwrap();
-        assert_eq!(parse(&init.toml), parse(&other.toml));
+        assert_eq!(init.toml, other.toml);
     }
 
     /// The Kata 4.2.0 tools tarball of the upstream release, by its SHA-384.

@@ -27,6 +27,35 @@ impl InitData {
     }
 }
 
+/// The one form of an init-data document: `version`, `algorithm`, then `[data]` sorted by key.
+/// genpolicy writes `[data]` in hash order, so the same content can hash to another HOST_DATA.
+#[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Canonical {
+    version: String,
+    algorithm: String,
+    data: std::collections::BTreeMap<String, String>,
+}
+
+/// Rewrites init-data TOML in the canonical form, with the TOML writer of genpolicy.
+#[cfg(unix)]
+pub fn canonical(toml: &str) -> anyhow::Result<String> {
+    let doc: Canonical =
+        toml::from_str(toml).context("init-data is not version, algorithm and string [data]")?;
+    Ok(genpolicy_toml::to_string_pretty(&doc)?)
+}
+
+/// Gzips and base64-encodes init-data TOML, as the Pod annotation holds it.
+pub fn encode(toml: &str) -> String {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(toml.as_bytes()).expect("write to memory");
+    STANDARD.encode(gz.finish().expect("write to memory"))
+}
+
 pub fn check(encoded: &str) -> anyhow::Result<InitData> {
     if encoded.len() > MAX_ENCODED_LEN {
         bail!("init-data is longer than {MAX_ENCODED_LEN} bytes");
@@ -60,16 +89,11 @@ pub fn check(encoded: &str) -> anyhow::Result<InitData> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
-    use std::io::Write as _;
 
     pub const TOML: &str = "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\n\"policy.rego\" = '''\npackage agent_policy\n'''\n";
 
     pub fn encode(toml: &[u8]) -> String {
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-        enc.write_all(toml).unwrap();
-        STANDARD.encode(enc.finish().unwrap())
+        super::encode(std::str::from_utf8(toml).unwrap())
     }
 
     #[test]
@@ -77,6 +101,25 @@ pub(crate) mod tests {
         let got = check(&encode(TOML.as_bytes())).unwrap();
         assert_eq!(got.host_data, <[u8; 32]>::from(Sha256::digest(TOML)));
         assert_eq!(got.toml, TOML);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_canonical_form_is_fixed() {
+        let doc = "algorithm = \"sha256\"\nversion = \"0.1.0\"\n[data]\n\"z\" = \"1\"\n\
+                   \"policy.rego\" = \"\"\"\na\nb\n\"\"\"\n\"a.toml\" = '''\nurl = \"x\"\n'''\n";
+        let want = "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\n\
+                    \"a.toml\" = \"\"\"\nurl = \"x\"\n\"\"\"\n\"policy.rego\" = \"\"\"\na\nb\n\"\"\"\nz = \"1\"\n";
+        assert_eq!(canonical(doc).unwrap(), want);
+        assert_eq!(canonical(want).unwrap(), want);
+        // Content that the form cannot hold is refused, never dropped.
+        let head = "version = \"0.1.0\"\nalgorithm = \"sha256\"\n";
+        for bad in [
+            format!("{head}other = 1\n[data]\n"),
+            format!("{head}[data]\nn = 1\n"),
+        ] {
+            assert!(canonical(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
