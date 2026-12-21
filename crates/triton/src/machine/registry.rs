@@ -522,11 +522,12 @@ impl Resolver {
         scope: Option<&str>,
     ) -> anyhow::Result<String> {
         let basic = creds.map(|c| STANDARD.encode(format!("{}:{}", c.username, c.secret)));
+        let login = self.login(r);
         let (scheme, params) = parse_challenge(challenge);
         if scheme.eq_ignore_ascii_case("basic") {
             return basic
                 .map(|b| format!("Basic {b}"))
-                .with_context(|| format!("{} needs credentials; run docker login", r.registry));
+                .with_context(|| format!("{} needs credentials; run {login}", r.registry));
         }
         if !scheme.eq_ignore_ascii_case("bearer") {
             bail!("{}: unsupported registry auth {challenge:?}", r.registry);
@@ -536,7 +537,17 @@ impl Resolver {
         if let Some(b) = &basic {
             req = req.header(AUTHORIZATION, format!("Basic {b}"));
         }
-        Ok(format!("Bearer {}", read_token(r, req, &realm).await?))
+        let token = read_token(r, req, &realm).await;
+        let token = token.with_context(|| format!("{} needs credentials; run {login}", r.registry));
+        Ok(format!("Bearer {}", token?))
+    }
+
+    /// The command that gives this computer credentials for the registry of `r`.
+    fn login(&self, r: &Reference) -> &'static str {
+        match self.is_triton(r) {
+            true => "triton registry login",
+            false => "docker login",
+        }
     }
 }
 
@@ -580,11 +591,7 @@ pub(super) async fn read_token(
 ) -> anyhow::Result<String> {
     let resp = req.send().await.with_context(|| format!("GET {realm}"))?;
     if !resp.status().is_success() {
-        bail!(
-            "{}: token request answered {}; check docker login",
-            r.registry,
-            resp.status()
-        );
+        bail!("{}: token request answered {}", r.registry, resp.status());
     }
     #[derive(Deserialize)]
     struct T {
@@ -1254,6 +1261,20 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("docker login"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_triton_registry_without_credentials_needs_triton_registry_login() {
+        let host = registry(None).await;
+        let mut resolver = resolver(None);
+        resolver.set_triton(&format!("http://{host}"));
+        let err = resolver
+            .resolve(&format!("{host}/acct/app"), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("run triton registry login"), "{err}");
+        assert!(!err.contains("docker login"), "{err}");
     }
 
     #[tokio::test]
