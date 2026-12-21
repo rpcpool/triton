@@ -2,6 +2,7 @@
 //! `SHA256SUMS` lists its hash and the release workflow of this repository signed `SHA256SUMS`.
 
 use std::fs::{File, OpenOptions};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -190,7 +191,10 @@ pub fn import(dir: &Path, tag: &str, from: &Path) -> anyhow::Result<Vec<Measured
     let mut assets = Vec::new();
     for name in ASSETS {
         let path = from.join(name);
-        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let mut bytes = Vec::new();
+        File::open(&path)
+            .and_then(|f| f.take(MAX_ASSET_LEN as u64 + 1).read_to_end(&mut bytes))
+            .with_context(|| format!("read {}", path.display()))?;
         ensure!(
             bytes.len() <= MAX_ASSET_LEN,
             "{} is larger than {MAX_ASSET_LEN} bytes",
@@ -545,6 +549,15 @@ mod tests {
         let err = import(dir.path(), "kbs-v0.2.2", empty.path()).unwrap_err();
         assert!(format!("{err:#}").contains("SHA256SUMS"), "{err:#}");
         assert!(!complete(&dir.path().join("kbs-v0.2.2")));
+    }
+
+    #[test]
+    fn an_endless_local_file_is_read_only_to_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/dev/zero", from.path().join(ASSETS[0])).unwrap();
+        let err = import(dir.path(), "kbs-v0.2.2", from.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
     }
 
     #[test]
