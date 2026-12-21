@@ -52,7 +52,9 @@ pub struct Opts {
 pub enum Command {
     /// Create a machine: pin the image, run genpolicy locally, and start it.
     Create(create::Args),
-    /// Preview the Pod and template hash for a machine.
+    /// Preview the Pod and the pod template hash for a machine.
+    ///
+    /// `triton machine create --accept-pod <hash>` takes the SHA-384 that this prints.
     Plan(create::Input),
     /// List your machines.
     List,
@@ -139,6 +141,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             } else {
                 println!("image                  {}", plan.image);
                 println!("pod template SHA-384   {}", plan.template_sha384);
+                println!(
+                    "accept with            create --accept-pod {}",
+                    plan.template_sha384
+                );
                 println!("preview ID             {}", plan.preview_id);
                 print_json(&plan.pod)?;
             }
@@ -299,6 +305,33 @@ mod tests {
             let args = [&["t"], gone].concat();
             assert!(Cli::try_parse_from(args).is_err(), "{gone:?}");
         }
+    }
+
+    #[test]
+    fn plan_and_create_name_the_hash_that_links_them() {
+        use clap::CommandFactory as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: Command,
+        }
+        let mut cli = Cli::command();
+        cli.build();
+        let help = |name: &str| {
+            let sub = cli.find_subcommand(name).unwrap();
+            let mut sub = sub.clone();
+            sub.render_long_help().to_string()
+        };
+        assert!(
+            help("plan").contains("create --accept-pod"),
+            "{}",
+            help("plan")
+        );
+        assert!(
+            help("create").contains("triton machine plan"),
+            "{}",
+            help("create")
+        );
     }
 
     #[test]
