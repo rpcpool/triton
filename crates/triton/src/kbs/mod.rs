@@ -36,7 +36,10 @@ Examples:
   triton kbs verify --series a --verbose
 
   # Download kbs-v0.1.0 and print its signed MEASUREMENTs
-  triton kbs fetch-release kbs-v0.1.0";
+  triton kbs fetch-release kbs-v0.1.0
+
+  # Check the kbs-v0.1.0 files in the current folder
+  triton kbs fetch-release kbs-v0.1.0 --from .";
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -63,6 +66,9 @@ pub struct FetchArgs {
     /// Folder to save the release into, under the tag [default: ~/.cache/triton/kbs-releases].
     #[arg(long, env = "TRITON_KBS_MEASUREMENTS", value_name = "DIR")]
     measurements: Option<PathBuf>,
+    /// Read the release files from this folder in place of the GitHub release.
+    #[arg(long, value_name = "DIR")]
+    from: Option<PathBuf>,
 }
 
 pub async fn run(command: Command) -> anyhow::Result<()> {
@@ -72,7 +78,11 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         Command::Trust(command) => trust_tool::run(command).await,
         Command::FetchRelease(args) => {
             let dir = release::dir_or_default(args.measurements.as_deref())?;
-            for m in release::fetch(&dir, &args.tag).await? {
+            let measured = match &args.from {
+                Some(from) => release::import(&dir, &args.tag, from)?,
+                None => release::fetch(&dir, &args.tag).await?,
+            };
+            for m in measured {
                 println!("{} {} {}", m.release, m.product, hex::encode(m.measurement));
             }
             println!("saved to {}", dir.join(&args.tag).display());
