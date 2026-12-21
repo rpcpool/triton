@@ -359,6 +359,37 @@ impl Resolver {
         })
     }
 
+    /// Downloads the blob `digest` of `r`, at most `max` bytes, and checks its hash.
+    pub(super) async fn fetch_blob<'a>(
+        &self,
+        r: &Reference,
+        digest: &Digest,
+        max: usize,
+        authorize: impl AsyncFnOnce(&reqwest::Url, &str) -> anyhow::Result<Access<'a>>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let base = reqwest::Url::parse(&r.base_url())?;
+        let url = base.join(&format!("/v2/{}/blobs/{digest}", r.repository))?;
+        let send = async |access: &Access<'_>| {
+            let req = self.request(access, reqwest::Method::GET, url.clone())?;
+            req.send().await.with_context(|| format!("GET {url}"))
+        };
+        let mut resp = send(&Access::Shared(None)).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            let challenge = challenge_of(&resp);
+            resp = send(&authorize(&base, &challenge).await?).await?;
+        }
+        let status = resp.status();
+        if !status.is_success() {
+            bail!("registry answered {status} for the blob at {url}");
+        }
+        let bytes = read_capped(resp, max, "blob").await?;
+        ensure!(
+            Digest::of(&bytes) == *digest,
+            "blob digest does not match {digest} at {url}"
+        );
+        Ok(bytes)
+    }
+
     async fn get(
         &self,
         access: &Access<'_>,
