@@ -104,10 +104,10 @@ triton machine image key list
 - Push encrypts the layer contents. The manifest and the image config stay readable, including the entrypoint, the environment and the labels.
 - On Windows, encrypted push stops before it creates or uploads an image key.
 - Your image key is 32 random bytes. Your computer keeps it under a short name, `default` unless you pass `--image-key <name>`. A name has 1 to 46 characters of `a-z`, `0-9`, `.`, `_` and `-`, and starts with a letter or a digit.
-- `--image-key-store` (or `TRITON_IMAGE_KEY_STORE`) selects where your computer keeps image keys: `keyring` or `file`. `keyring` is the default.
+- `--image-key-store`, then `TRITON_IMAGE_KEY_STORE`, then `image_key_store` in `~/.config/triton/config.toml` selects where your computer keeps image keys: `keyring` or `file`. `keyring` is the default.
 - `keyring` keeps the key in the OS credential store: Keychain on macOS, Credential Manager on Windows, or the Secret Service on Linux. A credential store that is locked, missing or failing stops the command, and no file is written.
 - `file` keeps the key in a file with mode 0600 at `~/.config/triton/image-keys/<account>/<name>.key`. The file holds the key unencrypted, so push prints a warning when it saves one.
-- A headless computer has no credential store. Pass `--image-key-store file` or set `TRITON_IMAGE_KEY_STORE=file` there.
+- A headless computer has no credential store. Put `image_key_store = "file"` in its config file.
 - Each command reads and writes the selected store only.
 - The first push creates the key and saves it on your computer. Then it stores the key in the KBS under a name that ends in the key's fingerprint, such as `image-key/default.0123456789abcdef`.
 - Each image records the name of its key, such as `kbs:///<account>/image-key/default.0123456789abcdef`. The KBS gives the key to your machines only and never returns it to you. Back up the saved key.

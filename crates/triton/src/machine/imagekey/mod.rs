@@ -59,15 +59,32 @@ pub struct KeyArgs {
 pub struct StoreArgs {
     /// Where this computer keeps image keys: keyring is the OS credential store, and file is an
     /// unencrypted file with mode 0600. A computer without a credential store needs file.
+    /// Without it: `image_key_store` in the config file, then keyring.
     #[arg(
         long = "image-key-store",
         env = "TRITON_IMAGE_KEY_STORE",
         value_name = "STORE",
         value_enum,
-        default_value_t = Mode::Keyring,
         verbatim_doc_comment
     )]
-    pub image_key_store: Mode,
+    pub image_key_store: Option<Mode>,
+}
+
+impl StoreArgs {
+    /// The store: the flag, then `TRITON_IMAGE_KEY_STORE`, then the config file, then keyring.
+    pub fn mode(&self) -> anyhow::Result<Mode> {
+        if let Some(mode) = self.image_key_store {
+            return Ok(mode);
+        }
+        let path = crate::machine::config::path()?;
+        Ok(self.mode_with(&crate::machine::config::load(&path)?))
+    }
+
+    pub(crate) fn mode_with(&self, file: &crate::machine::config::File) -> Mode {
+        self.image_key_store
+            .or(file.image_key_store)
+            .unwrap_or_default()
+    }
 }
 
 /// The key that a push encrypts with, and the KBS resource that holds it.
@@ -405,7 +422,7 @@ pub async fn ensure(
 pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey> {
     check_label(&args.image_key)?;
     let s = crate::secret::Session::open(client, &args.trust).await?;
-    let keys = Keys::os(root()?, args.store.image_key_store);
+    let keys = Keys::os(root()?, args.store.mode()?);
     let (kek, id, outcome) = ensure(
         &keys,
         &s.writer,
@@ -540,7 +557,7 @@ pub struct ListArgs {
 /// `triton machine image key list`.
 pub async fn run_list(client: &Client, args: &ListArgs) -> anyhow::Result<(String, Vec<Listed>)> {
     let s = crate::secret::Session::open(client, &args.trust).await?;
-    let keys = Keys::os(root()?, args.store.image_key_store);
+    let keys = Keys::os(root()?, args.store.mode()?);
     let keys = list(&keys, &s.writer, &s.ticket, &s.owner).await?;
     Ok((s.series, keys))
 }
@@ -1432,12 +1449,23 @@ mod tests {
                 DEFAULT_TAG
             );
         }
+        let file = |mode| crate::machine::config::File {
+            image_key_store: mode,
+            ..Default::default()
+        };
         if std::env::var_os("TRITON_IMAGE_KEY_STORE").is_none() {
             let cli = Cli::try_parse_from(["t"]).unwrap();
-            assert_eq!(cli.key.store.image_key_store, Mode::Keyring);
+            assert_eq!(cli.key.store.mode_with(&file(None)), Mode::Keyring);
+            // The config file serves when neither the flag nor the variable is set.
+            assert_eq!(cli.key.store.mode_with(&file(Some(Mode::File))), Mode::File);
         }
         let cli = Cli::try_parse_from(["t", "--image-key-store", "file"]).unwrap();
-        assert_eq!(cli.key.store.image_key_store, Mode::File);
+        assert_eq!(cli.key.store.mode_with(&file(None)), Mode::File);
+        let cli = Cli::try_parse_from(["t", "--image-key-store", "keyring"]).unwrap();
+        assert_eq!(
+            cli.key.store.mode_with(&file(Some(Mode::File))),
+            Mode::Keyring
+        );
         assert!(Cli::try_parse_from(["t", "--image-key-store", "sops"]).is_err());
         assert!(Cli::try_parse_from(["t", "--image-key-store", "auto"]).is_err());
         let cli = Cli::try_parse_from(["t", "--image-key", "v2", "--image-key-file", "/k"]);

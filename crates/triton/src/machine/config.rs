@@ -1,4 +1,4 @@
-//! The API address, the token and the KBS series. The token comes from `TRITON_TOKEN` or the
+//! The API address, the token, the KBS series and the image key store. The token comes from `TRITON_TOKEN` or the
 //! config file. A KBS genesis pin comes only from the signed trust document.
 
 use std::fmt;
@@ -43,6 +43,8 @@ pub struct File {
     pub token: Option<String>,
     /// The KBS series label that commands use without `--series`.
     pub kbs_series: Option<String>,
+    /// Where this computer keeps image keys when neither the flag nor the variable names a store.
+    pub image_key_store: Option<super::imagekey::Mode>,
 }
 
 /// The message after the path of a config file that still holds a genesis pin.
@@ -125,6 +127,21 @@ pub(crate) fn xdg_dir(var: &str, fallback: &str) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_names_the_image_key_store() {
+        let file: File = toml::from_str("image_key_store = \"file\"\n").unwrap();
+        assert_eq!(
+            file.image_key_store,
+            Some(super::super::imagekey::Mode::File)
+        );
+        let file: File = toml::from_str("image_key_store = \"keyring\"\n").unwrap();
+        assert_eq!(
+            file.image_key_store,
+            Some(super::super::imagekey::Mode::Keyring)
+        );
+        assert!(toml::from_str::<File>("image_key_store = \"auto\"\n").is_err());
+    }
 
     #[test]
     fn token_never_prints() {
