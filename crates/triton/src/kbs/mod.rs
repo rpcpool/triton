@@ -54,7 +54,7 @@ pub enum Command {
     /// Write and check a successor entry: the approval of an upgrade handoff.
     #[command(subcommand)]
     Entry(entry::Command),
-    /// Build and check the signed trust document. The approval key stays offline.
+    /// Build, sign and check the signed trust document.
     #[command(subcommand)]
     Trust(trust_tool::Command),
 }
