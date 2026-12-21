@@ -256,8 +256,8 @@ pub fn render(r: &Report) -> String {
     let same_keys = r.keys.iter().all(|k| k.status == Status::Same);
     if same_keys && r.running_host_data != r.local_host_data {
         out.push_str(
-            "every key is the same, but the bytes differ: the running init-data is not in the \
-             canonical key order that this CLI writes\n",
+            "every key is the same, but the bytes differ: the running init-data is serialized \
+             in another form than the canonical one that this CLI writes\n",
         );
     }
     for k in r.keys.iter().filter(|k| !k.diff.is_empty()) {
@@ -299,6 +299,13 @@ mod tests {
         assert!(render(&r).contains("every key is the same, but the bytes differ"));
         let same = report("0123456789abcdef", &running, &running, None);
         assert!(!render(&same).contains("bytes differ"));
+        // A comment keeps the key order and still changes the bytes.
+        let commented = check(&encode(format!("# note\n{RUNNING}").as_bytes())).unwrap();
+        let text = render(&report("0123456789abcdef", &running, &commented, None));
+        assert!(
+            text.contains("bytes differ") && !text.contains("key order"),
+            "{text}"
+        );
     }
 
     #[test]
