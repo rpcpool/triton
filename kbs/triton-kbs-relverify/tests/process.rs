@@ -18,6 +18,13 @@ const BUNDLE: &[u8] = include_bytes!(
 );
 /// The Rekor integrated time of that bundle.
 const SIGNED_TIME: i64 = 1_796_537_424;
+/// The published KBS release kbs-v0.2.2: ECDSA P-384 with a SHA-384 Rekor entry.
+const KBS_SUMS: &[u8] =
+    include_bytes!("../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS");
+const KBS_BUNDLE: &[u8] =
+    include_bytes!("../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS.sigstore.json");
+/// The RFC 3161 time of that bundle, one second before its Rekor integrated time.
+const KBS_SIGNED_TIME: i64 = 1_797_265_203;
 
 fn question() -> Question {
     Question {
@@ -83,6 +90,52 @@ fn a_signed_release_file_verifies_under_the_sandbox() {
         hex::encode(verdict.root_sha256),
         triton_attest::authority::TRUSTED_ROOT_SHA256
     );
+}
+
+/// The question that a KBS key holder asks about the release kbs-v0.2.2.
+fn kbs_question() -> Question {
+    let pipeline = triton_attest::authority::pipeline();
+    Question {
+        repository: pipeline.repository,
+        repository_id: pipeline.repository_id,
+        workflow: "kbs-release.yml".into(),
+        issuer: pipeline.issuer,
+        tag: "kbs-v0.2.2".into(),
+        sums: KBS_SUMS.to_vec(),
+        bundle: KBS_BUNDLE.to_vec(),
+    }
+}
+
+#[test]
+fn the_p384_kbs_release_verifies_under_the_sandbox() {
+    let verdict = ask(&kbs_question());
+    assert!(verdict.verified);
+    assert_eq!(
+        verdict.sums_sha256,
+        <[u8; 32]>::from(Sha256::digest(KBS_SUMS))
+    );
+    assert_eq!(verdict.signed_time, KBS_SIGNED_TIME);
+}
+
+#[test]
+fn a_changed_p384_kbs_release_is_refused() {
+    let mut sums = KBS_SUMS.to_vec();
+    sums[0] ^= 1;
+    for bad in [
+        Question {
+            tag: "kbs-v0.2.1".into(),
+            ..kbs_question()
+        },
+        Question {
+            sums,
+            ..kbs_question()
+        },
+    ] {
+        assert_eq!(
+            ask(&bad),
+            Verdict::refused(Sha256::digest(bad.encode(3).unwrap()).into())
+        );
+    }
 }
 
 #[test]

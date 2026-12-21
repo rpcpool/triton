@@ -155,6 +155,7 @@
         # nixpkgs keys git hashes by commit, so one entry covers every crate of each git source.
         outputHashes."genpolicy-0.1.0" = "sha256-afEm5lcXD4qC2Ezhx7wyZXD5pj4uLPoSnJrvFJL+7qU=";
         outputHashes."ocicrypt-rs-0.1.0" = "sha256-SHp3Tu9Kh3OD5aPRuRBX5aGstOJZOVW1Uv302eo5b/8=";
+        outputHashes."sigstore-verify-0.18.0" = "sha256-ZjjwH1220onrvah9+Dp0tVvkPW+0U46h7lts9t6eaxg=";
       };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
@@ -213,6 +214,10 @@
           [source."git+https://github.com/confidential-containers/guest-components?rev=eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"]
           git = "https://github.com/confidential-containers/guest-components"
           rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"
+          replace-with = "vendored-sources"
+          [source."git+https://github.com/sigstore/sigstore-rust?rev=9da064050c32318d6b2303d42d481e41f6a664ef"]
+          git = "https://github.com/sigstore/sigstore-rust"
+          rev = "9da064050c32318d6b2303d42d481e41f6a664ef"
           replace-with = "vendored-sources"
           EOF
           # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.

@@ -28,6 +28,12 @@ const SUMS: &[u8] =
 const BUNDLE: &[u8] = include_bytes!(
     "../../../../crates/triton-release/testdata/goreleaser-checksums.txt.sigstore.json"
 );
+/// The published KBS release kbs-v0.2.2, signed with ECDSA P-384 and a SHA-384 Rekor entry.
+const KBS_SUMS: &[u8] =
+    include_bytes!("../../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS");
+const KBS_BUNDLE: &[u8] = include_bytes!(
+    "../../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS.sigstore.json"
+);
 /// The lowest TCB: the test chain's TCB is below every release floor.
 pub const ZERO_TCB: Tcb = Tcb {
     bootloader: 0,
@@ -154,6 +160,23 @@ pub fn verifier(spawned: &Spawned) -> Result<()> {
          exited",
         verdict.signed_time
     );
+    let pipeline = triton_attest::authority::pipeline();
+    let kbs = Question {
+        repository: pipeline.repository,
+        repository_id: pipeline.repository_id,
+        workflow: "kbs-release.yml".into(),
+        issuer: pipeline.issuer,
+        tag: "kbs-v0.2.2".into(),
+        sums: KBS_SUMS.to_vec(),
+        bundle: KBS_BUNDLE.to_vec(),
+    };
+    let frame = kbs.encode(9).ok_or_else(|| bad("question"))?;
+    let (_, verdict) =
+        Verdict::decode(&spawned.start()?.ask(&frame)?).map_err(|e| bad(format!("answer: {e}")))?;
+    if !verdict.verified || verdict.sums_sha256 != <[u8; 32]>::from(Sha256::digest(KBS_SUMS)) {
+        return Err(bad(format!("the P-384 KBS release got {verdict:?}")));
+    }
+    console!("triton-kbs-keyd: test: the release verifier accepted the P-384 KBS release");
     let mut changed = SUMS.to_vec();
     changed[0] ^= 1;
     let frame = question(&changed)

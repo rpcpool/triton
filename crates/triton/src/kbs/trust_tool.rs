@@ -204,10 +204,11 @@ fn build(a: &BuildArgs, now: u64) -> anyhow::Result<String> {
     let mut text = summary(&signed, &canonical);
     text += &format!("to sign         {}\n", tbs.display());
     text += &format!(
-        "Sign {} with the offline approval key: ECDSA P-384 with SHA-384.\n\
-         Then run: triton kbs trust assemble --signed {} --signature <file>\n",
-        tbs.display(),
-        json.display()
+        "Sign it through Transit: triton kbs trust sign --signed {json} --transit-key <name> --key-version <n>\n\
+         Or sign {tbs} with the approval key, ECDSA P-384 with SHA-384, and run:\n\
+         triton kbs trust assemble --signed {json} --signature <file>\n",
+        json = json.display(),
+        tbs = tbs.display(),
     );
     Ok(text)
 }

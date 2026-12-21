@@ -2,6 +2,7 @@
 //! `SHA256SUMS` lists its hash and the release workflow of this repository signed `SHA256SUMS`.
 
 use std::fs::{File, OpenOptions};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -181,9 +182,34 @@ pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Vec<Measured>> {
         let url = format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}");
         assets.push(super::http::get_bounded(&client, &url, MAX_ASSET_LEN).await?);
     }
+    keep(dir, tag, &assets)
+}
+
+/// Reads the assets of `tag` from the folder `from`, verifies them, and saves them to `dir/<tag>/`.
+pub fn import(dir: &Path, tag: &str, from: &Path) -> anyhow::Result<Vec<Measured>> {
+    check_release_tag(tag)?;
+    let mut assets = Vec::new();
+    for name in ASSETS {
+        let path = from.join(name);
+        let mut bytes = Vec::new();
+        File::open(&path)
+            .and_then(|f| f.take(MAX_ASSET_LEN as u64 + 1).read_to_end(&mut bytes))
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            bytes.len() <= MAX_ASSET_LEN,
+            "{} is larger than {MAX_ASSET_LEN} bytes",
+            path.display()
+        );
+        assets.push(bytes);
+    }
+    keep(dir, tag, &assets)
+}
+
+/// Verifies the assets of `tag` and saves them to `dir/<tag>/`.
+fn keep(dir: &Path, tag: &str, assets: &[Vec<u8>]) -> anyhow::Result<Vec<Measured>> {
     let root = sigstore::trusted_root()?;
     let measured = verify_assets(tag, &assets[0], &assets[1], &assets[2], &root)?;
-    save(dir, tag, &assets, |f| verifies(f, tag, &root))?;
+    save(dir, tag, assets, |f| verifies(f, tag, &root))?;
     Ok(measured.into_iter().map(|(m, _)| m).collect())
 }
 
@@ -488,6 +514,50 @@ mod tests {
         let err = load(dir.path(), TAG, &root).unwrap_err();
         assert!(format!("{err:#}").contains("fetch-release"), "{err:#}");
         assert!(load(dir.path(), "../x", &root).is_err());
+    }
+
+    /// The published kbs-v0.2.2 files: ECDSA P-384 with a SHA-384 Rekor entry.
+    const PUBLISHED: &str = "../triton-release/testdata/kbs-v0.2.2";
+
+    fn published() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(PUBLISHED)
+    }
+
+    #[test]
+    fn a_folder_with_the_published_p384_release_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let measured = import(dir.path(), "kbs-v0.2.2", &published()).unwrap();
+        let milan = measured
+            .iter()
+            .find(|m| m.product == Product::Milan)
+            .unwrap();
+        assert_eq!(
+            hex::encode(milan.measurement),
+            "06e2c1b85744af4258ff336d0b0534eb9f3b481b2ca8c0add96c492ef9a231b00b6532ac77d4ee550bfd68dd3dcb859b"
+        );
+        let root = sigstore::trusted_root().unwrap();
+        assert!(complete(&dir.path().join("kbs-v0.2.2")));
+        load(dir.path(), "kbs-v0.2.2", &root).unwrap();
+    }
+
+    #[test]
+    fn an_imported_release_must_be_signed_for_its_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = import(dir.path(), "kbs-v0.2.3", &published()).unwrap_err();
+        assert!(format!("{err:#}").contains("identity mismatch"), "{err:#}");
+        let empty = tempfile::tempdir().unwrap();
+        let err = import(dir.path(), "kbs-v0.2.2", empty.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA256SUMS"), "{err:#}");
+        assert!(!complete(&dir.path().join("kbs-v0.2.2")));
+    }
+
+    #[test]
+    fn an_endless_local_file_is_read_only_to_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/dev/zero", from.path().join(ASSETS[0])).unwrap();
+        let err = import(dir.path(), "kbs-v0.2.2", from.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
     }
 
     #[test]

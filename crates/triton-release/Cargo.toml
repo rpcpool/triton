@@ -9,7 +9,8 @@ version = "0.1.0"
 [dependencies]
 anyhow = "1"
 # Offline cosign bundle checks against an embedded trusted root; no TUF or HTTP client.
-sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
+# Pinned to sigstore/sigstore-rust#401 (SHA-384 in Rekor v1 entries); return to crates.io when a release has it.
+sigstore-verify = { git = "https://github.com/sigstore/sigstore-rust", rev = "9da064050c32318d6b2303d42d481e41f6a664ef", default-features = false, features = ["aws-lc-rs"] }
 sha2 = "0.10"
 
 [dev-dependencies]

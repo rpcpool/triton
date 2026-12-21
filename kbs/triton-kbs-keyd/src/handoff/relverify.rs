@@ -43,6 +43,15 @@ impl Spawned {
         })
     }
 
+    /// The verifier at `binary` under the caller's identity, for unit tests without root.
+    #[cfg(test)]
+    pub(crate) fn unconfined(runtime: tokio::runtime::Handle, binary: &str) -> Self {
+        Self {
+            runtime,
+            service: Service::unconfined(&[binary]),
+        }
+    }
+
     /// Starts one verifier. It waits for its question.
     pub fn start(&self) -> Result<Running> {
         let _context = self.runtime.enter();
@@ -120,10 +129,7 @@ mod tests {
             return;
         };
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let spawned = Spawned {
-            runtime: runtime.handle().clone(),
-            service: Service::unconfined(&[&binary]),
-        };
+        let spawned = Spawned::unconfined(runtime.handle().clone(), &binary);
         let question = Question {
             repository: "goreleaser/goreleaser".into(),
             repository_id: "77071454".into(),

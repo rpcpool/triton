@@ -1,0 +1,52 @@
+{
+  "artifacts": {
+    "OVMF.fd": "6178c07aaaaaf97478138e79a8f76f7b20aa806c48162b4045ebdfd5f232006c",
+    "bzImage": "ab9f2574579c7203a04cfbfda1bd628ecec4c44c6ce0db834bcd100e249437a7",
+    "initrd.cpio": "ff563ce8264ca8ca2b84ca636af033069575d420c4d331db2f32b0bac05af50c"
+  },
+  "init": "triton-kbs-keyd",
+  "initrd_files": {
+    "/etc/trustee/as.json": "68e70e9bf85af9acf6b3032d255ade16291c916f1c7401847649e5b9ef3dec5f",
+    "/etc/trustee/kbs.toml": "b876a8b97df980852418e77ec4bc68efa0979dadc0d45a99a05e1290cea1c81e",
+    "/sbin/dmsetup": "b4d258bfdb6c571a5e743b548a47d22d57b415a7de62b402741fd18e99657b2b",
+    "/sbin/grpc-as": "d4cf36a60d47f222a5240b6715273ae4a3df5c728ff9e987fc25a3fa32f463ce",
+    "/sbin/kbs": "0e59d48f0f4cffb55540a3f44a3f340b6a864deabc38be34f8f29d4ead30f6bc",
+    "/sbin/mke2fs": "d7c821e75eac42304d6fdf0a0d8e898a5748b8d074557fb03016af8a14309976",
+    "/sbin/tini": "72d606c9632e6ad7f8f4f9f21486ee4b9660cd76d41e012f8a7110333bf7a343",
+    "/sbin/triton-kbs-front": "7f795c7ae0317641e82ebbe7afc4de1817cb4493c1340a7e6499f759cbb83aac",
+    "/sbin/triton-kbs-keyd": "6064e0566caff1944cb2529549b8e94c045dfaf356f96319d93b452f585603c6",
+    "/sbin/triton-kbs-relverify": "cc9f334913da8e88064c2247a335e8250f1a214f5010be0e777137354f1b31b4",
+    "/sbin/triton-kbs-writer": "1dc80290763296f147424fb1982389952932ad6623573502898220229a9b4701"
+  },
+  "launch": {
+    "cmdline": "console=ttyS0 panic=-1 lockdown=confidentiality rdinit=/sbin/tini -- -g /sbin/triton-kbs-keyd",
+    "guest_features": "0x1",
+    "host_data": "0000000000000000000000000000000000000000000000000000000000000000",
+    "mode": "snp",
+    "net": {
+      "address": "10.0.2.15",
+      "gateway": "10.0.2.2",
+      "interface": "eth0",
+      "port": 443,
+      "prefix": 24
+    },
+    "policy": "0x30000",
+    "vcpu_types": [
+      "EPYC-Milan",
+      "EPYC-Genoa",
+      "EPYC-Turin"
+    ],
+    "vcpus": 4,
+    "vmm_type": "QEMU"
+  },
+  "measurements": {
+    "EPYC-Genoa": "428c09dde8a9e8939d2c6c9e3dc46a8ce9daba7f9edb12744150a068c35fcb076bd22db4a40be20389745c21cfa769e5",
+    "EPYC-Milan": "06e2c1b85744af4258ff336d0b0534eb9f3b481b2ca8c0add96c492ef9a231b00b6532ac77d4ee550bfd68dd3dcb859b",
+    "EPYC-Turin": "0b61c6253b8ee022ebf94bcdde17909a912d2f3d3b41ed964bf3284931c3c8e864a7783d1f78eca3d09b1db24eb7b6ad"
+  },
+  "tool": "sev-snp-measure 0.0.13",
+  "trustee": {
+    "commit": "564a3ba51eaedd4734e88e1883a905dd780ee45b",
+    "tag": "v0.23.0"
+  }
+}

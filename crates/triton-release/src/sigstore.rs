@@ -346,4 +346,101 @@ mod tests {
         }
         assert!(check(BLOB, &vec![b' '; MAX_BUNDLE_LEN + 1], &SIGNER).is_err());
     }
+
+    /// The published KBS release kbs-v0.2.2. It signs with ECDSA P-384 and SHA-384.
+    const KBS_SUMS: &[u8] = include_bytes!("../testdata/kbs-v0.2.2/SHA256SUMS");
+    const KBS_SUMS_BUNDLE: &[u8] =
+        include_bytes!("../testdata/kbs-v0.2.2/SHA256SUMS.sigstore.json");
+    const KBS_CHECKSUMS: &[u8] = include_bytes!("../testdata/kbs-v0.2.2/triton-kbs-checksums.txt");
+    const KBS_CHECKSUMS_BUNDLE: &[u8] =
+        include_bytes!("../testdata/kbs-v0.2.2/triton-kbs-checksums.txt.sigstore.json");
+    const KBS_SIGNER: Signer<'static> = Signer {
+        repository: "rpcpool/triton",
+        repository_id: "1482033464",
+        workflow: "kbs-release.yml",
+        tag: "kbs-v0.2.2",
+        issuer: GITHUB_ACTIONS_ISSUER,
+    };
+
+    #[test]
+    fn the_p384_sha384_kbs_release_verifies() {
+        for (blob, bundle) in [
+            (KBS_SUMS, KBS_SUMS_BUNDLE),
+            (KBS_CHECKSUMS, KBS_CHECKSUMS_BUNDLE),
+        ] {
+            let v: serde_json::Value = serde_json::from_slice(bundle).unwrap();
+            assert_eq!(
+                v["messageSignature"]["messageDigest"]["algorithm"],
+                "SHA2_384"
+            );
+            check(blob, bundle, &KBS_SIGNER).unwrap();
+        }
+    }
+
+    fn kbs_error(blob: &[u8], bundle: &[u8], signer: &Signer<'_>) -> String {
+        format!("{:#}", check(blob, bundle, signer).unwrap_err())
+    }
+
+    #[test]
+    fn a_tampered_kbs_release_file_fails() {
+        let mut sums = KBS_SUMS.to_vec();
+        sums[0] ^= 1;
+        let err = kbs_error(&sums, KBS_SUMS_BUNDLE, &KBS_SIGNER);
+        assert!(
+            err.contains("does not match the bundle's message digest"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_kbs_bundle_of_another_file_fails() {
+        let err = kbs_error(KBS_SUMS, KBS_CHECKSUMS_BUNDLE, &KBS_SIGNER);
+        assert!(
+            err.contains("does not match the bundle's message digest"),
+            "{err}"
+        );
+        // The SHA256SUMS bundle with the digest of the other file: its signature fails.
+        let mut v: serde_json::Value = serde_json::from_slice(KBS_SUMS_BUNDLE).unwrap();
+        let other: serde_json::Value = serde_json::from_slice(KBS_CHECKSUMS_BUNDLE).unwrap();
+        v["messageSignature"]["messageDigest"] = other["messageSignature"]["messageDigest"].clone();
+        let err = kbs_error(KBS_CHECKSUMS, &serde_json::to_vec(&v).unwrap(), &KBS_SIGNER);
+        assert!(err.contains("ECDSA_P384_SHA384 signature invalid"), "{err}");
+        let mut v = other;
+        v["messageSignature"]["messageDigest"]["algorithm"] = "SHA2_256".into();
+        let err = kbs_error(KBS_CHECKSUMS, &serde_json::to_vec(&v).unwrap(), &KBS_SIGNER);
+        assert!(err.contains("message digest"), "{err}");
+    }
+
+    #[test]
+    fn another_kbs_release_signer_fails() {
+        for signer in [
+            Signer {
+                tag: "kbs-v0.2.1",
+                ..KBS_SIGNER
+            },
+            Signer {
+                workflow: "kbs.yml",
+                ..KBS_SIGNER
+            },
+            Signer {
+                repository: "rpcpool/triton-fork",
+                ..KBS_SIGNER
+            },
+        ] {
+            let err = kbs_error(KBS_SUMS, KBS_SUMS_BUNDLE, &signer);
+            assert!(
+                err.contains(&format!("identity mismatch: expected URI {}", signer.san())),
+                "{err}"
+            );
+        }
+        let err = kbs_error(
+            KBS_SUMS,
+            KBS_SUMS_BUNDLE,
+            &Signer {
+                issuer: "https://accounts.google.com",
+                ..KBS_SIGNER
+            },
+        );
+        assert!(err.contains("issuer"), "{err}");
+    }
 }

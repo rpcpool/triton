@@ -633,9 +633,57 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  read-back:
+    name: Check the signed files with the CLI
+    # The CLI and the KBS read SHA256SUMS through the same Rust verifier. Runs on every event; only tag runs have signed files.
+    needs: [validate, sign]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.sign.result == 'success' || needs.validate.outputs.publish != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+      PUBLISH: ${{ needs.validate.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.validate.outputs.publish == 'true'
+        with:
+          name: kbs-release-signed
+          path: release
+
+      - name: Install protoc
+        # Keep the version and the hash in sync with test.yml.
+        env:
+          PROTOC_VERSION: "34.1"
+          PROTOC_SHA384: 633a023d2f1ef6b4eed7c546685840840900b11d8ebcb714f3ed2ee7704bd0016f4fdf4959a82f05bfa5cee1c302dcdc
+        run: |
+          set -euo pipefail
+          asset=protoc-$PROTOC_VERSION-linux-x86_64.zip
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
+          echo "$PROTOC_SHA384  $RUNNER_TEMP/$asset" | sha384sum -c -
+          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      - name: Read the signed files back with the CLI of this commit
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --locked --release -p triton
+          check() { target/release/triton kbs fetch-release "$1" --from "$2" --measurements "$RUNNER_TEMP/kbs-releases"; }
+          # The last published release: a keyless P-384 bundle from a tag run of this workflow.
+          check kbs-v0.2.2 crates/triton-release/testdata/kbs-v0.2.2
+          if [ "$PUBLISH" = true ]; then
+            check "$TAG" release/assets
+          fi
+
   publish:
     name: Publish the release
-    needs: [validate, sign]
+    needs: [validate, sign, read-back]
     if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:

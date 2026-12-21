@@ -135,6 +135,8 @@ enum Verifier {
     RefusalWithHashes,
     Garbage,
     Dead,
+    /// The built verifier that `TRITON_KBS_RELVERIFY_BIN` names answers.
+    Binary,
 }
 
 struct FakeVerifier {
@@ -165,6 +167,13 @@ impl ReleaseVerifier for FakeVerifier {
             signed_time: 1_796_537_424,
         };
         let mode = *self.mode.lock().unwrap();
+        if mode == Verifier::Binary {
+            let binary = std::env::var("TRITON_KBS_RELVERIFY_BIN").unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            return super::relverify::Spawned::unconfined(runtime.handle().clone(), &binary)
+                .start()?
+                .ask(frame);
+        }
         Ok(match mode {
             Verifier::Signed => good.encode(id),
             Verifier::Unsigned => Verdict::refused(good.question_sha256).encode(id),
@@ -193,6 +202,7 @@ impl ReleaseVerifier for FakeVerifier {
             }
             Verifier::Garbage => b"verified".to_vec(),
             Verifier::Dead => return Err(Error::Handoff("the verifier died".into())),
+            Verifier::Binary => unreachable!(),
         })
     }
 }
@@ -437,7 +447,12 @@ impl Fixture {
     /// A receiver of `successor`, with the entry, the approval and the release files.
     fn upgrade(&self, successor: &Successor) -> Peer {
         let fields = ReportFields {
-            measurement: successor.entry.products[0].measurement,
+            // The receivers run on a Milan chip: its MEASUREMENT, or the first one.
+            measurement: successor
+                .entry
+                .product(Product::Milan)
+                .unwrap_or(&successor.entry.products[0])
+                .measurement,
             ..ReportFields::default()
         };
         let mut peer = self.peer(successor.entry.release.as_str(), &fields);
@@ -613,6 +628,80 @@ fn an_upgrade_needs_the_entry_and_both_signatures() {
     let state = f.accept(&peer, &granted).unwrap();
     assert_eq!(*state.tmk, f.tmk);
     assert_eq!((state.generation, state.grants), (1, 1));
+}
+
+/// The published release kbs-v0.2.2, signed with ECDSA P-384 and a SHA-384 Rekor entry.
+const PUBLISHED: &str = "kbs-v0.2.2";
+const PUBLISHED_SUMS: &[u8] =
+    include_bytes!("../../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS");
+const PUBLISHED_BUNDLE: &[u8] = include_bytes!(
+    "../../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS.sigstore.json"
+);
+const PUBLISHED_MEASUREMENTS: &[u8] =
+    include_bytes!("../../../../crates/triton-release/testdata/kbs-v0.2.2/measurements.json");
+/// The bundle of another file of that release.
+const PUBLISHED_OTHER_BUNDLE: &[u8] = include_bytes!(
+    "../../../../crates/triton-release/testdata/kbs-v0.2.2/triton-kbs-checksums.txt.sigstore.json"
+);
+
+/// An upgrade to kbs-v0.2.2 with its published files, checked by the built release verifier.
+/// It runs when `TRITON_KBS_RELVERIFY_BIN` names the binary: CI builds it first.
+#[test]
+fn the_spawned_verifier_passes_an_upgrade_to_the_published_p384_release() {
+    if std::env::var_os("TRITON_KBS_RELVERIFY_BIN").is_none() {
+        return;
+    }
+    let f = fixture(Setup {
+        release: Some("kbs-v0.2.1"),
+        ..Setup::default()
+    });
+    *f.verifier.mode.lock().unwrap() = Verifier::Binary;
+    let published =
+        triton_attest::release::listed_measurements(PUBLISHED_SUMS, PUBLISHED_MEASUREMENTS)
+            .unwrap();
+    let milan = published
+        .products
+        .iter()
+        .find(|p| p.0 == Product::Milan)
+        .unwrap();
+    let mut next = successor(&f, PUBLISHED, milan.1);
+    let template = next.entry.products[0].clone();
+    next.entry.products = published
+        .products
+        .iter()
+        .map(|&(product, measurement)| ProductEntry {
+            product,
+            measurement,
+            min_tcb: Some(if product == Product::Turin {
+                TURIN_ZERO_TCB
+            } else {
+                ZERO_TCB
+            }),
+            ..template.clone()
+        })
+        .collect();
+    next.entry
+        .products
+        .sort_by_key(|p| triton_attest::handoff::product_key(p.product));
+    next.entry.policy = published.policy;
+    next.entry.sums_sha256 = Sha256::digest(PUBLISHED_SUMS).into();
+    next.sums = PUBLISHED_SUMS.to_vec();
+    next.measurements = PUBLISHED_MEASUREMENTS.to_vec();
+    let upgrade = |bundle: &[u8]| {
+        let mut peer = f.upgrade(&next);
+        peer.request.bundle = bundle.to_vec();
+        peer
+    };
+    f.denied(
+        &upgrade(PUBLISHED_OTHER_BUNDLE).request,
+        "the release workflow did not sign SHA256SUMS for this tag",
+    );
+    let peer = upgrade(PUBLISHED_BUNDLE);
+    let granted = f.grant(&peer.request).unwrap();
+    assert_eq!(f.asked(), 2);
+    let record = Record::from_canonical_json(&granted.record).unwrap();
+    assert_eq!(record.to.release, PUBLISHED);
+    assert_eq!((f.accept(&peer, &granted).unwrap().generation), 1);
 }
 
 #[test]
