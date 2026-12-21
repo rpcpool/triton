@@ -112,21 +112,32 @@ async fn fetch(
 ) -> anyhow::Result<FetchedManifest> {
     resolver
         .fetch_manifest(reference, async |base, challenge| {
-            if resolver.is_triton(reference)
-                && let Some(api) = triton_pull.get_or_try_init(configured_pull).await?.as_ref()
-            {
-                ensure!(
-                    api.serves(reference, base),
-                    "the pull credential is for another registry origin"
-                );
-                let scope = format!("repository:{}:pull", reference.repository);
-                let bearer = api.answer(reference, challenge, Some(&scope)).await?;
-                return Ok(Access::Api(api, bearer));
-            }
-            resolver
-                .access(reference, base, challenge, None, None)
-                .await
+            access(resolver, reference, base, challenge, triton_pull).await
         })
+        .await
+}
+
+/// Answers a 401 `challenge` of the registry of `reference`.
+async fn access<'a>(
+    resolver: &Resolver,
+    reference: &Reference,
+    base: &reqwest::Url,
+    challenge: &str,
+    triton_pull: &'a OnceCell<Option<ApiCredential>>,
+) -> anyhow::Result<Access<'a>> {
+    if resolver.is_triton(reference)
+        && let Some(api) = triton_pull.get_or_try_init(configured_pull).await?.as_ref()
+    {
+        ensure!(
+            api.serves(reference, base),
+            "the pull credential is for another registry origin"
+        );
+        let scope = format!("repository:{}:pull", reference.repository);
+        let bearer = api.answer(reference, challenge, Some(&scope)).await?;
+        return Ok(Access::Api(api, bearer));
+    }
+    resolver
+        .access(reference, base, challenge, None, None)
         .await
 }
 
@@ -215,6 +226,7 @@ impl Platform {
 #[serde(rename_all = "camelCase")]
 struct ConfigDescriptor {
     media_type: String,
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -259,9 +271,21 @@ async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<I
     };
 
     let Some(index) = document.manifests else {
-        report
-            .compatibility_notes
-            .push("The image manifest does not declare a platform");
+        let config = document.config.as_ref().and_then(|c| c.digest.clone());
+        match config_platform(resolver, reference, config, &triton_pull).await {
+            Some(platform) => {
+                if !platform.is_linux_amd64() {
+                    report
+                        .compatibility_notes
+                        .push("The image config names a platform that is not Linux/amd64");
+                }
+                report.platform = Some(platform);
+                report.platform_source = "image_config";
+            }
+            None => report.compatibility_notes.push(
+                "The image manifest declares no platform, and its image config could not be read",
+            ),
+        }
         report.manifest = Some(describe_manifest(
             document,
             root.digest,
@@ -313,6 +337,27 @@ async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<I
         &mut report.compatibility_notes,
     )?);
     Ok(report)
+}
+
+/// The largest image config that `inspect` reads.
+const MAX_CONFIG: usize = 4 * 1024 * 1024;
+
+/// The platform that the image config `digest` names, when it can be read.
+async fn config_platform(
+    resolver: &Resolver,
+    reference: &Reference,
+    digest: Option<String>,
+    triton_pull: &OnceCell<Option<ApiCredential>>,
+) -> Option<Platform> {
+    let digest: Digest = digest?.parse().ok()?;
+    let authorize = async |base: &reqwest::Url, challenge: &str| {
+        access(resolver, reference, base, challenge, triton_pull).await
+    };
+    let bytes = resolver
+        .fetch_blob(reference, &digest, MAX_CONFIG, authorize)
+        .await
+        .ok()?;
+    serde_json::from_slice::<Platform>(&bytes).ok()
 }
 
 #[derive(Serialize)]
@@ -463,7 +508,11 @@ impl Inspection {
         println!("Image {}", self.pinned_reference);
         println!("Media type {}", self.media_type);
         if let Some(platform) = &self.platform {
-            println!("Platform {:?} (from index)", platform.name());
+            let from = match self.platform_source {
+                "image_config" => "image config",
+                _ => "index",
+            };
+            println!("Platform {:?} (from {from})", platform.name());
         } else {
             println!("Platform unknown");
         }
@@ -586,10 +635,9 @@ mod tests {
                     )
                         .into_response();
                 }
-                match path
-                    .strip_prefix("/v2/acct/app/manifests/")
-                    .and_then(|m| entries.get(m))
-                {
+                let entry = path.strip_prefix("/v2/acct/app/manifests/");
+                let entry = entry.or_else(|| path.strip_prefix("/v2/acct/app/blobs/"));
+                match entry.and_then(|m| entries.get(m)) {
                     Some(body) => body.clone().into_response(),
                     None => StatusCode::NOT_FOUND.into_response(),
                 }
@@ -683,6 +731,68 @@ mod tests {
                 format!("/v2/acct/app/manifests/{wrong}"),
             ]
         );
+    }
+
+    /// A single-platform manifest whose config blob is `config`.
+    fn single(config: &[u8]) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schemaVersion":2,
+            "mediaType":OCI_MANIFEST,
+            "config":{
+                "mediaType":"application/vnd.oci.image.config.v1+json",
+                "digest":Digest::of(config).to_string(),
+                "size":config.len(),
+            },
+            "layers":[{"mediaType":CLEAR,"size":42}],
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_single_platform_image_takes_its_platform_from_the_config() {
+        let config = br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers"}}"#;
+        let config_digest = Digest::of(config).to_string();
+        let entries = BTreeMap::from([
+            ("v1".into(), single(config)),
+            (config_digest.clone(), config.to_vec()),
+        ]);
+        let (host, calls) = serve(entries, true).await;
+        let r = parse_reference(&format!("{host}/acct/app:v1")).unwrap();
+        let report = serde_json::to_value(inspect(&resolver(true), &r).await.unwrap()).unwrap();
+        assert_eq!(
+            report["platform"],
+            json!({"os":"linux","architecture":"amd64"})
+        );
+        assert_eq!(report["platform_source"], "image_config");
+        assert!(
+            !report["compatibility_notes"]
+                .to_string()
+                .contains("platform")
+        );
+        let blob = format!("/v2/acct/app/blobs/{config_digest}");
+        assert_eq!(calls.lock().unwrap().last(), Some(&blob));
+        // Another platform in the config is named, and so is a config that does not match its digest.
+        let arm = br#"{"architecture":"arm64","os":"linux"}"#;
+        let entries = BTreeMap::from([
+            ("arm".into(), single(arm)),
+            (Digest::of(arm).to_string(), arm.to_vec()),
+            ("bad".into(), single(config)),
+            (config_digest, arm.to_vec()),
+        ]);
+        let (host, _) = serve(entries, false).await;
+        let inspect_tag = async |tag: &str| {
+            let r = parse_reference(&format!("{host}/acct/app:{tag}")).unwrap();
+            serde_json::to_value(inspect(&resolver(false), &r).await.unwrap()).unwrap()
+        };
+        let report = inspect_tag("arm").await;
+        assert_eq!(report["platform"]["architecture"], "arm64");
+        let notes = report["compatibility_notes"].to_string();
+        assert!(notes.contains("not Linux/amd64"), "{notes}");
+        let report = inspect_tag("bad").await;
+        assert_eq!(report["platform"], Value::Null);
+        assert_eq!(report["platform_source"], "unknown");
+        let notes = report["compatibility_notes"].to_string();
+        assert!(notes.contains("could not be read"), "{notes}");
     }
 
     #[tokio::test]

@@ -298,6 +298,9 @@ fn machine_path(id: &str) -> anyhow::Result<String> {
     Ok(format!("/v1/machines/{id}"))
 }
 
+/// The advice after a 401 or 403 answer of the API or its gateway.
+const CHECK: &str = "Check the token; a new token can take a few minutes to become active";
+
 /// Formats an error answer. The API sends `{"error": "..."}`.
 /// Other bodies, such as gateway deny pages, show the status and a short text snippet.
 fn api_error(status: StatusCode, body: &[u8]) -> String {
@@ -305,7 +308,14 @@ fn api_error(status: StatusCode, body: &[u8]) -> String {
     struct E {
         error: String,
     }
-    match serde_json::from_slice::<E>(body) {
+    let own = serde_json::from_slice::<E>(body);
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return match own {
+            Ok(e) => format!("{status}: the API refused the token: {}. {CHECK}", e.error),
+            Err(_) => format!("{status}: the API refused the token. {CHECK}"),
+        };
+    }
+    match own {
         Ok(e) => format!("{status}: {}", e.error),
         Err(_) => match snippet(body) {
             s if s.is_empty() => status.to_string(),
@@ -844,12 +854,9 @@ mod tests {
 
     #[test]
     fn non_json_errors_show_status_and_snippet() {
-        let html = b"<html><body><h1>403 Forbidden</h1>\nRequest forbidden by administrative rules.\n</body></html>";
-        let e = api_error(StatusCode::FORBIDDEN, html);
-        assert_eq!(
-            e,
-            "403 Forbidden: 403 Forbidden Request forbidden by administrative rules."
-        );
+        let html = b"<html><body><h1>502 Bad Gateway</h1>\nThe upstream is down.\n</body></html>";
+        let e = api_error(StatusCode::BAD_GATEWAY, html);
+        assert_eq!(e, "502 Bad Gateway: 502 Bad Gateway The upstream is down.");
         let e = api_error(StatusCode::NOT_IMPLEMENTED, b"not implemented\n");
         assert_eq!(e, "501 Not Implemented: not implemented");
         assert_eq!(api_error(StatusCode::NOT_FOUND, b""), "404 Not Found");
@@ -870,6 +877,31 @@ mod tests {
         let err = client(&base).list().await.unwrap_err().to_string();
         assert!(err.contains("403") && err.contains("Forbidden"), "{err}");
         assert!(!err.contains("expected") && !err.contains('<'), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_says_so_and_keeps_the_status() {
+        const GATEWAY: &str =
+            r#"{"jsonrpc":"2.0","error":{"code":403,"message":"Access forbidden"}, "id": null }"#;
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let code = axum::http::StatusCode::from_u16(status.as_u16()).unwrap();
+            let app = axum::Router::new().fallback(move || async move { (code, GATEWAY) });
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/", l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            let c = Client::new(&base, Token::new("trt_secret-token").unwrap()).unwrap();
+            let err = format!("{:#}", c.list().await.unwrap_err());
+            assert!(err.contains(&status.to_string()), "{err}");
+            assert!(err.contains("the API refused the token"), "{err}");
+            assert!(err.contains("a few minutes"), "{err}");
+            assert!(
+                !err.contains("jsonrpc") && !err.contains("secret-token"),
+                "{err}"
+            );
+        }
+        // The message of the API itself stays.
+        let e = api_error(StatusCode::FORBIDDEN, br#"{"error":"no account"}"#);
+        assert!(e.contains("refused the token: no account."), "{e}");
     }
 
     #[tokio::test]

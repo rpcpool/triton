@@ -145,8 +145,7 @@ pub fn report(id: &str, running: &InitData, local: &InitData, stored: Option<Str
     }
 }
 
-/// Compares two init-data documents. genpolicy writes `[data]` in hash order, so this
-/// compares parsed keys, not text.
+/// Compares two init-data documents key by key, to show what differs. HOST_DATA compares bytes.
 pub fn compare(running: &str, local: &str) -> Vec<KeyDiff> {
     let (a, b) = (flatten(running), flatten(local));
     let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
@@ -254,6 +253,13 @@ pub fn render(r: &Report) -> String {
         };
         out.push_str(&format!("{s:<13} {}\n", k.key));
     }
+    let same_keys = r.keys.iter().all(|k| k.status == Status::Same);
+    if same_keys && r.running_host_data != r.local_host_data {
+        out.push_str(
+            "every key is the same, but the bytes differ: the running init-data is serialized \
+             in another form than the canonical one that this CLI writes\n",
+        );
+    }
     for k in r.keys.iter().filter(|k| !k.diff.is_empty()) {
         out.push_str(&format!(
             "\n--- {} (running)\n+++ {} (local)\n{}",
@@ -277,6 +283,28 @@ mod tests {
             compare(RUNNING, reordered)
                 .iter()
                 .all(|k| k.status == Status::Same)
+        );
+    }
+
+    #[test]
+    fn the_same_keys_in_other_bytes_differ_and_say_why() {
+        let reordered = RUNNING.replace(
+            "version = \"0.1.0\"\nalgorithm = \"sha256\"\n",
+            "algorithm = \"sha256\"\nversion = \"0.1.0\"\n",
+        );
+        let running = check(&encode(RUNNING.as_bytes())).unwrap();
+        let local = check(&encode(reordered.as_bytes())).unwrap();
+        let r = report("0123456789abcdef", &running, &local, None);
+        assert!(!r.matches());
+        assert!(render(&r).contains("every key is the same, but the bytes differ"));
+        let same = report("0123456789abcdef", &running, &running, None);
+        assert!(!render(&same).contains("bytes differ"));
+        // A comment keeps the key order and still changes the bytes.
+        let commented = check(&encode(format!("# note\n{RUNNING}").as_bytes())).unwrap();
+        let text = render(&report("0123456789abcdef", &running, &commented, None));
+        assert!(
+            text.contains("bytes differ") && !text.contains("key order"),
+            "{text}"
         );
     }
 
@@ -316,6 +344,77 @@ mod tests {
         let text = render(&r);
         assert!(text.contains("CHANGED       data.triton.owner"), "{text}");
         assert!(text.contains("-acct-1\n+acct-2\n"), "{text}");
+    }
+
+    /// The init-data a genpolicy stand-in makes from `base` and `policy`, with `[data]` in
+    /// sorted or reversed order, through the path that `create` and `policy` share.
+    #[cfg(unix)]
+    async fn rendered(base: &str, policy: &str, reversed: bool) -> InitData {
+        use crate::machine::genpolicy::tests::{doc, run_in_temp, writes};
+        let base: Table = base.parse().unwrap();
+        let mut data: Vec<(String, String)> = base["data"]
+            .as_table()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+            .collect();
+        data.push(("policy.rego".into(), policy.into()));
+        if reversed {
+            data.reverse();
+        }
+        let data: Vec<(&str, &str)> = data.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let dir = tempfile::tempdir().unwrap();
+        run_in_temp(&writes(dir.path(), "genpolicy", &doc(&data)), "")
+            .await
+            .0
+    }
+
+    #[cfg(unix)]
+    fn base_at(kbs_url: &str) -> String {
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+        let kbs = kbs::Kbs::new(kbs_url, cert.into(), true).unwrap();
+        let owner = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+        kbs::initdata_toml("0123456789abcdef", Some(owner), Some(&kbs)).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_then_policy_gives_the_same_host_data() {
+        let policy = "package agent_policy\nimage := \"registry.ontriton.io/a/b@sha256:00\"\n";
+        let base = base_at("https://kbs-a.ontriton.io");
+        // genpolicy writes `[data]` in another order on each run.
+        let created = rendered(&base, policy, false).await;
+        let local = rendered(&base, policy, true).await;
+        let stored = Some(created.host_data_hex());
+        let r = report("0123456789abcdef", &created, &local, stored);
+        assert_eq!(r.running_host_data, r.local_host_data);
+        assert!(r.matches(), "{}", render(&r));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_changed_image_policy_or_kbs_still_differs() {
+        let policy = "package agent_policy\nimage := \"registry.ontriton.io/a/b@sha256:00\"\n";
+        let base = base_at("https://kbs-a.ontriton.io");
+        let created = rendered(&base, policy, false).await;
+        let stored = Some(created.host_data_hex());
+        let image = policy.replace("sha256:00", "sha256:11");
+        let rule = format!("{policy}default ExecProcessRequest := true\n");
+        let cases = [
+            (rendered(&base, &image, true).await, "data.policy.rego"),
+            (rendered(&base, &rule, true).await, "data.policy.rego"),
+            (
+                rendered(&base_at("https://kbs-b.ontriton.io"), policy, true).await,
+                "data.aa.toml",
+            ),
+        ];
+        for (local, key) in cases {
+            let r = report("0123456789abcdef", &created, &local, stored.clone());
+            assert_ne!(r.running_host_data, r.local_host_data);
+            assert!(!r.matches());
+            let changed = r.keys.iter().find(|k| k.key == key).unwrap();
+            assert_eq!(changed.status, Status::Changed);
+        }
     }
 
     #[tokio::test]

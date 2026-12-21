@@ -47,6 +47,8 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 toml = "0.9"
+# The TOML writer of upstream genpolicy, in the version that it locks. It writes canonical init-data.
+genpolicy-toml = { package = "toml", version = "1.2" }
 triton-attest = { path = "../triton-attest" }
 triton-machine-image = { workspace = true, features = ["encrypt"] }
 triton-shreds = { workspace = true, optional = true }

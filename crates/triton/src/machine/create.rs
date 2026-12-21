@@ -15,7 +15,8 @@ use super::{genpolicy, kbs, push, render, store, template};
 pub struct Args {
     #[command(flatten)]
     input: Input,
-    /// Accept the pod without a prompt when the canonical JSON of the API template has this SHA-384.
+    /// Accept the pod without a prompt when the canonical JSON of the API template has this
+    /// SHA-384. `triton machine plan` prints it.
     #[arg(long, value_name = "SHA384", value_parser = accept::parse_hash)]
     accept_pod: Option<String>,
     #[command(flatten)]

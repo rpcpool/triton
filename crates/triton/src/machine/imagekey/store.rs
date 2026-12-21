@@ -1,5 +1,5 @@
-//! Where this computer keeps image keys: the OS credential store, or with `--image-key-store
-//! file` a 0600 file at `image-keys/<owner>/<name>.key`. `image-keys/<owner>/index.json` names
+//! Where this computer keeps image keys: the OS credential store, or with the file store
+//! a 0600 file at `image-keys/<owner>/<name>.key`. `image-keys/<owner>/index.json` names
 //! the keys in the credential store, because not every credential store can list its entries.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,8 +22,10 @@ pub const SERVICE: &str = "triton-image-key";
 /// The longest wait for one credential store call, unlock prompt included.
 const WAIT: Duration = Duration::from_secs(60);
 /// The end of every error of the OS credential store.
-const ADVICE: &str = "Unlock or start the OS credential store, or pass --image-key-store file to \
-                      keep the key in an unencrypted file";
+const ADVICE: &str = "Unlock or start the OS credential store, or choose the file store: \
+                      --image-key-store file, TRITON_IMAGE_KEY_STORE=file or \
+                      image_key_store = \"file\" in the config file. It keeps the key in an \
+                      unencrypted file";
 
 /// A store entry that holds no image key. A listing shows it as unreadable.
 #[derive(Debug)]
@@ -48,7 +50,8 @@ pub trait KeyStore: Send + Sync {
 }
 
 /// Which store a command uses.
-#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(clap::ValueEnum, serde::Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// The OS credential store.
     #[default]
@@ -913,7 +916,9 @@ pub(super) mod tests {
 
     #[test]
     fn the_keyring_adapter_maps_errors() {
-        let advice = "Unlock or start the OS credential store, or pass --image-key-store file";
+        let advice = "Unlock or start the OS credential store, or choose the file store: \
+                      --image-key-store file, TRITON_IMAGE_KEY_STORE=file or \
+                      image_key_store = \"file\" in the config file";
         // A store that never opened fails like any other.
         let none: Arc<Open> = Arc::new(|_, _| Err(keyring_core::Error::NoDefaultStore));
         let kr = KeyringStore::with(none, WAIT);
@@ -960,7 +965,7 @@ pub(super) mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains(&why.to_string()), "{e}");
-        assert!(e.contains("--image-key-store file to keep the key in an unencrypted file"));
+        assert!(e.contains("image_key_store = \"file\" in the config file"));
     }
 
     #[test]
