@@ -365,6 +365,7 @@ pub(crate) mod tests {
     }
 
     /// Init-data TOML with `[data]` in the order of `data`, as genpolicy writes it.
+    #[cfg(unix)]
     pub(crate) fn doc(data: &[(&str, &str)]) -> String {
         let entries = data.iter().map(|(k, v)| {
             let v = toml::Value::String((*v).to_owned());

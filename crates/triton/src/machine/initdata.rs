@@ -29,7 +29,6 @@ impl InitData {
 
 /// The one form of an init-data document: `version`, `algorithm`, then `[data]` sorted by key.
 /// genpolicy writes `[data]` in hash order, so the same content can hash to another HOST_DATA.
-#[cfg(unix)]
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Canonical {
@@ -39,7 +38,6 @@ struct Canonical {
 }
 
 /// Rewrites init-data TOML in the canonical form, with the TOML writer of genpolicy.
-#[cfg(unix)]
 pub fn canonical(toml: &str) -> anyhow::Result<String> {
     let doc: Canonical =
         toml::from_str(toml).context("init-data is not version, algorithm and string [data]")?;
@@ -103,7 +101,6 @@ pub(crate) mod tests {
         assert_eq!(got.toml, TOML);
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_canonical_form_is_fixed() {
         let doc = "algorithm = \"sha256\"\nversion = \"0.1.0\"\n[data]\n\"z\" = \"1\"\n\
