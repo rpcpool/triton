@@ -18,7 +18,6 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use triton_attest::authority::Descriptor;
 use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls};
-use triton_attest::handoff::SuccessorEntry;
 use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, Walk};
 use triton_attest::release::Measurements;
 use triton_attest::{
@@ -721,21 +720,6 @@ impl Marks {
 fn check_live(end: &End, marks: &Marks, v: &Verified, binding: &BindingDoc) -> anyhow::Result<u64> {
     check_chain_end(end, v, binding)?;
     marks.open_grants(binding)
-}
-
-/// The release tags of the successor entries in a chain.
-pub(super) fn entry_releases(json: &[u8]) -> anyhow::Result<Vec<String>> {
-    let chain = Chain::from_json(json).context("parse the handoff chain")?;
-    let mut tags = Vec::new();
-    for link in &chain.records {
-        if !link.entry.is_empty() {
-            let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
-            tags.push(entry.release.as_str().to_owned());
-        }
-    }
-    tags.sort();
-    tags.dedup();
-    Ok(tags)
 }
 
 /// The fetched chain. A KBS without the chain route gets the empty chain of its genesis
