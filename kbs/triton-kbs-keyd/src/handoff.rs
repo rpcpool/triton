@@ -16,7 +16,7 @@ use triton_attest::handoff::{
 };
 use triton_attest::predecessors::Predecessors;
 use triton_attest::{
-    Allowlist, AllowlistEntry, Expectations, GuestPolicy, Product, Report, Roots, Tcb, Vcek,
+    Allowlist, AllowlistEntry, Cpu, Expectations, GuestPolicy, Product, Report, Roots, Tcb, Vcek,
     verify_with_roots,
 };
 use triton_kbs_ipc::relverify::{Question, Verdict};
@@ -111,11 +111,16 @@ impl Build {
         })
     }
 
-    pub(crate) fn floor(&self, product: Product) -> std::result::Result<Tcb, Refused> {
+    /// The compiled floor for `product` on `cpu`, the CPU in the report that must meet it.
+    pub(crate) fn floor(
+        &self,
+        product: Product,
+        cpu: Option<Cpu>,
+    ) -> std::result::Result<Tcb, Refused> {
         self.floors
             .iter()
             .find(|(p, _)| *p == product)
-            .map(|(_, tcb)| *tcb)
+            .map(|(_, tcb)| tcb.on_cpu(product, cpu))
             .ok_or_else(|| deny(format!("this build has no TCB floor for {product}")))
     }
 }
@@ -439,9 +444,14 @@ impl Sender {
         };
         let vcek = Vcek::from_der(&request.vcek).map_err(deny)?;
         let product = vcek.chain_to(&self.roots).map_err(deny)?;
+        // `check_evidence` verifies the signature of this report before it uses the floor.
+        let cpu = Report::from_bytes(&request.report).map_err(deny)?.cpu();
+        let floor = self.build.floor(product, cpu)?;
         let accept = match &upgrade {
-            Some(upgrade) => self.accept_successor(&upgrade.entry, &offer, product, &vcek)?,
-            None => self.accept_own_build(&offer, product, &vcek)?,
+            Some(upgrade) => {
+                self.accept_successor(&upgrade.entry, &offer, product, &vcek, floor)?
+            }
+            None => self.accept_own_build(&offer, product, &vcek, floor)?,
         };
         let to = self.check_evidence(request, &offer, &accept)?;
         if let Some(upgrade) = &upgrade {
@@ -536,6 +546,7 @@ impl Sender {
         offer: &Offer,
         product: Product,
         vcek: &Vcek,
+        min_tcb: Tcb,
     ) -> std::result::Result<Accept<'_>, Refused> {
         let chip = vcek.chip_id(product).map_err(deny)?;
         let compiled = self
@@ -558,7 +569,7 @@ impl Sender {
             release: &self.build.release,
             measurement: self.me.identity.measurement,
             policy: GuestPolicy(self.me.identity.policy),
-            min_tcb: self.build.floor(product)?,
+            min_tcb,
             entry: String::new(),
         })
     }
@@ -571,6 +582,7 @@ impl Sender {
         offer: &Offer,
         product: Product,
         vcek: &Vcek,
+        compiled: Tcb,
     ) -> std::result::Result<Accept<'a>, Refused> {
         let Some(named) = entry.product(product) else {
             return denied(format!("the entry has no MEASUREMENT for {product}"));
@@ -589,7 +601,6 @@ impl Sender {
         if offer.release != entry.release.as_str() {
             return denied("the offer and the entry name different releases");
         }
-        let compiled = self.build.floor(product)?;
         let higher = |a: u8, b: u8| a.max(b);
         Ok(Accept {
             release: entry.release.as_str(),

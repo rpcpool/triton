@@ -814,6 +814,7 @@ mod tests {
         session.handoffs = chain.to_json().unwrap();
         let genesis = Verified {
             product: Product::Milan,
+            cpu: None,
             release: V1.into(),
             measurement: [0x11; 48],
             policy: POLICY,

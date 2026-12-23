@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha384};
 
 use crate::policy::GuestPolicy;
 use crate::roots::Product;
-use crate::tcb::Tcb;
+use crate::tcb::{Cpu, Tcb};
 use crate::vcek::Vcek;
 use crate::{Error, Result};
 
@@ -109,6 +109,14 @@ impl Report {
 
     pub fn chip_id(&self) -> &[u8; 64] {
         &self.parsed.chip_id
+    }
+
+    /// The CPU family and model, signed by the firmware. Version 2 reports carry none.
+    pub fn cpu(&self) -> Option<Cpu> {
+        Some(Cpu {
+            family: self.parsed.cpuid_fam_id?,
+            model: self.parsed.cpuid_mod_id?,
+        })
     }
 
     /// Whether the TCB fields use the Turin layout, with an FMC SVN.
