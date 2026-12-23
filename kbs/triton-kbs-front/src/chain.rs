@@ -10,8 +10,6 @@ use axum::routing::get;
 use crate::keyd::ChainParts;
 
 pub const PATH: &str = "/.well-known/triton-kbs/chain";
-/// The most records that the route serves.
-pub const MAX_RECORDS: usize = 256;
 
 /// The chain doc: `{"genesis":"<128 hex>","records":[..],"v":1}`. Each record is the JSON
 /// object that the key holder gave.

@@ -319,7 +319,7 @@ impl Client {
                     if index >= count {
                         return Ok(parts);
                     }
-                    if link.is_empty() || count as usize > crate::chain::MAX_RECORDS {
+                    if link.is_empty() {
                         return Err(Error::Keyd("chain: a record is missing".into()));
                     }
                     parts.links.push(link);

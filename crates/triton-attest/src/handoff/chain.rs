@@ -12,11 +12,11 @@ use crate::release::Measurements;
 use crate::{Cpu, Error, GenesisDoc, Product, Report, Result, Roots, Tcb, Vcek};
 
 /// The most records in one chain.
-pub const MAX_RECORDS: usize = 256;
+pub const MAX_RECORDS: usize = 512;
 /// The longest JSON form of one record with its proofs.
 pub const MAX_LINK_LEN: usize = 32 * 1024;
-/// The longest JSON form of a chain.
-pub const MAX_CHAIN_LEN: usize = 16 * 1024 * 1024;
+/// The longest JSON form of a chain: every record at its bound, a comma each and the envelope.
+pub const MAX_CHAIN_LEN: usize = MAX_RECORDS * (MAX_LINK_LEN + 1) + 256;
 
 mod b64 {
     use super::*;
@@ -544,6 +544,33 @@ mod tests {
         for l in &chain.records {
             l.verify_reports(&testing::roots()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_chain_holds_512_records_of_the_largest_size_and_no_more() {
+        let mut full = chain(1);
+        let link = &mut full.records[0];
+        let spare = MAX_LINK_LEN - link.to_json().unwrap().len();
+        link.accept_vcek.extend(vec![0; spare / 4 * 3]);
+        let len = link.to_json().unwrap().len();
+        assert!(len > MAX_LINK_LEN - 4, "{len}");
+        let link = link.clone();
+        full.records.resize(512, link.clone());
+        let json = full.to_json().unwrap();
+        assert_eq!(Chain::from_json(&json).unwrap().records.len(), 512);
+        full.records.push(link);
+        assert!(full.to_json().is_err());
+
+        // The count alone refuses record 513, far below the size bound.
+        let small = |n: u64| {
+            let one = serde_json::to_string(&chain(1).records[0]).unwrap();
+            let records = vec![one; n as usize].join(",");
+            let genesis = hex::encode([7u8; 64]);
+            format!(r#"{{"genesis":"{genesis}","records":[{records}],"v":1}}"#)
+        };
+        Chain::from_json(small(512).as_bytes()).unwrap();
+        let err = Chain::from_json(small(513).as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("too many records"), "{err}");
     }
 
     #[test]
