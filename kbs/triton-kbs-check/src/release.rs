@@ -107,7 +107,7 @@ fn steps(i: &Inputs<'_>, out: &mut Outcome) -> Result<(), String> {
     let genesis = record
         .verify(&expect, &roots)
         .map_err(|e| format!("genesis record: {e}"))?;
-    let floor = min_seal_tcb(genesis.product);
+    let floor = min_seal_tcb(genesis.product, genesis.cpu);
     if !genesis.tcb.meets(&floor) {
         return Err(format!(
             "genesis record: TCB {} is below the {} seal floor {floor}",

@@ -523,6 +523,15 @@ fn offer_request(offer: &Offer, fields: &ReportFields) -> Grant {
 fn the_compiled_build_follows_the_key_file_and_has_no_chip() {
     let build = Build::compiled("kbs-v0.0.0-dev").unwrap();
     assert_eq!(build.floors, triton_attest::tcb::FLOORS);
+    // The CPU model in the report selects the microcode floor within Genoa.
+    let genoa = |model| {
+        let cpu = Some(triton_attest::Cpu {
+            family: 0x19,
+            model,
+        });
+        build.floor(Product::Genoa, cpu).unwrap().microcode
+    };
+    assert_eq!((genoa(0x11), genoa(0xa0)), (88, 28));
     // Both states of the approval key constant are valid builds.
     match authority::APPROVAL_KEY {
         None => assert_eq!(build.descriptor.approval_key().unwrap(), None),

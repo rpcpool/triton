@@ -191,7 +191,7 @@ fn serve(
     }
     let me = boot::identity(reports.as_ref())?;
     // The product comes from the VCEK that chains to a pinned ASK.
-    let min_tcb = config::min_seal_tcb(reports.product());
+    let min_tcb = config::min_seal_tcb(reports.product(), me.cpu);
     // Host input: the transfer seal of a receiver and its chain. Only this chip and build open it.
     let adopt = handoff::adopt::read()?;
     let booted = match (&header, &adopt) {

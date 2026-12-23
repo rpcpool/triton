@@ -19,7 +19,7 @@ use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_
 use triton_attest::handoff::SuccessorEntry;
 use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
 use triton_attest::{
-    BindingDoc, Expectations, GenesisDoc, GenesisRecord, Product, Roots, Tcb, Verified,
+    BindingDoc, Cpu, Expectations, GenesisDoc, GenesisRecord, Product, Roots, Tcb, Verified,
     check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
 use x509_cert::Certificate;
@@ -305,10 +305,10 @@ impl Policy<'_> {
         }
     }
 
-    /// The TCB minimum for `product`: the shared floor, raised by the signed minimum of the
+    /// The TCB minimum for `product` on `cpu`: the shared floor, raised by the signed minimum of the
     /// product and by `--min-tcb`.
-    fn min_for(&self, product: Product) -> Tcb {
-        let mut min = (self.floor)(product);
+    fn min_for(&self, product: Product, cpu: Option<Cpu>) -> Tcb {
+        let mut min = (self.floor)(product).on_cpu(product, cpu);
         for (_, signed) in self.signed.iter().filter(|(p, _)| *p == product) {
             let raise = TcbRaise {
                 bootloader: Some(signed.bootloader),
@@ -326,7 +326,7 @@ impl Policy<'_> {
     fn check(&self, v: &Verified) -> anyhow::Result<()> {
         self.releases
             .check_product(&v.release, &v.measurement, v.product)?;
-        let min = self.min_for(v.product);
+        let min = self.min_for(v.product, v.cpu);
         ensure!(
             v.tcb.meets(&min),
             "the {} TCB {} is below the minimum {min}",
@@ -341,7 +341,7 @@ impl Policy<'_> {
     /// Checks one VM that held the identity before the live one: its TCB at the handoff meets
     /// the product's minimum.
     fn check_holder(&self, holder: &Holder<'_>) -> triton_attest::Result<()> {
-        let min = self.min_for(holder.product);
+        let min = self.min_for(holder.product, holder.cpu);
         if !holder.tcb.meets(&min) {
             return Err(triton_attest::Error::Handoff(format!(
                 "the {} TCB {} of {} is below the minimum {min}",
@@ -1276,6 +1276,7 @@ pub(crate) mod tests {
         let mut c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
         let verified = |c: &Checked| triton_attest::Verified {
             product: Product::Milan,
+            cpu: None,
             release: c.live[0].release.clone(),
             measurement: testing::ReportFields::default().measurement,
             policy: triton_attest::GuestPolicy(0x30000),
@@ -1390,6 +1391,7 @@ pub(crate) mod tests {
         };
         let v = triton_attest::Verified {
             product: Product::Milan,
+            cpu: None,
             release: c.live[0].release.clone(),
             measurement: testing::ReportFields::default().measurement,
             policy: triton_attest::GuestPolicy(0x30000),
@@ -1489,8 +1491,24 @@ pub(crate) mod tests {
         policy.floor = triton_attest::tcb::floor;
         policy.raise = TcbRaise::default();
         for p in Product::ALL {
-            assert_eq!(policy.min_for(p), triton_attest::tcb::floor(p), "{p}");
+            assert_eq!(policy.min_for(p, None), triton_attest::tcb::floor(p), "{p}");
         }
+        // Zen 4c has its own microcode floor, and `--min-tcb` still raises it.
+        let genoa = triton_attest::tcb::floor(Product::Genoa);
+        let zen4c = Some(Cpu {
+            family: 0x19,
+            model: 0xa0,
+        });
+        let min = policy.min_for(Product::Genoa, zen4c);
+        assert_eq!(
+            min,
+            Tcb {
+                microcode: 28,
+                ..genoa
+            }
+        );
+        policy.raise = parse_tcb_raise("ucode=31").unwrap();
+        assert_eq!(policy.min_for(Product::Genoa, zen4c).microcode, 31);
     }
 
     #[test]
@@ -1501,6 +1519,7 @@ pub(crate) mod tests {
             release: "kbs-v0.1.0",
             measurement: &measurement,
             product: Product::Milan,
+            cpu: None,
             tcb: testing::TCB,
         };
         let mut policy = Policy {

@@ -327,7 +327,7 @@ impl Station {
 
     /// The next boot opens the transfer seal only at or above the seal floor of this build.
     fn check_own_tcb(&self) -> std::result::Result<(), Refused> {
-        let floor = self.build.floor(self.product)?;
+        let floor = self.build.floor(self.product, self.identity.cpu)?;
         let own =
             Tcb::from_raw(self.identity.committed_tcb, self.identity.turin).map_err(failed)?;
         if !own.meets(&floor) {
@@ -358,6 +358,8 @@ impl Station {
         let sender_product = Vcek::from_der(&request.vcek)
             .and_then(|vcek| vcek.chain_to(&self.roots))
             .map_err(deny)?;
+        // `check_sender` verifies the signature of this report before it uses the floor.
+        let sender_cpu = Report::from_bytes(&request.report).map_err(deny)?.cpu();
         let mut senders = vec![self.identity.measurement];
         // A predecessor is listed per product, and the sender's VCEK names its product.
         let listed = self.build.predecessors.iter();
@@ -370,7 +372,7 @@ impl Station {
             measurement: self.identity.measurement,
             chip_id: self.chip_id,
             senders,
-            min_tcb: self.build.floor(sender_product)?,
+            min_tcb: self.build.floor(sender_product, sender_cpu)?,
         };
         let granted = Granted {
             record: request.record.clone(),
