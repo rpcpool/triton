@@ -7,7 +7,7 @@
 use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand_core::{OsRng, RngCore as _};
-use triton_attest::{Report, Tcb};
+use triton_attest::{Cpu, Report, Tcb};
 use zeroize::Zeroizing;
 
 use crate::snp::{DerivedKeySource, KeyRequest, ROOT_KEY_VCEK, SEAL_FIELDS};
@@ -135,6 +135,8 @@ pub struct Identity {
     pub committed_tcb: [u8; 8],
     /// Whether TCB values use the Turin layout.
     pub turin: bool,
+    /// The CPU in the report. It selects the TCB floor within a product.
+    pub cpu: Option<Cpu>,
 }
 
 impl Identity {
@@ -151,6 +153,7 @@ impl Identity {
             measurement: *report.measurement(),
             committed_tcb: report.committed_tcb_raw(),
             turin: report.turin_tcb_layout(),
+            cpu: report.cpu(),
         })
     }
 }

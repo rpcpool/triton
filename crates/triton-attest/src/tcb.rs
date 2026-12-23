@@ -25,6 +25,24 @@ pub fn floor(product: Product) -> Tcb {
         .expect("FLOORS has a row for every product")
 }
 
+/// The CPU family and model that a report names, with the extended fields applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cpu {
+    pub family: u8,
+    pub model: u8,
+}
+
+impl Cpu {
+    /// Zen 4c EPYC (family 19h, models A0h to AFh). Its VCEK chains to the Genoa ASK.
+    fn is_zen4c(self) -> bool {
+        self.family == 0x19 && (0xa0..=0xaf).contains(&self.model)
+    }
+}
+
+/// The Genoa microcode floor on Zen 4c: patch 0x0aa0021c, released with Genoa's 0x0a101158.
+/// Microcode SVNs count per CPU model, so the two are not comparable.
+pub const ZEN4C_MICROCODE: u8 = 28;
+
 /// The lowest TCB a guest may report to get KBS resources. It is separate from the seal floor.
 /// Turin: SEV FW 1.58.10, microcode 0x0b00217b. Genoa: SEV FW 1.58.04 (AMD-SB-3059).
 #[rustfmt::skip]
@@ -68,6 +86,17 @@ impl Tcb {
             && self.tee >= minimum.tee
             && self.snp >= minimum.snp
             && self.microcode >= minimum.microcode
+    }
+
+    /// This `product` floor on `cpu`. Without a CPU in the report, the floor stays as it is.
+    pub fn on_cpu(self, product: Product, cpu: Option<Cpu>) -> Tcb {
+        if product == Product::Genoa && cpu.is_some_and(Cpu::is_zen4c) {
+            return Tcb {
+                microcode: self.microcode.min(ZEN4C_MICROCODE),
+                ..self
+            };
+        }
+        self
     }
 
     /// The lower value of each component. `fmc` stays only when both have one.
@@ -189,6 +218,61 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn zen4c_has_its_own_microcode_floor() {
+        let on =
+            |product, family, model| floor(product).on_cpu(product, Some(Cpu { family, model }));
+        let genoa = floor(Product::Genoa);
+        assert_eq!(genoa.microcode, 88);
+        for model in [0xa0, 0xa2, 0xaf] {
+            let zen4c = on(Product::Genoa, 0x19, model);
+            assert_eq!(
+                zen4c,
+                Tcb {
+                    microcode: 28,
+                    ..genoa
+                },
+                "{model:#x}"
+            );
+            assert!(
+                !Tcb {
+                    microcode: 27,
+                    ..genoa
+                }
+                .meets(&zen4c)
+            );
+            assert!(
+                !Tcb {
+                    snp: genoa.snp - 1,
+                    ..zen4c
+                }
+                .meets(&zen4c)
+            );
+        }
+        // Genoa, the models next to the range, another family, and a report without a CPU.
+        for (family, model) in [(0x19, 0x11), (0x19, 0x9f), (0x19, 0xb0), (0x1a, 0xa0)] {
+            assert_eq!(
+                on(Product::Genoa, family, model),
+                genoa,
+                "{family:#x} {model:#x}"
+            );
+        }
+        assert_eq!(genoa.on_cpu(Product::Genoa, None), genoa);
+        for product in [Product::Milan, Product::Turin] {
+            assert_eq!(on(product, 0x19, 0xa0), floor(product), "{product}");
+        }
+        // It never raises a lower floor.
+        let low = Tcb {
+            microcode: 1,
+            ..genoa
+        };
+        let cpu = Some(Cpu {
+            family: 0x19,
+            model: 0xa0,
+        });
+        assert_eq!(low.on_cpu(Product::Genoa, cpu), low);
     }
 
     use super::*;
