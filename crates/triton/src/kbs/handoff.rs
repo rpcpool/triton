@@ -44,6 +44,9 @@ Without --grant the command runs every check, prints the plan and changes nothin
 it asks the sender for the grant. A grant cannot be taken back: the sender counts it for good and \
 gives no other for 120 seconds. A refused grant changes nothing.
 
+The receiver accepts one grant and then stops. A run that finds a saved grant in --out needs \
+--grant too before it asks the receiver to accept.
+
 Run the same command again after a failure. It continues from the files in --out.";
 
 #[derive(clap::Args)]
@@ -71,7 +74,8 @@ pub struct Args {
     /// The folder of this one handoff. It gets the grant and the adoption file.
     #[arg(long, value_name = "DIR")]
     out: PathBuf,
-    /// Ask the sender for the grant. This step cannot be taken back.
+    /// Ask the sender for the grant, or take the saved one, and ask the receiver to accept it.
+    /// This step cannot be taken back.
     #[arg(long)]
     grant: bool,
 }
@@ -841,6 +845,13 @@ async fn drive<P: Peers>(
                 )
             })?;
             out.push_str("grant        from the earlier run of this handoff\n");
+            if !args.grant {
+                out.push_str(
+                    "\nEvery check passed and nothing changed. To give the saved grant to the \
+                     receiver, run the command again with --grant.\n",
+                );
+                return Ok(out);
+            }
             saved
         }
         None if !args.grant => {
@@ -1127,9 +1138,26 @@ mod tests {
         bench.pair.fail_accept.set(Some(lost));
         bench.fails(true, "run the command again").await;
         assert!(!bench.out().join(ADOPT_FILE).exists());
-        // The saved grant stands for the flag, and the sender gives no second one.
-        bench.run(false).await.unwrap();
+        // The sender gives no second grant.
+        bench.run(true).await.unwrap();
         assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept", "accept"]);
+    }
+
+    #[tokio::test]
+    async fn a_saved_grant_without_the_flag_is_only_shown() {
+        let bench = Bench::new().await;
+        let lost = Failure::Unknown(anyhow::anyhow!("timeout"));
+        bench.pair.fail_accept.set(Some(lost));
+        bench.fails(true, "run the command again").await;
+        let text = bench.run(false).await.unwrap();
+        for want in ["generation   0 to 1", "earlier run", "nothing changed"] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept"]);
+        assert!(!bench.pair.accepted.get() && !bench.out().join(ADOPT_FILE).exists());
+        // A grant that this receiver cannot use is an error here too.
+        bench.pair.hpke.set(2);
+        bench.fails(false, "The grant is spent").await;
     }
 
     #[tokio::test]
@@ -1140,7 +1168,7 @@ mod tests {
         bench.fails(true, "run the command again").await;
         bench.net.down.set(true);
         bench.pair.down.set(true);
-        let text = bench.run(false).await.unwrap();
+        let text = bench.run(true).await.unwrap();
         assert!(text.contains("accepted the identity"), "{text}");
         let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
         assert_eq!(adopt.chain.records.len(), 1);

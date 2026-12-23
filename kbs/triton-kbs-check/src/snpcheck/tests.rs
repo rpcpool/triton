@@ -25,9 +25,19 @@ exit 1
 
 /// A launcher whose diagnostic runs reach the report when `$REPORT` names their QEMU. The
 /// measurement follows the command line of the image folder. The release run stops at the init.
+/// Another program holds port 444 of the host, which the launcher forwards by default.
 const LAUNCHER: &str = r#"#!/bin/sh
 image=$3
-for last; do :; done
+handoff=444
+while [ $# -gt 1 ]; do
+  if [ "$1" = --handoff-port ]; then handoff=$2; fi
+  last=$2
+  shift
+done
+if [ "$handoff" = 444 ]; then
+  echo 'qemu: -netdev user: Could not set up host forwarding rule' >&2
+  exit 1
+fi
 echo "triton-kbs-launch: image $image matches SHA256SUMS" >&2
 if [ -e "$image/release" ]; then
   echo 'triton-kbs-keyd: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off'
@@ -236,7 +246,7 @@ fn a_base_run_that_reaches_the_report_boots_again_and_with_the_b_command_line() 
     assert_eq!(lines.last().unwrap(), "VERDICT FAIL");
     let work = f.cfg.work.display();
     let argv = format!(
-        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --series a --cache {work}/kds-cache --memory 2048 --host-port 1 --bind 127.0.0.1 --qemu {} ",
+        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --series a --cache {work}/kds-cache --memory 2048 --host-port 1 --handoff-port 18444 --bind 127.0.0.1 --qemu {} ",
         f.cfg.launcher.display(),
         f.cfg.qemu.display()
     );
@@ -539,6 +549,7 @@ fn settings_come_from_the_environment() {
         (120, 300)
     );
     assert_eq!((cfg.debug_lines, cfg.port), (200, 18443));
+    assert_eq!(cfg.handoff_port, 18444);
     let cfg = Config::new(&paths, |name| {
         Some(
             match name {
@@ -548,6 +559,7 @@ fn settings_come_from_the_environment() {
                 "KBS_CHECK_DEBUGCON_LINES" => "3",
                 "KBS_CHECK_CERT_CACHE" => "/cache",
                 "KBS_CHECK_PORT" => "443",
+                "KBS_CHECK_HANDOFF_PORT" => "8444",
                 _ => return None,
             }
             .to_owned(),
@@ -563,6 +575,7 @@ fn settings_come_from_the_environment() {
         (7, 9)
     );
     assert_eq!((cfg.debug_lines, cfg.port), (3, 443));
+    assert_eq!(cfg.handoff_port, 8444);
     assert!(Config::new(&paths, |n| (n == "KBS_CHECK_PORT").then(|| "https".into())).is_err());
 }
 

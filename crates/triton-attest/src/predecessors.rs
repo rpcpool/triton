@@ -12,6 +12,8 @@ use crate::{Error, Result};
 
 /// The list format version.
 pub const VERSION: u32 = 1;
+/// The last release that cannot send the identity to a later one.
+const LAST_WITHOUT_HANDOFF: &str = "kbs-v0.2.3";
 /// The most releases in a list.
 pub const MAX_RELEASES: usize = 8;
 
@@ -129,10 +131,13 @@ impl Predecessors {
     }
 }
 
-/// The release that the list of `release` must name: the newest published stable release below it.
+/// The release that the list of `release` must name: the newest published stable release below
+/// it that can send the identity.
 pub fn required(release: &ReleaseTag, published: &[ReleaseTag]) -> Option<ReleaseTag> {
+    let last = ReleaseTag::parse(LAST_WITHOUT_HANDOFF).expect("the constant is a tag");
     published
         .iter()
+        .filter(|tag| tag.precedence(&last).is_gt())
         .filter(|tag| tag.is_stable() && tag.precedence(release).is_lt())
         .max_by(|a, b| a.precedence(b))
         .cloned()
@@ -217,5 +222,7 @@ mod tests {
         assert_eq!(name("kbs-v0.10.1").as_deref(), Some("kbs-v0.10.0"));
         assert_eq!(name("kbs-v0.10.0-rc.2").as_deref(), Some("kbs-v0.9.0"));
         assert_eq!(name("kbs-v0.2.2"), None);
+        // No release up to kbs-v0.2.3 is a predecessor.
+        assert_eq!(name("kbs-v0.3.0"), None);
     }
 }

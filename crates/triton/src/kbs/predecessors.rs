@@ -162,12 +162,17 @@ mod tests {
 
     #[test]
     fn the_list_names_the_newest_release_and_only_published_ones_below_the_tag() {
-        let json = include_str!("../../../../kbs/handoff/predecessors.json");
-        let named = Predecessors::parse(json).unwrap();
+        let newest = "kbs-v0.3.0";
+        let mut named = Predecessors::default();
+        let files = triton_attest::release::Measurements {
+            measurements: vec![[1; 48]],
+            policy: triton_attest::GuestPolicy(0x30000),
+        };
+        named
+            .add(&ReleaseTag::parse(newest).unwrap(), &files)
+            .unwrap();
         let published = |tags: &[&str]| tags.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>();
-        let listed: Vec<&str> = named.releases().collect();
-        let newest = *listed.last().unwrap();
-        check_names(&named, "kbs-v99.0.0", &published(&listed)).unwrap();
+        check_names(&named, "kbs-v99.0.0", &published(&[newest])).unwrap();
         let newer = published(&[newest, "kbs-v98.0.0"]);
         let err = check_names(&named, "kbs-v99.0.0", &newer).unwrap_err();
         assert!(err.to_string().contains("--from kbs-v98.0.0"), "{err}");
@@ -177,5 +182,14 @@ mod tests {
         let empty = Predecessors::default();
         assert!(check_names(&empty, "kbs-v99.0.0", &published(&[newest])).is_err());
         check_names(&empty, "kbs-v0.0.1", &published(&["kbs-v0.0.1"])).unwrap();
+        // The committed list passes for the first release that can hand over.
+        let json = include_str!("../../../../kbs/handoff/predecessors.json");
+        let committed = Predecessors::parse(json).unwrap();
+        check_names(
+            &committed,
+            newest,
+            &published(&["kbs-v0.2.2", "kbs-v0.2.3"]),
+        )
+        .unwrap();
     }
 }

@@ -916,7 +916,6 @@ fn the_build_compiles_the_committed_predecessors() {
     let list = triton_attest::predecessors::Predecessors::parse(committed).unwrap();
     let compiled = Build::compiled("kbs-v0.0.0-dev").unwrap().predecessors;
     assert_eq!(compiled, list.measurements());
-    assert!(!compiled.is_empty());
 }
 
 /// What a front serves over a real channel to `served`. Nothing answers behind its proxy.

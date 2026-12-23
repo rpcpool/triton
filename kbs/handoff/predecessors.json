@@ -1,10 +1,4 @@
 {
-  "predecessors": {
-    "kbs-v0.2.2": [
-      "06e2c1b85744af4258ff336d0b0534eb9f3b481b2ca8c0add96c492ef9a231b00b6532ac77d4ee550bfd68dd3dcb859b",
-      "0b61c6253b8ee022ebf94bcdde17909a912d2f3d3b41ed964bf3284931c3c8e864a7783d1f78eca3d09b1db24eb7b6ad",
-      "428c09dde8a9e8939d2c6c9e3dc46a8ce9daba7f9edb12744150a068c35fcb076bd22db4a40be20389745c21cfa769e5"
-    ]
-  },
+  "predecessors": {},
   "v": 1
 }
