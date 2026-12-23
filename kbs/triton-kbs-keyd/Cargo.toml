@@ -9,6 +9,9 @@ version = "0.1.0"
 [features]
 # Test images only: a fake PSP, test-signed reports and genesis at boot. The release image never enables it.
 insecure-test-boot = [
+    "dep:anyhow",
+    "dep:guest-crypto",
+    "dep:kbs-types",
     "dep:rustls",
     "dep:tokio-rustls",
     "dep:triton-kbs-front",
@@ -30,10 +33,14 @@ path = "src/main.rs"
 # The `zeroize` features wipe the AES round keys, the GHASH key and the hash states on drop.
 aes = { version = "0.8", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
+anyhow = { version = "1", optional = true }
 base64 = "0.22"
 ghash = { version = "0.5", features = ["zeroize"] }
+# Only the test boot decrypts a released value, with the code of the guest.
+guest-crypto = { package = "crypto", git = "https://github.com/confidential-containers/guest-components", rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a", optional = true }
 hex = "0.4"
 hkdf = "0.13"
+kbs-types = { version = "0.18", optional = true }
 p384 = { version = "0.14", features = ["ecdh", "ecdsa", "getrandom", "pem", "pkcs8"] }
 polyval = { version = "0.6", features = ["zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
