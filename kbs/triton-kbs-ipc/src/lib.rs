@@ -14,7 +14,7 @@ pub use channel::Channel;
 /// The protocol version in every frame.
 pub const VERSION: u8 = 1;
 /// The largest frame in either direction.
-pub const MAX_FRAME: usize = 64 * 1024;
+pub const MAX_FRAME: usize = 96 * 1024;
 /// The frame head: version, kind and id.
 pub const HEAD_LEN: usize = 6;
 
@@ -37,7 +37,7 @@ pub const MAX_ENTRY: usize = 16 * 1024;
 pub const MAX_APPROVAL: usize = 96;
 pub const MAX_SUMS: usize = relverify::MAX_SUMS;
 pub const MAX_BUNDLE: usize = relverify::MAX_BUNDLE;
-pub const MAX_MEASUREMENTS: usize = 4 * 1024;
+pub const MAX_MEASUREMENTS: usize = 32 * 1024;
 pub const MAX_RECORD: usize = 4 * 1024;
 pub const MAX_SEALED: usize = 1024;
 

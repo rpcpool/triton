@@ -20,7 +20,7 @@ use triton_attest::{
     verify_with_roots,
 };
 use triton_kbs_ipc::relverify::{Question, Verdict};
-use triton_kbs_ipc::{Grant, NONCE_LEN};
+use triton_kbs_ipc::{Grant, MAX_MEASUREMENTS, NONCE_LEN};
 
 use crate::front::Bucket;
 use crate::seal::{Identity, State};
@@ -39,6 +39,8 @@ pub const PAYLOAD_VERSION: u8 = 1;
 pub const MAX_NONCES: usize = 64;
 /// The shortest time between two grants.
 pub const GRANT_INTERVAL: Duration = Duration::from_secs(120);
+/// A grant request must carry every `measurements.json` that a build may publish.
+const _: () = assert!(MAX_MEASUREMENTS == triton_attest::release::MAX_MEASUREMENTS_LEN);
 
 /// The chips that may hold the identity under this build with no signature, by product.
 /// `kbs/handoff/chips.json` lists them: `{"chips":{"<product>":["<128 hex>",..]},"v":1}`.

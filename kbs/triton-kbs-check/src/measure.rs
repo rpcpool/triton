@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use triton_attest::measure::{Launch, launch_measurement_hex};
 use triton_attest::predecessors::Predecessors;
+use triton_attest::release::MAX_MEASUREMENTS_LEN;
 
 /// The fields of `launch.json` that enter the MEASUREMENT.
 #[derive(Deserialize)]
@@ -286,7 +287,15 @@ fn render(doc: &Document<'_>) -> Result<String, String> {
     if !text.is_ascii() {
         return Err("measurements.json must be ASCII".into());
     }
-    Ok(text + "\n")
+    let text = text + "\n";
+    if text.len() > MAX_MEASUREMENTS_LEN {
+        return Err(format!(
+            "measurements.json has {} bytes, and a handoff sender reads at most \
+             {MAX_MEASUREMENTS_LEN}: drop the oldest predecessors",
+            text.len()
+        ));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -365,6 +374,14 @@ mod tests {
             init: "clé", ..doc
         };
         assert!(render(&doc).is_err());
+        // A list that no sender would read fails the build.
+        let long = "0".repeat(MAX_MEASUREMENTS_LEN);
+        let doc = Document {
+            init: "triton-kbs-keyd",
+            predecessors: serde_json::json!({"kbs-v0.0.1": {"milan": long}}),
+            ..doc
+        };
+        assert!(render(&doc).unwrap_err().contains("drop the oldest"));
     }
 
     /// One `newc` entry, as `gen_init_cpio` writes it.
