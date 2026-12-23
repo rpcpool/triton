@@ -75,7 +75,7 @@ pub fn product_key(product: Product) -> &'static str {
     }
 }
 
-fn key_product(key: &str) -> Result<Product> {
+pub(crate) fn key_product(key: &str) -> Result<Product> {
     Product::ALL
         .into_iter()
         .find(|p| product_key(*p) == key)

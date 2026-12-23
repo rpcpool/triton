@@ -14,6 +14,7 @@ use triton_attest::handoff::{
     Offer, Record, RecordFrom, RecordTo, ReleaseTag, SEAL_INFO, SuccessorEntry, check_succession,
     product_key,
 };
+use triton_attest::predecessors::Predecessors;
 use triton_attest::{
     Allowlist, AllowlistEntry, Expectations, GuestPolicy, Product, Report, Roots, Tcb, Vcek,
     verify_with_roots,
@@ -80,47 +81,8 @@ pub fn parse_chips(json: &str) -> Result<Vec<(Product, [u8; 64])>> {
     Ok(chips)
 }
 
-/// The builds that may send the identity to this build, by product.
-/// `kbs/handoff/predecessors.json` lists their MEASUREMENTs:
-/// `{"predecessors":{"<product>":["<96 hex>",..]},"v":1}`.
+/// The releases that may send the identity to this build, as [`Predecessors`] reads them.
 const PREDECESSORS_JSON: &str = include_str!("../../handoff/predecessors.json");
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PredecessorsFile {
-    predecessors: std::collections::BTreeMap<String, Vec<String>>,
-    v: u32,
-}
-
-/// Parses a predecessor list file. A MEASUREMENT may appear once per product.
-pub fn parse_predecessors(json: &str) -> Result<Vec<(Product, [u8; 48])>> {
-    let bad = |m: &str| Error::Config(format!("predecessor list: {m}"));
-    let file: PredecessorsFile = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
-    if file.v != 1 {
-        return Err(bad("unknown version"));
-    }
-    let mut out = Vec::new();
-    for (key, list) in &file.predecessors {
-        let product = Product::ALL
-            .into_iter()
-            .find(|p| product_key(*p) == key)
-            .ok_or_else(|| bad("unknown product"))?;
-        for hex_measurement in list {
-            let mut measurement = [0u8; 48];
-            let lower = hex_measurement
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !lower || hex::decode_to_slice(hex_measurement, &mut measurement).is_err() {
-                return Err(bad("a MEASUREMENT is not 96 lowercase hex characters"));
-            }
-            if out.contains(&(product, measurement)) {
-                return Err(bad("a MEASUREMENT repeats"));
-            }
-            out.push((product, measurement));
-        }
-    }
-    Ok(out)
-}
 
 /// What the build compiles into its sender and its receiver: its tag, its authority, its chip
 /// list, its TCB floors and its predecessors.
@@ -143,7 +105,7 @@ impl Build {
             descriptor,
             chips: parse_chips(CHIPS_JSON)?,
             floors: triton_attest::tcb::FLOORS.to_vec(),
-            predecessors: parse_predecessors(PREDECESSORS_JSON)?,
+            predecessors: Predecessors::parse(PREDECESSORS_JSON)?.measurements()?,
         })
     }
 

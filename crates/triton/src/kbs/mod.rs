@@ -5,6 +5,7 @@ mod domain;
 pub mod entry;
 mod establish;
 mod http;
+mod predecessors;
 pub mod release;
 pub mod series;
 mod transit;
@@ -54,6 +55,9 @@ pub enum Command {
     /// Write and check a successor entry: the approval of an upgrade handoff.
     #[command(subcommand)]
     Entry(entry::Command),
+    /// Write and check the list of releases that may hand an identity over to the next KBS build.
+    #[command(subcommand)]
+    Predecessors(predecessors::Command),
     /// Build, sign and check the signed trust document.
     #[command(subcommand)]
     Trust(trust_tool::Command),
@@ -75,6 +79,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Verify(args) => verify::run(args).await,
         Command::Entry(command) => entry::run(command).await,
+        Command::Predecessors(command) => predecessors::run(command).await,
         Command::Trust(command) => trust_tool::run(command).await,
         Command::FetchRelease(args) => {
             let dir = release::dir_or_default(args.measurements.as_deref())?;

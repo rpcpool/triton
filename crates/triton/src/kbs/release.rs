@@ -272,14 +272,16 @@ fn open_lock(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("open {}", path.display()))
 }
 
-/// Reads and verifies the assets of `tag` from `dir/<tag>/`, for the check of a successor
-/// entry: the hash of the signed `SHA256SUMS` and the `measurements.json` that it lists.
-pub fn signed(
+/// The verified files of `tag` from `dir/<tag>/`. A release that is not there is fetched first.
+pub async fn signed_or_fetch(
     dir: &Path,
     tag: &str,
-    root: &TrustedRoot,
 ) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
-    Ok(load(dir, tag, root)?.signed)
+    if !complete(&dir.join(tag)) {
+        eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
+        fetch(dir, tag).await?;
+    }
+    Ok(load(dir, tag, &sigstore::trusted_root()?)?.signed)
 }
 
 /// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.

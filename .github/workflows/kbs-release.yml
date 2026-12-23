@@ -10,6 +10,7 @@ on:
       - .github/workflows/kbs-release.yml
       - .goreleaser.kbs.yaml
       - kbs/RELEASE
+      - kbs/handoff/**
       - kbs/release-artifacts.sh
       - kbs/release-notes.sh
   workflow_dispatch:
@@ -148,12 +149,53 @@ jobs:
           jq -e --arg v "$GORELEASER_CURRENT_TAG" --arg sha "$GITHUB_SHA" \
             '.tag == $v and .version == $v and .commit == $sha' dist/metadata.json
 
+  predecessors:
+    name: Check the predecessor list
+    # The build compiles the list in. Each MEASUREMENT must come from the signed files of a published release.
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - &install-protoc
+        name: Install protoc
+        # Keep the version and the hash in sync with test.yml.
+        env:
+          PROTOC_VERSION: "34.1"
+          PROTOC_SHA384: 633a023d2f1ef6b4eed7c546685840840900b11d8ebcb714f3ed2ee7704bd0016f4fdf4959a82f05bfa5cee1c302dcdc
+        run: |
+          set -euo pipefail
+          asset=protoc-$PROTOC_VERSION-linux-x86_64.zip
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
+          echo "$PROTOC_SHA384  $RUNNER_TEMP/$asset" | sha384sum -c -
+          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      - name: Compare the list with the signed files of its releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain || rustup toolchain install
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --json tagName \
+            --jq '[.[].tagName | select(startswith("kbs-v"))] | join(",")')
+          cargo build --locked --release -p triton
+          target/release/triton kbs predecessors check --release "$TAG" --published "$published" \
+            --measurements "$RUNNER_TEMP/kbs-releases"
+
   build:
     if: github.event_name != 'pull_request'
     name: Build ${{ matrix.leg }}
     # Two clean runners build every KBS part from source. They use no GitHub Actions cache and no artifact of the KBS workflow.
     # Unmodified nixpkgs packages and toolchains may come from cache.nixos.org.
-    needs: validate
+    needs: [validate, predecessors]
     runs-on: ubuntu-latest
     timeout-minutes: 330
     permissions:
@@ -656,18 +698,7 @@ jobs:
           name: kbs-release-signed
           path: release
 
-      - name: Install protoc
-        # Keep the version and the hash in sync with test.yml.
-        env:
-          PROTOC_VERSION: "34.1"
-          PROTOC_SHA384: 633a023d2f1ef6b4eed7c546685840840900b11d8ebcb714f3ed2ee7704bd0016f4fdf4959a82f05bfa5cee1c302dcdc
-        run: |
-          set -euo pipefail
-          asset=protoc-$PROTOC_VERSION-linux-x86_64.zip
-          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
-          echo "$PROTOC_SHA384  $RUNNER_TEMP/$asset" | sha384sum -c -
-          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/protoc"
-          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+      - *install-protoc
 
       - name: Read the signed files back with the CLI of this commit
         run: |

@@ -850,38 +850,15 @@ fn the_adoption_file_is_parsed_strictly() {
     assert!(Adopt::encode(&[0; 1024], &adopt.chain).is_err());
 }
 
+/// The committed list is part of the measured build, and each product of a listed release sends.
 #[test]
-fn the_predecessor_list_is_parsed_strictly() {
-    let m = "ab".repeat(48);
-    let good = format!(r#"{{"predecessors":{{"milan":["{m}"]}},"v":1}}"#);
-    assert_eq!(
-        parse_predecessors(&good).unwrap(),
-        [(Product::Milan, [0xab; 48])]
-    );
-    assert!(
-        parse_predecessors(r#"{"predecessors":{},"v":1}"#)
-            .unwrap()
-            .is_empty()
-    );
-    for bad in [
-        format!(r#"{{"predecessors":{{"milan":["{m}","{m}"]}},"v":1}}"#),
-        format!(r#"{{"predecessors":{{"zen9":["{m}"]}},"v":1}}"#),
-        format!(
-            r#"{{"predecessors":{{"milan":["{}"]}},"v":1}}"#,
-            m.to_uppercase()
-        ),
-        format!(r#"{{"predecessors":{{"milan":["{}"]}},"v":1}}"#, &m[2..]),
-        r#"{"predecessors":{},"v":2}"#.to_owned(),
-        r#"{"predecessors":{},"v":1,"x":1}"#.to_owned(),
-    ] {
-        assert!(parse_predecessors(&bad).is_err(), "{bad}");
-    }
-    assert!(
-        Build::compiled("kbs-v0.0.0-dev")
-            .unwrap()
-            .predecessors
-            .is_empty()
-    );
+fn the_build_compiles_the_committed_predecessors() {
+    let committed = include_str!("../../../../handoff/predecessors.json");
+    let list = triton_attest::predecessors::Predecessors::parse(committed).unwrap();
+    let compiled = Build::compiled("kbs-v0.0.0-dev").unwrap().predecessors;
+    assert_eq!(compiled, list.measurements().unwrap());
+    assert!(compiled.iter().any(|(p, _)| *p == Product::Genoa));
+    assert!(compiled.iter().any(|(p, _)| *p == Product::Turin));
 }
 
 /// The routes of a front over a real channel to `served`.

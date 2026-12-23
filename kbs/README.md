@@ -74,12 +74,20 @@ The driver relays four messages: the sender's nonce, the receiver's offer, the s
 
 The host supplies the sender address and the genesis id. The receiver trusts neither: it checks the sender's report, chip, TCB floor and build, and it checks that the received TMK derives the keys of the genesis record.
 
+### Lists in the build
+
+- `kbs/handoff/predecessors.json` lists the releases that may send an identity to this build, with every MEASUREMENT that each one published. A receiver takes a sender of another release only when the list holds its MEASUREMENT for its CPU generation.
+- `triton kbs predecessors write --from kbs-v0.2.3` writes the list from the signed files of the named releases. Repeat `--from` for more releases.
+- The release workflow runs `triton kbs predecessors check` before it builds. The list must equal the signed files of its releases, and it must name the newest stable release below the tag.
+- `measurements.json` repeats the list, so the signed release files show which releases can hand over to it.
+- `kbs/handoff/chips.json` stays empty. Chips belong to a deployment, so the approved successor entry names them.
+
 ## Release tag
 
 `kbs/RELEASE` holds the tag of the next release. The Nix build compiles it into every binary that has no test or diagnostic feature, so the MEASUREMENT binds the tag. A build outside Nix calls itself `kbs-v0.0.0-dev`.
 
 - A release candidate and its stable release are two builds with two MEASUREMENTs. Each one needs its own tag in `kbs/RELEASE`.
-- To release, merge a change that sets `kbs/RELEASE` to the tag. Push a signed annotated tag of that name on the tip of main.
+- To release, merge a change that sets `kbs/RELEASE` to the tag and refreshes the predecessor list. Push a signed annotated tag of that name on the tip of main.
 - The release workflow checks the tag against `kbs/RELEASE`. Pull requests and manual runs create this tag only in the runner checkout.
 - Each run creates a local numeric tag at the same commit for GoReleaser. For example, `kbs-v0.2.2` yields `0.2.2`. GoReleaser validates that tag and writes it to its metadata. Its asset names are fixed. The measured binaries, image tags and release notes use the full KBS tag.
 - Pull requests run GoReleaser on sample assets to check the tag, package metadata, filenames and checksums. They skip the Nix build hook.
