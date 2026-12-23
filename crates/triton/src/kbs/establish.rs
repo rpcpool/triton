@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use triton_attest::authority::Descriptor;
-use triton_attest::handoff::ReleaseTag;
+use triton_attest::handoff::chain::Chain;
 use triton_attest::{Allowlist, GenesisRecord, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
@@ -118,29 +118,24 @@ fn release_failure(tag: &str) -> String {
     )
 }
 
-/// The most releases that one series may name. Each one costs reads before any signature check.
-const MAX_RELEASES: usize = 16;
-
-/// The release tags that the KBS names: the genesis release, each successor in its chain, then
-/// `next`. More than [`MAX_RELEASES`] are an error.
-pub(super) fn releases_with(
+/// The release tags that the KBS names: the genesis release, then each successor in its chain.
+/// The approval of every successor verifies first, so a server cannot make up tags to read.
+fn named_releases(
     genesis: &GenesisRecord,
     handoffs: &[u8],
-    next: Option<&ReleaseTag>,
+    authorities: &[Descriptor],
 ) -> anyhow::Result<Vec<String>> {
+    let chain = Chain::from_json(handoffs).context("parse the handoff chain")?;
     let mut tags = vec![genesis.doc.release.clone()];
-    let successors = verify::entry_releases(handoffs)?;
-    for tag in successors.into_iter().chain(next.map(ToString::to_string)) {
+    for release in chain
+        .approved_releases(&genesis.doc, authorities)
+        .context("check the approvals in the handoff chain")?
+    {
+        let tag = release.to_string();
         if !tags.contains(&tag) {
             tags.push(tag);
         }
     }
-    anyhow::ensure!(
-        tags.len() <= MAX_RELEASES,
-        "{} releases in the genesis record and the handoff chain of this KBS, and this triton \
-         reads at most {MAX_RELEASES}",
-        tags.len()
-    );
     Ok(tags)
 }
 
@@ -150,12 +145,13 @@ pub(super) fn releases_with(
 async fn accepted(
     session: &mut Session,
     only: &[String],
+    authorities: &[Descriptor],
     net: &impl Net,
     advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<(Allowlist, GenesisRecord, [u8; 32])> {
     advance(Stage::ReleaseNames);
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
-    let tags = releases_with(&record, &session.handoffs, None)?;
+    let tags = named_releases(&record, &session.handoffs, authorities)?;
     if let Some(tag) = tags.iter().find(|t| !only.is_empty() && !only.contains(t)) {
         bail!(
             "this KBS names the release {tag}, and --release accepts only {}",
@@ -242,8 +238,14 @@ pub(super) async fn run_session(
     let mut session = net.session(&url).await?;
     advance(Stage::TlsHostname);
     verify::check_host(&url, &session.leaves)?;
-    let (releases, record, genesis_sums) =
-        accepted(&mut session, &args.releases, net, advance).await?;
+    let (releases, record, genesis_sums) = accepted(
+        &mut session,
+        &args.releases,
+        &ground.authorities,
+        net,
+        advance,
+    )
+    .await?;
     let kds = match record.vcek {
         Some(_) => None,
         None => {
@@ -314,7 +316,7 @@ pub(super) mod tests {
     use p384::pkcs8::EncodePublicKey as _;
     use triton_attest::authority::{self, Descriptor};
     use triton_attest::handoff::chain::{Chain, Link};
-    use triton_attest::handoff::{Record, RecordFrom, RecordTo, SuccessorEntry};
+    use triton_attest::handoff::{Record, RecordFrom, RecordTo, ReleaseTag, SuccessorEntry};
     use triton_attest::release::Measurements;
     use triton_attest::{GuestPolicy, Verified, testing};
 
@@ -454,7 +456,7 @@ pub(super) mod tests {
         only: &[String],
         net: &Fake,
     ) -> anyhow::Result<Allowlist> {
-        accepted(session, only, net, &mut |_| {})
+        accepted(session, only, &known_with_approval(), net, &mut |_| {})
             .await
             .map(|(releases, ..)| releases)
     }
@@ -778,15 +780,26 @@ pub(super) mod tests {
         )
     }
 
-    /// A series whose genesis ran kbs-v0.1.0 under the authority of [`approval`], and that one
-    /// approved handoff moved to kbs-v0.2.0 on the same chip.
+    /// A series whose genesis ran kbs-v0.1.0 under the authority of [`approval`], and that
+    /// approved handoffs moved to later releases on the same chip.
     struct Upgraded {
         session: Session,
         record: GenesisRecord,
         genesis: Verified,
     }
 
+    /// One handoff to kbs-v0.2.0.
     fn upgraded() -> Upgraded {
+        upgraded_times(1)
+    }
+
+    /// The tag and the MEASUREMENT byte of successor `i`, from 0.
+    fn successor(i: u8) -> (String, u8) {
+        (format!("kbs-v0.2.{i}"), 0x22 + i)
+    }
+
+    /// `count` handoffs, each to the next [`successor`].
+    fn upgraded_times(count: u8) -> Upgraded {
         let (key, descriptor) = approval();
         let authority = hex::encode(descriptor.hash().unwrap());
         let mut doc = GenesisRecord::from_json(GENESIS).unwrap().doc;
@@ -805,47 +818,52 @@ pub(super) mod tests {
             vcek: Some(testing::VCEK_DER.to_vec()),
         };
         let chip = testing::chip_id();
-        let entry = SuccessorEntry {
-            genesis_id: doc.genesis_id.clone(),
-            release: ReleaseTag::parse(V2).unwrap(),
-            measurement: [0x22; 48],
-            policy: POLICY,
-        };
-        let signature: p384::ecdsa::Signature = key.sign(&entry.approval_message().unwrap());
-        let handoff = Record {
-            ca_epoch: 0,
-            entry: hex::encode(entry.hash().unwrap()),
-            from: RecordFrom {
-                chip_id: hex::encode(chip),
-                measurement: "11".repeat(48),
-                release: V1.into(),
-            },
-            generation: 1,
-            genesis: hex::encode(genesis_hash),
-            grants: 1,
-            parent: hex::encode(genesis_hash),
-            to: RecordTo {
-                chip_id: hex::encode(chip),
-                handoff_authority: authority,
-                hpke_pub: "AAECAwQF".into(),
-                measurement: "22".repeat(48),
-                release: V2.into(),
-            },
-            v: 1,
-        };
-        let link = Link {
-            accept_report: report(handoff.accept_report_data().unwrap(), 0x22),
-            accept_vcek: testing::VCEK_DER.to_vec(),
-            approval: signature.normalize_s().to_bytes().to_vec(),
-            entry: entry.canonical_json().unwrap(),
-            record: handoff.canonical_json().unwrap(),
-            report: report(handoff.grant_report_data().unwrap(), 0x11),
-            vcek: testing::VCEK_DER.to_vec(),
-        };
-        let chain = Chain {
+        let mut chain = Chain {
             genesis: genesis_hash,
-            records: vec![link],
+            records: Vec::new(),
         };
+        let (mut from, mut head) = ((V1.to_owned(), 0x11), genesis_hash);
+        for i in 0..count {
+            let to = successor(i);
+            let entry = SuccessorEntry {
+                genesis_id: doc.genesis_id.clone(),
+                release: ReleaseTag::parse(&to.0).unwrap(),
+                measurement: [to.1; 48],
+                policy: POLICY,
+            };
+            let signature: p384::ecdsa::Signature = key.sign(&entry.approval_message().unwrap());
+            let handoff = Record {
+                ca_epoch: 0,
+                entry: hex::encode(entry.hash().unwrap()),
+                from: RecordFrom {
+                    chip_id: hex::encode(chip),
+                    measurement: hex::encode([from.1; 48]),
+                    release: from.0,
+                },
+                generation: u64::from(i) + 1,
+                genesis: hex::encode(genesis_hash),
+                grants: u64::from(i) + 1,
+                parent: hex::encode(head),
+                to: RecordTo {
+                    chip_id: hex::encode(chip),
+                    handoff_authority: authority.clone(),
+                    hpke_pub: "AAECAwQF".into(),
+                    measurement: hex::encode([to.1; 48]),
+                    release: to.0.clone(),
+                },
+                v: 1,
+            };
+            chain.records.push(Link {
+                accept_report: report(handoff.accept_report_data().unwrap(), to.1),
+                accept_vcek: testing::VCEK_DER.to_vec(),
+                approval: signature.normalize_s().to_bytes().to_vec(),
+                entry: entry.canonical_json().unwrap(),
+                record: handoff.canonical_json().unwrap(),
+                report: report(handoff.grant_report_data().unwrap(), from.1),
+                vcek: testing::VCEK_DER.to_vec(),
+            });
+            (from, head) = (to, handoff.hash().unwrap());
+        }
         let mut session = session(&record.to_json().unwrap(), &[]);
         session.handoffs = chain.to_json().unwrap();
         let genesis = Verified {
@@ -948,47 +966,81 @@ pub(super) mod tests {
         assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
     }
 
-    /// The session of [`upgraded`] with a chain whose entries name `count` successor releases.
-    pub(in crate::kbs) fn naming(count: usize) -> Session {
-        let mut session = upgraded().session;
-        let mut chain = Chain::from_json(&session.handoffs).unwrap();
-        let link = chain.records[0].clone();
-        let entry = SuccessorEntry::from_canonical_json(&link.entry).unwrap();
-        chain.records = (0..count)
-            .map(|i| {
-                let mut entry = entry.clone();
-                entry.release = ReleaseTag::parse(&format!("kbs-v0.2.{i}")).unwrap();
-                Link {
-                    entry: entry.canonical_json().unwrap(),
-                    ..link.clone()
-                }
-            })
+    #[tokio::test]
+    async fn a_chain_may_name_any_number_of_approved_releases() {
+        const COUNT: u8 = 40;
+        let mut u = upgraded_times(COUNT);
+        let named: Vec<_> = std::iter::once((V1.to_owned(), 0x11))
+            .chain((0..COUNT).map(successor))
             .collect();
-        session.handoffs = chain.to_json().unwrap();
-        session
+        let served: Vec<_> = named.iter().map(|(tag, m)| (tag.as_str(), *m)).collect();
+        let net = Fake::with(u.session.clone(), &served);
+        let releases = accepted_fixture(&mut u.session, &[], &net).await.unwrap();
+        let read: Vec<_> = named.iter().map(|(t, _)| format!("release {t}")).collect();
+        assert_eq!(net.calls(), read);
+        let end = walk_upgraded(&u, &releases, &known_with_approval()).unwrap();
+        assert_eq!(end.generation, u64::from(COUNT));
+        assert_eq!(end.release, successor(COUNT - 1).0);
+    }
+
+    /// The refusal of the chain of `u` after `edit`, which must come before any release read.
+    async fn refused_unread(mut u: Upgraded, edit: impl FnOnce(&mut Chain)) -> String {
+        let mut chain = Chain::from_json(&u.session.handoffs).unwrap();
+        edit(&mut chain);
+        u.session.handoffs = chain.to_json().unwrap();
+        let net = Fake::with(u.session.clone(), &[(V1, 0x11), (V2, 0x22)]);
+        let err = accepted_fixture(&mut u.session, &[], &net)
+            .await
+            .unwrap_err();
+        assert!(net.calls().is_empty(), "{:?}", net.calls());
+        format!("{err:#}")
+    }
+
+    /// Changes the entry of the first link and points its record at the new entry.
+    fn edit_entry(chain: &mut Chain, edit: impl FnOnce(&mut SuccessorEntry)) {
+        let link = &mut chain.records[0];
+        let mut entry = SuccessorEntry::from_canonical_json(&link.entry).unwrap();
+        edit(&mut entry);
+        let mut record = link.record().unwrap();
+        record.entry = hex::encode(entry.hash().unwrap());
+        link.entry = entry.canonical_json().unwrap();
+        link.record = record.canonical_json().unwrap();
     }
 
     #[tokio::test]
-    async fn a_chain_that_names_too_many_releases_gets_no_release_read() {
-        // The genesis release and 15 successors are read.
-        let mut session = naming(MAX_RELEASES - 1);
-        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
-        let err = accepted_fixture(&mut session, &[], &net).await.unwrap_err();
-        assert!(err.to_string().contains("KBS release kbs-v0.2.0"), "{err}");
-        assert_eq!(
-            net.calls(),
-            [format!("release {V1}"), "release kbs-v0.2.0".to_owned()]
+    async fn a_release_without_a_valid_approval_is_never_read() {
+        // A server names a release that the approval key did not sign for.
+        let err = refused_unread(upgraded(), |c| {
+            edit_entry(c, |e| e.release = ReleaseTag::parse("kbs-v9.9.9").unwrap());
+        })
+        .await;
+        assert!(err.contains("approval signature does not verify"), "{err}");
+        // It takes the approved entry of another identity.
+        let err = refused_unread(upgraded(), |c| {
+            edit_entry(c, |e| e.genesis_id = "ab".repeat(16));
+        })
+        .await;
+        assert!(err.contains("the entry names another identity"), "{err}");
+        // It names a sender authority that this build does not know.
+        let err = refused_unread(upgraded_times(2), |c| {
+            let mut first = c.records[0].record().unwrap();
+            first.to.handoff_authority = "ab".repeat(64);
+            c.records[0].record = first.canonical_json().unwrap();
+            let mut second = c.records[1].record().unwrap();
+            second.parent = hex::encode(first.hash().unwrap());
+            c.records[1].record = second.canonical_json().unwrap();
+        })
+        .await;
+        assert!(
+            err.contains("record 1: the sender's handoff authority is unknown"),
+            "{err}"
         );
-        // One more stops the run before any read.
-        let mut session = naming(MAX_RELEASES);
-        let net = Fake::with(session.clone(), &[(V1, 0x11)]);
-        let err = accepted_fixture(&mut session, &[], &net).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "17 releases in the genesis record and the handoff chain of this KBS, and this \
-             triton reads at most 16"
-        );
-        assert!(net.calls().is_empty());
+        // It serves the chain of another genesis.
+        let err = refused_unread(upgraded(), |c| c.genesis = [7; 64]).await;
+        assert!(err.contains("the chain starts at another genesis"), "{err}");
+        // It joins links that do not follow each other.
+        let err = refused_unread(upgraded_times(2), |c| c.records.swap(0, 1)).await;
+        assert!(err.contains("record 0 has generation 2"), "{err}");
     }
 
     #[test]

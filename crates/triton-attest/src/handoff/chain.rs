@@ -127,6 +127,38 @@ impl Link {
     }
 }
 
+/// The entry of upgrade record `i`, once it names `genesis_id` and its approval verifies under
+/// `authority`, the handoff authority of the sender. `known` holds the descriptors to search.
+fn approved_entry(
+    i: usize,
+    link: &Link,
+    genesis_id: &str,
+    authority: &str,
+    known: &[Descriptor],
+) -> Result<SuccessorEntry> {
+    let fail = |m: &str| bad(format!("record {i}: {m}"));
+    let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
+    if entry.genesis_id != genesis_id {
+        return fail("the entry names another identity");
+    }
+    let mut found = None;
+    for d in known {
+        if hex::encode(d.hash()?) == authority {
+            found = Some(d);
+        }
+    }
+    let Some(descriptor) = found else {
+        return fail("the sender's handoff authority is unknown to this verifier");
+    };
+    let Some(key) = descriptor.approval_key()? else {
+        return fail("the sender's handoff authority has no approval key");
+    };
+    entry
+        .verify_approval(&key.key()?, &link.approval)
+        .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
+    Ok(entry)
+}
+
 /// A report whose VCEK chains to `roots` and signs it, from a confidential VMPL 0 guest.
 fn attested(report: &[u8], vcek: &[u8], roots: &Roots) -> Result<(Report, Product)> {
     let report = Report::from_bytes(report)?;
@@ -301,23 +333,8 @@ impl Walk<'_> {
         to_policy: GuestPolicy,
     ) -> Result<GuestPolicy> {
         let fail = |m: &str| bad(format!("record {i}: {m}"));
-        let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
-        if entry.genesis_id != self.genesis.genesis_id {
-            return fail("the entry names another identity");
-        }
-        let mut known = None;
-        for d in self.authorities {
-            if hex::encode(d.hash()?) == authority {
-                known = Some(d);
-            }
-        }
-        let Some(descriptor) = known else {
-            return fail("the sender's handoff authority is unknown to this verifier");
-        };
-        let Some(key) = descriptor.approval_key()? else {
-            return fail("the sender's handoff authority has no approval key");
-        };
-        entry.verify_approval(&key.key()?, &link.approval)?;
+        let genesis_id = &self.genesis.genesis_id;
+        let entry = approved_entry(i, link, genesis_id, authority, self.authorities)?;
         if entry.release.as_str() != record.to.release {
             return fail("the entry names another release than the receiver");
         }
@@ -443,6 +460,28 @@ impl Chain {
             records.push(record);
         }
         Ok(records)
+    }
+
+    /// The releases that the upgrades of this chain name, in order, each under an approval that
+    /// verifies. It needs no release files. It checks no report, so the chain proves nothing else.
+    pub fn approved_releases(
+        &self,
+        genesis: &GenesisDoc,
+        authorities: &[Descriptor],
+    ) -> Result<Vec<ReleaseTag>> {
+        if self.genesis != genesis.hash()? {
+            return bad("the chain starts at another genesis");
+        }
+        let mut authority = genesis.handoff_authority.clone();
+        let mut releases = Vec::new();
+        for (i, (link, record)) in self.records.iter().zip(self.linked()?).enumerate() {
+            if !record.entry.is_empty() {
+                let id = &genesis.genesis_id;
+                releases.push(approved_entry(i, link, id, &authority, authorities)?.release);
+            }
+            authority = record.to.handoff_authority;
+        }
+        Ok(releases)
     }
 
     /// The chain head after [`Chain::linked`]: the hash of the last record, or the genesis hash.
