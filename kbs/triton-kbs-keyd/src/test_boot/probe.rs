@@ -178,8 +178,9 @@ pub fn serve_and_probe(
             called.notify_one();
         }
     }));
-    let link = Arc::new(Link::bind(config::LISTEN, Arc::new(context))?);
-    // The probe child under the front's identity gets the same listener and its own budget.
+    let (public, handoff) = (config::LISTEN, config::HANDOFF_LISTEN);
+    let link = Arc::new(Link::bind(public, handoff, Arc::new(context))?);
+    // The probe child under the front's identity gets the same listeners and its own budget.
     let probe_context = Context::new(
         issuer(&keys)?,
         reports,
@@ -188,7 +189,7 @@ pub fn serve_and_probe(
         super::confined::PROBE_LIMITS,
     );
     let probe_link = Arc::new(link.with_context(Arc::new(probe_context))?);
-    let port = link.local_addr()?.port();
+    let port = port_of(public)?;
     let services = supervise::link_front(services, link)?;
     // The probes connect as a client does, which no key holder thread may. So they run on a
     // thread that starts before this one enters the key holder filter.
@@ -339,6 +340,7 @@ async fn probe(
     let host = config::server_names(&record.doc.series)?;
     let host = host.audience()?;
     let client = Client::new(port, ca, host)?;
+    let internal = Client::new(port_of(config::HANDOFF_LISTEN)?, ca, host)?;
     let started = Instant::now();
     let auth = loop {
         let response = client.tls("POST", "/kbs/v0/auth", &[], AUTH_BODY).await;
@@ -446,7 +448,7 @@ async fn probe(
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
     super::handoff::verifier_probe(verifier).await?;
-    super::handoff::probe(&client, record).await?;
+    super::handoff::probe(&client, &internal, record).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -1327,6 +1329,14 @@ impl Response {
     }
 }
 
+/// The port of a compiled listener address.
+fn port_of(address: &str) -> Result<u16> {
+    let address: std::net::SocketAddr = address
+        .parse()
+        .map_err(|e| Error::Supervise(format!("test probe: {address}: {e}")))?;
+    Ok(address.port())
+}
+
 pub(super) struct Client {
     port: u16,
     /// The name that the leaf must carry: the host of this series.
@@ -1352,7 +1362,7 @@ impl Client {
         })
     }
 
-    /// One request over TLS to the public listener, checked against the KBS CA.
+    /// One request over TLS to the listener of this client, checked against the KBS CA.
     pub(super) async fn tls(
         &self,
         method: &str,

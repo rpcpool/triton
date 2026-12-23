@@ -1,5 +1,5 @@
 //! INSECURE TEST BUILD only: the release verifier under its sandbox, and a handoff through the
-//! public listener with the reference receiver.
+//! handoff listener with the reference receiver.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,6 +13,7 @@ use triton_kbs_front::evidence::EvidenceResponse;
 use triton_kbs_front::handoff::{
     GRANT_PATH, GrantRequest, GrantResponse, NONCE_PATH, NonceResponse,
 };
+use triton_kbs_front::receive::{ACCEPT_PATH, OFFER_PATH};
 use triton_kbs_ipc::Grant;
 use triton_kbs_ipc::relverify::{Question, Verdict};
 
@@ -290,21 +291,32 @@ async fn unsigned_upgrade(client: &Client, record: &GenesisRecord) -> Result<Gra
     })
 }
 
-/// Moves the identity to a receiver of the same build through the public listener, and checks
-/// that an upgrade without signatures and a replay get nothing.
-pub async fn probe(client: &Client, record: &GenesisRecord) -> Result<()> {
+/// Moves the identity to a receiver of the same build through `handoff`, and checks that an
+/// upgrade without signatures, a replay and the public listener give nothing.
+pub async fn probe(client: &Client, handoff: &Client, record: &GenesisRecord) -> Result<()> {
     let (before, old_leaf) = binding(client).await?;
 
-    let upgrade = unsigned_upgrade(client, record).await?;
-    let answer = post(client, &upgrade).await?;
+    let upgrade = unsigned_upgrade(handoff, record).await?;
+    let answer = post(handoff, &upgrade).await?;
     if answer.status != 403 || !answer.body.is_empty() {
         return Err(bad(format!("an unsigned upgrade got {}", answer.status)));
     }
     console!("triton-kbs-keyd: test: handoff: an upgrade without signatures refused 403");
 
     let own = testing::ReportFields::default().measurement;
-    let (receiver, request) = receiver(client, record, RELEASE, own).await?;
-    let answer = post(client, &request).await?;
+    let (receiver, request) = receiver(handoff, record, RELEASE, own).await?;
+    // The request that gets the grant below gets nothing on the public listener.
+    let public = [
+        client.tls("GET", NONCE_PATH, &[], "").await?.status,
+        client.tls("GET", OFFER_PATH, &[], "").await?.status,
+        client.tls("POST", ACCEPT_PATH, &[], "").await?.status,
+        post(client, &request).await?.status,
+    ];
+    if public != [404; 4] {
+        return Err(bad(format!("the public listener answered {public:?}")));
+    }
+    console!("triton-kbs-keyd: test: handoff: the public listener answers 404 on every path");
+    let answer = post(handoff, &request).await?;
     if answer.status != 200 {
         return Err(bad(format!("the same-build grant got {}", answer.status)));
     }
@@ -339,11 +351,11 @@ pub async fn probe(client: &Client, record: &GenesisRecord) -> Result<()> {
     );
 
     // The same request again: its nonce is used up.
-    let replay = post(client, &request).await;
+    let replay = post(handoff, &request).await;
     if !matches!(&replay, Ok(answer) if answer.status == 403) {
         // The front may stop between the two requests. A new front refuses the replay too.
         sleep(Duration::from_secs(3)).await;
-        let again = post(client, &request).await?;
+        let again = post(handoff, &request).await?;
         if again.status != 403 {
             return Err(bad(format!("a replayed request got {}", again.status)));
         }

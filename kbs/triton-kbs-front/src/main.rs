@@ -45,6 +45,15 @@ mod linux {
         }
     }
 
+    /// The bound listener of an argument.
+    fn listening(arg: Option<String>) -> Result<std::net::TcpListener> {
+        let fd = take(arg, libc::AF_INET, libc::SOCK_STREAM)?;
+        if option(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::SO_ACCEPTCONN)? != 1 {
+            return Err(Error::Usage);
+        }
+        Ok(fd.into())
+    }
+
     /// A broken channel ends the process. The key holder starts a new front with a new channel.
     fn stop(e: &Error) {
         console!("triton-kbs-front: stopped: {e}");
@@ -80,18 +89,14 @@ mod linux {
     pub fn run() -> Result<std::convert::Infallible> {
         let mut args = std::env::args().skip(1);
         let channel = take(args.next(), libc::AF_UNIX, libc::SOCK_SEQPACKET)?;
-        let listener = take(args.next(), libc::AF_INET, libc::SOCK_STREAM)?;
-        let receive = match args.next().as_deref() {
-            None => false,
-            Some(triton_kbs_ipc::RECEIVE_ARG) => true,
-            Some(_) => return Err(Error::Usage),
+        // An identity has the public listener and the handoff listener. A receiver has the second.
+        let first = listening(args.next())?;
+        let (public, handoff) = match args.next() {
+            Some(arg) if arg == triton_kbs_ipc::RECEIVE_ARG => (None, first),
+            second => (Some(first), listening(second)?),
         };
-        if args.next().is_some()
-            || option(
-                std::os::fd::AsRawFd::as_raw_fd(&listener),
-                libc::SO_ACCEPTCONN,
-            )? != 1
-        {
+        let receive = public.is_none();
+        if args.next().is_some() {
             return Err(Error::Usage);
         }
         // No core dump and no /proc/<pid>/mem for another process of this identity.
@@ -110,12 +115,15 @@ mod linux {
         } else {
             triton_kbs_front::prepare(keyd, upstreams, after_grant)?
         };
-        let listener = std::net::TcpListener::from(listener);
         let io = |e| Error::Io("listener".into(), e);
-        listener.set_nonblocking(true).map_err(io)?;
         let runtime = tokio::runtime::Runtime::new().map_err(|e| Error::Io("runtime".into(), e))?;
         runtime.block_on(async {
-            let listener = tokio::net::TcpListener::from_std(listener).map_err(io)?;
+            let open = |listener: std::net::TcpListener| {
+                listener.set_nonblocking(true)?;
+                tokio::net::TcpListener::from_std(listener)
+            };
+            let public = public.map(open).transpose().map_err(io)?;
+            let handoff = open(handoff).map_err(io)?;
             // The leaf is issued and the runtime runs. From here only the calls of a server.
             sandbox::seal().map_err(Error::Sandbox)?;
             if receive {
@@ -123,7 +131,15 @@ mod linux {
             } else {
                 console!("triton-kbs-front: serving with a new leaf");
             }
-            tls::serve(listener, front.config, front.router, tls::Limits::default()).await?;
+            let limits = tls::Limits::default();
+            let handoff = tls::serve(handoff, front.config.clone(), front.handoff, limits);
+            match public.zip(front.public) {
+                Some((listener, router)) => {
+                    let public = tls::serve(listener, front.config, router, limits);
+                    tokio::try_join!(public, handoff)?;
+                }
+                None => handoff.await?,
+            }
             Err(Error::Tls("the server stopped".into()))
         })
     }

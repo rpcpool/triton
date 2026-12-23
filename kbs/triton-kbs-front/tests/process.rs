@@ -1,5 +1,5 @@
 //! Starts the built `triton-kbs-front` as the key holder does: a new channel and the bound
-//! listener as its last two arguments. A client then verifies what it serves as the CLI does.
+//! listeners as its last arguments. A client then verifies what it serves as the CLI does.
 #![cfg(target_os = "linux")]
 
 use std::process::Stdio;
@@ -51,7 +51,7 @@ fn tempdir() -> std::path::PathBuf {
     dir
 }
 
-/// The key holder's side: a genesis record on disk, the issuer and the bound listener.
+/// The key holder's side: a genesis record on disk, the issuer and the bound listeners.
 fn key_holder() -> (Arc<Link>, GenesisRecord, Vec<u8>) {
     let dir = tempdir();
     let roots = testing::roots();
@@ -70,7 +70,7 @@ fn key_holder() -> (Arc<Link>, GenesisRecord, Vec<u8>) {
         record.to_json().unwrap(),
         Limits::default(),
     );
-    let link = Link::bind("127.0.0.1:0", Arc::new(context)).unwrap();
+    let link = Link::bind("127.0.0.1:0", "127.0.0.1:0", Arc::new(context)).unwrap();
     (Arc::new(link), record, ca)
 }
 
@@ -158,8 +158,7 @@ async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
     triton_attest::verify_evidence(&report, &vcek, binding, &nonce, &leaf, &expect, &roots)
         .unwrap();
 
-    // The reserved paths and Trustee's admin paths end at the front. This key holder has no
-    // sender, so the handoff routes answer as a reserved path does.
+    // The reserved paths and Trustee's admin paths end at the front.
     for path in [
         "/.well-known/triton-kbs/handoff/grant",
         "/.well-known/triton-kbs/handoff/nonce",
@@ -183,13 +182,24 @@ async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
 #[tokio::test]
 async fn the_front_process_serves_and_a_new_process_gets_a_new_leaf() {
     let (link, record, ca) = key_holder();
-    let port = link.local_addr().unwrap().port();
+    let [port, handoff] = link.local_addrs().unwrap()[..] else {
+        panic!("not a public and a handoff listener")
+    };
+    let (port, handoff) = (port.port(), handoff.port());
 
     let mut first = start(&link);
     let old = verify(port, &ca, &record).await;
+    // The handoff listener presents the same leaf and has none of the public routes.
+    let evidence = format!("{}?nonce={}", evidence::PATH, "4e".repeat(32));
+    for path in [genesis::PATH, "/.well-known/triton-kbs/chain", &evidence] {
+        let (leaf, status, _) = get(handoff, &ca, path).await.unwrap();
+        assert_eq!((status, &leaf), (404, &old), "{path}");
+    }
     first.kill().await.unwrap();
-    // No front runs now. The key holder still holds the listener, so the port stays taken.
-    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+    // No front runs now. The key holder still holds the listeners, so the ports stay taken.
+    for port in [port, handoff] {
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
+    }
 
     let mut second = start(&link);
     let new = verify(port, &ca, &record).await;
@@ -198,7 +208,7 @@ async fn the_front_process_serves_and_a_new_process_gets_a_new_leaf() {
 }
 
 #[tokio::test]
-async fn the_front_process_stops_without_its_two_descriptors() {
+async fn the_front_process_stops_without_its_descriptors() {
     let run = |args: &[&str]| {
         let mut command = Command::new(FRONT);
         command.args(args).env_clear().stdin(Stdio::null());
@@ -210,6 +220,7 @@ async fn the_front_process_stops_without_its_two_descriptors() {
         &[][..],
         &["0", "1"],
         &["3", "4"],
+        &["3", "4", "5"],
         &["x", "y"],
         &["900", "901", "902"],
     ] {

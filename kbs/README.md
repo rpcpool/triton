@@ -66,11 +66,15 @@ The guest sends `Authorization: Triton-Guest <id>.<mac>` over the verified KBS c
 
 The host picks the boot mode with the fw_cfg file `opt/one.triton/boot-mode`.
 
-- `receive`: the VM opens no data disk and holds no series. Its leaf carries no evidence and names `kbs-receive-mode.ontriton.io`. The front serves only the offer and accept routes. The key holder checks one grant, returns the transfer seal in the accept answer and powers off. With a series label from the host it refuses the genesis record of another series.
+- `receive`: the VM opens no data disk and holds no series. Its leaf carries no evidence and names `kbs-receive-mode.ontriton.io`. Port 443 stays closed. The front serves only the offer and accept routes, on the handoff listener. The key holder checks one grant, returns the transfer seal in the accept answer and powers off. With a series label from the host it refuses the genesis record of another series.
 - `genesis-prerelease`: genesis may run under a pre-release tag. Without it, genesis needs a stable tag.
 - No file: the VM serves the identity of its data disk.
 
 The driver `triton kbs handoff` relays four messages: the sender's nonce, the receiver's offer, the sender's grant and the receiver's acceptance. The receiver then boots on a copy of the identity's data disk with `opt/one.triton/adopt-seal`: `TKBSADPT`, the seal length as u32 LE, the seal, and the chain JSON with the new record. The boot adopts the seal when it opens on this chip and build and holds a later generation than every slot. It checks the chain from genesis, stores it as `chain.json` and serves it at `/.well-known/triton-kbs/chain`. Its leaf names the series of the genesis record on that disk.
+
+The four handoff routes are on a listener of their own, port 444 in the VM. The public listener answers them with 404, and `triton kbs verify` needs none of them: it reads the genesis record, the chain and the evidence on port 443. `triton-kbs-launch` forwards port 444 to `127.0.0.1` on the host, and no option changes that address. In a container this is the loopback of the container. An operator reaches it through a tunnel to the host. Do not publish it: the image is public, so any genuine SEV-SNP machine that reaches the sender's handoff routes can ask for a grant.
+
+The certificates of this listener are those of the public one. The driver takes no trust from them: an attestation report binds every offer, grant and acceptance.
 
 The host supplies the sender address and the genesis id. The receiver trusts neither: it checks the sender's report, chip, TCB floor and build, and it checks that the received TMK derives the keys of the genesis record.
 
@@ -79,12 +83,13 @@ The host supplies the sender address and the genesis id. The receiver trusts nei
 A move to another release or another chip needs an approved successor entry that names both chips. `triton kbs entry` writes it.
 
 1. Start a receiver on the new host: `triton-kbs-launch run --image <image> --receive`. It takes no data disk.
-2. Check the move: `triton kbs handoff --series <label> --receiver <address:port> --entry <entry> --approval <signature> --out <folder>`. The command verifies the sender and the receiver, prints the plan and changes nothing.
-3. Run the same command with `--grant`. The sender counts the grant for good and gives no other for 120 seconds. A refused grant changes nothing. On success the folder holds `adopt.bin`, and the receiver powers off.
-4. Stop the sender. Copy its whole data disk to the new host. The sealed key state moves in `adopt.bin`; the secret store moves with the disk.
-5. Start the new VM on the copy: `triton-kbs-launch run --image <image> --disk <copy> --adopt adopt.bin`. The launcher and the key holder both refuse a blank disk.
-6. Point the host name of the series at the new VM. `triton kbs verify --series <label>` shows the next generation.
-7. Keep the old disk off. It still opens on the old chip at the generation before. Raise `min_generation` of the series in the trust document, so that clients refuse that generation.
+2. Open a tunnel to port 444 on the loopback of each host.
+3. Check the move: `triton kbs handoff --series <label> --sender <tunnel> --receiver <tunnel> --entry <entry> --approval <signature> --out <folder>`. The command verifies the sender and the receiver, prints the plan and changes nothing.
+4. Run the same command with `--grant`. The sender counts the grant for good and gives no other for 120 seconds. A refused grant changes nothing. On success the folder holds `adopt.bin`, and the receiver powers off.
+5. Stop the sender. Copy its whole data disk to the new host. The sealed key state moves in `adopt.bin`; the secret store moves with the disk.
+6. Start the new VM on the copy: `triton-kbs-launch run --image <image> --disk <copy> --adopt adopt.bin`. The launcher and the key holder both refuse a blank disk.
+7. Point the host name of the series at the new VM. `triton kbs verify --series <label>` shows the next generation.
+8. Keep the old disk off. It still opens on the old chip at the generation before. Raise `min_generation` of the series in the trust document, so that clients refuse that generation.
 
 Run the command again after a failure. It continues with the grant in the folder while the same receiver runs. A receiver that stopped before it accepted loses that grant: move the folder away and start again with a new receiver.
 

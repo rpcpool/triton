@@ -489,8 +489,8 @@ pub fn serve(
             station: station.clone(),
             tls: crate::ratls::Unattested::new(names)?,
         };
-        let served = crate::front::Served::Receive(Arc::new(reception));
-        let link = Arc::new(crate::front::Link::bind_for(crate::config::LISTEN, served)?);
+        let handoff = crate::config::HANDOFF_LISTEN;
+        let link = Arc::new(crate::front::Link::receiver(handoff, Arc::new(reception))?);
         // A receiver holds nothing for Trustee or the writer to serve.
         let front = services.into_iter().filter(|s| s.is_front()).collect();
         let services = crate::supervise::link_front(front, link)?;

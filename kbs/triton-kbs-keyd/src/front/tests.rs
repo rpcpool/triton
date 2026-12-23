@@ -453,12 +453,12 @@ fn the_served_channel_ends_when_the_front_goes_away() {
     server.join().unwrap();
 }
 
-/// The front gets exactly two more descriptors than any other service: its channel and the listener.
+/// The front gets its channel and its listeners, and no other descriptor of the key holder.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_linked_service_inherits_the_channel_and_the_listener_only() {
+async fn a_linked_service_inherits_the_channel_and_its_listeners_only() {
     use crate::supervise::Service;
-    // Exits with the count of its open descriptors, after it checks that both arguments are
+    // Exits with the count of its open descriptors, after it checks that its arguments are
     // sockets. It uses shell builtins only: the service has no PATH.
     let script = "for fd in \"$@\"; do test -S /proc/$$/fd/$fd || exit 99; done; \
                   set -- /proc/$$/fd/*; exit $#";
@@ -467,8 +467,8 @@ async fn a_linked_service_inherits_the_channel_and_the_listener_only() {
     let base = plain.start().unwrap().wait().await.unwrap().code().unwrap();
     assert!(base < 90, "{base}");
 
-    let link = Arc::new(Link::bind("127.0.0.1:0", context()).unwrap());
-    assert_ne!(link.local_addr().unwrap().port(), 0);
+    let any = "127.0.0.1:0";
+    let link = Arc::new(Link::bind(any, any, context()).unwrap());
     let linked = plain.linked(link);
     for _ in 0..3 {
         // Each start gets a new channel, and the old one leaves nothing behind.
@@ -480,6 +480,6 @@ async fn a_linked_service_inherits_the_channel_and_the_listener_only() {
             .unwrap()
             .code()
             .unwrap();
-        assert_eq!(code, base + 2);
+        assert_eq!(code, base + 3);
     }
 }

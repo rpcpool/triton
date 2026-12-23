@@ -31,8 +31,11 @@ run options:
   --receive            start a handoff receiver. It has no data disk and holds no identity. It
                        powers off after it accepted one.
   --memory MIB         guest memory; default 2048
-  --host-port PORT     the host port forwarded to the guest listener; default 443
-  --bind ADDR          the IPv4 address for the forwarded port; default all
+  --host-port PORT     the host port forwarded to the public listener; default 443
+  --bind ADDR          the IPv4 address for --host-port; default all. A receiver has no public
+                       listener and ignores both.
+  --handoff-port PORT  the port on 127.0.0.1 forwarded to the handoff listener; default 444.
+                       No option binds it to another address.
   --qemu PATH          default qemu-system-x86_64
   --tcb-interval SECS  seconds between REPORTED_TCB checks; default 300
   --dry-run            print the QEMU command and exit
@@ -73,6 +76,7 @@ pub struct Run {
     pub series: Option<String>,
     pub memory: u32,
     pub host_port: u16,
+    pub handoff_port: u16,
     pub bind: Option<Ipv4Addr>,
     pub qemu: String,
     pub tcb_interval: Duration,
@@ -171,7 +175,7 @@ impl Flags {
 }
 
 const COMMON: [(&str, bool); 3] = [("cache", true), ("device", true), ("product", true)];
-const RUN: [(&str, bool); 11] = [
+const RUN: [(&str, bool); 12] = [
     ("image", true),
     ("disk", true),
     ("adopt", true),
@@ -179,6 +183,7 @@ const RUN: [(&str, bool); 11] = [
     ("series", true),
     ("memory", true),
     ("host-port", true),
+    ("handoff-port", true),
     ("bind", true),
     ("qemu", true),
     ("tcb-interval", true),
@@ -387,6 +392,7 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
                 series: series(&f)?,
                 memory: f.number("memory", 2048)?,
                 host_port: f.number("host-port", 443)?,
+                handoff_port: f.number("handoff-port", 444)?,
                 bind: f.bind()?,
                 qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
                 tcb_interval: Duration::from_secs_f64(secs),
@@ -415,6 +421,7 @@ mod tests {
         assert_eq!(r.image, PathBuf::from("/i"));
         assert_eq!(r.role, hold("/d", None));
         assert_eq!((r.memory, r.host_port, r.bind), (2048, 443, None));
+        assert_eq!(r.handoff_port, 444);
         assert_eq!(r.tcb_interval, Duration::from_secs(300));
         assert_eq!(r.common.product, Some(Product::Milan));
         assert_eq!(r.common.device, PathBuf::from("/dev/sev"));

@@ -35,6 +35,8 @@ pub const CHILD_COMMAND: Option<&str> = option_env!("TRITON_KBS_CHILD");
 
 /// The address of the public listener. The key holder binds it and the front accepts on it.
 pub const LISTEN: &str = "0.0.0.0:443";
+/// The address of the handoff listener. The launcher forwards it to the host's loopback alone.
+pub const HANDOFF_LISTEN: &str = "0.0.0.0:444";
 
 /// The TCP port of Trustee's attestation service on loopback, `as_addr` in `kbs.toml`.
 pub const AS_PORT: u16 = 50004;
@@ -219,6 +221,8 @@ mod tests {
         assert_eq!(net["gateway"], GUEST_NET.gateway.to_string());
         let port: SocketAddr = LISTEN.parse().unwrap();
         assert_eq!(net["port"], port.port());
+        let port: SocketAddr = HANDOFF_LISTEN.parse().unwrap();
+        assert_eq!(net["handoff_port"], port.port());
         assert_eq!(GUEST_NET.netmask(), Ipv4Addr::new(255, 255, 255, 0));
     }
 

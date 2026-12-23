@@ -32,8 +32,8 @@ const RESPONSE_HEADERS: [header::HeaderName; 3] = [
     header::WWW_AUTHENTICATE,
 ];
 
-/// Paths reserved for the handoff routes and the release chain. The proxy answers 404 for
-/// them and never forwards them, so no upstream can take these names.
+/// Paths of the handoff listener and of the release chain. The proxy answers 404 for them and
+/// never forwards them, so no upstream can take these names.
 pub const RESERVED_HANDOFF_PREFIX: &str = "/.well-known/triton-kbs/handoff";
 pub const RESERVED_CHAIN_PATH: &str = "/.well-known/triton-kbs/chain";
 

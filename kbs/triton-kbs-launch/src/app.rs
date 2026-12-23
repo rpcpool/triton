@@ -157,6 +157,7 @@ async fn launch(run: Run) -> Result<u8> {
     let opts = Options {
         memory: run.memory,
         host_port: run.host_port,
+        handoff_port: run.handoff_port,
         bind: run.bind,
         qemu: run.qemu.clone(),
         guest_vceks,

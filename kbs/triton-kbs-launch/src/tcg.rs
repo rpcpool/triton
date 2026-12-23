@@ -20,7 +20,8 @@ pub const MARKER: &str = "INSECURE TEST LAUNCHER";
 
 pub const USAGE: &str = "\
 usage: triton-kbs-launch-test run --image DIR --certs FILE [--disk FILE] [--memory MIB]
-                              [--host-port PORT] [--bind ADDR] [--qemu PATH]
+                              [--host-port PORT] [--bind ADDR] [--handoff-port PORT]
+                              [--qemu PATH]
                               [--guest-vceks FILE] [--series LABEL] [--adopt FILE]
                               [--receive] [--test-item NAME=FILE]...
 --test-item passes FILE as the fw_cfg item opt/one.triton/test-NAME.
@@ -65,6 +66,7 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
             ("certs", true),
             ("memory", true),
             ("host-port", true),
+            ("handoff-port", true),
             ("bind", true),
             ("qemu", true),
             ("guest-vceks", true),
@@ -79,6 +81,7 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
         opts: Options {
             memory: f.number("memory", 512)?,
             host_port: f.number("host-port", 443)?,
+            handoff_port: f.number("handoff-port", 444)?,
             bind: f.bind()?,
             qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
             guest_vceks: f.get("guest-vceks").map(PathBuf::from),

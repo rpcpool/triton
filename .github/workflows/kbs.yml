@@ -956,7 +956,7 @@ jobs:
             # The front owns no file. It holds its channel and the listener and nothing else, it cannot
             # bind a port itself, and the key holder answers it only the typed requests.
             grep -xE 'triton-kbs-keyd: test: confined front: uid 604 alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, 0 of its own paths open, the memory of [0-9]+ processes denied' console.log
-            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listener, no bind; no evidence before a leaf, no handoff without a sender, unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
+            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listeners, no bind; no evidence before a leaf, no handoff without a sender, unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
             grep -Fx 'triton-kbs-keyd: front: unknown kind 0x7f; channel closed' console.log
             # The front serves with a leaf that the key holder issued, and a killed front comes back
             # with a new leaf from the same CA. The VM stays up.
@@ -977,7 +977,7 @@ jobs:
             grep -Fx 'triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or listen, no ptrace, mount or namespace; the channel socket pair still opens' console.log
             # Inside each service's sandbox: Landlock closes every path and port outside its rules, and seccomp refuses the calls.
             test "$(grep -cE '^triton-kbs-keyd: test: sandboxed (as|kbs|writer|front): Landlock ABI [0-9]+; [0-9]+ opens and writes outside its rules denied, [0-9]+ of its own paths open; 22 system calls refused$' console.log)" -eq 4
-            ports='of [443, 8080, 8081, 50004, 8083, 8082]'
+            ports='of [443, 444, 8080, 8081, 50004, 8083, 8082]'
             grep -Fx "triton-kbs-keyd: test: sandboxed as: binds [50004] and connects to [] $ports" console.log
             grep -Fx "triton-kbs-keyd: test: sandboxed kbs: binds [8080] and connects to [50004, 8083] $ports" console.log
             grep -Fx "triton-kbs-keyd: test: sandboxed writer: binds [8081, 8083] and connects to [8080] $ports" console.log
@@ -999,9 +999,10 @@ jobs:
             grep -xE 'triton-kbs-keyd: test: the release verifier accepted a signed file, signed at [0-9]+, and exited' console.log
             grep -Fx 'triton-kbs-keyd: test: the release verifier refused a changed file and a malformed question' console.log
             test "$(grep -c '^triton-kbs-relverify: refused: ' console.log)" -eq 2
-            # A handoff through the public listener: no upgrade without signatures, the identity moves to the same build, no replay.
+            # A handoff through the handoff listener: no upgrade without signatures, the identity moves to the same build, no replay.
             grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without signatures refused 403' console.log
             grep -xE 'triton-kbs-keyd: handoff: no grant: .*the approval signature is not 96 bytes.*' console.log
+            grep -Fx 'triton-kbs-keyd: test: handoff: the public listener answers 404 on every path' console.log
             grep -xE 'triton-kbs-keyd: test: handoff: a receiver of the same build got the identity: generation 1 after 0, the record and the sender.s report verified' console.log
             grep -xE 'triton-kbs-keyd: handoff: granted \{"ca_epoch":0,.*' console.log
             grep -Fx 'triton-kbs-keyd: test: handoff: a replayed request refused 403' console.log
@@ -1217,17 +1218,18 @@ jobs:
           echo '::endgroup::'
 
           echo '::group::Two test VMs, a same-build handoff'
-          # The sender serves the disk on one port. The receiver boots in receive mode on another.
+          # The sender serves the disk on 18445 and its handoff routes on 18447. The receiver boots in receive
+          # mode with its handoff routes on 18446. Its port 443 is forwarded to 18448, and nothing listens there.
           cp data.img sender.img
           printf receive > boot-mode.txt
           vm() {
-            local name=$1 port=$2
-            shift 2
+            local name=$1 port=$2 handoff=$3
+            shift 3
             nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 900 qemu-system-x86_64 \
               -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
               -nodefaults -display none -monitor none -no-reboot \
               -kernel image/bzImage -initrd "$test" -append "$(cat image/cmdline)" \
-              -netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:443" \
+              -netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:443,hostfwd=tcp:127.0.0.1:$handoff-10.0.2.15:444" \
               -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile= \
               "$@" -serial "file:$name.raw"
           }
@@ -1242,10 +1244,10 @@ jobs:
           }
           evidence() { at "$1" "evidence?nonce=$2" -o "$3"; jq -r ".binding | fromjson | \"\\(.generation) \\(.grants)\"" "$3"; }
           # shellcheck disable=SC2046
-          vm sender 18445 $(disk sender.img) $(testmode) & sender_pid=$!
+          vm sender 18445 18447 $(disk sender.img) $(testmode) & sender_pid=$!
           # The host starts the receiver for series a. The label is a guard: the receiver holds no series yet.
           # shellcheck disable=SC2046
-          vm receiver 18446 -fw_cfg name=opt/one.triton/boot-mode,file=boot-mode.txt $(series a) & receiver_pid=$!
+          vm receiver 18448 18446 -fw_cfg name=opt/one.triton/boot-mode,file=boot-mode.txt $(series a) & receiver_pid=$!
           up 18445
           up 18446
           # The sender's leaf names series a. The leaf of a VM in receive mode names no series.
@@ -1258,10 +1260,16 @@ jobs:
           at 18445 chain -o sender-chain.json
           before=$(evidence 18445 "$(printf 'e1%.0s' $(seq 32))" before.json)
           test "$before" = '0 3' || bad "the sender names generation and grants $before, not 0 3"
-          at 18445 handoff/nonce -o nonce.json
+          # The public listener has no handoff route, and a VM in receive mode has no public listener.
+          for path in nonce grant offer accept; do
+            code=$(at 18445 "handoff/$path" -o /dev/null -w '%{http_code}' || true)
+            test "$code" = 404 || bad "the public listener answers handoff/$path with $code, not 404"
+          done
+          if curl -sk --max-time 10 -o /dev/null https://127.0.0.1:18448/; then bad "a VM in receive mode serves port 443"; fi
+          at 18447 handoff/nonce -o nonce.json
           genesis_id=$(jq -r '.doc | fromjson | .genesis_id' sender-genesis.json)
           at 18446 "handoff/offer?genesis_id=$genesis_id&nonce=$(jq -r .nonce nonce.json)" -o offer.json
-          at 18445 handoff/grant -H 'content-type: application/json' --data-binary @offer.json -o grant.json
+          at 18447 handoff/grant -H 'content-type: application/json' --data-binary @offer.json -o grant.json
           python3 - <<'PY'
           import base64, json
           b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()

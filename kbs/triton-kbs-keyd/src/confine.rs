@@ -379,8 +379,10 @@ mod tests {
             assert_eq!(binders, 1, "{port}");
         }
         for (user, rules) in &all {
-            // No service binds the public port: the key holder passes the bound listener.
-            assert!(!rules.bind.contains(&443), "{}", user.name);
+            // No service binds a port of the front: the key holder passes the bound listeners.
+            for port in [443, 444] {
+                assert!(!rules.bind.contains(&port), "{}", user.name);
+            }
             assert_eq!(
                 rules.bind.len(),
                 usize::from(*user != FRONT && *user != RELVERIFY) + usize::from(*user == WRITER),

@@ -324,10 +324,11 @@ fn serve(
     )
     .with_handoff(sender)
     .with_chain(&chain_doc)?;
-    // The key holder binds the public port and never accepts on it. Each front gets the socket.
-    let link = Arc::new(front::Link::bind(config::LISTEN, Arc::new(context))?);
+    // The key holder binds both ports and never accepts on them. Each front gets the sockets.
+    let (public, handoff) = (config::LISTEN, config::HANDOFF_LISTEN);
+    let link = Arc::new(front::Link::bind(public, handoff, Arc::new(context))?);
     let services = supervise::link_front(services, link)?;
-    // The network is up and the listener is bound. This thread needs no network call again.
+    // The network is up and the listeners are bound. This thread needs no network call again.
     sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
     console!("triton-kbs-keyd: the key holder makes no network call from here on");
     Err(runtime.block_on(supervise::run_all(services)))

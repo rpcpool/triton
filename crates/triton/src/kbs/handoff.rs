@@ -51,12 +51,17 @@ Run the same command again after a failure. It continues from the files in --out
 pub struct Args {
     #[command(flatten)]
     trust: TrustArgs,
-    /// Connect to the sender at this address in place of the DNS address of the series.
+    /// The handoff listener of the VM that serves the series. Its host opens it on 127.0.0.1
+    /// alone, so give the local end of a tunnel to that host.
     #[arg(long, value_name = "ADDR:PORT")]
-    sender: Option<SocketAddr>,
-    /// The VM in receive mode, which `triton-kbs-launch run --receive` started.
+    sender: SocketAddr,
+    /// The handoff listener of the VM in receive mode, which `triton-kbs-launch run --receive`
+    /// started. Its host opens it on 127.0.0.1 alone too.
     #[arg(long, value_name = "ADDR:PORT")]
     receiver: SocketAddr,
+    /// Verify the sender at this public address in place of the DNS address of the series.
+    #[arg(long, value_name = "ADDR:PORT")]
+    public: Option<SocketAddr>,
     /// The approved successor entry. A move to another release or another chip needs it.
     #[arg(long, value_name = "FILE", requires = "approval")]
     entry: Option<PathBuf>,
@@ -196,17 +201,13 @@ struct Https {
 }
 
 impl Https {
-    fn new(
-        sender_url: &str,
-        sender: Option<SocketAddr>,
-        receiver: SocketAddr,
-    ) -> anyhow::Result<Self> {
+    fn new(sender_url: &str, sender: SocketAddr, receiver: SocketAddr) -> anyhow::Result<Self> {
         let sender_url = verify::check_url(sender_url)?;
         let template = triton_attest::series::HOST_TEMPLATE;
         let receiver_url = format!("https://{}", triton_attest::series::receive_name(template)?);
         let capture = || Arc::new(CaptureLeaves::new());
         Ok(Self {
-            sender: verify::client(&sender_url, sender, capture(), STEP_TIMEOUT)?,
+            sender: verify::client(&sender_url, Some(sender), capture(), STEP_TIMEOUT)?,
             receiver: verify::client(&receiver_url, Some(receiver), capture(), STEP_TIMEOUT)?,
             sender_url,
             receiver_url,
@@ -746,7 +747,7 @@ fn next_steps(chain: &Chain, adopt: &Path) -> anyhow::Result<String> {
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let dir = release::dir_or_default(args.trust.measurements.as_deref())?;
-    let net = establish::Live::new(dir, args.sender)?;
+    let net = establish::Live::new(dir, args.public)?;
     let peers = |url: &str| Https::new(url, args.sender, args.receiver);
     let text = drive(&args, &net, &Ground::compiled()?, peers).await?;
     print!("{text}");
@@ -1069,8 +1070,9 @@ mod tests {
         async fn run(&self, grant: bool) -> anyhow::Result<String> {
             let args = Args {
                 trust: series_a(),
-                sender: None,
+                sender: "127.0.0.1:1".parse().unwrap(),
                 receiver: "127.0.0.1:1".parse().unwrap(),
+                public: None,
                 entry: None,
                 approval: None,
                 out: self.out(),

@@ -1,7 +1,7 @@
-//! The public face of the Triton confidential KBS VM. It terminates TLS 1.3 on the listener that
-//! the key holder passes in, serves the evidence, genesis and handoff routes, and forwards the KBS
-//! protocol to Trustee and the writer API to `triton-kbs-writer` on loopback. It holds its own
-//! TLS leaf key and nothing else: the key holder signs the leaf and makes every report.
+//! The TLS 1.3 front of the Triton confidential KBS VM, on the listeners that the key holder binds.
+//! The public one serves the evidence, genesis and chain, and forwards to Trustee and the writer.
+//! The handoff routes are on the handoff listener alone. The front holds its own TLS leaf key and
+//! nothing else: the key holder signs the leaf and makes every report.
 
 pub mod chain;
 pub mod config;
@@ -23,7 +23,9 @@ use rustls::ServerConfig;
 /// Every failure in this crate.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("usage: triton-kbs-front <channel fd> <listener fd>")]
+    #[error(
+        "usage: triton-kbs-front <channel fd> [<public listener fd>] <handoff listener fd> [receive]"
+    )]
     Usage,
     #[error("TLS: {0}")]
     Tls(String),
@@ -39,10 +41,13 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// What the front serves for the life of its process: one leaf and the routes.
+/// What the front serves for the life of its process: one leaf and the routes of each listener.
 pub struct Front {
     pub config: ServerConfig,
-    pub router: Router,
+    /// The routes of the public listener. A VM in receive mode has none.
+    pub public: Option<Router>,
+    /// The routes of the handoff listener, which the host keeps internal.
+    pub handoff: Router,
     /// The leaf certificate that the key holder issued for this process, DER.
     pub leaf_der: Vec<u8>,
 }
@@ -60,27 +65,29 @@ pub fn prepare(
     let genesis = keyd.documents()?;
     let chain = keyd.chain()?;
     let config = tls::server_config(&key, &leaf.leaf, &leaf.ca)?;
-    let router = evidence::router(keyd.clone(), &leaf.binding, config::MAX_REPORT_JOBS)?
-        .merge(handoff::router(keyd, after_grant))
+    let handoff = handoff::router(keyd.clone(), after_grant);
+    let public = evidence::router(keyd, &leaf.binding, config::MAX_REPORT_JOBS)?
         .merge(genesis::router(genesis))
         .merge(chain::router(&chain))
         .merge(proxy::router(upstreams, proxy::Limits::default()));
     Ok(Front {
         config,
-        router,
+        public: Some(public),
+        handoff,
         leaf_der: leaf.leaf,
     })
 }
 
-/// [`prepare`] for a VM in receive mode: a leaf without evidence, and the offer and accept
-/// routes alone. `after_accept` runs after an acceptance: the binary stops the process there.
+/// [`prepare`] for a VM in receive mode: the offer and accept routes on the handoff listener
+/// alone. `after_accept` runs after an acceptance: the binary stops the process there.
 pub fn prepare_receive(keyd: Arc<keyd::Client>, after_accept: fn()) -> Result<Front> {
     let key = tls::LeafKey::generate()?;
     let leaf = keyd.issue_leaf(&key.public_sec1()?)?;
     let config = tls::server_config(&key, &leaf.leaf, &leaf.ca)?;
     Ok(Front {
         config,
-        router: receive::router(keyd, after_accept),
+        public: None,
+        handoff: receive::router(keyd, after_accept),
         leaf_der: leaf.leaf,
     })
 }

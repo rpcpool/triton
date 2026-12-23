@@ -861,20 +861,31 @@ fn the_build_compiles_the_committed_predecessors() {
     assert!(compiled.iter().any(|(p, _)| *p == Product::Turin));
 }
 
-/// The routes of a front over a real channel to `served`.
-fn routes(served: crate::front::Served, receive: bool) -> axum::Router {
+/// What a front serves over a real channel to `served`. Nothing answers behind its proxy.
+fn front(served: crate::front::Served) -> triton_kbs_front::Front {
+    let receive = matches!(served, crate::front::Served::Receive(_));
     let (ours, theirs) = crate::front::pair().unwrap();
     std::thread::spawn(move || crate::front::serve(&triton_kbs_ipc::Channel::new(ours), served));
     let broken: fn(&triton_kbs_front::Error) = |e| panic!("the channel broke: {e}");
     let client = triton_kbs_front::keyd::Client::new(triton_kbs_ipc::Channel::new(theirs), broken);
     let client = Arc::new(client.unwrap());
     if receive {
-        triton_kbs_front::receive::router(client, || {})
-    } else {
-        let chain = client.chain().unwrap();
-        triton_kbs_front::handoff::router(client, || {})
-            .merge(triton_kbs_front::chain::router(&chain))
+        return triton_kbs_front::prepare_receive(client, || {}).unwrap();
     }
+    let nowhere = "127.0.0.1:1".parse().unwrap();
+    let upstreams = triton_kbs_front::proxy::Upstreams {
+        trustee: nowhere,
+        writer: nowhere,
+    };
+    triton_kbs_front::prepare(client, upstreams, || {}).unwrap()
+}
+
+/// The front of a VM in receive mode.
+fn receiver_front(station: Arc<Station>) -> triton_kbs_front::Front {
+    let names = ServerNames::for_receive(triton_attest::series::HOST_TEMPLATE).unwrap();
+    let tls = crate::ratls::Unattested::new(&names).unwrap();
+    let reception = crate::front::Reception { station, tls };
+    front(crate::front::Served::Receive(Arc::new(reception)))
 }
 
 async fn call(routes: &axum::Router, method: &str, uri: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
@@ -909,6 +920,58 @@ fn sender_context(f: &Fixture, chain: Option<&Records>) -> crate::front::Served 
     crate::front::Served::Identity(Arc::new(context))
 }
 
+/// The public listener answers every handoff path as an unknown one and reaches no key holder
+/// state. A VM in receive mode has no public listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_listener_has_no_handoff_route() {
+    use triton_kbs_front::handoff::{GRANT_PATH, GrantRequest, NONCE_PATH};
+    use triton_kbs_front::receive::{ACCEPT_PATH, OFFER_PATH};
+
+    let f = fixture(Setup::default());
+    let sender = front(sender_context(&f, None));
+    let public = sender.public.unwrap();
+    // This request gets a grant on the handoff listener.
+    let nonce = f.sender.nonce(Instant::now()).unwrap();
+    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
+    let json = serde_json::to_vec(&GrantRequest::encode(&peer.request)).unwrap();
+    let offer = format!(
+        "{OFFER_PATH}?genesis_id={}&nonce={}",
+        f.genesis.doc.genesis_id,
+        "5c".repeat(32)
+    );
+    for method in ["GET", "POST", "PUT", "HEAD"] {
+        for path in [NONCE_PATH, GRANT_PATH, &offer, ACCEPT_PATH] {
+            let (status, body) = call(&public, method, path, json.clone()).await;
+            assert_eq!((status, body), (404, Vec::new()), "{method} {path}");
+        }
+    }
+    assert_eq!(f.sender.grants(), 0);
+    let (status, _) = call(&sender.handoff, "POST", GRANT_PATH, json).await;
+    assert_eq!((status, f.sender.grants()), (200, 1));
+    assert!(receiver_front(Arc::new(station(&f))).public.is_none());
+}
+
+/// The handoff listener has the handoff routes and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_handoff_listener_has_no_public_route() {
+    let f = fixture(Setup::default());
+    let handoff = front(sender_context(&f, None)).handoff;
+    let evidence = format!(
+        "{}?nonce={}",
+        triton_kbs_front::evidence::PATH,
+        "5c".repeat(32)
+    );
+    for path in [
+        &evidence,
+        triton_kbs_front::genesis::PATH,
+        triton_kbs_front::chain::PATH,
+        "/kbs/v0/auth",
+        "/triton/v1/secrets",
+    ] {
+        assert_eq!(call(&handoff, "GET", path, vec![]).await.0, 404, "{path}");
+    }
+}
+
 /// The driver's four messages through the routes of both fronts, then the adoption and the
 /// chain route of the receiver.
 #[tokio::test(flavor = "multi_thread")]
@@ -920,19 +983,13 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
     let b64 = |text: &str| URL_SAFE_NO_PAD.decode(text).unwrap();
 
     let f = fixture(Setup::default());
-    let old = routes(sender_context(&f, None), false);
+    let sender = front(sender_context(&f, None));
+    let (public, old) = (sender.public.unwrap(), sender.handoff);
     let station = Arc::new(station(&f));
-    let reception = crate::front::Reception {
-        station: station.clone(),
-        tls: crate::ratls::Unattested::new(
-            &ServerNames::for_receive(triton_attest::series::HOST_TEMPLATE).unwrap(),
-        )
-        .unwrap(),
-    };
-    let new = routes(crate::front::Served::Receive(Arc::new(reception)), true);
+    let new = receiver_front(station.clone()).handoff;
 
     // The old instance serves the empty chain, and a receiver has no sender routes.
-    let (status, body) = call(&old, "GET", triton_kbs_front::chain::PATH, vec![]).await;
+    let (status, body) = call(&public, "GET", triton_kbs_front::chain::PATH, vec![]).await;
     assert_eq!(status, 200);
     assert!(Records::from_json(&body).unwrap().records.is_empty());
     assert_eq!(call(&old, "GET", OFFER_PATH, vec![]).await.0, 404);
@@ -999,7 +1056,7 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
         &approvers(&f),
     )
     .unwrap();
-    let serving = routes(sender_context(&f, Some(&chain)), false);
+    let serving = front(sender_context(&f, Some(&chain))).public.unwrap();
     let (status, body) = call(&serving, "GET", triton_kbs_front::chain::PATH, vec![]).await;
     assert_eq!(status, 200);
     let served = Records::from_json(&body).unwrap();

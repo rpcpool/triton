@@ -40,6 +40,7 @@ pub struct Net {
     pub address: Ipv4Addr,
     pub gateway: Ipv4Addr,
     pub port: u16,
+    pub handoff_port: u16,
     pub prefix: u8,
 }
 
@@ -58,6 +59,8 @@ impl Launch {
 pub struct Options {
     pub memory: u32,
     pub host_port: u16,
+    /// The port on 127.0.0.1 that reaches the handoff listener.
+    pub handoff_port: u16,
     pub bind: Option<Ipv4Addr>,
     pub qemu: String,
     pub guest_vceks: Option<PathBuf>,
@@ -161,9 +164,9 @@ pub fn argv(
     if net.prefix > 30 || launch.vcpus == 0 || launch.vcpus > 512 {
         return Err(err!("launch.json has a bad vCPU count or network prefix"));
     }
-    if opts.memory < 128 || opts.host_port == 0 {
+    if opts.memory < 128 || opts.host_port == 0 || opts.handoff_port == 0 {
         return Err(err!(
-            "--memory must be at least 128 and --host-port nonzero"
+            "--memory must be at least 128, and --host-port and --handoff-port nonzero"
         ));
     }
     // The label goes into a QEMU argument, so only a well-formed one reaches the command.
@@ -210,6 +213,21 @@ pub fn argv(
         .unwrap_or(0);
     let subnet = Ipv4Addr::from(u32::from(net.address) & mask);
     let bind = opts.bind.map(|a| a.to_string()).unwrap_or_default();
+    let public = match role {
+        Role::Hold { .. } => format!(
+            ",hostfwd=tcp:{bind}:{}-{}:{}",
+            opts.host_port, net.address, net.port
+        ),
+        Role::Receive => String::new(),
+    };
+    // Whoever reaches the handoff listener can ask for a grant, so loopback is fixed here.
+    let handoff_forward = format!(
+        "hostfwd=tcp:{}:{}-{}:{}",
+        Ipv4Addr::LOCALHOST,
+        opts.handoff_port,
+        net.address,
+        net.handoff_port
+    );
     let (vcpus, memory) = (launch.vcpus, opts.memory);
     let file = |n: &str| Path::new(image_dir).join(n).to_string_lossy().into_owned();
     let mut argv: Vec<String> = [
@@ -246,8 +264,8 @@ pub fn argv(
         &cmdline,
         "-netdev",
         &format!(
-            "user,id=n0,restrict=on,net={subnet}/{},host={},hostfwd=tcp:{bind}:{}-{}:{}",
-            net.prefix, net.gateway, opts.host_port, net.address, net.port
+            "user,id=n0,restrict=on,net={subnet}/{},host={}{public},{handoff_forward}",
+            net.prefix, net.gateway
         ),
         "-device",
         "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=",
@@ -335,6 +353,7 @@ mod tests {
         Options {
             memory: 2048,
             host_port: 443,
+            handoff_port: 444,
             bind: None,
             qemu: "qemu-system-x86_64".into(),
             guest_vceks: None,
@@ -352,7 +371,8 @@ mod tests {
         let argv = f.argv();
         assert_eq!(
             after(&argv, "-netdev"),
-            "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp::443-10.0.2.15:443"
+            "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp::443-10.0.2.15:443,\
+             hostfwd=tcp:127.0.0.1:444-10.0.2.15:444"
         );
         assert!(argv.contains(
             &"virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=".into()
@@ -362,6 +382,40 @@ mod tests {
         o.bind = Some(Ipv4Addr::LOCALHOST);
         let argv = f.argv_with(&o).unwrap();
         assert!(after(&argv, "-netdev").contains("hostfwd=tcp:127.0.0.1:8443-10.0.2.15:443"));
+    }
+
+    /// The forwards of a command line: the host address, the host port and the guest port.
+    fn forwards(argv: &[String]) -> Vec<(&str, &str, &str)> {
+        after(argv, "-netdev")
+            .split(',')
+            .filter(|item| item.starts_with("hostfwd="))
+            .map(|item| {
+                let (host, guest) = item.split_once('-').unwrap();
+                let (address, port) = host["hostfwd=tcp:".len()..].split_once(':').unwrap();
+                (address, port, guest.split_once(':').unwrap().1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_handoff_listener_is_on_loopback_whatever_the_public_bind_is() {
+        let f = Fixture::new("handoff-net");
+        for bind in [
+            None,
+            Some(Ipv4Addr::UNSPECIFIED),
+            Some(Ipv4Addr::new(192, 0, 2, 5)),
+        ] {
+            let mut o = opts();
+            o.bind = bind;
+            o.handoff_port = 8444;
+            let handoff = ("127.0.0.1", "8444", "444");
+            let argv = f.argv_with(&o).unwrap();
+            let all = forwards(&argv);
+            assert_eq!((all.len(), all[1]), (2, handoff), "{bind:?}");
+            // A receiver has no public listener, so nothing forwards to it.
+            let argv = f.argv_as(&Role::Receive, &o).unwrap();
+            assert_eq!(forwards(&argv), [handoff], "{bind:?}");
+        }
     }
 
     #[test]

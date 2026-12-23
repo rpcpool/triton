@@ -250,12 +250,14 @@ impl Lab {
         let build = self.path(&format!("{name}.build"));
         std::fs::write(&build, release.build(product)).unwrap();
         let certs = self.path(&format!("{}.certs", product.to_string().to_lowercase()));
-        let (at, log) = (free_port(), self.path(&format!("{name}.log")));
+        let (at, handoff) = (free_port(), free_port());
+        let log = self.path(&format!("{name}.log"));
         let out = std::fs::File::create(&log).unwrap();
         let mut command = Command::new(env("TRITON_KBS_TEST_LAUNCH"));
         command
             .args(["run", "--bind", "127.0.0.1", "--series", "a"])
             .args(["--host-port", &at.port().to_string()])
+            .args(["--handoff-port", &handoff.port().to_string()])
             .arg("--image")
             .arg(self.path("image"))
             .arg("--certs")
@@ -272,6 +274,7 @@ impl Lab {
         Vm {
             child: command.spawn().unwrap(),
             at,
+            handoff,
             log,
         }
     }
@@ -287,7 +290,9 @@ impl Lab {
 /// A launcher and its VM. Dropping it stops both.
 struct Vm {
     child: Child,
+    /// The public listener and the handoff listener.
     at: SocketAddr,
+    handoff: SocketAddr,
     log: PathBuf,
 }
 
@@ -398,7 +403,17 @@ async fn moves_to(next: Release) {
     other_chip.products[1].chips = vec![[3; 64]];
     let mut other_series = good.clone();
     other_series.genesis_id = "ab".repeat(16);
-    let peers = Https::new("https://kbs-a.ontriton.io", Some(sender.at), receiver.at).unwrap();
+    let peers = Https::new(
+        "https://kbs-a.ontriton.io",
+        sender.handoff,
+        receiver.handoff,
+    )
+    .unwrap();
+    // The public listener has no handoff route, and a receiver has no public listener.
+    let public = Https::new("https://kbs-a.ontriton.io", sender.at, receiver.at).unwrap();
+    assert!(public.nonce().await.is_err());
+    let offer = public.offer(&genesis_id, &[0; 32]).await;
+    assert!(matches!(offer, Err(Failure::Unreachable(_))), "{offer:?}");
     let [sums, bundle, measurements] = next.loaded().files;
     let flip = |bytes: &[u8]| {
         let mut bytes = bytes.to_vec();
@@ -473,8 +488,9 @@ async fn moves_to(next: Release) {
     std::fs::write(lab.path("entry.sig"), &approval).unwrap();
     let mut args = Args {
         trust: series_a(),
-        sender: Some(sender.at),
-        receiver: receiver.at,
+        sender: sender.handoff,
+        receiver: receiver.handoff,
+        public: Some(sender.at),
         entry: Some(lab.path("entry.json")),
         approval: Some(lab.path("entry.sig")),
         out: lab.path("handoff"),
