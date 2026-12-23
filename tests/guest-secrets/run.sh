@@ -4,13 +4,13 @@ set +x
 set -euo pipefail
 umask 077
 uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-if [[ ${1:-} != --run || $# -ne 4 || ! $2 =~ ^[a-z][a-z0-9]{0,7}$ || ! $3 =~ $uuid || ! $4 =~ ^smoke-[a-f0-9]{32}$ ]]; then
-    echo 'Usage: run.sh --run SERIES ACCOUNT smoke-<32 hex digits>' >&2
+if [[ ${1:-} != --run || $# -ne 3 || ! $2 =~ ^[a-z][a-z0-9]{0,7}$ || ! $3 =~ $uuid ]]; then
+    echo 'Usage: run.sh --run SERIES ACCOUNT' >&2
     exit 2
 fi
 series=$2
 account=$3
-name=$4
+name="smoke-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
 runner=${GUEST_RUNNER:?Set GUEST_RUNNER to a trusted guest command runner}
 names=$(triton secret ls --series "$series")
 if grep -Fxq "$name" <<<"$names"; then

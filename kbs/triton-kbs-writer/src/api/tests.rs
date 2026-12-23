@@ -1263,3 +1263,36 @@ async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
     }
     assert_eq!(h.stored()[&format!("{TEST_OWNER}/secret/db")], value);
 }
+
+#[tokio::test]
+async fn account_ticket_can_list_names_but_cannot_fetch_values_or_guest_keys() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let p = path(TEST_OWNER, "secret", "db");
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&auth), b"private-value")
+            .await
+            .status,
+        204
+    );
+    let list = call(
+        h.writer,
+        "GET",
+        &format!("/triton/v1/resource/{TEST_OWNER}"),
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(list.status, 200);
+    assert!(list.body.contains("db"));
+    assert!(!list.body.contains("private-value"));
+    for (method, route) in [
+        ("GET", p),
+        ("GET", path("triton-guest", TEST_OWNER, "db")),
+        ("POST", "/internal/guest".to_string()),
+    ] {
+        let result = call(h.writer, method, &route, Some(&auth), b"").await;
+        assert!(matches!(result.status, 404 | 405));
+        assert!(!result.body.contains("private-value"));
+    }
+}

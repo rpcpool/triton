@@ -78,7 +78,7 @@ Check that the request succeeds before using a value. Request the value again af
 
 ### Write inside the machine
 
-Pass `--allow-secret-write db-password` to `triton machine create` to allow the guest to create or replace that secret. Repeat the flag for up to 64 distinct names. Supply the same flags to `triton machine policy` to verify the expected grants. The CLI sorts the names and includes them in measured init-data under `triton.secret-writes`. By default the guest has no write permission. Each grant covers every process that can reach the guest CDH. It grants no list, delete or image key access.
+Any attested guest that can read the account’s secrets can also create or replace any named secret in that account and KBS series. This includes existing guests and every process that can reach their CDH. Treat workloads in the same account as mutually trusted. Account credentials alone provide no direct read endpoint. Anyone who can launch a machine for the account can run a workload that reads and discloses its secrets. The guest write path grants no list, delete or image key access.
 
 Inside the guest, use the same account and KBS series as the machine. Supply the value through stdin or a file.
 

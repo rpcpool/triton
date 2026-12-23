@@ -27,7 +27,7 @@ Examples:
   triton secret ls
   triton secret rm api-key
 
-  # Inside a machine with write permission and TRITON_ACCOUNT_ID set
+  # Inside an attested machine with TRITON_ACCOUNT_ID set
   triton secret put db-password --attested --from-file ./db-password.txt
 
   # Inside a machine, read a secret through the Confidential Data Hub

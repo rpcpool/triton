@@ -56,7 +56,7 @@ The writer stores customer resources in Trustee through its loopback admin API. 
 
 ### Attested guest writes
 
-A guest requests `kbs:///triton-guest/<owner>/<name>` through CDH. Trustee checks the platform and the measured owner as it does for reads. The name must appear in the comma-separated `triton.secret-writes` field in verified init-data. The launcher and scheduler must enforce account ownership when they set init-data. This grant applies to the whole guest.
+A guest requests `kbs:///triton-guest/<owner>/<name>` through CDH. Trustee checks the platform and the measured owner as it does for reads. Every attested guest can create or replace any valid secret name in its own account. An account ticket alone cannot fetch a value or a write key. The launcher and scheduler must enforce account ownership when they set init-data. This grant applies to the whole guest.
 
 Trustee asks the writer for a fresh key on a separate loopback listener. Landlock permits only Trustee to connect there. The public proxy cannot reach it. Trustee encrypts the key to the guest. The writer holds up to 1024 pending grants. Each key expires after 60 seconds and authorizes one PUT to the exact account and secret name on that KBS instance.
 

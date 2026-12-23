@@ -77,7 +77,4 @@ path_ok if {
 	path[0] == "triton-guest"
 	path[1] == owner
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
-	grants := split(cpu.ear_verifier_claims.init_data["triton.secret-writes"], ",")
-	count(grants) <= 64
-	path[2] in grants
 }
