@@ -290,6 +290,8 @@ struct Sender<'a> {
     release: ReleaseTag,
     /// The hash of the handoff authority of its build.
     authority: String,
+    /// The head of its chain, the parent of the next record.
+    head: String,
     instance: Instance,
 }
 
@@ -304,6 +306,7 @@ impl<'a> Sender<'a> {
             genesis: GenesisRecord::from_json(&kbs.session.genesis)?,
             release: ReleaseTag::parse(&kbs.checked.evidence_release)?,
             authority: live.handoff_authority.clone(),
+            head: live.chain_head.clone(),
             instance: kbs.session.instance(roots)?,
             checked: &kbs.checked,
         })
@@ -532,6 +535,7 @@ fn check_granted(
             && record.from.measurement == hex::encode(from.measurement)
             && record.from.release == sender.release.as_str()
             && record.genesis == sender.checked.genesis
+            && record.parent == sender.head
             && Some(record.generation) == sender.checked.generation.checked_add(1)
             && record.entry == entry,
         "the grant is not the next step of this KBS"
@@ -593,7 +597,19 @@ fn adoption(
     Ok(Adopt::encode(&accepted.seal, &chain)?)
 }
 
-/// Writes a file that only this user reads. It exists whole or not at all.
+/// Makes the names in `dir` survive a power loss. Windows opens no folder as a file.
+fn sync_folder(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("sync {}", dir.display()))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Writes a file that only this user reads. It exists whole or not at all, and it is on disk
+/// when this returns.
 fn save(dir: &Path, name: &str, data: &[u8]) -> anyhow::Result<PathBuf> {
     let path = dir.join(name);
     let fail = || format!("write {}", path.display());
@@ -601,11 +617,14 @@ fn save(dir: &Path, name: &str, data: &[u8]) -> anyhow::Result<PathBuf> {
     file.write_all(data).with_context(fail)?;
     file.as_file().sync_all().with_context(fail)?;
     file.persist(&path).with_context(fail)?;
+    sync_folder(dir)?;
     Ok(path)
 }
 
-/// Makes the folder of one handoff, for this user alone.
+/// Makes the folder of one handoff, for this user alone, and syncs the name of each new folder.
 fn folder(path: &Path) -> anyhow::Result<()> {
+    let path = &std::path::absolute(path).with_context(|| path.display().to_string())?;
+    let new: Vec<&Path> = path.ancestors().take_while(|p| !p.exists()).collect();
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -615,7 +634,11 @@ fn folder(path: &Path) -> anyhow::Result<()> {
     }
     builder
         .create(path)
-        .with_context(|| format!("create {}", path.display()))
+        .with_context(|| format!("create {}", path.display()))?;
+    for parent in new.iter().filter_map(|folder| folder.parent()) {
+        sync_folder(parent)?;
+    }
+    Ok(())
 }
 
 fn read_if_there(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
@@ -1140,7 +1163,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_grant_for_another_step_never_reaches_the_receiver() {
-        let edits: [fn(&mut Record); 5] = [
+        let edits: [fn(&mut Record); 6] = [
+            |r| r.parent = "ab".repeat(64),
             |r| r.generation = 2,
             |r| r.genesis = "ab".repeat(64),
             |r| r.entry = "ab".repeat(64),
