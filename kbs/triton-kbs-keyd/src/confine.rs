@@ -111,10 +111,10 @@ pub fn rules(user: User, program: &str) -> triton_kbs_sandbox::fence::Rules {
         ];
         rules.write = vec![crate::trustee::storage_dir(state)];
         rules.bind = vec![TRUSTEE_PORT];
-        rules.connect = vec![AS_PORT];
+        rules.connect = vec![AS_PORT, crate::config::GRANT_PORT];
     } else if user == WRITER {
         rules.read = vec![crate::admin::private_path(Path::new(ADMIN_DIR))];
-        rules.bind = vec![WRITER_PORT];
+        rules.bind = vec![WRITER_PORT, crate::config::GRANT_PORT];
         rules.connect = vec![TRUSTEE_PORT];
     } else if user == FRONT {
         rules.connect = vec![TRUSTEE_PORT, WRITER_PORT];
@@ -374,7 +374,7 @@ mod tests {
     #[test]
     fn the_rules_give_each_port_to_one_service() {
         let all: Vec<_> = SERVICES.iter().map(|(b, u)| (*u, rules(*u, b))).collect();
-        for port in [50004, 8080, 8081] {
+        for port in [50004, 8080, 8081, 8083] {
             let binders = all.iter().filter(|(_, r)| r.bind.contains(&port)).count();
             assert_eq!(binders, 1, "{port}");
         }
@@ -383,7 +383,7 @@ mod tests {
             assert!(!rules.bind.contains(&443), "{}", user.name);
             assert_eq!(
                 rules.bind.len(),
-                usize::from(*user != FRONT && *user != RELVERIFY),
+                usize::from(*user != FRONT && *user != RELVERIFY) + usize::from(*user == WRITER),
                 "{}",
                 user.name
             );
@@ -391,7 +391,7 @@ mod tests {
         }
         let of = |user: User| &all.iter().find(|(u, _)| *u == user).unwrap().1;
         assert!(of(AS).connect.is_empty() && of(AS).write.is_empty());
-        assert_eq!(of(KBS).connect, [50004]);
+        assert_eq!(of(KBS).connect, [50004, 8083]);
         assert_eq!(of(WRITER).connect, [8080]);
         assert_eq!(of(FRONT).connect, [8080, 8081]);
         assert!(of(FRONT).read.is_empty() && of(FRONT).write.is_empty());

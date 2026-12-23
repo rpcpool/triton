@@ -22,6 +22,9 @@ pub struct KbsArgs {
     /// only public images.
     #[arg(long, verbatim_doc_comment)]
     no_kbs: bool,
+    /// Allow this attested guest to create or replace one named secret. Repeat for up to 64 names.
+    #[arg(long, value_name = "NAME", conflicts_with = "no_kbs")]
+    allow_secret_write: Vec<String>,
     /// Do not point the machine at registry pull credentials in the KBS. It then pulls only
     /// public images.
     #[arg(long, verbatim_doc_comment)]
@@ -40,6 +43,26 @@ pub struct Kbs {
     pub cert: String,
     /// True when the guest reads its registry pull credentials from this KBS.
     pub registry_auth: bool,
+    secret_writes: Option<String>,
+}
+
+fn write_names(names: &[String]) -> anyhow::Result<Option<String>> {
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let mut sorted = names.to_vec();
+    sorted.sort_unstable();
+    if sorted.len() > 64
+        || sorted.windows(2).any(|pair| pair[0] == pair[1])
+        || sorted
+            .iter()
+            .any(|name| !crate::kbs::write::valid_name(name))
+    {
+        bail!(
+            "--allow-secret-write requires up to 64 distinct names matching [a-z0-9][a-z0-9._-]{{0,62}}"
+        );
+    }
+    Ok(Some(sorted.join(",")))
 }
 
 impl KbsArgs {
@@ -49,9 +72,11 @@ impl KbsArgs {
         if self.no_kbs {
             return Ok(None);
         }
+        let secret_writes = write_names(&self.allow_secret_write)?;
         let checked = verify::establish(&self.trust).await?;
         let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
         kbs.series = checked.series;
+        kbs.secret_writes = secret_writes;
         Ok(Some(kbs))
     }
 }
@@ -69,6 +94,7 @@ impl Kbs {
             series: String::new(),
             cert,
             registry_auth,
+            secret_writes: None,
         })
     }
 }
@@ -137,6 +163,10 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
         data.insert(OWNER_KEY.into(), o.into());
     }
     if let Some(k) = kbs {
+        if let Some(names) = &k.secret_writes {
+            owner.context("secret writes require an owner account ID")?;
+            data.insert("triton.secret-writes".into(), names.clone().into());
+        }
         let mut token = table([("url", k.url.clone().into())]);
         let mut kbc = table([("name", "cc_kbc".into()), ("url", k.url.clone().into())]);
         token.insert("cert".into(), k.cert.clone().into());
@@ -195,6 +225,33 @@ mod tests {
 
     fn sub(data: &Table, key: &str) -> Table {
         data[key].as_str().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn guest_writes_require_explicit_distinct_names_and_an_owner() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            kbs: KbsArgs,
+        }
+        let flag = "--allow-secret-write";
+        assert!(Cli::try_parse_from(["t", flag, "db", "--no-kbs"]).is_err());
+        let cli = Cli::try_parse_from(["t", flag, "z", flag, "db"]).unwrap();
+        let mut kbs = Kbs::new(URL, CERT.into(), false).unwrap();
+        let owner = Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10");
+        let before = initdata_toml(ID, owner, Some(&kbs)).unwrap();
+        assert!(!data(&before).contains_key("triton.secret-writes"));
+        kbs.secret_writes = write_names(&cli.kbs.allow_secret_write).unwrap();
+        assert!(initdata_toml(ID, None, Some(&kbs)).is_err());
+        let after = initdata_toml(ID, owner, Some(&kbs)).unwrap();
+        assert_eq!(data(&after)["triton.secret-writes"].as_str(), Some("db,z"));
+        for invalid in ["", "db,z", "*", "../db", "db"] {
+            assert!(write_names(&["db".into(), invalid.into()]).is_err());
+        }
+        let names: Vec<_> = (0..65).map(|n| n.to_string()).collect();
+        assert!(write_names(&names[..64]).is_ok());
+        assert!(write_names(&names).is_err());
     }
 
     #[test]

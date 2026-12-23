@@ -1,6 +1,5 @@
-//! The writer API under `/triton/v1/`. Every request carries a scheduler ticket whose owner
-//! must equal the path owner. Each request logs one audit line and never a value. Trustee's
-//! store is the only store: the writer keeps no name and no value.
+//! The writer accepts scheduler tickets and single-use guest proofs.
+//! Only Trustee can request guest keys through the private listener.
 
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -138,6 +137,7 @@ pub struct List {
 
 pub struct App {
     pub keys: Keys,
+    pub(crate) grants: crate::guest::Grants,
     pub trustee: Trustee,
     pub clock: fn() -> i64,
     /// One permit for each put or delete that runs.
@@ -148,6 +148,7 @@ impl App {
     pub fn new(keys: Keys, trustee: Trustee, clock: fn() -> i64) -> Self {
         Self {
             keys,
+            grants: Default::default(),
             trustee,
             clock,
             changes: Arc::new(Semaphore::new(MAX_CHANGES)),
@@ -161,6 +162,12 @@ pub fn system_clock() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+pub fn grant_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/internal/guest", axum::routing::post(crate::guest::issue))
+        .with_state(app)
 }
 
 pub fn router(app: Arc<App>) -> Router {
@@ -288,13 +295,7 @@ impl Denied {
 
 /// Verifies the bearer ticket, its owner and its role. 401 for a bad ticket, 403 for another
 /// owner or another role.
-fn authorize(
-    app: &App,
-    headers: &HeaderMap,
-    owner: &str,
-    role: Role,
-    secret_put: Option<&str>,
-) -> Result<Ticket, Denied> {
+fn authorize(app: &App, headers: &HeaderMap, owner: &str, role: Role) -> Result<Ticket, Denied> {
     let unauthorized = |error| Denied {
         status: StatusCode::UNAUTHORIZED,
         jti: "-".into(),
@@ -312,11 +313,7 @@ fn authorize(
         .keys
         .verify(token, (app.clock)())
         .map_err(|e| unauthorized(Some(e)))?;
-    let allowed = match &ticket.role {
-        Role::PutSecret(tag) => role == Role::Customer && secret_put == Some(tag.as_str()),
-        other => *other == role,
-    };
-    if ticket.owner != owner || !allowed {
+    if ticket.owner != owner || ticket.role != role {
         return Err(Denied {
             status: StatusCode::FORBIDDEN,
             jti: ticket.jti,
@@ -340,7 +337,7 @@ async fn list(
     if !owner_ok(&owner) {
         return unknown("list");
     }
-    let ticket = match authorize(&app, &headers, &owner, Role::Customer, None) {
+    let ticket = match authorize(&app, &headers, &owner, Role::Customer) {
         Ok(t) => t,
         Err(denied) => return denied.respond("list", &owner, None),
     };
@@ -370,7 +367,6 @@ async fn list(
 
 async fn store(
     State(app): State<Arc<App>>,
-    uri: axum::http::Uri,
     names: Result<Path<(String, String, String)>, PathRejection>,
     headers: HeaderMap,
     body: Body,
@@ -386,19 +382,20 @@ async fn store(
         true => "op-put",
         false => "put",
     };
-    let secret_put = (resource.kind == "secret").then_some(resource.tag.as_str());
-    let ticket = match authorize(&app, &headers, &owner, resource.role(), secret_put) {
-        Ok(t)
-            if matches!(t.role, Role::PutSecret(_))
-                && (uri.path().contains('%') || uri.query().is_some()) =>
-        {
-            return unknown("put");
+    let proof = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Triton-Guest "));
+    let jti = if proof.is_some() {
+        "guest".to_owned()
+    } else {
+        match authorize(&app, &headers, &owner, resource.role()) {
+            Ok(t) => t.jti,
+            Err(denied) => return denied.respond(op, &owner, Some(&resource)),
         }
-        Ok(t) => t,
-        Err(denied) => return denied.respond(op, &owner, Some(&resource)),
     };
     let Some(permit) = admit(&app) else {
-        return busy(op, &resource, &ticket);
+        return busy(op, &resource, &jti);
     };
     // A body that declares more than the cap is refused unread. Any other body is read to
     // the first frame that passes the cap.
@@ -410,10 +407,17 @@ async fn store(
     };
     let Some(value) = read else {
         let s = StatusCode::PAYLOAD_TOO_LARGE;
-        let jti = &ticket.jti;
-        audit(op, &owner, Some(&resource), MAX_VALUE + 1, jti, None, s);
+
+        audit(op, &owner, Some(&resource), MAX_VALUE + 1, &jti, None, s);
         return s.into_response();
     };
+    if let Some(proof) = proof
+        && !app.grants.consume(proof, &resource, &value)
+    {
+        let status = StatusCode::UNAUTHORIZED;
+        audit(op, &owner, Some(&resource), 0, &jti, None, status);
+        return status.into_response();
+    }
     let size = value.len();
     to_the_end(permit, async move {
         // Trustee stores or replaces the value and answers after it is on the disk.
@@ -423,8 +427,8 @@ async fn store(
                 Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
-        let jti = &ticket.jti;
-        audit(op, &owner, Some(&resource), size, jti, error, status);
+
+        audit(op, &owner, Some(&resource), size, &jti, error, status);
         status.into_response()
     })
     .await
@@ -446,12 +450,12 @@ async fn remove(
         true => "op-delete",
         false => "delete",
     };
-    let ticket = match authorize(&app, &headers, &owner, resource.role(), None) {
+    let ticket = match authorize(&app, &headers, &owner, resource.role()) {
         Ok(t) => t,
         Err(denied) => return denied.respond(op, &owner, Some(&resource)),
     };
     let Some(permit) = admit(&app) else {
-        return busy(op, &resource, &ticket);
+        return busy(op, &resource, &ticket.jti);
     };
     to_the_end(permit, async move {
         // Trustee answers a delete of a missing name as it answers one of a stored name.
@@ -474,18 +478,10 @@ fn admit(app: &App) -> Option<OwnedSemaphorePermit> {
 }
 
 /// The answer to a put or a delete over the bound: 503, and Trustee gets no call.
-fn busy(op: &str, resource: &Resource, ticket: &Ticket) -> Response {
+fn busy(op: &str, resource: &Resource, jti: &str) -> Response {
     let s = StatusCode::SERVICE_UNAVAILABLE;
     let why: &dyn std::fmt::Display = &"too many changes";
-    audit(
-        op,
-        &resource.owner,
-        Some(resource),
-        0,
-        &ticket.jti,
-        Some(why),
-        s,
-    );
+    audit(op, &resource.owner, Some(resource), 0, jti, Some(why), s);
     s.into_response()
 }
 

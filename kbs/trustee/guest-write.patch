@@ -1,0 +1,29 @@
+--- a/kbs/src/plugins/implementations/resource/mod.rs
++++ b/kbs/src/plugins/implementations/resource/mod.rs
+@@ -49,4 +49,26 @@
+                 Ok(serde_json::to_vec(&resources).context("failed to serialize resource list")?)
+             }
++            // Resource policy checks the attested owner and write grants before this call.
++            // The KBS encrypts the response to the guest like every other resource.
++            "GET" if matches!(path, ["triton-guest", _, _]) => {
++                let response = reqwest::Client::builder()
++                    .no_proxy()
++                    .redirect(reqwest::redirect::Policy::none())
++                    .timeout(std::time::Duration::from_secs(3))
++                    .build()
++                    .context("build guest grant client")?
++                    .post("http://127.0.0.1:8083/internal/guest")
++                    .json(&(path[1], path[2]))
++                    .send()
++                    .await
++                    .context("request guest grant")?
++                    .error_for_status()
++                    .context("guest grant refused")?;
++                let key = response.bytes().await.context("receive guest grant")?;
++                if key.len() != 64 || !key.iter().all(u8::is_ascii_hexdigit) {
++                    return Err(anyhow!("invalid guest grant").into());
++                }
++                Ok(key.to_vec())
++            }
+             "GET" => {
+                 let resource_description = ResourceDesc::try_from(&resource_desc[..])?;

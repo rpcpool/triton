@@ -6871,6 +6871,7 @@ dependencies = [
  "genpolicy",
  "getrandom 0.3.4",
  "hex",
+ "hmac 0.12.1",
  "humantime",
  "jsonwebtoken",
  "keyring",
@@ -7059,6 +7060,9 @@ version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac 0.12.1",
  "hyper 1.11.1",
  "hyper-util",
  "libc",
@@ -7067,9 +7071,11 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "triton-kbs-sandbox",
+ "zeroize",
 ]
 
 [[package]]

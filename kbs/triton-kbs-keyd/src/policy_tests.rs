@@ -418,3 +418,18 @@ fn empty_claims_are_denied() {
         &[OWNER, "registry", "auth"]
     ));
 }
+
+#[test]
+fn attested_guest_needs_an_exact_write_grant() {
+    let mut c = claims("genoa", Product::Genoa);
+    let path = ["triton-guest", OWNER, "db"];
+    assert!(!allow(&c, &path));
+    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.secret-writes"] =
+        json!("db,api");
+    assert!(allow(&c, &path));
+    assert!(!allow(&c, &["triton-guest", OWNER, "d"]));
+    assert!(!allow(
+        &c,
+        &["triton-guest", "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f", "db"]
+    ));
+}

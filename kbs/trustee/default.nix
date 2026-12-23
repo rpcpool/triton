@@ -19,6 +19,7 @@ let
     { name = "es384-token-signer.patch"; sha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3"; }
     { name = "local-fs-atomic-set.patch"; sha256 = "2adab17164cdb138c00625b4c3ef314f83fffed77814e58ea57e6d675488a344"; }
     { name = "launch-tcb-claims.patch"; sha256 = "aeda4845ffb8ccb1df1b6a0af79f3171facd56e8cba22741c944793c868aefb7"; }
+    { name = "guest-write.patch"; sha256 = "88baaf76104ed0ee960af2fc2e159776ad540e2eb2568a7f890a167baa463f6b"; }
   ];
   file = patch: ./. + "/${patch.name}";
 

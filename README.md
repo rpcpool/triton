@@ -67,27 +67,26 @@ The put prints `kbs:///<account>/secret/db-password`. Use that account UUID insi
 
 ### Read inside the machine
 
-Include the CLI in your image or use the local Confidential Data Hub (CDH) directly. Set `TRITON_ACCOUNT_ID` to your account UUID or pass `--account <uuid>` to the CLI. This ID selects a path. The KBS checks the owner in the attested guest's init-data. Reads need the guest's CDH resource service and KBS connectivity. They use guest attestation without an API token.
+Use the guest's local Confidential Data Hub (CDH). Set `TRITON_ACCOUNT_ID` to your account UUID. This ID selects a path. The KBS checks the owner in the attested guest's init-data. Reads need the guest's CDH resource service and KBS connectivity. Applications request raw bytes directly through CDH without an API token.
 
 ```bash
-triton secret get db-password | my-app
 curl --fail --silent --show-error --noproxy '*' \
   "http://127.0.0.1:8006/cdh/resource/$TRITON_ACCOUNT_ID/secret/db-password" | my-app
 ```
 
-Both examples send raw bytes to an application that reads stdin. Check the command's exit status before using a value. The CLI refuses terminal output and JSON. Request the value again after rotation.
+Check that the request succeeds before using a value. Request the value again after rotation.
 
-### Delegate a write
+### Write inside the machine
 
-On your authenticated computer, pipe the output of `triton secret ticket db-password --series a` through a confidential, authenticated channel to the intended workload. The recipient runs this command with the ticket on stdin and its own value in a separate file.
+Pass `--allow-secret-write db-password` to `triton machine create` to allow the guest to create or replace that secret. Repeat the flag for up to 64 distinct names. Supply the same flags to `triton machine policy` to verify the expected grants. The CLI sorts the names and includes them in measured init-data under `triton.secret-writes`. By default the guest has no write permission. Each grant covers every process that can reach the guest CDH. It grants no list, delete or image key access.
+
+Inside the guest, use the same account and KBS series as the machine. Supply the value through stdin or a file.
 
 ```bash
-triton secret put db-password --series a --account "$TRITON_ACCOUNT_ID" --ticket-stdin --from-file ./db-password.bin
+triton secret put db-password --attested --series a --account "$TRITON_ACCOUNT_ID" --from-file ./db-password.bin
 ```
 
-Set `TRITON_ACCOUNT_ID` to the expected account UUID. Keep the ticket out of logs, arguments and images. Anyone who holds this bearer ticket can create or replace this one secret repeatedly for five minutes. The KBS allows 30 seconds of clock skew. The ticket grants no list, read, delete or image key access. It works from any client that can reach the KBS. Only delegate to a trusted recipient.
-
-The guest verifies the KBS and writes directly to it. Set `HOME` or both `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`. A fresh guest needs access to the trust document, the selected KBS, any missing signed release assets and AMD KDS when the genesis record omits the chip certificate. Provide a writable cache under `$HOME/.cache` or `$XDG_CACHE_HOME`, or supply verified release files through `TRITON_KBS_MEASUREMENTS`. Run `triton kbs verify --series a` first to warm the cache. The machine API and KBS writer must both support scoped tickets. The CLI refuses a general account ticket for this operation. Run `triton secret ls --series a` on your authenticated computer to refresh the local list of names.
+The CLI verifies the KBS, requests a one-time write key through CDH and authenticates the exact bytes to the KBS writer. If guest authorization fails the command stops. Keep account credentials outside the guest. Set `HOME` or both `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`. A fresh guest needs access to the trust document, the selected KBS, any missing signed release assets and AMD KDS when the genesis record omits the chip certificate. Run `triton kbs verify --series a` to warm the cache. See the [guest smoke test](tests/guest-secrets/README.md).
 
 ## Registry
 

@@ -43,6 +43,8 @@ pub const TRUSTEE_PORT: u16 = 8080;
 
 /// The TCP port of `triton-kbs-writer` on loopback.
 pub const WRITER_PORT: u16 = 8081;
+/// Trustee alone connects to the writer to issue a guest key.
+pub const GRANT_PORT: u16 = 8083;
 
 /// The config file of Trustee's attestation service in the initrd.
 pub const AS_CONFIG: &str = "/etc/trustee/as.json";

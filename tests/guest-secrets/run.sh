@@ -3,14 +3,20 @@
 set +x
 set -euo pipefail
 umask 077
-if [[ ${1:-} != --run || $# -ne 4 || ! $2 =~ ^[a-z0-9-]+$ || ! $3 =~ ^[a-f0-9-]{36}$ || ! $4 =~ ^(read|delegate)$ ]]; then
-    echo 'Usage: run.sh --run SERIES ACCOUNT read|delegate' >&2
+uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+if [[ ${1:-} != --run || $# -ne 4 || ! $2 =~ ^[a-z][a-z0-9]{0,7}$ || ! $3 =~ $uuid || ! $4 =~ ^smoke-[a-f0-9]{32}$ ]]; then
+    echo 'Usage: run.sh --run SERIES ACCOUNT smoke-<32 hex digits>' >&2
     exit 2
 fi
 series=$2
 account=$3
+name=$4
 runner=${GUEST_RUNNER:?Set GUEST_RUNNER to a trusted guest command runner}
-name="smoke-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+names=$(triton secret ls --series "$series")
+if grep -Fxq "$name" <<<"$names"; then
+    echo 'Choose an unused smoke name' >&2
+    exit 1
+fi
 work=$(mktemp -d)
 cleanup() {
     rm -f "$work/expected" "$work/actual"
@@ -22,26 +28,14 @@ cleanup() {
 }
 trap cleanup EXIT
 read_back() {
-    "$runner" triton secret get "$name" --account "$account" >"$work/actual" 2>/dev/null
+    "$runner" curl --fail --silent --noproxy '*' "http://127.0.0.1:8006/cdh/resource/$account/secret/$name" >"$work/actual" 2>/dev/null
     cmp -s "$work/expected" "$work/actual"
 }
 head -c 64 /dev/urandom >"$work/expected"
 printf '\000\377\n' >>"$work/expected"
 triton secret put "$name" --series "$series" --account "$account" --from-file "$work/expected" >/dev/null 2>&1
 read_back
-if [[ $4 == delegate ]]; then
-    # The guest shell expands the script variables.
-    # shellcheck disable=SC2016
-    triton secret ticket "$name" --series "$series" 2>/dev/null |
-        "$runner" sh -c '
-            set +x
-            set -eu
-            f=$(mktemp)
-            trap '\''rm -f "$f"'\'' EXIT
-            printf "%s\000\377\n" "$1" >"$f"
-            triton secret put "$1" --series "$2" --account "$3" --ticket-stdin --from-file "$f"
-        ' smoke "$name" "$series" "$account" >/dev/null 2>&1
-    printf '%s\000\377\n' "$name" >"$work/expected"
-    read_back
-fi
+head -c 64 /dev/urandom >"$work/expected"
+"$runner" triton secret put "$name" --attested --series "$series" --account "$account" <"$work/expected" >/dev/null 2>&1
+read_back
 echo 'Guest secret checks passed. Cleaning up.'

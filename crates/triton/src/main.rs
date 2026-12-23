@@ -43,7 +43,7 @@ enum Command {
     Debug(DebugCommand),
     /// Log Docker in to the machine registry and print registry tokens.
     Registry(registry::Args),
-    /// Manage secrets in the confidential KBS and read them inside a machine.
+    /// Store, list and delete secrets in the confidential KBS for your machines.
     #[command(after_help = secret::EXAMPLES)]
     Secret(secret::Args),
 }

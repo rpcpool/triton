@@ -31,10 +31,10 @@ Trustee releases a resource to a guest on a listed chip whose reported TCB and l
 
 ## Writer
 
-The writer stores customer resources in Trustee through its loopback admin API. Trustee's store is the only store. The writer keeps no name, no value and no file, and it has no way to read a value.
+The writer stores customer resources in Trustee through its loopback admin API. Trustee's store is the only store. The writer keeps pending guest grants in memory. It cannot read stored values.
 
 - `PUT /triton/v1/resource/<owner>/<type>/<tag>` stores the body under that name. `DELETE` on the same path removes it. `GET /triton/v1/resource/<owner>` lists the owner's names: `{"resources":[{"type":"secret","tag":"db"}]}`, sorted by type and tag.
-- Every request carries a scheduler ticket for the owner in the path. A ticket of another owner gets 403. `kbs/trustee/ticket-keys.json` holds the public ticket keys of the build: the machine API's ticket signing key.
+- Except for a guest secret PUT, every request carries a scheduler ticket for the owner in the path. A ticket of another owner gets 403. `kbs/trustee/ticket-keys.json` holds the public ticket keys of the build: the machine API's ticket signing key.
 - `<owner>` is the lowercase account UUID. `<type>` and `<tag>` each match `[a-z0-9][a-z0-9._-]{0,62}`. Any other path gets 404. The KBS gives no meaning to a type, and it puts no rule on a value.
 - One bound applies to the request body: 256 KiB, in the front and in the writer. A larger body gets 413. Trustee refuses a request over 1 MiB.
 - A put stores the value under a free name and replaces the value of a stored name. Both get 204, for the same bytes too. A reader gets the old value or the new one whole, never a mix.
@@ -49,11 +49,18 @@ The writer stores customer resources in Trustee through its loopback admin API. 
 - If another page exists, the response includes `next` with the last name in the page, such as `"secret/db"`. Pass it as `?after=secret/db` on the same list path. The next page starts strictly after that type and tag. The final page omits `next`.
 - Each page reads the current store. Names added at or before the cursor and names deleted before their page are skipped. The Triton CLI follows the cursors and also accepts single-page responses from earlier releases.
 - The operator stores one name for each owner: the registry credential `triton-op/<owner>/registry-auth`, with `PUT` and `DELETE /triton/v1/resource/triton-op/<owner>/registry-auth`. Any other name under `triton-op` gets 404, and no list shows the name.
-- A ticket has one role in its `scope` claim. `kbs:write` is the customer role: it changes and lists `<owner>/...`. `kbs:op:registry-auth` is the operator role: it changes `triton-op/<owner>/registry-auth` for the owner in `sub`. A ticket with both roles gets 401.
-- The delegated role is the single string `kbs:put:secret:<tag>`. It grants only PUT on `<owner>/secret/<tag>` for the owner in `sub`. The bearer can replace this value until expiry. A list, a delete or a write to another name gets 403. A ticket with this role and another scope gets 401. A writer that lacks this role rejects the ticket.
+- A ticket has one role in its `scope` claim. `kbs:write` is the customer role: it changes and lists `<owner>/...`. `kbs:op:registry-auth` is the operator role: it changes `triton-op/<owner>/registry-auth` for the owner in `sub`. A ticket with both values or with neither gets 401. Other scope values are ignored.
 - A ticket in the other role's namespace gets 403. The machine API issues the operator role to its own scheduler alone.
 - A guest reads `kbs:///triton-op/<owner>/registry-auth` under the checks of its owner's resources: the platform checks and the owner in its init-data.
 - Each request logs one line with the operation, the owner, the type, the tag, the size in bytes, the ticket ID and the status. An operator change logs `op-put` or `op-delete`, with `triton-op` as the type. It never logs a value.
+
+### Attested guest writes
+
+A guest requests `kbs:///triton-guest/<owner>/<name>` through CDH. Trustee checks the platform and the measured owner as it does for reads. The name must appear in the comma-separated `triton.secret-writes` field in verified init-data. The launcher and scheduler must enforce account ownership when they set init-data. This grant applies to the whole guest.
+
+Trustee asks the writer for a fresh key on a separate loopback listener. Landlock permits only Trustee to connect there. The public proxy cannot reach it. Trustee encrypts the key to the guest. The writer holds up to 1024 pending grants. Each key expires after 60 seconds and authorizes one PUT to the exact account and secret name on that KBS instance.
+
+The guest sends `Authorization: Triton-Guest <id>.<mac>` over the verified KBS connection. The ID is the first 16 characters of the 64-character lowercase hexadecimal key. The MAC is the lowercase hexadecimal HMAC-SHA256 of the raw request body with all 64 ASCII characters as the key. The writer consumes the grant before it stores the value. A retry needs a fresh grant.
 
 ## Handoff
 

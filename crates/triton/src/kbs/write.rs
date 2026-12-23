@@ -27,7 +27,7 @@ pub const MAX_VALUE: usize = 256 * 1024;
 /// The issuer that the KBS writer requires in a write ticket.
 pub const TICKET_ISSUER: &str = "https://api.ontriton.io";
 /// The longest write ticket that the KBS writer reads.
-pub(crate) const MAX_TICKET_LEN: usize = 4096;
+const MAX_TICKET_LEN: usize = 4096;
 /// The writer API path on the KBS listener.
 pub const RESOURCE_PATH: &str = "/triton/v1/resource";
 const MAX_LIST: usize = 1024 * 1024;
@@ -112,42 +112,6 @@ struct TicketHeader {
 /// Checks that `ticket` is an ES384 JWT from the Triton API for the KBS host `audience`, so a
 /// ticket for another series or for the bare name never leaves this machine.
 pub fn check_ticket(ticket: &str, audience: &str) -> anyhow::Result<()> {
-    ticket_claims(ticket, audience).map(drop)
-}
-
-/// Require one exact grant before handing a ticket to another process or sending its value.
-pub fn check_secret_ticket(
-    ticket: &str,
-    audience: &str,
-    owner: &str,
-    name: &str,
-) -> anyhow::Result<()> {
-    #[derive(Deserialize)]
-    struct Grant {
-        aud: String,
-        sub: String,
-        account_id: String,
-        scope: String,
-        iat: u64,
-        exp: u64,
-    }
-    let valid = || -> anyhow::Result<bool> {
-        let bytes = ticket_claims(ticket, audience)?;
-        let grant: Grant = serde_json::from_slice(&bytes)?;
-        Ok(grant.aud == audience
-            && grant.sub == owner
-            && grant.account_id == owner
-            && grant.scope == format!("kbs:put:secret:{name}")
-            && matches!(grant.exp.checked_sub(grant.iat), Some(1..=300)))
-    };
-    ensure!(
-        valid().unwrap_or(false),
-        "expected a five-minute ticket for this account, series and secret only"
-    );
-    Ok(())
-}
-
-fn ticket_claims(ticket: &str, audience: &str) -> anyhow::Result<Vec<u8>> {
     ensure!(
         ticket.len() <= MAX_TICKET_LEN,
         "the KBS write ticket is longer than {MAX_TICKET_LEN} bytes"
@@ -170,9 +134,8 @@ fn ticket_claims(ticket: &str, audience: &str) -> anyhow::Result<Vec<u8>> {
         "the KBS write ticket is signed with {}; the KBS accepts ES384 only",
         header.alg
     );
-    let bytes = part(claims, "claims")?;
-    let claims: Claims =
-        serde_json::from_slice(&bytes).context("parse the claims of the KBS write ticket")?;
+    let claims: Claims = serde_json::from_slice(&part(claims, "claims")?)
+        .context("parse the claims of the KBS write ticket")?;
     ensure!(
         claims.iss == TICKET_ISSUER,
         "the KBS write ticket comes from {:?}; the KBS accepts tickets from {TICKET_ISSUER} only",
@@ -187,7 +150,7 @@ fn ticket_claims(ticket: &str, audience: &str) -> anyhow::Result<Vec<u8>> {
         "the API issued a KBS write ticket for {}, and this KBS series needs one for {audience}. The API may not issue tickets for this series yet",
         named.join(", ")
     );
-    Ok(bytes)
+    Ok(())
 }
 
 /// `kbs:///<owner>/<type>/<name>`, the URI a machine reads the resource with.
@@ -321,6 +284,39 @@ impl Writer {
         bail!("the KBS resource list has more than {MAX_PAGES} pages")
     }
 
+    /// Store one named secret with a proof from the guest's Confidential Data Hub.
+    pub async fn put_attested(
+        &self,
+        owner: &str,
+        name: &str,
+        value: Vec<u8>,
+        proof: &str,
+    ) -> anyhow::Result<()> {
+        let path = resource_path(owner, Some((Kind::Secret, name)))?;
+        ensure!(
+            (1..=MAX_VALUE).contains(&value.len()),
+            "invalid secret size"
+        );
+        let response = self
+            .send_authorized(
+                Method::PUT,
+                &path,
+                &format!("Triton-Guest {proof}"),
+                Some(value),
+            )
+            .await?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                bail!("the KBS refused the guest write proof")
+            }
+            StatusCode::NO_CONTENT => Ok(()),
+            status if status.is_success() => bail!("unexpected guest write status {status}"),
+            _ => check(response, Method::PUT, Kind::Secret, name)
+                .await
+                .map(drop),
+        }
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -329,7 +325,18 @@ impl Writer {
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<reqwest::Response> {
         check_ticket(ticket, &self.audience)?;
-        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {ticket}"))
+        self.send_authorized(method, path, &format!("Bearer {ticket}"), body)
+            .await
+    }
+
+    async fn send_authorized(
+        &self,
+        method: Method,
+        path: &str,
+        authorization: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let mut auth = reqwest::header::HeaderValue::from_str(authorization)
             .context("the write ticket is not a valid header value")?;
         auth.set_sensitive(true);
         let mut req = self
