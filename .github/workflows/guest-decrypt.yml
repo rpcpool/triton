@@ -1,5 +1,5 @@
 name: Guest decrypt
-# Pulls images encrypted by the push engine through the guest's Confidential Data Hub. See tests/guest-decrypt/README.md.
+# Pulls images encrypted by the push engine through the guest's Confidential Data Hub.
 on:
   pull_request:
     paths:

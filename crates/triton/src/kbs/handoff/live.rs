@@ -1,5 +1,5 @@
 //! The handoff between real test VMs: the test launcher boots them under QEMU TCG and the driver
-//! moves the identity. `kbs/README.md` says how to run it.
+//! moves the identity.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -498,13 +498,13 @@ async fn moves_to(next: Release) {
 }
 
 #[tokio::test]
-#[ignore = "boots test VMs; kbs/README.md says how"]
+#[ignore = "boots test VMs; needs TRITON_KBS_TEST_IMAGE and TRITON_KBS_TEST_LAUNCH"]
 async fn an_upgrade_moves_to_another_cpu_generation() {
     moves_to(Release::second()).await;
 }
 
 #[tokio::test]
-#[ignore = "boots test VMs; kbs/README.md says how"]
+#[ignore = "boots test VMs; needs TRITON_KBS_TEST_IMAGE and TRITON_KBS_TEST_LAUNCH"]
 async fn the_same_build_moves_to_another_cpu_generation_without_an_entry() {
     moves_to(Release::first()).await;
 }

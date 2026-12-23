@@ -82,7 +82,7 @@ pub fn check_format(dir: &Path, release: &str) -> Result<u32> {
 }
 
 /// The highest chain position that this build sealed into a header slot of this disk. It
-/// lives on the data area and is written after the slot is durable. See `kbs/README.md`.
+/// lives on the data area and is written after the slot is durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Floor {
