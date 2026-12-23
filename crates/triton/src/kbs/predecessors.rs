@@ -81,7 +81,7 @@ async fn published(dir: &Path, tags: impl Iterator<Item = &str>) -> anyhow::Resu
     let mut list = Predecessors::default();
     for tag in tags {
         let signed = release::signed_or_fetch(dir, tag).await?;
-        list.add(&ReleaseTag::parse(tag)?, &signed.measurements)?;
+        list.add(&ReleaseTag::parse(tag)?, &signed)?;
     }
     Ok(list)
 }
@@ -145,14 +145,7 @@ mod tests {
         };
         run(Command::Write(write)).await.unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(
-            Predecessors::parse(&text)
-                .unwrap()
-                .measurements()
-                .unwrap()
-                .len(),
-            3
-        );
+        assert_eq!(Predecessors::parse(&text).unwrap().measurements().len(), 3);
         run(Command::Check(check(dir.path(), &file, &[TAG])))
             .await
             .unwrap();

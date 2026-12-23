@@ -3,11 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, bail, ensure};
+use anyhow::{Context as _, bail};
 use p384::ecdsa::{Signature, VerifyingKey};
 use p384::pkcs8::DecodePublicKey as _;
-use triton_attest::handoff::{APPROVAL_LEN, ProductEntry, ReleaseTag, SuccessorEntry, product_key};
-use triton_attest::{Product, Tcb};
+use triton_attest::handoff::{APPROVAL_LEN, ReleaseTag, SuccessorEntry};
+use triton_attest::release::Measurements;
 
 use super::release;
 
@@ -27,13 +27,6 @@ pub struct ApproveArgs {
     /// The successor release tag, such as kbs-v0.2.0.
     #[arg(long, required_unless_present = "signature")]
     release: Option<String>,
-    /// A chip that may hold the identity, as `<product>:<128 hex>`. Repeat it.
-    #[arg(long = "chip", value_name = "PRODUCT:CHIP_ID")]
-    chips: Vec<String>,
-    /// The sender TCB floor of a product with chips, as `<product>:bl=..,tee=..,snp=..,ucode=..`
-    /// with `fmc=..` on Turin. Repeat it.
-    #[arg(long = "min-tcb", value_name = "PRODUCT:TCB")]
-    min_tcb: Vec<String>,
     /// Folder of KBS release assets [default: ~/.cache/triton/kbs-releases].
     #[arg(long, env = "TRITON_KBS_MEASUREMENTS", value_name = "DIR")]
     measurements: Option<PathBuf>,
@@ -83,101 +76,20 @@ fn write(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     std::fs::write(path, data).with_context(|| format!("write {}", path.display()))
 }
 
-fn product(name: &str) -> anyhow::Result<Product> {
-    Product::ALL
-        .into_iter()
-        .find(|p| product_key(*p) == name)
-        .with_context(|| format!("unknown product {name:?}: use milan, genoa or turin"))
-}
-
-/// Parses `bl=..,tee=..,snp=..,ucode=..[,fmc=..]`. Every component must be present.
-pub fn parse_tcb(s: &str) -> anyhow::Result<Tcb> {
-    let raise = super::verify::parse_tcb_raise(s).map_err(anyhow::Error::msg)?;
-    let need =
-        |v: Option<u8>, name: &str| v.with_context(|| format!("the TCB {s:?} has no {name}"));
-    Ok(Tcb {
-        bootloader: need(raise.bootloader, "bl")?,
-        tee: need(raise.tee, "tee")?,
-        snp: need(raise.snp, "snp")?,
-        microcode: need(raise.microcode, "ucode")?,
-        fmc: raise.fmc,
-    })
-}
-
-/// The entry that the flags describe, with the MEASUREMENTs and policy of the signed release.
-pub fn build(
-    genesis_id: &str,
-    tag: &str,
-    chips: &[String],
-    min_tcb: &[String],
-    signed: &triton_attest::handoff::chain::SignedRelease,
-) -> anyhow::Result<SuccessorEntry> {
-    let release = ReleaseTag::parse(tag)?;
-    let mut products: Vec<ProductEntry> = signed
-        .measurements
-        .products
-        .iter()
-        .map(|(product, measurement)| ProductEntry {
-            product: *product,
-            measurement: *measurement,
-            chips: Vec::new(),
-            min_tcb: None,
-        })
-        .collect();
-    let find = |products: &mut Vec<ProductEntry>, name: &str| -> anyhow::Result<usize> {
-        let p = product(name)?;
-        products
-            .iter()
-            .position(|e| e.product == p)
-            .with_context(|| format!("{tag} publishes no MEASUREMENT for {name}"))
-    };
-    for chip in chips {
-        let (name, hex_id) = chip
-            .split_once(':')
-            .context("--chip wants <product>:<chip id>")?;
-        let mut id = [0u8; 64];
-        ensure!(
-            hex_id.len() == 128
-                && hex_id
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
-            "the chip ID {hex_id:?} is not 128 lowercase hex characters"
-        );
-        hex::decode_to_slice(hex_id, &mut id)?;
-        let i = find(&mut products, name)?;
-        products[i].chips.push(id);
-    }
-    for tcb in min_tcb {
-        let (name, value) = tcb
-            .split_once(':')
-            .context("--min-tcb wants <product>:<tcb>")?;
-        let i = find(&mut products, name)?;
-        ensure!(
-            products[i].min_tcb.is_none(),
-            "--min-tcb names {name} twice"
-        );
-        products[i].min_tcb = Some(parse_tcb(value)?);
-    }
-    for p in &mut products {
-        p.chips.sort();
-        p.chips.dedup();
-    }
-    products.sort_by_key(|p| product_key(p.product));
+/// The entry that names `tag` and what its signed files published.
+fn build(genesis_id: &str, tag: &str, published: &Measurements) -> anyhow::Result<SuccessorEntry> {
     let entry = SuccessorEntry {
         genesis_id: genesis_id.to_owned(),
-        release,
-        products,
-        policy: signed.measurements.policy,
-        sums_sha256: signed.sums_sha256,
+        release: ReleaseTag::parse(tag)?,
+        measurement: published.one()?,
+        policy: published.policy,
     };
     entry.validate()?;
     Ok(entry)
 }
 
-async fn signed_release(
-    dir: &Option<PathBuf>,
-    tag: &str,
-) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
+/// What the release `tag` published, once the signature of its release workflow verifies.
+async fn signed_release(dir: &Option<PathBuf>, tag: &str) -> anyhow::Result<Measurements> {
     release::signed_or_fetch(&release::dir_or_default(dir.as_deref())?, tag).await
 }
 
@@ -186,7 +98,7 @@ async fn write_entry(a: &ApproveArgs) -> anyhow::Result<()> {
         bail!("pass --genesis-id and --release");
     };
     let signed = signed_release(&a.measurements, tag).await?;
-    let entry = build(genesis_id, tag, &a.chips, &a.min_tcb, &signed)?;
+    let entry = build(genesis_id, tag, &signed)?;
     let json = entry.canonical_json()?;
     let entry_path = a.out.join("entry.json");
     let tbs_path = a.out.join("entry.tbs");
@@ -194,6 +106,7 @@ async fn write_entry(a: &ApproveArgs) -> anyhow::Result<()> {
     write(&tbs_path, &entry.approval_message()?)?;
     println!("entry    {}", entry_path.display());
     println!("hash     {}", hex::encode(entry.hash()?));
+    println!("runs     MEASUREMENT {}", hex::encode(entry.measurement));
     println!("to sign  {}", tbs_path.display());
     println!(
         "Sign {} with the offline approval key: ECDSA P-384 with SHA-384.",
@@ -261,25 +174,13 @@ async fn verify(a: &VerifyArgs) -> anyhow::Result<()> {
         .verify_approval(&approval_key(&a.public_key)?, &read(&a.approval)?)
         .context("the approval")?;
     let signed = signed_release(&a.measurements, entry.release.as_str()).await?;
-    ensure!(
-        signed.sums_sha256 == entry.sums_sha256,
-        "the entry names another SHA256SUMS than the signed {} release",
-        entry.release
-    );
-    entry.check_measurements(&signed.measurements)?;
+    entry.check_measurements(&signed)?;
     println!(
         "entry    {} for identity {}",
         entry.release, entry.genesis_id
     );
     println!("hash     {}", hex::encode(entry.hash()?));
-    for p in &entry.products {
-        println!(
-            "product  {} measurement {} chips {}",
-            p.product,
-            hex::encode(p.measurement),
-            p.chips.len()
-        );
-    }
+    println!("runs     MEASUREMENT {}", hex::encode(entry.measurement));
     println!("approval verifies, and the release workflow signed the release files");
     Ok(())
 }
@@ -289,16 +190,13 @@ mod tests {
     use super::*;
     use p384::ecdsa::SigningKey;
     use p384::ecdsa::signature::Signer as _;
+    use p384::pkcs8::{EncodePublicKey as _, LineEnding};
     use triton_attest::GuestPolicy;
-    use triton_attest::release::Measurements;
 
-    fn signed() -> triton_attest::handoff::chain::SignedRelease {
-        triton_attest::handoff::chain::SignedRelease {
-            sums_sha256: [7; 32],
-            measurements: Measurements {
-                products: vec![(Product::Milan, [1; 48]), (Product::Turin, [3; 48])],
-                policy: GuestPolicy(0x30000),
-            },
+    fn signed() -> Measurements {
+        Measurements {
+            measurements: vec![[1; 48]],
+            policy: GuestPolicy(0x30000),
         }
     }
 
@@ -316,54 +214,136 @@ mod tests {
     }
 
     #[test]
-    fn approve_writes_an_entry_that_round_trips() {
-        let chip = format!("milan:{}", "ab".repeat(64));
-        let tcb = ["milan:bl=4,tee=0,snp=31,ucode=222".to_owned()];
-        let entry = build(
-            ID,
-            "kbs-v0.2.0",
-            &[chip.clone(), chip.clone()],
-            &tcb,
-            &signed(),
-        )
-        .unwrap();
-        assert_eq!(entry.products.len(), 2);
-        assert_eq!(
-            entry.product(Product::Milan).unwrap().chips,
-            vec![[0xab; 64]]
-        );
-        assert!(entry.product(Product::Turin).unwrap().chips.is_empty());
+    fn an_entry_names_what_the_release_published() {
+        let entry = build(ID, "kbs-v0.2.0", &signed()).unwrap();
+        assert_eq!(entry.measurement, [1; 48]);
+        assert_eq!(entry.policy, GuestPolicy(0x30000));
         let json = entry.canonical_json().unwrap();
         assert_eq!(SuccessorEntry::from_canonical_json(&json).unwrap(), entry);
-        entry.check_measurements(&signed().measurements).unwrap();
+        entry.check_measurements(&signed()).unwrap();
+        assert!(build("XYZ", "kbs-v0.2.0", &signed()).is_err());
+        let mut two = signed();
+        two.measurements.push([2; 48]);
+        let err = build(ID, "kbs-v0.2.0", &two).unwrap_err().to_string();
+        assert!(err.contains("2 MEASUREMENTs, not one"), "{err}");
+    }
 
-        // Chips without a floor, a floor without chips, a product the release lacks.
+    const PUBLISHED: &str = "kbs-v0.2.2";
+
+    /// A release folder with the published files of [`PUBLISHED`] under the tag `tag`, where
+    /// `changed` replaces one file.
+    fn folder(tag: &str, changed: Option<(&str, Vec<u8>)>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(tag)).unwrap();
+        for name in release::ASSETS {
+            let bytes = published(name);
+            std::fs::write(dir.path().join(tag).join(name), bytes).unwrap();
+        }
+        if let Some((name, bytes)) = changed {
+            std::fs::write(dir.path().join(tag).join(name), bytes).unwrap();
+        }
+        dir
+    }
+
+    fn published(name: &str) -> Vec<u8> {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../triton-release/testdata");
+        std::fs::read(from.join(PUBLISHED).join(name)).unwrap()
+    }
+
+    /// Release files that the release workflow did not sign for the tag, and the refusal.
+    fn unsigned() -> Vec<(&'static str, tempfile::TempDir, &'static str)> {
+        let [sums, bundle, json] = release::ASSETS;
+        let mut longer = published(sums);
+        longer.push(b'\n');
+        let mut spaced = published(json);
+        spaced.push(b' ');
+        let other = published("triton-kbs-checksums.txt.sigstore.json");
+        vec![
+            (
+                PUBLISHED,
+                folder(PUBLISHED, Some((sums, longer))),
+                "cosign bundle",
+            ),
+            (
+                PUBLISHED,
+                folder(PUBLISHED, Some((bundle, other))),
+                "cosign bundle",
+            ),
+            (
+                PUBLISHED,
+                folder(PUBLISHED, Some((bundle, b"{}".to_vec()))),
+                "cosign bundle",
+            ),
+            ("kbs-v0.2.9", folder("kbs-v0.2.9", None), "cosign bundle"),
+            (
+                PUBLISHED,
+                folder(PUBLISHED, Some((json, spaced))),
+                "its signed SHA256SUMS",
+            ),
+        ]
+    }
+
+    /// No file to sign exists for a release that its workflow did not sign.
+    #[tokio::test]
+    async fn approve_writes_nothing_for_a_release_without_its_workflow_signature() {
+        let approve = |tag: &str, measurements: &Path, out: &Path| {
+            Command::Approve(ApproveArgs {
+                genesis_id: Some(ID.into()),
+                release: Some(tag.into()),
+                measurements: Some(measurements.into()),
+                entry: None,
+                signature: None,
+                public_key: None,
+                out: out.into(),
+            })
+        };
+        let out = tempfile::tempdir().unwrap();
+        for (tag, dir, why) in unsigned() {
+            let err = run(approve(tag, dir.path(), out.path())).await.unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
+            assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0, "{why}");
+        }
+        // The signed files pass that check. This release has three MEASUREMENTs, so it gets no entry.
+        let dir = folder(PUBLISHED, None);
+        let err = run(approve(PUBLISHED, dir.path(), out.path()))
+            .await
+            .unwrap_err();
         assert!(
-            build(
-                ID,
-                "kbs-v0.2.0",
-                std::slice::from_ref(&chip),
-                &[],
-                &signed()
-            )
-            .is_err()
+            err.to_string().contains("3 MEASUREMENTs, not one"),
+            "{err:#}"
         );
-        assert!(build(ID, "kbs-v0.2.0", &[], &tcb, &signed()).is_err());
-        let genoa = format!("genoa:{}", "ab".repeat(64));
-        assert!(build(ID, "kbs-v0.2.0", &[genoa], &tcb, &signed()).is_err());
-        // Turin needs fmc in its floor, and a short TCB fails.
-        let turin = [format!("turin:{}", "cd".repeat(64))];
-        let no_fmc = ["turin:bl=2,tee=2,snp=6,ucode=98".to_owned()];
-        assert!(build(ID, "kbs-v0.2.0", &turin, &no_fmc, &signed()).is_err());
-        assert!(parse_tcb("bl=2,tee=2").is_err());
-        assert!(build("XYZ", "kbs-v0.2.0", &[chip], &tcb, &signed()).is_err());
+    }
+
+    /// An approval alone is not enough: `verify` checks the workflow signature too.
+    #[tokio::test]
+    async fn verify_refuses_an_approved_entry_without_the_workflow_signature() {
+        let key = SigningKey::from_slice(&[0x17; 48]).unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let path = |name: &str| files.path().join(name);
+        let pem = key
+            .verifying_key()
+            .to_public_key_pem(LineEnding::LF)
+            .unwrap();
+        std::fs::write(path("key.pem"), pem).unwrap();
+        for (tag, dir, why) in unsigned() {
+            let entry = build(ID, tag, &signed()).unwrap();
+            let signature: Signature = key.sign(&entry.approval_message().unwrap());
+            std::fs::write(path("entry.json"), entry.canonical_json().unwrap()).unwrap();
+            std::fs::write(path("entry.approval"), signature.normalize_s().to_bytes()).unwrap();
+            let args = VerifyArgs {
+                entry: path("entry.json"),
+                approval: path("entry.approval"),
+                public_key: Some(path("key.pem")),
+                measurements: Some(dir.path().into()),
+            };
+            let err = run(Command::Verify(args)).await.unwrap_err();
+            assert!(format!("{err:#}").contains(why), "{why}: {err:#}");
+        }
     }
 
     #[test]
     fn a_der_or_raw_signature_wraps_to_the_raw_approval() {
-        let chip = format!("milan:{}", "ab".repeat(64));
-        let tcb = ["milan:bl=4,tee=0,snp=31,ucode=222".to_owned()];
-        let entry = build(ID, "kbs-v0.2.0", &[chip], &tcb, &signed()).unwrap();
+        let entry = build(ID, "kbs-v0.2.0", &signed()).unwrap();
         let key = SigningKey::from_slice(&[0x17; 48]).unwrap();
         let signature: Signature = key.sign(&entry.approval_message().unwrap());
         let der = signature.to_der();

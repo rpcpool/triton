@@ -1,20 +1,18 @@
 //! The messages between `triton-kbs-keyd` (the key holder) and `triton-kbs-front` (the public
 //! TLS server), over one `SOCK_SEQPACKET` socket pair. One frame is one packet. The decoder
 //! accepts exactly the frames below and nothing else. This crate has no dependencies.
-//! [`relverify`] holds the one exchange with the release verifier, in the same frame format.
 //!
 //! Frame: `version u8 | kind u8 | id u32 LE | body`. A byte string in a body is `len u32 LE`
 //! and then `len` bytes, with a fixed bound per field. The answer carries the request's `id`.
 
 mod channel;
-pub mod relverify;
 
 pub use channel::Channel;
 
 /// The protocol version in every frame.
 pub const VERSION: u8 = 1;
 /// The largest frame in either direction.
-pub const MAX_FRAME: usize = 96 * 1024;
+pub const MAX_FRAME: usize = 40 * 1024;
 /// The frame head: version, kind and id.
 pub const HEAD_LEN: usize = 6;
 
@@ -33,11 +31,8 @@ pub const MAX_GENESIS: usize = 16 * 1024;
 /// Bounds on the byte strings of a grant request and its answer.
 pub const MAX_OFFER: usize = 1024;
 pub const MAX_VCEK_DER: usize = 4 * 1024;
-pub const MAX_ENTRY: usize = 16 * 1024;
+pub const MAX_ENTRY: usize = 1024;
 pub const MAX_APPROVAL: usize = 96;
-pub const MAX_SUMS: usize = relverify::MAX_SUMS;
-pub const MAX_BUNDLE: usize = relverify::MAX_BUNDLE;
-pub const MAX_MEASUREMENTS: usize = 32 * 1024;
 pub const MAX_RECORD: usize = 4 * 1024;
 pub const MAX_SEALED: usize = 1024;
 
@@ -49,19 +44,10 @@ pub const GENESIS_HASH_LEN: usize = 64;
 pub const GENESIS_ID_LEN: usize = 16;
 /// Bounds on the byte strings of the receiver's answers and of one chain record.
 pub const MAX_TRANSFER_SEAL: usize = 512;
-pub const MAX_LINK: usize = 56 * 1024;
+pub const MAX_LINK: usize = 32 * 1024;
 
 const _: () = assert!(
-    HEAD_LEN
-        + 8 * 4
-        + MAX_OFFER
-        + MAX_REPORT
-        + MAX_VCEK_DER
-        + MAX_ENTRY
-        + MAX_APPROVAL
-        + MAX_SUMS
-        + MAX_BUNDLE
-        + MAX_MEASUREMENTS
+    HEAD_LEN + 5 * 4 + MAX_OFFER + MAX_REPORT + MAX_VCEK_DER + MAX_ENTRY + MAX_APPROVAL
         <= MAX_FRAME
 );
 const _: () =
@@ -151,7 +137,7 @@ pub enum Request {
     Documents,
     /// A new single-use nonce for a handoff offer.
     HandoffNonce,
-    /// A receiver's offer and evidence, and for an upgrade the successor entry with its proofs.
+    /// A receiver's offer and evidence, and for an upgrade the successor entry with its approval.
     Grant(Box<Grant>),
     /// A receiver's offer for this identity and this sender nonce, with a report over it.
     Offer {
@@ -197,8 +183,8 @@ impl Accept {
     }
 }
 
-/// A handoff request as the driver posts it. The key holder checks every field. The five
-/// upgrade fields are all empty for a handoff to the sender's own build.
+/// A handoff request as the driver posts it. The key holder checks every field. The entry
+/// and the approval are both empty for a handoff to the sender's own build.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grant {
     /// The receiver's canonical offer doc.
@@ -210,23 +196,16 @@ pub struct Grant {
     pub entry: Vec<u8>,
     /// The approval signature over the entry: raw `R || S`.
     pub approval: Vec<u8>,
-    /// The release's `SHA256SUMS`, its Sigstore bundle and its `measurements.json`.
-    pub sums: Vec<u8>,
-    pub bundle: Vec<u8>,
-    pub measurements: Vec<u8>,
 }
 
 impl Grant {
-    fn fields(&self) -> [(&Vec<u8>, usize); 8] {
+    fn fields(&self) -> [(&Vec<u8>, usize); 5] {
         [
             (&self.offer, MAX_OFFER),
             (&self.report, MAX_REPORT),
             (&self.vcek, MAX_VCEK_DER),
             (&self.entry, MAX_ENTRY),
             (&self.approval, MAX_APPROVAL),
-            (&self.sums, MAX_SUMS),
-            (&self.bundle, MAX_BUNDLE),
-            (&self.measurements, MAX_MEASUREMENTS),
         ]
     }
 
@@ -480,9 +459,6 @@ impl Request {
                     vcek: fields.bytes(MAX_VCEK_DER)?,
                     entry: fields.bytes(MAX_ENTRY)?,
                     approval: fields.bytes(MAX_APPROVAL)?,
-                    sums: fields.bytes(MAX_SUMS)?,
-                    bundle: fields.bytes(MAX_BUNDLE)?,
-                    measurements: fields.bytes(MAX_MEASUREMENTS)?,
                 };
                 fields.end()?;
                 Self::Grant(Box::new(grant))

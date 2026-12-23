@@ -11,12 +11,11 @@ use std::time::Instant;
 use p384::ecdsa::signature::Signer as _;
 use sha2::Digest as _;
 use triton_attest::authority::descriptor_with;
-use triton_attest::handoff::ProductEntry;
+use triton_attest::release::Measurements;
 use triton_attest::{GuestPolicy, Product, testing};
 
 use super::*;
 use crate::kbs::establish::tests::series_a;
-use crate::kbs::release::Measured;
 use crate::kbs::trust;
 use crate::kbs::verify::Session;
 
@@ -26,11 +25,10 @@ const POLICY: GuestPolicy = GuestPolicy(0x30000);
 /// A boot of Trustee under TCG takes minutes.
 const BOOT: Duration = Duration::from_secs(600);
 
-/// A published release: one MEASUREMENT per generation, and the releases before it.
+/// A published release: its MEASUREMENT, and the releases before it.
 struct Release {
     tag: &'static str,
-    milan: [u8; 48],
-    turin: [u8; 48],
+    measurement: [u8; 48],
     /// The `predecessors` value of `measurements.json`.
     predecessors: serde_json::Value,
 }
@@ -39,96 +37,53 @@ impl Release {
     fn first() -> Self {
         Self {
             tag: V1,
-            milan: [0x11; 48],
-            turin: [0x12; 48],
+            measurement: [0x11; 48],
             predecessors: serde_json::json!({}),
         }
     }
 
     /// The release after [`Release::first`], which its build lists.
     fn second() -> Self {
-        let first = Self::first();
-        let listed = serde_json::json!({
-            "milan": hex::encode(first.milan),
-            "turin": hex::encode(first.turin),
-        });
+        let listed = [hex::encode(Self::first().measurement)];
         Self {
             tag: V2,
-            milan: [0x21; 48],
-            turin: [0x22; 48],
+            measurement: [0x22; 48],
             predecessors: serde_json::json!({ V1: listed }),
         }
     }
 
-    fn products(&self) -> [(Product, [u8; 48]); 2] {
-        [(Product::Milan, self.milan), (Product::Turin, self.turin)]
-    }
-
-    /// Its signed files. The test release key stands for the release workflow.
+    /// Its verified files.
     fn loaded(&self) -> Loaded {
-        let measurements = serde_json::json!({
-            "launch": {"policy": "0x30000"},
-            "measurements": {
-                "EPYC-Milan": hex::encode(self.milan),
-                "EPYC-Turin": hex::encode(self.turin),
+        let json = serde_json::json!({ "predecessors": self.predecessors });
+        Loaded {
+            measurements: Measurements {
+                measurements: vec![self.measurement],
+                policy: POLICY,
             },
-            "predecessors": self.predecessors,
-        });
-        let measurements = measurements.to_string().into_bytes();
-        let hash = hex::encode(sha2::Sha256::digest(&measurements));
-        let sums = format!("{hash}  measurements.json\n").into_bytes();
-        let message = testing::release_message(self.tag, &sums);
-        let signature: p384::ecdsa::Signature = testing::release_key().sign(&message);
-        let measured = self.products().map(|(product, measurement)| {
-            let release = self.tag.to_owned();
-            let measured = Measured {
-                release,
-                product,
-                measurement,
-            };
-            (measured, POLICY)
-        });
-        let files = [sums, signature.to_bytes().to_vec(), measurements];
-        Loaded::of(measured.to_vec(), files).unwrap()
+            sums_sha256: [0; 32],
+            json: json.to_string().into_bytes(),
+        }
     }
 
     /// The test item that makes a test VM this release on a chip of `product`.
     fn build(&self, product: Product) -> Vec<u8> {
-        let (_, measurement) = self
-            .products()
-            .into_iter()
-            .find(|(p, _)| *p == product)
-            .unwrap();
         serde_json::json!({
             "release": self.tag,
             "product": product.to_string().to_lowercase(),
-            "measurement": hex::encode(measurement),
+            "measurement": hex::encode(self.measurement),
             "predecessors": self.predecessors,
         })
         .to_string()
         .into_bytes()
     }
 
-    /// The entry for a move to this release that names both test chips.
+    /// The entry for a move to this release.
     fn entry(&self, genesis_id: &str) -> SuccessorEntry {
-        let named = [
-            (testing::chip_id(), testing::TCB),
-            (testing::turin::chip_id(), testing::turin::TCB),
-        ];
-        let products = self.products().into_iter().zip(named);
         SuccessorEntry {
             genesis_id: genesis_id.to_owned(),
             release: ReleaseTag::parse(self.tag).unwrap(),
-            products: products
-                .map(|((product, measurement), (chip, min))| ProductEntry {
-                    product,
-                    measurement,
-                    chips: vec![chip],
-                    min_tcb: Some(min),
-                })
-                .collect(),
+            measurement: self.measurement,
             policy: POLICY,
-            sums_sha256: self.loaded().signed.sums_sha256,
         }
     }
 }
@@ -356,8 +311,10 @@ async fn counts(net: &LiveNet, ground: &Ground) -> (u64, u64) {
     (checked.generation, live.grants)
 }
 
-/// Moves the identity of a [`Release::first`] VM on Milan to `next` on Turin.
+/// Moves the identity of a [`Release::first`] VM on Milan to `next` on Turin. Only an upgrade
+/// takes an entry.
 async fn moves_to(next: Release) {
+    let upgrade = next.tag != V1;
     let dir = tempfile::tempdir().unwrap();
     let lab = Lab::new(dir.path());
     let json: serde_json::Value = serde_json::from_str(testing::APPROVAL_KEY_JSON).unwrap();
@@ -399,8 +356,6 @@ async fn moves_to(next: Release) {
         .genesis_id;
     let good = next.entry(&genesis_id);
     let (entry, approval) = approve(&good);
-    let mut other_chip = good.clone();
-    other_chip.products[1].chips = vec![[3; 64]];
     let mut other_series = good.clone();
     other_series.genesis_id = "ab".repeat(16);
     let peers = Https::new(
@@ -414,44 +369,34 @@ async fn moves_to(next: Release) {
     assert!(public.nonce().await.is_err());
     let offer = public.offer(&genesis_id, &[0; 32]).await;
     assert!(matches!(offer, Err(Failure::Unreachable(_))), "{offer:?}");
-    let [sums, bundle, measurements] = next.loaded().files;
     let flip = |bytes: &[u8]| {
         let mut bytes = bytes.to_vec();
         *bytes.last_mut().unwrap() ^= 1;
         bytes
     };
-    for (why, (entry, approval), bundle) in [
-        (
-            "the chip is not in the chip list of this build",
-            Default::default(),
-            Vec::new(),
-        ),
-        (
-            "the approval signature is not 96 bytes",
-            (entry.clone(), Vec::new()),
-            bundle.clone(),
-        ),
-        (
-            "the approval signature does not verify",
-            (entry.clone(), flip(&approval)),
-            bundle.clone(),
-        ),
-        (
-            "the release workflow did not sign SHA256SUMS for this tag",
+    let refusals = if upgrade {
+        vec![
+            (
+                "the offer names kbs-v0.2.0, and this handoff goes to kbs-v0.1.0",
+                Default::default(),
+            ),
+            (
+                "the approval signature is not 96 bytes",
+                (entry.clone(), Vec::new()),
+            ),
+            (
+                "the approval signature does not verify",
+                (entry.clone(), flip(&approval)),
+            ),
+            ("the entry names another identity", approve(&other_series)),
+        ]
+    } else {
+        vec![(
+            "kbs-v0.1.0 is not newer than kbs-v0.1.0",
             (entry.clone(), approval.clone()),
-            flip(&bundle),
-        ),
-        (
-            "the chip is not in the entry",
-            approve(&other_chip),
-            bundle.clone(),
-        ),
-        (
-            "the entry names another identity",
-            approve(&other_series),
-            bundle.clone(),
-        ),
-    ] {
+        )]
+    };
+    for (why, (entry, approval)) in refusals {
         let offered = loop {
             let nonce = peers.nonce().await.unwrap();
             match peers.offer(&genesis_id, &nonce).await {
@@ -460,18 +405,10 @@ async fn moves_to(next: Release) {
                 Err(e) => panic!("{e:?}: {}", receiver.log()),
             }
         };
-        let named = !entry.is_empty();
         let request = GrantRequest {
             offered,
             entry,
             approval,
-            sums: if named { sums.clone() } else { Vec::new() },
-            bundle,
-            measurements: if named {
-                measurements.clone()
-            } else {
-                Vec::new()
-            },
         };
         let before = sender.log().len();
         let answer = peers.grant(&request).await;
@@ -491,8 +428,8 @@ async fn moves_to(next: Release) {
         sender: sender.handoff,
         receiver: receiver.handoff,
         public: Some(sender.at),
-        entry: Some(lab.path("entry.json")),
-        approval: Some(lab.path("entry.sig")),
+        entry: upgrade.then(|| lab.path("entry.json")),
+        approval: upgrade.then(|| lab.path("entry.sig")),
         out: lab.path("handoff"),
         grant: false,
     };
@@ -564,4 +501,10 @@ async fn moves_to(next: Release) {
 #[ignore = "boots test VMs; kbs/README.md says how"]
 async fn an_upgrade_moves_to_another_cpu_generation() {
     moves_to(Release::second()).await;
+}
+
+#[tokio::test]
+#[ignore = "boots test VMs; kbs/README.md says how"]
+async fn the_same_build_moves_to_another_cpu_generation_without_an_entry() {
+    moves_to(Release::first()).await;
 }

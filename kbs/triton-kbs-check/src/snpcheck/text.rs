@@ -230,7 +230,7 @@ pub fn matrix_image(dir: &Path, files: [&Path; 4], launch: &Path, cpu: &str) -> 
         return Err(format!("{}: not an object", launch.display()));
     }
     doc["cmdline"] = cmd.into();
-    doc["vcpu_types"] = serde_json::json!([cpu]);
+    doc["vcpu_type"] = cpu.into();
     let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
     std::fs::write(dir.join("launch.json"), text).map_err(err)?;
     let mut sums = String::new();

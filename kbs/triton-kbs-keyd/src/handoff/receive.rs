@@ -95,14 +95,13 @@ impl Receiver {
         self.open(&record, granted, genesis)
     }
 
-    /// Checks the sender's report and the record. Returns the record, the report and the
-    /// sender's product.
+    /// Checks the sender's report and the record. Returns the record and the report.
     pub fn check_sender(
         &self,
         expect: &Expect,
         granted: &Granted,
         roots: &Roots,
-    ) -> Result<(Record, Report, Product)> {
+    ) -> Result<(Record, Report)> {
         let record = Record::from_canonical_json(&granted.record)?;
         // The sender's report: a genuine chip, a known build, and this exact record.
         let report = Report::from_bytes(&granted.report)?;
@@ -139,7 +138,7 @@ impl Receiver {
         {
             return bad("the record names another receiver");
         }
-        Ok((record, report, product))
+        Ok((record, report))
     }
 
     /// Opens the payload of a checked grant. `genesis` is the genesis record of the identity:
@@ -361,13 +360,7 @@ impl Station {
         // `check_sender` verifies the signature of this report before it uses the floor.
         let sender_cpu = Report::from_bytes(&request.report).map_err(deny)?.cpu();
         let mut senders = vec![self.identity.measurement];
-        // A predecessor is listed per product, and the sender's VCEK names its product.
-        let listed = self.build.predecessors.iter();
-        senders.extend(
-            listed
-                .filter(|(p, _)| *p == sender_product)
-                .map(|(_, m)| *m),
-        );
+        senders.extend(&self.build.predecessors);
         let expect = Expect {
             measurement: self.identity.measurement,
             chip_id: self.chip_id,
@@ -380,13 +373,13 @@ impl Station {
             vcek: request.vcek.clone(),
             sealed: request.sealed.clone(),
         };
-        let (record, report, _) = receiver
+        let (record, report) = receiver
             .check_sender(&expect, &granted, &self.roots)
             .map_err(deny)?;
         if record.generation > MAX_RECORDS as u64 {
             return denied("the record is past the last generation of a chain");
         }
-        self.check_route(&record, &report, sender_product, &request.entry, &genesis)?;
+        self.check_route(&record, &report, &request.entry, &genesis)?;
         let state = receiver.open(&record, &granted, &genesis).map_err(deny)?;
         let own = ReleaseTag::parse(&self.build.release).map_err(failed)?;
         let floor = ReleaseTag::parse(&state.min_release).map_err(deny)?;
@@ -412,31 +405,23 @@ impl Station {
         })
     }
 
-    /// The chip rule and the entry rule. Without an entry the sender runs this build on this
-    /// chip or on a compiled chip. With one, the entry names this build and both chips.
+    /// The entry rule. Without an entry the sender runs this build. With one, the entry names
+    /// this identity and this build.
     fn check_route(
         &self,
         record: &Record,
         sender: &Report,
-        sender_product: Product,
         entry: &[u8],
         genesis: &GenesisRecord,
     ) -> std::result::Result<(), Refused> {
-        let sender_chip = sender.chip_id();
         if record.entry.is_empty() {
             if !entry.is_empty() {
                 return denied("a record without an entry came with one");
             }
-            if record.from.release != self.build.release {
-                return denied("a sender of another release needs a successor entry");
-            }
-            let compiled = self
-                .build
-                .chips
-                .iter()
-                .any(|(p, c)| *p == sender_product && c == sender_chip);
-            if !compiled && *sender_chip != self.chip_id {
-                return denied("the sender's chip is not in the chip list of this build");
+            if record.from.release != self.build.release
+                || *sender.measurement() != self.identity.measurement
+            {
+                return denied("a sender of another build needs a successor entry");
             }
             return Ok(());
         }
@@ -453,18 +438,8 @@ impl Station {
         if entry.release.as_str() != self.build.release {
             return denied("the entry names another release than this build");
         }
-        let mine = entry
-            .product(self.product)
-            .filter(|p| p.measurement == self.identity.measurement)
-            .ok_or_else(|| deny("the entry does not name this build"))?;
-        if !mine.chips.contains(&self.chip_id) {
-            return denied("the entry does not name this chip");
-        }
-        let theirs = entry
-            .product(sender_product)
-            .ok_or_else(|| deny("the entry does not name the sender's product"))?;
-        if !theirs.chips.contains(sender_chip) {
-            return denied("the entry does not name the sender's chip");
+        if entry.measurement != self.identity.measurement {
+            return denied("the entry does not name this build");
         }
         Ok(())
     }

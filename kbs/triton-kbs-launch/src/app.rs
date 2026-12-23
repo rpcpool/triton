@@ -163,7 +163,7 @@ async fn launch(run: Run) -> Result<u8> {
         guest_vceks,
         series: run.series.clone(),
     };
-    let argv = qemu::argv(&launch, &run.image, want.product, &certs, &run.role, &opts)?;
+    let argv = qemu::argv(&launch, &run.image, &certs, &run.role, &opts)?;
     if run.dry_run {
         println!("{}", shell_join(&argv));
         return Ok(0);

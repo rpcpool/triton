@@ -86,11 +86,10 @@ pub enum Serve {
 /// The longest that an instance only serves.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(1500);
 
-/// The handoff sender of the boot, its chain position and its release verifier.
+/// The handoff sender of the boot, and its chain position.
 pub struct Handoff {
     pub sender: Arc<crate::handoff::Sender>,
     pub chain: Arc<crate::handoff::Chain>,
-    pub verifier: Arc<crate::handoff::relverify::Spawned>,
 }
 
 pub fn serve_and_probe(
@@ -108,11 +107,7 @@ pub fn serve_and_probe(
         chain: chain_doc,
         serve,
     } = instance;
-    let Handoff {
-        sender,
-        chain,
-        verifier,
-    } = handoff;
+    let Handoff { sender, chain } = handoff;
     trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
     crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
     let store = Path::new(config::KDS_STORE);
@@ -218,7 +213,7 @@ pub fn serve_and_probe(
                         Err(_) => Err(Error::Supervise("test: no stop request".into())),
                     };
                 }
-                probe(port, &ca, &state_dir, &keys, probe_link, &record, verifier).await?;
+                probe(port, &ca, &state_dir, &keys, probe_link, &record).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => console!("triton-kbs-keyd: test: request over the forwarded port"),
                     Err(_) => {
@@ -334,7 +329,6 @@ async fn probe(
     keys: &DerivedKeys,
     probe_link: Arc<Link>,
     record: &GenesisRecord,
-    verifier: Arc<crate::handoff::relverify::Spawned>,
 ) -> Result<()> {
     // The client checks the leaf against the host name of the series in the record.
     let host = config::server_names(&record.doc.series)?;
@@ -447,7 +441,6 @@ async fn probe(
     released(&client, keys).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
-    super::handoff::verifier_probe(verifier).await?;
     super::handoff::probe(&client, &internal, record).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {

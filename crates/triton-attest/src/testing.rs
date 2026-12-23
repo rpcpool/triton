@@ -76,17 +76,6 @@ pub fn approval_key() -> p384::ecdsa::SigningKey {
 /// `test-approval-key.json`, the form of `approval-key.json`.
 pub const APPROVAL_KEY_JSON: &str = include_str!("../tests/data/test-approval-key.json");
 
-/// The key that stands for the release workflow in a test image.
-pub fn release_key() -> p384::ecdsa::SigningKey {
-    let scalar = Sha384::digest(b"triton-attest test release workflow");
-    p384::ecdsa::SigningKey::from_slice(&scalar).expect("scalar below the group order")
-}
-
-/// What [`release_key`] signs for the `SHA256SUMS` of the release `tag`.
-pub fn release_message(tag: &str, sums: &[u8]) -> Vec<u8> {
-    [b"triton-attest test release ", tag.as_bytes(), b"\n", sums].concat()
-}
-
 /// The Turin test chain. Its VCEK has the key of the Milan one and an 8-byte hwID.
 pub mod turin {
     use super::*;

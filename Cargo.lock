@@ -7032,19 +7032,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "triton-kbs-relverify"
-version = "0.1.0"
-dependencies = [
- "hex",
- "libc",
- "sha2 0.10.9",
- "triton-attest",
- "triton-kbs-ipc",
- "triton-kbs-sandbox",
- "triton-release",
-]
-
-[[package]]
 name = "triton-kbs-sandbox"
 version = "0.1.0"
 dependencies = [

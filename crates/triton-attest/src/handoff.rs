@@ -4,7 +4,6 @@
 //! escaping. This module has no I/O and holds no secret.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -13,7 +12,7 @@ use p384::ecdsa::{Signature, VerifyingKey};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha512};
 
-use crate::{Error, GuestPolicy, Product, Result, Tcb};
+use crate::{Error, GuestPolicy, Product, Result};
 
 /// Domain separator hashed before the canonical successor entry.
 pub const ENTRY_DOMAIN: &[u8] = b"triton-kbs/v1 successor";
@@ -33,7 +32,7 @@ pub const SEAL_INFO: &[u8] = b"triton-kbs/v1 handoff";
 /// The format version of every doc in this module.
 pub const VERSION: u32 = 1;
 /// The largest canonical successor entry.
-pub const MAX_ENTRY_LEN: usize = 16 * 1024;
+pub const MAX_ENTRY_LEN: usize = 1024;
 /// The largest canonical offer.
 pub const MAX_OFFER_LEN: usize = 1024;
 /// The largest canonical record.
@@ -66,20 +65,13 @@ fn sha512(domain: &[u8], doc: &[u8]) -> [u8; 64] {
     h.finalize().into()
 }
 
-/// The key of a product in an entry: `genoa`, `milan` or `turin`.
+/// The key of a product in a signed document: `genoa`, `milan` or `turin`.
 pub fn product_key(product: Product) -> &'static str {
     match product {
         Product::Milan => "milan",
         Product::Genoa => "genoa",
         Product::Turin => "turin",
     }
-}
-
-pub(crate) fn key_product(key: &str) -> Result<Product> {
-    Product::ALL
-        .into_iter()
-        .find(|p| product_key(*p) == key)
-        .ok_or_else(|| Error::Handoff(format!("unknown product {key:?}")))
 }
 
 /// One pre-release identifier of a tag.
@@ -201,34 +193,17 @@ impl std::fmt::Display for ReleaseTag {
     }
 }
 
-/// The order rule of a signed handoff. `own_build` says that the entry names the sender's own
-/// MEASUREMENT for the sender's product.
-///
-/// The same tag passes only as the sender's own build. A stable sender accepts a stable tag
-/// with a strictly greater `seq`, and no pre-release tag. A pre-release sender accepts a tag of
-/// strictly higher precedence. The successor is never below `min_release`.
+/// The order rule of an upgrade. A stable sender accepts a stable tag with a strictly greater
+/// `seq`, and no pre-release tag. A pre-release sender accepts a tag of strictly higher
+/// precedence. The successor is never below `min_release`.
 pub fn check_succession(
     sender: &ReleaseTag,
     successor: &ReleaseTag,
-    own_build: bool,
     min_release: &ReleaseTag,
 ) -> Result<()> {
     if successor.precedence(min_release) == Ordering::Less {
         return bad(format!(
             "{successor} is below the lowest release {min_release} that may hold this identity"
-        ));
-    }
-    if successor.as_str() == sender.as_str() {
-        if own_build {
-            return Ok(());
-        }
-        return bad(format!(
-            "the entry names {successor}, this release, with another MEASUREMENT"
-        ));
-    }
-    if own_build {
-        return bad(format!(
-            "the entry names the MEASUREMENT of {sender} under the tag {successor}"
         ));
     }
     if sender.is_stable() {
@@ -248,158 +223,50 @@ pub fn check_succession(
     Ok(())
 }
 
-/// The JSON form of a TCB in an entry. Turin alone has `fmc`.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawTcb {
-    bootloader: u8,
-    #[serde(default)]
-    fmc: Option<u8>,
-    microcode: u8,
-    snp: u8,
-    tee: u8,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEntry {
-    chips: BTreeMap<String, Vec<String>>,
     genesis_id: String,
-    measurements: BTreeMap<String, String>,
-    min_tcb: BTreeMap<String, RawTcb>,
+    measurement: String,
     policy: String,
     release: String,
     seq: u64,
-    sums_sha256: String,
     v: u32,
 }
 
-/// What a successor entry says about one product.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProductEntry {
-    pub product: Product,
-    pub measurement: [u8; 48],
-    /// The chips of this product that may hold the identity, sorted. Empty when the entry
-    /// names the MEASUREMENT and no chip.
-    pub chips: Vec<[u8; 64]>,
-    /// Raises the sender's floor for this product. Present exactly when `chips` is not empty.
-    pub min_tcb: Option<Tcb>,
-}
-
-/// Successor entry v1: a release that may hold one identity on named chips.
-/// `{chips, genesis_id, measurements, min_tcb, policy, release, seq, sums_sha256, v}`.
+/// Successor entry v1: another release that may hold one identity.
+/// `{genesis_id, measurement, policy, release, seq, v}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SuccessorEntry {
     /// 32 lowercase hex characters: the identity that the entry is for.
     pub genesis_id: String,
     pub release: ReleaseTag,
-    /// One per product, sorted by [`product_key`].
-    pub products: Vec<ProductEntry>,
+    /// The one MEASUREMENT of the release.
+    pub measurement: [u8; 48],
     pub policy: GuestPolicy,
-    /// SHA-256 of the release's `SHA256SUMS`, the file that the release workflow signs.
-    pub sums_sha256: [u8; 32],
-}
-
-fn tcb_json(tcb: &Tcb) -> String {
-    let fmc = tcb
-        .fmc
-        .map(|f| format!(r#""fmc":{f},"#))
-        .unwrap_or_default();
-    format!(
-        r#"{{"bootloader":{},{fmc}"microcode":{},"snp":{},"tee":{}}}"#,
-        tcb.bootloader, tcb.microcode, tcb.snp, tcb.tee
-    )
 }
 
 impl SuccessorEntry {
-    /// Checks the rules that the type does not carry: a product at most once and in order,
-    /// chips sorted without repeats, at least one chip, a floor in the layout of each product
-    /// that has chips, and a confidential policy.
+    /// Checks the identity and that the policy is confidential.
     pub fn validate(&self) -> Result<()> {
         if !is_lower_hex(&self.genesis_id, 32) {
             return bad("genesis_id must be 32 lowercase hex characters");
         }
-        self.policy.check_confidential()?;
-        if self.products.is_empty() {
-            return bad("the entry names no MEASUREMENT");
-        }
-        let keys: Vec<&str> = self
-            .products
-            .iter()
-            .map(|p| product_key(p.product))
-            .collect();
-        if !keys.windows(2).all(|w| w[0] < w[1]) {
-            return bad("the products are not sorted or repeat");
-        }
-        for p in &self.products {
-            if !p.chips.windows(2).all(|w| w[0] < w[1]) {
-                return bad("the chips are not sorted or repeat");
-            }
-            match &p.min_tcb {
-                Some(_) if p.chips.is_empty() => return bad("a min_tcb without chips"),
-                None if !p.chips.is_empty() => return bad("chips without a min_tcb"),
-                Some(tcb) if tcb.fmc.is_some() != p.product.has_fmc() => {
-                    return bad("a min_tcb in the layout of another product");
-                }
-                _ => {}
-            }
-        }
-        if self.products.iter().all(|p| p.chips.is_empty()) {
-            return bad("the entry names no chip");
-        }
-        Ok(())
+        self.policy.check_confidential()
     }
 
     /// The RFC 8785 canonical JSON bytes: sorted keys, no whitespace.
     pub fn canonical_json(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let with_chips = || self.products.iter().filter(|p| !p.chips.is_empty());
-        let chips: Vec<String> = with_chips()
-            .map(|p| {
-                let list: Vec<String> = p
-                    .chips
-                    .iter()
-                    .map(|c| format!("\"{}\"", hex::encode(c)))
-                    .collect();
-                format!("\"{}\":[{}]", product_key(p.product), list.join(","))
-            })
-            .collect();
-        let measurements: Vec<String> = self
-            .products
-            .iter()
-            .map(|p| {
-                format!(
-                    "\"{}\":\"{}\"",
-                    product_key(p.product),
-                    hex::encode(p.measurement)
-                )
-            })
-            .collect();
-        let min_tcb: Vec<String> = with_chips()
-            .filter_map(|p| {
-                Some(format!(
-                    "\"{}\":{}",
-                    product_key(p.product),
-                    tcb_json(p.min_tcb.as_ref()?)
-                ))
-            })
-            .collect();
-        let json = format!(
-            r#"{{"chips":{{{}}},"genesis_id":"{}","measurements":{{{}}},"min_tcb":{{{}}},"policy":"{}","release":"{}","seq":{},"sums_sha256":"{}","v":{VERSION}}}"#,
-            chips.join(","),
+        Ok(format!(
+            r#"{{"genesis_id":"{}","measurement":"{}","policy":"{}","release":"{}","seq":{},"v":{VERSION}}}"#,
             self.genesis_id,
-            measurements.join(","),
-            min_tcb.join(","),
+            hex::encode(self.measurement),
             self.policy,
             self.release,
             self.release.seq(),
-            hex::encode(self.sums_sha256),
         )
-        .into_bytes();
-        if json.len() > MAX_ENTRY_LEN {
-            return bad("the entry is too long");
-        }
-        Ok(json)
+        .into_bytes())
     }
 
     /// Parses an entry and requires the input to be exactly its canonical form. `seq` must be
@@ -417,52 +284,17 @@ impl SuccessorEntry {
         if raw.seq != release.seq() {
             return bad(format!("seq {} is not the seq of {release}", raw.seq));
         }
-        let mut sums_sha256 = [0u8; 32];
-        if !is_lower_hex(&raw.sums_sha256, 64)
-            || hex::decode_to_slice(&raw.sums_sha256, &mut sums_sha256).is_err()
+        let mut measurement = [0u8; 48];
+        if !is_lower_hex(&raw.measurement, 96)
+            || hex::decode_to_slice(&raw.measurement, &mut measurement).is_err()
         {
-            return bad("sums_sha256 must be 64 lowercase hex characters");
-        }
-        for key in raw.chips.keys().chain(raw.min_tcb.keys()) {
-            if !raw.measurements.contains_key(key) {
-                return bad(format!("{key} has chips or a min_tcb and no MEASUREMENT"));
-            }
-        }
-        let mut products = Vec::new();
-        for (key, hex_m) in &raw.measurements {
-            let product = key_product(key)?;
-            let mut measurement = [0u8; 48];
-            if !is_lower_hex(hex_m, 96) || hex::decode_to_slice(hex_m, &mut measurement).is_err() {
-                return bad("a MEASUREMENT must be 96 lowercase hex characters");
-            }
-            let mut chips = Vec::new();
-            for hex_c in raw.chips.get(key).into_iter().flatten() {
-                let mut chip = [0u8; 64];
-                if !is_lower_hex(hex_c, 128) || hex::decode_to_slice(hex_c, &mut chip).is_err() {
-                    return bad("a chip must be 128 lowercase hex characters");
-                }
-                chips.push(chip);
-            }
-            let min_tcb = raw.min_tcb.get(key).map(|t| Tcb {
-                bootloader: t.bootloader,
-                tee: t.tee,
-                snp: t.snp,
-                microcode: t.microcode,
-                fmc: t.fmc,
-            });
-            products.push(ProductEntry {
-                product,
-                measurement,
-                chips,
-                min_tcb,
-            });
+            return bad("the MEASUREMENT must be 96 lowercase hex characters");
         }
         let entry = Self {
             genesis_id: raw.genesis_id,
             release,
-            products,
+            measurement,
             policy: raw.policy.parse()?,
-            sums_sha256,
         };
         if entry.canonical_json()? != json {
             return bad("the entry is not in canonical form");
@@ -496,23 +328,11 @@ impl SuccessorEntry {
             .map_err(|_| Error::Handoff("the approval signature does not verify".into()))
     }
 
-    /// What the entry says about `product`.
-    pub fn product(&self, product: Product) -> Option<&ProductEntry> {
-        self.products.iter().find(|p| p.product == product)
-    }
-
-    /// Checks that the entry names exactly the MEASUREMENTs and the policy of the release's
+    /// Checks that the entry names the one MEASUREMENT and the policy of the release's
     /// `measurements.json`.
     pub fn check_measurements(&self, release: &crate::release::Measurements) -> Result<()> {
-        let mut published = release.products.clone();
-        published.sort_by_key(|(p, _)| product_key(*p));
-        let named: Vec<(Product, [u8; 48])> = self
-            .products
-            .iter()
-            .map(|p| (p.product, p.measurement))
-            .collect();
-        if named != published {
-            return bad("the entry does not name the MEASUREMENTs of the release");
+        if self.measurement != release.one()? {
+            return bad("the entry does not name the MEASUREMENT of the release");
         }
         if self.policy != release.policy {
             return bad("the entry does not name the policy of the release");

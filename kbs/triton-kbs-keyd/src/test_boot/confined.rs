@@ -498,7 +498,6 @@ fn sandboxed(user: User) -> i32 {
     let own = match user {
         confine::WRITER => own_layer_of_the_writer(),
         confine::FRONT => own_layer_of_the_front(),
-        confine::RELVERIFY => own_layer_of_the_verifier(),
         _ => return 0,
     };
     match own {
@@ -509,46 +508,9 @@ fn sandboxed(user: User) -> i32 {
         }
     }
     // A call outside the allow filter. The kernel kills this process here, and the parent
-    // checks the signal. The verifier ends at a new socket, the others at an exec.
-    if user == confine::RELVERIFY {
-        let kind = (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64;
-        raw(libc::SYS_socket, libc::AF_UNIX as u64, kind, 0);
-    } else {
-        raw(libc::SYS_execve, 0, 0, 0);
-    }
+    // checks the signal.
+    raw(libc::SYS_execve, 0, 0, 0);
     3
-}
-
-/// Enters the release verifier's own rules and filter around a socket pair, as the verifier
-/// does before it reads its question.
-fn own_layer_of_the_verifier() -> std::result::Result<String, String> {
-    use std::os::fd::AsRawFd as _;
-    let (ours, theirs) = crate::front::pair().map_err(|e| format!("socket pair: {e}"))?;
-    triton_kbs_sandbox::verifier::fence().map_err(|e| format!("Landlock: {e}"))?;
-    let mut denied = 0;
-    for path in [
-        SELF,
-        confine::RELVERIFY_BINARY,
-        "/",
-        "/dev/null",
-        "/proc/self/status",
-    ] {
-        match open(Path::new(path)) {
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => denied += 1,
-            other => return Err(format!("open {path}: {other:?}")),
-        }
-    }
-    let summary = ports(&[], &[])?;
-    let fd = ours.as_raw_fd() as u32;
-    // Both ends stay open to the end: a close-time check would be a call outside the list.
-    let channel = std::mem::ManuallyDrop::new(Channel::new(ours));
-    let _peer = std::mem::ManuallyDrop::new(theirs);
-    triton_kbs_sandbox::verifier::seal(fd).map_err(|e| format!("seccomp: {e}"))?;
-    channel.send(b"answer").map_err(|e| format!("send: {e}"))?;
-    Ok(format!(
-        "{denied} opens denied; {summary}; its socket still sends; any call outside its list \
-         kills it"
-    ))
 }
 
 /// Enters the front's own rules and filter, as the front does after its start.
@@ -790,7 +752,7 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
             "test probe: ptrace scope {scope:?}"
         )));
     }
-    for (binary, user) in confine::supervised() {
+    for (binary, user) in confine::SERVICES {
         running(binary, user)?;
     }
     for (_, user) in confine::SERVICES {
@@ -814,9 +776,9 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
         let io = |e| Error::Io(format!("sandboxed probe as {}", user.name), e);
         let service = Service::as_service(argv, user);
         let status = service.complete().await.map_err(io)?;
-        // The front, the writer and the verifier end at a call that their own allow filter kills.
+        // The front and the writer end at a call that their own allow filter kills.
         use std::os::unix::process::ExitStatusExt as _;
-        let own = [confine::FRONT, confine::WRITER, confine::RELVERIFY].contains(&user);
+        let own = user == confine::FRONT || user == confine::WRITER;
         let passed = if own {
             status.signal() == Some(libc::SIGSYS)
         } else {

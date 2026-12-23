@@ -1,28 +1,28 @@
 //! The predecessor list of a KBS build: the releases that may send the identity to it, with the
 //! MEASUREMENTs that each one published. `kbs/handoff/predecessors.json` holds it:
-//! `{"predecessors":{"<tag>":{"<product>":"<96 hex>",..},..},"v":1}`.
+//! `{"predecessors":{"<tag>":["<96 hex>",..],..},"v":1}`.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::handoff::{ReleaseTag, key_product, product_key};
+use crate::handoff::ReleaseTag;
 use crate::release::Measurements;
-use crate::{Error, Product, Result};
+use crate::{Error, Result};
 
 /// The list format version.
 pub const VERSION: u32 = 1;
 /// The most releases in a list.
 pub const MAX_RELEASES: usize = 8;
 
-/// The MEASUREMENT of each product, by release tag.
+/// The MEASUREMENTs of each release, by tag.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Predecessors(BTreeMap<String, BTreeMap<&'static str, [u8; 48]>>);
+pub struct Predecessors(BTreeMap<String, Vec<[u8; 48]>>);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Json {
-    predecessors: BTreeMap<String, BTreeMap<String, String>>,
+    predecessors: BTreeMap<String, Vec<String>>,
     v: u32,
 }
 
@@ -31,8 +31,8 @@ fn bad<T>(m: impl Into<String>) -> Result<T> {
 }
 
 impl Predecessors {
-    /// Parses a list. Only the text that [`Self::to_json`] writes passes, so a tag or a product
-    /// that appears twice fails.
+    /// Parses a list. Only the text that [`Self::to_json`] writes passes, so a tag that
+    /// appears twice fails.
     pub fn parse(text: &str) -> Result<Self> {
         let json: Json = match serde_json::from_str(text) {
             Ok(json) => json,
@@ -42,16 +42,14 @@ impl Predecessors {
             return bad("unknown version");
         }
         let mut list = Self::default();
-        for (tag, products) in &json.predecessors {
+        for (tag, listed) in &json.predecessors {
             let mut parsed = Vec::new();
-            for (key, hex_measurement) in products {
+            for hex_measurement in listed {
                 let mut measurement = [0u8; 48];
                 if hex::decode_to_slice(hex_measurement, &mut measurement).is_err() {
-                    return bad(format!(
-                        "the {key} MEASUREMENT of {tag} is not 96 hex characters"
-                    ));
+                    return bad(format!("a MEASUREMENT of {tag} is not 96 hex characters"));
                 }
-                parsed.push((key_product(key)?, measurement));
+                parsed.push(measurement);
             }
             list.insert(&ReleaseTag::parse(tag)?, &parsed)?;
         }
@@ -67,7 +65,7 @@ impl Predecessors {
         #[derive(Deserialize)]
         struct Listed {
             #[serde(default)]
-            predecessors: BTreeMap<String, BTreeMap<String, String>>,
+            predecessors: BTreeMap<String, Vec<String>>,
         }
         let Listed { predecessors } = match serde_json::from_slice(measurements) {
             Ok(listed) => listed,
@@ -83,20 +81,22 @@ impl Predecessors {
 
     /// Adds the MEASUREMENTs that `release` published. The caller verified its signed files.
     pub fn add(&mut self, release: &ReleaseTag, published: &Measurements) -> Result<()> {
-        self.insert(release, &published.products)
+        self.insert(release, &published.measurements)
     }
 
-    fn insert(&mut self, release: &ReleaseTag, products: &[(Product, [u8; 48])]) -> Result<()> {
-        if products.is_empty() || self.0.len() == MAX_RELEASES {
+    fn insert(&mut self, release: &ReleaseTag, measurements: &[[u8; 48]]) -> Result<()> {
+        if measurements.is_empty() || self.0.len() == MAX_RELEASES {
             return bad(format!(
                 "{} has no MEASUREMENT, or the list has more than {MAX_RELEASES} releases",
                 release.as_str()
             ));
         }
-        let products = products.iter().map(|(p, m)| (product_key(*p), *m));
+        let mut measurements = measurements.to_vec();
+        measurements.sort();
+        measurements.dedup();
         if self
             .0
-            .insert(release.as_str().to_owned(), products.collect())
+            .insert(release.as_str().to_owned(), measurements)
             .is_some()
         {
             return bad(format!("{} appears twice", release.as_str()));
@@ -104,18 +104,13 @@ impl Predecessors {
         Ok(())
     }
 
-    /// The canonical text: sorted keys, two-space indent and a final newline.
+    /// The canonical text: sorted tags and MEASUREMENTs, two-space indent and a final newline.
     pub fn to_json(&self) -> String {
-        let products = |m: &BTreeMap<&str, [u8; 48]>| {
-            m.iter()
-                .map(|(p, m)| ((*p).to_owned(), hex::encode(m)))
-                .collect()
-        };
         let json = Json {
             predecessors: self
                 .0
                 .iter()
-                .map(|(tag, m)| (tag.clone(), products(m)))
+                .map(|(tag, m)| (tag.clone(), m.iter().map(hex::encode).collect()))
                 .collect(),
             v: VERSION,
         };
@@ -128,13 +123,9 @@ impl Predecessors {
         self.0.keys().map(String::as_str)
     }
 
-    /// Every listed MEASUREMENT with its product.
-    pub fn measurements(&self) -> Result<Vec<(Product, [u8; 48])>> {
-        self.0
-            .values()
-            .flatten()
-            .map(|(key, m)| Ok((key_product(key)?, *m)))
-            .collect()
+    /// Every listed MEASUREMENT.
+    pub fn measurements(&self) -> Vec<[u8; 48]> {
+        self.0.values().flatten().copied().collect()
     }
 }
 
@@ -158,28 +149,25 @@ mod tests {
 
     fn published(byte: u8) -> Measurements {
         Measurements {
-            products: vec![
-                (Product::Milan, [byte; 48]),
-                (Product::Turin, [byte + 1; 48]),
-            ],
+            measurements: vec![[byte + 1; 48], [byte; 48]],
             policy: GuestPolicy(0x30000),
         }
     }
 
     #[test]
     fn a_release_file_gives_the_list_that_it_repeats() {
-        let list = r#"{"kbs-v0.2.2":{"milan":"HEX"}}"#.replace("HEX", &"01".repeat(48));
+        let list = r#"{"kbs-v0.2.2":["HEX"]}"#.replace("HEX", &"01".repeat(48));
         let file = format!(r#"{{"measurements":{{}},"predecessors":{list},"tool":"x"}}"#);
         let listed = Predecessors::listed(file.as_bytes()).unwrap();
-        assert_eq!(listed.measurements().unwrap(), [(Product::Milan, [1; 48])]);
+        assert_eq!(listed.measurements(), [[1; 48]]);
         let none = Predecessors::listed(br#"{"measurements":{}}"#).unwrap();
         assert_eq!(none, Predecessors::default());
-        let bad = file.replace("milan", "rome");
+        let bad = file.replace("0101", "01zz");
         assert!(Predecessors::listed(bad.as_bytes()).is_err());
     }
 
     #[test]
-    fn a_list_round_trips_with_every_product_of_each_release() {
+    fn a_list_round_trips_with_every_measurement_of_each_release() {
         let mut list = Predecessors::default();
         list.add(&tag("kbs-v0.2.3"), &published(3)).unwrap();
         list.add(&tag("kbs-v0.2.2"), &published(1)).unwrap();
@@ -189,15 +177,7 @@ mod tests {
             list.releases().collect::<Vec<_>>(),
             ["kbs-v0.2.2", "kbs-v0.2.3"]
         );
-        assert_eq!(
-            list.measurements().unwrap(),
-            [
-                (Product::Milan, [1; 48]),
-                (Product::Turin, [2; 48]),
-                (Product::Milan, [3; 48]),
-                (Product::Turin, [4; 48])
-            ]
-        );
+        assert_eq!(list.measurements(), [[1; 48], [2; 48], [3; 48], [4; 48]]);
         assert!(list.add(&tag("kbs-v0.2.3"), &published(5)).is_err());
     }
 
@@ -208,8 +188,8 @@ mod tests {
         let good = list.to_json();
         let m = "ab".repeat(48);
         for bad in [
-            good.replace("milan", "zen9"),
-            good.replace("milan", "turin"),
+            good.replace(&"ac".repeat(48), &"aa".repeat(48)),
+            good.replace(&"ac".repeat(48), &m),
             good.replace(&m, &m.to_uppercase()),
             good.replace(&m, &m[2..]),
             good.replace("kbs-v0.2.2", "v0.2.2"),

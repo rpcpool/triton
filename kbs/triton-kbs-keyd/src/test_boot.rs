@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use triton_kbs_sandbox::console;
 
 use hkdf::Hkdf;
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 use triton_attest::predecessors::Predecessors;
 use triton_attest::{GenesisRecord, Product, testing};
 use zeroize::Zeroizing;
@@ -43,7 +43,7 @@ pub(crate) struct TestBuild {
     pub release: String,
     pub product: Product,
     pub measurement: [u8; 48],
-    pub predecessors: Vec<(Product, [u8; 48])>,
+    pub predecessors: Vec<[u8; 48]>,
 }
 
 /// The test build file: `{"release","product","measurement"}` and `predecessors` in the form of
@@ -71,7 +71,7 @@ impl TestBuild {
             },
             release: file.release,
             measurement,
-            predecessors: Predecessors::listed(raw)?.measurements()?,
+            predecessors: Predecessors::listed(raw)?.measurements(),
         })
     }
 
@@ -131,46 +131,6 @@ impl ReportSource for TestReports {
                 vcek: testing::VCEK_DER.to_vec(),
             }
         })
-    }
-}
-
-/// The image's release verifier, and beside it the test key that stands for the workflow.
-struct TestVerifier(Arc<crate::handoff::relverify::Spawned>);
-
-impl crate::handoff::ReleaseVerifier for TestVerifier {
-    fn ask(&self, question: &[u8]) -> Result<Vec<u8>> {
-        use p384::ecdsa::signature::Verifier as _;
-        use triton_kbs_ipc::relverify::{Question, Verdict};
-        let answer = self.0.ask(question)?;
-        let Ok((id, asked)) = Question::decode(question) else {
-            return Ok(answer);
-        };
-        let message = testing::release_message(&asked.tag, &asked.sums);
-        let signed = p384::ecdsa::Signature::from_slice(&asked.bundle).is_ok_and(|signature| {
-            let key = testing::release_key();
-            key.verifying_key().verify(&message, &signature).is_ok()
-        });
-        if !signed {
-            return Ok(answer);
-        }
-        let mut root_sha256 = [0u8; 32];
-        hex::decode_to_slice(
-            triton_attest::authority::TRUSTED_ROOT_SHA256,
-            &mut root_sha256,
-        )
-        .map_err(|e| Error::Config(e.to_string()))?;
-        console!(
-            "triton-kbs-keyd: test: the test release key signed {}",
-            asked.tag
-        );
-        let verdict = Verdict {
-            verified: true,
-            question_sha256: Sha256::digest(question).into(),
-            sums_sha256: Sha256::digest(&asked.sums).into(),
-            root_sha256,
-            signed_time: 1,
-        };
-        Ok(verdict.encode(id))
     }
 }
 
@@ -287,9 +247,6 @@ pub fn run(
             Some(b"read") => Some(probe::Serve::ReadSecret),
             Some(_) => return Err(Error::Config("unknown test mode".into())),
         };
-        let verifier = Arc::new(crate::handoff::relverify::Spawned::new(
-            runtime.handle().clone(),
-        )?);
         let sealed = Arc::new(crate::handoff::OnDisk {
             disk: disk.clone(),
             psp: Arc::new(FixedPsp),
@@ -303,7 +260,6 @@ pub fn run(
             sealed,
             reports.clone(),
             roots(),
-            Arc::new(TestVerifier(verifier.clone())),
         )?;
         probe::serve_and_probe(
             runtime,
@@ -317,11 +273,7 @@ pub fn run(
             reports,
             &guests,
             services,
-            probe::Handoff {
-                sender,
-                chain,
-                verifier,
-            },
+            probe::Handoff { sender, chain },
         )
     });
     match probed {

@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: triton-kbs-check measure --launch FILE --ovmf FILE --kernel FILE --initrd FILE --init LABEL
            --trustee-tag TAG --trustee-commit REV --reference-tool NAME --predecessors FILE [/INITRD/PATH=FILE]...
-       triton-kbs-check launch-digest --launch FILE --vcpu-type TYPE --ovmf FILE --kernel FILE --initrd FILE --cmdline FILE
+       triton-kbs-check launch-digest --launch FILE --ovmf FILE --kernel FILE --initrd FILE --cmdline FILE
        triton-kbs-check vm-image --vm TARBALL --image DIR --launcher DIR [--test-vm TARBALL]
        triton-kbs-check snp-check --release DIR --diag DIR --matrix DIR --kata DIR --launcher FILE --qemu FILE
            --kata-qemu FILE --host NAME --series LABEL
@@ -115,25 +115,23 @@ fn main() -> ExitCode {
                 Ok(finish("measure", text.map(|t| print!("{t}"))))
             })
         }
-        "launch-digest" => flags(
-            rest,
-            &["launch", "vcpu-type", "ovmf", "kernel", "initrd", "cmdline"],
-        )
-        .map(|f| {
-            let digest = measure::read_launch(Path::new(&f["launch"])).and_then(|(config, _)| {
-                let cmdline = std::fs::read_to_string(&f["cmdline"])
-                    .map_err(|e| format!("read {}: {e}", f["cmdline"]))?;
-                measure::digest(
-                    &config,
-                    &f["vcpu-type"],
-                    &cmdline,
-                    Path::new(&f["ovmf"]),
-                    Path::new(&f["kernel"]),
-                    Path::new(&f["initrd"]),
-                )
-            });
-            finish("launch-digest", digest.map(|d| println!("{d}")))
-        }),
+        "launch-digest" => {
+            flags(rest, &["launch", "ovmf", "kernel", "initrd", "cmdline"]).map(|f| {
+                let digest =
+                    measure::read_launch(Path::new(&f["launch"])).and_then(|(config, _)| {
+                        let cmdline = std::fs::read_to_string(&f["cmdline"])
+                            .map_err(|e| format!("read {}: {e}", f["cmdline"]))?;
+                        measure::digest(
+                            &config,
+                            &cmdline,
+                            Path::new(&f["ovmf"]),
+                            Path::new(&f["kernel"]),
+                            Path::new(&f["initrd"]),
+                        )
+                    });
+                finish("launch-digest", digest.map(|d| println!("{d}")))
+            })
+        }
         "vm-image" => {
             // --test-vm is optional and comes last.
             let (named, test_vm) = match rest {

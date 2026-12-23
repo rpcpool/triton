@@ -91,8 +91,8 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
                 Some(from) => release::import(&dir, &args.tag, from)?,
                 None => release::fetch(&dir, &args.tag).await?,
             };
-            for m in measured {
-                println!("{} {} {}", m.release, m.product, hex::encode(m.measurement));
+            for m in measured.measurements {
+                println!("{} {}", args.tag, hex::encode(m));
             }
             println!("saved to {}", dir.join(&args.tag).display());
             Ok(())

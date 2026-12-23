@@ -13,7 +13,6 @@ members = [
     "kbs/triton-kbs-ipc",
     "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
-    "kbs/triton-kbs-relverify",
     "kbs/triton-kbs-sandbox",
     "kbs/triton-kbs-writer",
 ]
@@ -28,7 +27,6 @@ default-members = [
     "kbs/triton-kbs-ipc",
     "kbs/triton-kbs-keyd",
     "kbs/triton-kbs-launch",
-    "kbs/triton-kbs-relverify",
     "kbs/triton-kbs-sandbox",
     "kbs/triton-kbs-writer",
 ]

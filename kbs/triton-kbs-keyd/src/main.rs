@@ -274,7 +274,6 @@ fn serve(
         me,
         min_tcb,
     });
-    let verifier = Arc::new(handoff::relverify::Spawned::new(runtime.handle().clone())?);
     let (sender, chain) = handoff::Sender::start(
         handoff::Build::compiled(config::RELEASE)?,
         &state,
@@ -282,7 +281,6 @@ fn serve(
         sealed,
         reports.clone(),
         roots.clone(),
-        verifier,
     )?;
     // Nothing below needs TMK. Dropping the Zeroizing copy wipes it.
     let triton_kbs_keyd::seal::State {

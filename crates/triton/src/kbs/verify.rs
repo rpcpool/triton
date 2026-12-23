@@ -19,16 +19,17 @@ use serde::{Deserialize, Serialize};
 use triton_attest::authority::Descriptor;
 use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls};
 use triton_attest::handoff::SuccessorEntry;
-use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
+use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, Walk};
+use triton_attest::release::Measurements;
 use triton_attest::{
-    BindingDoc, Cpu, Expectations, GenesisDoc, GenesisRecord, Product, Report as SnpReport, Roots,
-    Tcb, Vcek, Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
+    Allowlist, BindingDoc, Cpu, Expectations, GenesisDoc, GenesisRecord, Product,
+    Report as SnpReport, Roots, Tcb, Vcek, Verified, check_server_name, verify_evidence,
+    verify_leaf_for_genesis,
 };
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
 
-use super::http;
-use super::release::{self, Releases};
+use super::{http, release};
 
 /// The path where the KBS serves its genesis record.
 pub const GENESIS_PATH: &str = "/.well-known/triton-kbs/genesis";
@@ -280,7 +281,7 @@ pub fn parse_tcb_raise(s: &str) -> Result<TcbRaise, String> {
 
 /// What a report must meet beyond `triton-attest`'s checks.
 pub struct Policy<'a> {
-    pub releases: &'a Releases,
+    pub releases: &'a Allowlist,
     /// The per-product floor: `triton_attest::tcb::floor` outside tests.
     pub floor: fn(Product) -> Tcb,
     /// The minimums of the signed trust document. They only raise the floor.
@@ -300,7 +301,7 @@ impl Policy<'_> {
                 microcode: 0,
                 fmc: None,
             },
-            allowlist: &self.releases.allowlist,
+            allowlist: self.releases,
             report_data: [0; 64],
             host_data: [0; 32],
             vmpl: 0,
@@ -324,10 +325,8 @@ impl Policy<'_> {
         self.raise.apply(min, product)
     }
 
-    /// Checks the product binding of the MEASUREMENT and the product's TCB minimum.
+    /// Checks the TCB minimum of the VM's CPU.
     fn check(&self, v: &Verified) -> anyhow::Result<()> {
-        self.releases
-            .check_product(&v.release, &v.measurement, v.product)?;
         let min = self.min_for(v.product, v.cpu);
         ensure!(
             v.tcb.meets(&min),
@@ -363,9 +362,9 @@ pub struct Session {
     /// Every leaf the server presented, and the other certificates it sent.
     pub leaves: Vec<Vec<u8>>,
     pub chain: Vec<Vec<u8>>,
-    /// The handoff chain JSON, and the signed files of each release that an entry in it names.
+    /// The handoff chain JSON, and what each release that it names published.
     pub handoffs: Vec<u8>,
-    pub signed: BTreeMap<String, SignedRelease>,
+    pub signed: BTreeMap<String, Measurements>,
 }
 
 /// The evidence endpoint's answer. `report` is standard base64 of the raw report.
@@ -1169,32 +1168,19 @@ pub(crate) mod tests {
         super::check(session, kds_vcek, policy, roots, &known, advance)
     }
 
-    fn releases(entries: &[([u8; 48], Product)]) -> Releases {
-        Releases {
-            allowlist: triton_attest::Allowlist {
-                version: 1,
-                releases: entries
-                    .iter()
-                    .map(|(m, _)| AllowlistEntry {
-                        release: RELEASE.into(),
-                        measurement: *m,
-                        policy: triton_attest::GuestPolicy(0x30000),
-                    })
-                    .collect(),
-            },
-            measured: entries
-                .iter()
-                .map(|(m, p)| release::Measured {
-                    release: RELEASE.into(),
-                    product: *p,
-                    measurement: *m,
-                })
-                .collect(),
+    fn releases(measurement: [u8; 48]) -> Allowlist {
+        Allowlist {
+            version: 1,
+            releases: vec![AllowlistEntry {
+                release: RELEASE.into(),
+                measurement,
+                policy: triton_attest::GuestPolicy(0x30000),
+            }],
         }
     }
 
-    pub(crate) fn good_releases() -> Releases {
-        releases(&[(testing::ReportFields::default().measurement, Product::Milan)])
+    pub(crate) fn good_releases() -> Allowlist {
+        releases(testing::ReportFields::default().measurement)
     }
 
     /// An evidence answer for `nonce` from the instance that holds `leaf`.
@@ -1266,7 +1252,7 @@ pub(crate) mod tests {
         testing::TCB
     }
 
-    fn run_with(s: &Session, r: &Releases, floor: fn(Product) -> Tcb) -> anyhow::Result<Checked> {
+    fn run_with(s: &Session, r: &Allowlist, floor: fn(Product) -> Tcb) -> anyhow::Result<Checked> {
         let policy = Policy {
             releases: r,
             floor,
@@ -1276,7 +1262,7 @@ pub(crate) mod tests {
         check(s, None, &policy, &testing::roots(), &mut |_| {})
     }
 
-    fn run_check(record: &[u8], leaves: &[&[u8]], r: &Releases) -> anyhow::Result<Checked> {
+    fn run_check(record: &[u8], leaves: &[&[u8]], r: &Allowlist) -> anyhow::Result<Checked> {
         run_with(&session(record, leaves), r, test_floor)
     }
 
@@ -1543,14 +1529,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_measurement_must_match_the_vcek_product() {
-        let m = testing::ReportFields::default().measurement;
-        let turin = releases(&[(m, Product::Turin)]);
-        let err = run_check(GENESIS, &[LEAF], &turin).unwrap_err();
-        assert!(format!("{err:#}").contains("for Milan"), "{err:#}");
-    }
-
-    #[test]
     fn each_product_has_its_tcb_minimum() {
         // The test chain's Milan TCB is below the shared Milan floor.
         let s = session(GENESIS, &[LEAF]);
@@ -1733,7 +1711,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wrong_measurement_fails() {
-        let r = releases(&[([0x22; 48], Product::Milan)]);
+        let r = releases([0x22; 48]);
         let err = run_check(GENESIS, &[LEAF], &r).unwrap_err();
         assert!(
             format!("{err:#}").contains("not in the allowlist"),

@@ -29,7 +29,7 @@ const OFFER_PATH: &str = "/.well-known/triton-kbs/handoff/offer";
 const ACCEPT_PATH: &str = "/.well-known/triton-kbs/handoff/accept";
 /// The longest answer of any handoff route.
 const MAX_ANSWER: usize = 64 * 1024;
-/// A grant and an acceptance run the release verifier and firmware calls.
+/// A grant and an acceptance run firmware calls.
 const STEP_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The grant that a run saved before it asked the receiver to accept.
@@ -62,7 +62,7 @@ pub struct Args {
     /// Verify the sender at this public address in place of the DNS address of the series.
     #[arg(long, value_name = "ADDR:PORT")]
     public: Option<SocketAddr>,
-    /// The approved successor entry. A move to another release or another chip needs it.
+    /// The approved successor entry. A move to another release needs it.
     #[arg(long, value_name = "FILE", requires = "approval")]
     entry: Option<PathBuf>,
     /// The approval of --entry, as `triton kbs entry approve` wrote it.
@@ -118,12 +118,6 @@ pub(super) struct GrantRequest {
     pub entry: Vec<u8>,
     #[serde(with = "b64")]
     pub approval: Vec<u8>,
-    #[serde(with = "b64")]
-    pub sums: Vec<u8>,
-    #[serde(with = "b64")]
-    pub bundle: Vec<u8>,
-    #[serde(with = "b64")]
-    pub measurements: Vec<u8>,
 }
 
 /// The sender's grant: the record, the report and VCEK that bind it, and the sealed state.
@@ -366,28 +360,17 @@ fn check_offer(
     })
 }
 
-/// The approved entry and the signed files of its release.
+/// The approved entry and the verified files of its release.
 struct Approved {
     approval: Vec<u8>,
     entry: SuccessorEntry,
     release: Loaded,
 }
 
-/// The highest value of each component. A component that one side does not have stays.
-fn highest(a: Tcb, b: Tcb) -> Tcb {
-    Tcb {
-        bootloader: a.bootloader.max(b.bootloader),
-        tee: a.tee.max(b.tee),
-        snp: a.snp.max(b.snp),
-        microcode: a.microcode.max(b.microcode),
-        fmc: a.fmc.max(b.fmc),
-    }
-}
-
 /// What the handoff does, after every check that a client can run.
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
-    /// To the same build on the same chip.
+    /// To another VM of the same build.
     SameBuild,
     /// To another release under an approved entry.
     Upgrade,
@@ -424,11 +407,6 @@ fn check_route(
             hex::encode(from.measurement)
         );
         ensure!(
-            (to.product, to.chip_id) == (from.product, from.chip_id),
-            "the receiver runs on another chip than the sender: that move needs --entry and \
-             --approval"
-        );
-        ensure!(
             receiver.offer.handoff_authority == sender.authority,
             "the receiver names another handoff authority than the sender"
         );
@@ -457,33 +435,13 @@ fn check_route(
     entry
         .verify_approval(&key.key()?, &approved.approval)
         .context("the approval of the entry")?;
-    ensure!(
-        approved.release.signed.sums_sha256 == entry.sums_sha256,
-        "the signed SHA256SUMS of {} does not have the hash that the entry names",
-        entry.release
-    );
-    entry.check_measurements(&approved.release.signed.measurements)?;
-    let named = |vm: &Instance, who: &str| {
-        let named = entry
-            .product(vm.product)
-            .filter(|p| p.chips.contains(&vm.chip_id));
-        let named = named.with_context(|| {
-            format!(
-                "the entry does not name the {} chip {} of the {who}",
-                vm.product,
-                hex::encode(vm.chip_id)
-            )
-        })?;
-        let min = named.min_tcb.context("the entry has no TCB floor for it")?;
-        meets(who, vm, &highest(floor(vm), min))?;
-        anyhow::Ok(named.measurement)
-    };
-    let own_build = named(from, "sender")? == from.measurement;
-    check_succession(&sender.release, &entry.release, own_build, &sender.release)?;
-    let published = named(to, "receiver")?;
+    entry.check_measurements(&approved.release.measurements)?;
+    check_succession(&sender.release, &entry.release, &sender.release)?;
+    meets("sender", from, &floor(from))?;
+    meets("receiver", to, &floor(to))?;
     ensure!(
         receiver.release == entry.release
-            && to.measurement == published
+            && to.measurement == entry.measurement
             && to.policy == entry.policy,
         "the receiver runs {} with MEASUREMENT {} and policy {}, and the entry names {} with {} \
          and {}",
@@ -491,20 +449,12 @@ fn check_route(
         hex::encode(to.measurement),
         to.policy,
         entry.release,
-        hex::encode(published),
+        hex::encode(entry.measurement),
         entry.policy
     );
-    if own_build {
-        ensure!(
-            to.measurement == from.measurement,
-            "a receiver of {} takes no sender of the same release with another MEASUREMENT",
-            receiver.release
-        );
-        return Ok(Route::SameBuild);
-    }
-    let listed = Predecessors::listed(&approved.release.files[2])?.measurements()?;
+    let listed = Predecessors::listed(&approved.release.json)?.measurements();
     ensure!(
-        listed.contains(&(from.product, from.measurement)),
+        listed.contains(&from.measurement),
         "{} does not list the MEASUREMENT of the sender's {} as a predecessor, so the receiver \
          refuses this sender",
         entry.release,
@@ -573,7 +523,7 @@ fn adoption(
         vcek: saved.granted.vcek.clone(),
     });
     if let Some((tag, loaded)) = release {
-        kbs.session.signed.insert(tag, loaded.signed);
+        kbs.session.signed.insert(tag, loaded.measurements);
     }
     let session = verify::Session {
         handoffs: chain.to_json()?,
@@ -854,17 +804,10 @@ async fn drive<P: Peers>(
             folder(&args.out)?;
             tempfile::NamedTempFile::new_in(&args.out)
                 .with_context(|| format!("write in {}", args.out.display()))?;
-            let [sums, bundle, measurements] = approved
-                .as_ref()
-                .map(|a| a.release.files.clone())
-                .unwrap_or_default();
             let request = GrantRequest {
                 offered,
                 entry: entry.clone(),
                 approval: approval.clone(),
-                sums,
-                bundle,
-                measurements,
             };
             let granted = peers.grant(&request).await.map_err(Failure::no_grant)?;
             let saved = Saved {
@@ -909,8 +852,8 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use p384::ecdsa::signature::Signer as _;
-    use sha2::Digest as _;
-    use triton_attest::handoff::{ProductEntry, RecordFrom, RecordTo};
+    use triton_attest::handoff::{RecordFrom, RecordTo};
+    use triton_attest::release::Measurements;
     use triton_attest::{GuestPolicy, Product, testing};
 
     use super::*;
@@ -1183,26 +1126,23 @@ mod tests {
 
     /// The release kbs-v0.2.0 with the predecessor `listed`, an entry for it and its approval.
     fn approved(listed: [u8; 48], edit: impl Fn(&mut SuccessorEntry)) -> Approved {
-        let list = |m: [u8; 48]| format!(r#"{{"{V1}":{{"milan":"{}"}}}}"#, hex::encode(m));
-        let json = format!(
-            r#"{{"launch":{{"policy":"0x30000"}},"measurements":{{"EPYC-Milan":"{}"}},"predecessors":{}}}"#,
-            hex::encode(NEXT),
-            list(listed)
-        );
-        let hash = hex::encode(sha2::Sha256::digest(json.as_bytes()));
-        let sums = format!("{hash}  measurements.json\n").into_bytes();
-        let release = Loaded::of(Vec::new(), [sums, Vec::new(), json.into_bytes()]).unwrap();
+        let release = Loaded {
+            measurements: Measurements {
+                measurements: vec![NEXT],
+                policy: GuestPolicy(0x30000),
+            },
+            sums_sha256: [0; 32],
+            json: format!(
+                r#"{{"predecessors":{{"{V1}":["{}"]}}}}"#,
+                hex::encode(listed)
+            )
+            .into(),
+        };
         let mut entry = SuccessorEntry {
             genesis_id: String::new(),
             release: ReleaseTag::parse(V2).unwrap(),
-            products: vec![ProductEntry {
-                product: Product::Milan,
-                measurement: NEXT,
-                chips: vec![testing::chip_id()],
-                min_tcb: Some(testing::TCB),
-            }],
+            measurement: NEXT,
             policy: GuestPolicy(0x30000),
-            sums_sha256: release.signed.sums_sha256,
         };
         edit(&mut entry);
         let signature: p384::ecdsa::Signature =
@@ -1254,22 +1194,29 @@ mod tests {
         );
         let same = receiver(SENDER, V1);
         assert_eq!(route(&same, None), Ok(Route::SameBuild));
+        // The same build moves to a chip of another generation, which must meet its own floor.
+        let mut turin = receiver(SENDER, V1);
+        turin.instance.product = Product::Turin;
+        turin.instance.chip_id = [9; 64];
+        assert_eq!(route(&turin, None), Ok(Route::SameBuild));
+        turin.instance.tcb.microcode -= 1;
+        let e = route(&turin, None).unwrap_err();
+        assert!(e.contains("the receiver runs at TCB"), "{e}");
+        // Another MEASUREMENT under the same tag is another build.
+        let e = route(&receiver([5; 48], V1), None).unwrap_err();
+        assert!(e.contains("needs --entry"), "{e}");
 
         type Edit = fn(&mut SuccessorEntry);
-        let edits: [(Edit, &str); 5] = [
+        let edits: [(Edit, &str); 4] = [
             (|e| e.genesis_id = "ab".repeat(16), "is for the identity"),
-            (|e| e.sums_sha256[0] ^= 1, "SHA256SUMS"),
             (
-                |e| e.products[0].measurement = [3; 48],
-                "MEASUREMENTs of the release",
+                |e| e.measurement = [3; 48],
+                "the MEASUREMENT of the release",
             ),
+            (|e| e.policy = GuestPolicy(0x20000), "policy of the release"),
             (
-                |e| e.products[0].chips = vec![[3; 64]],
-                "does not name the milan chip",
-            ),
-            (
-                |e| e.products[0].min_tcb.as_mut().unwrap().microcode += 1,
-                "below the minimum",
+                |e| e.release = ReleaseTag::parse(V1).unwrap(),
+                "is not newer",
             ),
         ];
         for (edit, want) in edits {

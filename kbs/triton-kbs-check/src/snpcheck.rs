@@ -144,7 +144,7 @@ impl Spec {
             fw: "ours".into(),
             kernel: "ours".into(),
             cmd: "a".into(),
-            cpu: "EPYC-Turin".into(),
+            cpu: "EPYC-v4".into(),
             hashes: "on".into(),
             style: "ours".into(),
             image: "matrix".into(),
@@ -176,7 +176,7 @@ impl Spec {
     fn mkey(&self) -> String {
         if self.image == "matrix"
             && self.style == "ours"
-            && self.cpu == "EPYC-Turin"
+            && self.cpu == "EPYC-v4"
             && self.hashes == "on"
         {
             format!("{}/{}/{}", self.fw, self.kernel, self.cmd)

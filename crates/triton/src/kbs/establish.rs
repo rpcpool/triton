@@ -7,10 +7,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use triton_attest::authority::Descriptor;
-use triton_attest::{GenesisRecord, Product, Roots, Tcb};
+use triton_attest::{Allowlist, GenesisRecord, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
-use super::release::{self, Loaded, Releases};
+use super::release::{self, Loaded};
 use super::verify::{self, Checked, Policy, Session, Stage, TrustArgs};
 use super::{domain, series, trust};
 use crate::machine::config;
@@ -133,12 +133,13 @@ const MAX_RELEASES: usize = 16;
 
 /// The releases that this run accepts: the ones the KBS names, each with verified signed files.
 /// `only` is `--release`. When it lists tags, a named release outside it stops the run.
+/// The last value is the hash of the `SHA256SUMS` of the genesis release.
 async fn accepted(
     session: &mut Session,
     only: &[String],
     net: &impl Net,
     advance: &mut impl FnMut(Stage),
-) -> anyhow::Result<(Releases, GenesisRecord)> {
+) -> anyhow::Result<(Allowlist, GenesisRecord, [u8; 32])> {
     advance(Stage::ReleaseNames);
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
     let tags = named_releases(&record.doc.release, &session.handoffs)?;
@@ -161,10 +162,12 @@ async fn accepted(
             .release(&tag)
             .await
             .with_context(|| release_failure(&tag))?;
-        session.signed.insert(tag.clone(), one.signed.clone());
+        session.signed.insert(tag.clone(), one.measurements.clone());
         loaded.push((tag, one));
     }
-    Ok((Releases::of(&loaded), record))
+    // The genesis release is the first that the KBS names.
+    let genesis_sums = loaded[0].1.sums_sha256;
+    Ok((release::allowlist(&loaded), record, genesis_sums))
 }
 
 /// A verified KBS, with the session that the checks read.
@@ -172,7 +175,7 @@ pub(super) struct Established {
     pub checked: Checked,
     pub session: Session,
     /// The releases that the KBS names, with verified signed files.
-    pub releases: Releases,
+    pub releases: Allowlist,
     /// The TCB minimums of the signed trust document.
     pub minimums: Vec<(Product, Tcb)>,
 }
@@ -232,7 +235,8 @@ pub(super) async fn run_session(
     let mut session = net.session(&url).await?;
     advance(Stage::TlsHostname);
     verify::check_host(&url, &session.leaves)?;
-    let (releases, record) = accepted(&mut session, &args.releases, net, advance).await?;
+    let (releases, record, genesis_sums) =
+        accepted(&mut session, &args.releases, net, advance).await?;
     let kds = match record.vcek {
         Some(_) => None,
         None => {
@@ -260,14 +264,13 @@ pub(super) async fn run_session(
     series::check_target(&target, &checked.series)?;
     if let Some(named) = signed.genesis_release_sums.get(&checked.series) {
         let tag = &checked.genesis_release;
-        let have = session.signed.get(tag).map(|s| hex::encode(s.sums_sha256));
+        let have = hex::encode(genesis_sums);
         anyhow::ensure!(
-            have.as_ref() == Some(named),
+            have == *named,
             "the signed trust document names the SHA256SUMS hash {named} for {tag}, the \
              genesis release of KBS series {}, and the verified SHA256SUMS of {tag} has the \
-             hash {}: the release files are not the ones that the approval key holder named",
-            checked.series,
-            have.as_deref().unwrap_or("none")
+             hash {have}: the release files are not the ones that the approval key holder named",
+            checked.series
         );
     }
     let pin = match signed.genesis.get(&checked.series) {
@@ -303,10 +306,8 @@ pub(super) mod tests {
     use p384::ecdsa::signature::Signer as _;
     use p384::pkcs8::EncodePublicKey as _;
     use triton_attest::authority::{self, Descriptor};
-    use triton_attest::handoff::chain::{Chain, Link, SignedRelease};
-    use triton_attest::handoff::{
-        ProductEntry, Record, RecordFrom, RecordTo, ReleaseTag, SuccessorEntry,
-    };
+    use triton_attest::handoff::chain::{Chain, Link};
+    use triton_attest::handoff::{Record, RecordFrom, RecordTo, ReleaseTag, SuccessorEntry};
     use triton_attest::release::Measurements;
     use triton_attest::{GuestPolicy, Verified, testing};
 
@@ -319,23 +320,15 @@ pub(super) mod tests {
     const KBS_A: &str = "https://kbs-a.ontriton.io";
     const POLICY: GuestPolicy = GuestPolicy(0x30000);
 
-    /// The verified files of a release with one Milan MEASUREMENT of `byte`.
-    pub(crate) fn loaded(tag: &str, byte: u8) -> Loaded {
-        let measured = release::Measured {
-            release: tag.to_owned(),
-            product: Product::Milan,
-            measurement: [byte; 48],
-        };
+    /// The verified files of a release with the MEASUREMENT of `byte`.
+    pub(crate) fn loaded(byte: u8) -> Loaded {
         Loaded {
-            measured: vec![(measured, POLICY)],
-            signed: SignedRelease {
-                sums_sha256: [byte; 32],
-                measurements: Measurements {
-                    products: vec![(Product::Milan, [byte; 48])],
-                    policy: POLICY,
-                },
+            measurements: Measurements {
+                measurements: vec![[byte; 48]],
+                policy: POLICY,
             },
-            files: Default::default(),
+            sums_sha256: [byte; 32],
+            json: Vec::new(),
         }
     }
 
@@ -359,7 +352,7 @@ pub(super) mod tests {
                 session,
                 releases: releases
                     .iter()
-                    .map(|(tag, byte)| ((*tag).to_owned(), loaded(tag, *byte)))
+                    .map(|(tag, byte)| ((*tag).to_owned(), loaded(*byte)))
                     .collect(),
                 document: RefCell::new(Some(trust::tests::body(&signed_pin(1)))),
                 calls: RefCell::new(Vec::new()),
@@ -453,10 +446,10 @@ pub(super) mod tests {
         session: &mut Session,
         only: &[String],
         net: &Fake,
-    ) -> anyhow::Result<Releases> {
+    ) -> anyhow::Result<Allowlist> {
         accepted(session, only, net, &mut |_| {})
             .await
-            .map(|(releases, _)| releases)
+            .map(|(releases, ..)| releases)
     }
 
     #[tokio::test]
@@ -808,14 +801,8 @@ pub(super) mod tests {
         let entry = SuccessorEntry {
             genesis_id: doc.genesis_id.clone(),
             release: ReleaseTag::parse(V2).unwrap(),
-            products: vec![ProductEntry {
-                product: Product::Milan,
-                measurement: [0x22; 48],
-                chips: vec![chip],
-                min_tcb: Some(testing::TCB),
-            }],
+            measurement: [0x22; 48],
             policy: POLICY,
-            sums_sha256: [0x22; 32],
         };
         let signature: p384::ecdsa::Signature = key.sign(&entry.approval_message().unwrap());
         let handoff = Record {
@@ -873,7 +860,7 @@ pub(super) mod tests {
     /// Walks the chain of `u` with the releases in `releases` and the descriptors in `known`.
     fn walk_upgraded(
         u: &Upgraded,
-        releases: &Releases,
+        releases: &Allowlist,
         known: &[Descriptor],
     ) -> anyhow::Result<triton_attest::handoff::chain::End> {
         let policy = Policy {
@@ -930,21 +917,21 @@ pub(super) mod tests {
             net.calls(),
             [format!("release {V1}"), format!("release {V2}")]
         );
-        let live = releases.allowlist.lookup(&[0x22; 48]).unwrap();
+        let live = releases.lookup(&[0x22; 48]).unwrap();
         assert_eq!(live.release, V2);
-        releases
-            .check_product(V2, &[0x22; 48], Product::Milan)
-            .unwrap();
         let end = walk_upgraded(&u, &releases, &known_with_approval()).unwrap();
         assert_eq!(end.measurement, "22".repeat(48));
-        // The signed files of the successor must be the ones that the approved entry names.
+        // The successor must have published the MEASUREMENT that the approved entry names.
         let mut other = upgraded();
         let net = Fake::with(other.session.clone(), &[(V1, 0x11), (V2, 0x33)]);
         let releases = accepted_fixture(&mut other.session, &[], &net)
             .await
             .unwrap();
         let err = walk_upgraded(&other, &releases, &known_with_approval()).unwrap_err();
-        assert!(format!("{err:#}").contains("another SHA256SUMS"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("the MEASUREMENT of the release"),
+            "{err:#}"
+        );
         // A successor without signed files stops the run with the release message.
         let mut missing = upgraded();
         let net = Fake::with(missing.session.clone(), &[(V1, 0x11)]);
@@ -1243,8 +1230,8 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ground, mut net) = with_trust(dir.path(), &signed);
         net.releases.insert(V1.into(), {
-            let mut other = loaded(V1, 0x11);
-            other.signed.sums_sha256 = [0x33; 32];
+            let mut other = loaded(0x11);
+            other.sums_sha256 = [0x33; 32];
             other
         });
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();

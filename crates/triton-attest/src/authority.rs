@@ -273,18 +273,6 @@ impl Authority {
 }
 
 impl Descriptor {
-    /// The release pipeline of a sender descriptor: exactly one, and the first entry.
-    pub fn release_pipeline(&self) -> Result<&SigstoreGithubRelease> {
-        let mut pipelines = self.require.iter().filter_map(|a| match a {
-            Authority::SigstoreGithubRelease(p) => Some(p),
-            Authority::StaticPublicKey(_) => None,
-        });
-        match (pipelines.next(), pipelines.next(), self.require.first()) {
-            (Some(p), None, Some(Authority::SigstoreGithubRelease(_))) => Ok(p),
-            _ => bad("the descriptor does not start with exactly one release pipeline"),
-        }
-    }
-
     /// The approval key of a sender descriptor. `None` is a pipeline-only descriptor, which
     /// authorises no upgrade. More than one static key is an error.
     pub fn approval_key(&self) -> Result<Option<&StaticPublicKey>> {
@@ -446,24 +434,19 @@ mod tests {
         let none = descriptor_with(None);
         assert_eq!(hex::encode(none.hash().unwrap()), HASH);
         assert_eq!(none.approval_key().unwrap(), None);
-        none.release_pipeline().unwrap();
         let key = test_key();
         let some = descriptor_with(Some((&key.key_id, &key.public_key)));
         assert_eq!(some, with_key(|_| ()));
         assert_eq!(hex::encode(some.hash().unwrap()), TWO_HASH);
         assert_eq!(some.approval_key().unwrap(), Some(&key));
-        assert_eq!(some.release_pipeline().unwrap(), &pipeline());
-        // A descriptor with two keys, or with the key first, is no sender descriptor.
-        let mut two = some.clone();
+        // A descriptor with two keys is no sender descriptor.
+        let mut two = some;
         two.require
             .push(Authority::StaticPublicKey(StaticPublicKey {
                 key_id: "test-only:v2".into(),
                 ..key
             }));
         assert!(two.approval_key().is_err());
-        let mut swapped = some;
-        swapped.require.swap(0, 1);
-        assert!(swapped.release_pipeline().is_err());
         match APPROVAL_KEY {
             None => assert_eq!(descriptor(), none),
             Some(_) => assert!(descriptor().approval_key().unwrap().is_some()),

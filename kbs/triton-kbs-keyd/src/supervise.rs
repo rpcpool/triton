@@ -228,21 +228,6 @@ impl Service {
         }
     }
 
-    /// [`Service::start`] with `socket` as the last argument. The child alone keeps it open.
-    pub fn start_with(
-        &self,
-        socket: std::os::fd::BorrowedFd<'_>,
-    ) -> std::io::Result<tokio::process::Child> {
-        use std::os::fd::AsRawFd as _;
-
-        let fd = socket.as_raw_fd();
-        let mut command = self.command();
-        command.arg(fd.to_string());
-        // SAFETY: the closure makes one fcntl call and allocates nothing.
-        unsafe { command.pre_exec(move || crate::front::inherit(fd)) };
-        Ok(self.start_command(command)?.0)
-    }
-
     /// Starts `command` with its output on a pipe to the console. Returns the child and the
     /// end of its output.
     fn start_command(
@@ -310,22 +295,11 @@ mod output {
 }
 
 /// The build-time services with their identities. See [`parse_commands`] for the format.
-/// The release verifier is no service: the key holder starts it for one question.
 pub fn services(spec: Option<&str>) -> Result<Vec<Service>> {
-    let services: Vec<Service> = parse_commands(spec)?
+    parse_commands(spec)?
         .into_iter()
         .map(Service::new)
-        .collect::<Result<_>>()?;
-    if services
-        .iter()
-        .any(|s| s.path() == confine::RELVERIFY_BINARY)
-    {
-        return Err(Error::Config(format!(
-            "{} is not a supervised service",
-            confine::RELVERIFY_BINARY
-        )));
-    }
-    Ok(services)
+        .collect()
 }
 
 /// How long a restart waits for the last lines of a service that exited.
@@ -627,7 +601,6 @@ mod tests {
         for own in [
             confine::WRITER_BINARY,
             confine::FRONT_BINARY,
-            confine::RELVERIFY_BINARY,
             "/sbin/triton-kbs-keyd",
         ] {
             assert_eq!(first(&[own]), "x\n");

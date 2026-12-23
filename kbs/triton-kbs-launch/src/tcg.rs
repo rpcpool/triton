@@ -3,10 +3,10 @@
 
 use std::path::PathBuf;
 
-use triton_attest::{CertTable, Product, guestvceks};
+use triton_attest::{CertTable, guestvceks};
 
 use crate::args::{Usage, flags, role, take_repeated};
-use crate::qemu::{self, Options, Role, cpu_model};
+use crate::qemu::{self, Options, Role};
 use crate::supervise::{self, GRACE, Idle};
 use crate::{Result, app, err, log, shell_join};
 
@@ -132,11 +132,7 @@ pub async fn run(t: TestRun) -> Result<u8> {
         let raw = std::fs::read(path).map_err(|e| err!("read {}: {e}", path.display()))?;
         guestvceks::parse(&raw).map_err(|e| err!("{}: {e}", path.display()))?;
     }
-    let product = Product::ALL
-        .into_iter()
-        .find(|p| launch.vcpu_types.iter().any(|t| t == cpu_model(*p)))
-        .ok_or_else(|| err!("launch.json lists no known vCPU type"))?;
-    let snp = qemu::argv(&launch, &t.image, product, &t.certs, &t.role, &t.opts)?;
+    let snp = qemu::argv(&launch, &t.image, &t.certs, &t.role, &t.opts)?;
     let mut argv = tcg_argv(&snp);
     for (name, file) in &t.items {
         let file = qemu::check_path("test item", file)?;
@@ -161,7 +157,7 @@ mod tests {
             "-machine",
             "q35,confidential-guest-support=sev0,memory-backend=ram0",
             "-cpu",
-            "EPYC-Turin",
+            "EPYC-v4",
             "-object",
             "memory-backend-memfd,id=ram0",
             "-object",

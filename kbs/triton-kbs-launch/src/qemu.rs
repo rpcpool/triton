@@ -4,7 +4,6 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use triton_attest::Product;
 
 use crate::{Result, err};
 
@@ -30,7 +29,7 @@ pub struct Launch {
     pub mode: String,
     pub net: Net,
     pub policy: String,
-    pub vcpu_types: Vec<String>,
+    pub vcpu_type: String,
     pub vcpus: u32,
     pub vmm_type: String,
 }
@@ -65,15 +64,6 @@ pub struct Options {
     pub qemu: String,
     pub guest_vceks: Option<PathBuf>,
     pub series: Option<String>,
-}
-
-/// The vCPU model for each product. `launch.json` lists the measured ones.
-pub fn cpu_model(product: Product) -> &'static str {
-    match product {
-        Product::Milan => "EPYC-Milan",
-        Product::Genoa => "EPYC-Genoa",
-        Product::Turin => "EPYC-Turin",
-    }
 }
 
 /// An operator-supplied path that goes into a QEMU argument. QEMU splits option values on
@@ -131,14 +121,13 @@ const HEADER_SLOTS: [u64; 2] = [0, 4096];
 pub fn argv(
     launch: &Launch,
     image: &Path,
-    product: Product,
     certs: &Path,
     role: &Role,
     opts: &Options,
 ) -> Result<Vec<String>> {
-    let cpu = cpu_model(product);
-    if !launch.vcpu_types.iter().any(|t| t == cpu) {
-        return Err(err!("{cpu} is not a measured vCPU type"));
+    let cpu = launch.vcpu_type.as_str();
+    if cpu.is_empty() || !cpu.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(err!("{cpu:?} is not a vCPU type"));
     }
     if launch.guest_features != "0x1" || launch.mode != "snp" || launch.vmm_type != "QEMU" {
         return Err(err!(
@@ -324,7 +313,6 @@ mod tests {
             argv(
                 &self.launch,
                 &self.image,
-                Product::Turin,
                 Path::new("/c/snp-certs.bin"),
                 role,
                 opts,
@@ -423,7 +411,7 @@ mod tests {
         let f = Fixture::new("measured");
         let argv = f.argv();
         assert_eq!(argv[0], "qemu-system-x86_64");
-        assert_eq!(after(&argv, "-cpu"), "EPYC-Turin");
+        assert_eq!(after(&argv, "-cpu"), "EPYC-v4");
         assert_eq!(after(&argv, "-smp"), "4,maxcpus=4");
         assert_eq!(after(&argv, "-append"), f.launch.cmdline);
         assert!(argv.contains(
@@ -495,7 +483,7 @@ mod tests {
         f.launch.policy = "0x30000,kernel-hashes=off".into();
         assert!(f.argv_with(&opts()).is_err());
         f.launch = good.clone();
-        f.launch.vcpu_types = vec!["EPYC-Milan".into()];
+        f.launch.vcpu_type = "EPYC-v4,pmu=on".into();
         assert!(f.argv_with(&opts()).is_err());
         f.launch = good;
         f.argv();
@@ -513,7 +501,6 @@ mod tests {
             let e = argv(
                 &f.launch,
                 &f.image,
-                Product::Turin,
                 Path::new(certs),
                 &hold(disk, None),
                 &opts(),

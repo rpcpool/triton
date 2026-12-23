@@ -75,7 +75,7 @@ pub enum NoGrant {
     Busy,
     /// This key holder has no sender.
     Unsupported,
-    /// The firmware, the disk or the release verifier failed.
+    /// The firmware or the disk failed.
     Failed,
     /// The grant failed after the count rose. The leaf is spent, and the front must stop.
     Spent,

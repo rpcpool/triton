@@ -76,11 +76,21 @@ The four handoff routes are on a listener of their own, port 444 in the VM. The 
 
 The certificates of this listener are those of the public one. The driver takes no trust from them: an attestation report binds every offer, grant and acceptance.
 
-The host supplies the sender address and the genesis id. The receiver trusts neither: it checks the sender's report, chip, TCB floor and build, and it checks that the received TMK derives the keys of the genesis record.
+The host supplies the sender address and the genesis id. The receiver trusts neither: it checks the sender's report, TCB floor and build, and it checks that the received TMK derives the keys of the genesis record.
+
+### Who may hold an identity
+
+Every host runs the VM with the same vCPU model, `vcpu_type` in `kbs/image/launch.json`. A release therefore has one MEASUREMENT on every CPU generation.
+
+- **Same release:** the sender grants to a VM with its own MEASUREMENT, policy and handoff authority. No human signature is needed.
+- **Another release:** the sender needs a successor entry with the offline approval signature. The entry names the identity, the release, its MEASUREMENT and its policy. The receiver takes a sender of another release only from its predecessor list.
+- **Always:** the peer's report chains to AMD, binds the message and comes from VMPL 0. Its reported and committed TCB meet the firmware minimum of its real CPU.
+
+`triton kbs entry approve` checks that the release workflow signed the files of the release before it writes the bytes to sign. `triton kbs entry verify` checks that signature and the approval. A client checks both again when it walks the handoff chain. The KBS VM checks the approval.
 
 ### Move a series to another host
 
-A move to another release or another chip needs an approved successor entry that names both chips. `triton kbs entry` writes it.
+A move to another release needs an approved successor entry. `triton kbs entry` writes it. A move of the same release needs none: leave out `--entry` and `--approval`.
 
 1. Start a receiver on the new host: `triton-kbs-launch run --image <image> --receive`. It takes no data disk.
 2. Open a tunnel to port 444 on the loopback of each host.
@@ -107,11 +117,10 @@ TRITON_KBS_TEST_IMAGE=<kbs-image> TRITON_KBS_TEST_LAUNCH=$PWD/target/debug/trito
 
 ### Lists in the build
 
-- `kbs/handoff/predecessors.json` lists the releases that may send an identity to this build, with every MEASUREMENT that each one published. A receiver takes a sender of another release only when the list holds its MEASUREMENT for its CPU generation.
+- `kbs/handoff/predecessors.json` lists the releases that may send an identity to this build, with every MEASUREMENT that each one published. A receiver takes a sender of another release only when the list holds its MEASUREMENT.
 - `triton kbs predecessors write --from kbs-v0.2.3` writes the list from the signed files of the named releases. Repeat `--from` for more releases.
 - The release workflow runs `triton kbs predecessors check` before it builds. The list must equal the signed files of its releases, and it must name the newest stable release below the tag.
 - `measurements.json` repeats the list, so the signed release files show which releases can hand over to it.
-- `kbs/handoff/chips.json` stays empty. Chips belong to a deployment, so the approved successor entry names them.
 
 ## Release tag
 
