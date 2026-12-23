@@ -128,6 +128,8 @@ pub fn verify_assets(
 pub struct Loaded {
     pub measured: Vec<(Measured, GuestPolicy)>,
     pub signed: triton_attest::handoff::chain::SignedRelease,
+    /// The verified files, in the order of [`ASSETS`].
+    pub files: [Vec<u8>; 3],
 }
 
 impl Releases {
@@ -160,13 +162,22 @@ pub fn load(dir: &Path, tag: &str, root: &TrustedRoot) -> anyhow::Result<Loaded>
     check_release_tag(tag)?;
     let [sums, bundle, json] = read_assets(dir, tag)?;
     let measured = verify_assets(tag, &sums, &bundle, &json, root)?;
-    Ok(Loaded {
-        measured,
-        signed: triton_attest::handoff::chain::SignedRelease {
-            sums_sha256: sha2::Sha256::digest(&sums).into(),
-            measurements: listed_measurements(&sums, &json)?,
-        },
-    })
+    Loaded::of(measured, [sums, bundle, json])
+}
+
+impl Loaded {
+    /// The release of verified `files`.
+    pub fn of(measured: Vec<(Measured, GuestPolicy)>, files: [Vec<u8>; 3]) -> anyhow::Result<Self> {
+        let [sums, _, json] = &files;
+        Ok(Self {
+            measured,
+            signed: triton_attest::handoff::chain::SignedRelease {
+                sums_sha256: sha2::Sha256::digest(sums).into(),
+                measurements: listed_measurements(sums, json)?,
+            },
+            files,
+        })
+    }
 }
 
 /// Downloads the assets of `tag`, verifies them, and saves them to `dir/<tag>/`.

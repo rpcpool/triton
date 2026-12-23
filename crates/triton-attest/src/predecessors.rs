@@ -61,6 +61,26 @@ impl Predecessors {
         Ok(list)
     }
 
+    /// The list that a release publishes in its `measurements.json`, which the caller verified.
+    /// A file without the list names no predecessor.
+    pub fn listed(measurements: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Listed {
+            #[serde(default)]
+            predecessors: BTreeMap<String, BTreeMap<String, String>>,
+        }
+        let Listed { predecessors } = match serde_json::from_slice(measurements) {
+            Ok(listed) => listed,
+            Err(e) => return bad(e.to_string()),
+        };
+        let json = Json {
+            predecessors,
+            v: VERSION,
+        };
+        let text = serde_json::to_string_pretty(&json).expect("a map of strings is JSON");
+        Self::parse(&(text + "\n"))
+    }
+
     /// Adds the MEASUREMENTs that `release` published. The caller verified its signed files.
     pub fn add(&mut self, release: &ReleaseTag, published: &Measurements) -> Result<()> {
         self.insert(release, &published.products)
@@ -144,6 +164,18 @@ mod tests {
             ],
             policy: GuestPolicy(0x30000),
         }
+    }
+
+    #[test]
+    fn a_release_file_gives_the_list_that_it_repeats() {
+        let list = r#"{"kbs-v0.2.2":{"milan":"HEX"}}"#.replace("HEX", &"01".repeat(48));
+        let file = format!(r#"{{"measurements":{{}},"predecessors":{list},"tool":"x"}}"#);
+        let listed = Predecessors::listed(file.as_bytes()).unwrap();
+        assert_eq!(listed.measurements().unwrap(), [(Product::Milan, [1; 48])]);
+        let none = Predecessors::listed(br#"{"measurements":{}}"#).unwrap();
+        assert_eq!(none, Predecessors::default());
+        let bad = file.replace("milan", "rome");
+        assert!(Predecessors::listed(bad.as_bytes()).is_err());
     }
 
     #[test]

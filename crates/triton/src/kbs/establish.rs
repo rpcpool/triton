@@ -2,9 +2,11 @@
 //! The accepted releases come from the genesis record and the handoff chain of the KBS.
 //! Nothing is trusted or stored before the genesis pin matches.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
+use triton_attest::authority::Descriptor;
 use triton_attest::{GenesisRecord, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
@@ -29,12 +31,15 @@ pub(super) trait Net {
 pub(super) struct Live {
     dir: PathBuf,
     root: TrustedRoot,
+    /// Where the KBS answers, in place of its DNS address.
+    at: Option<SocketAddr>,
 }
 
 impl Live {
-    pub fn new(dir: PathBuf) -> anyhow::Result<Self> {
+    pub fn new(dir: PathBuf, at: Option<SocketAddr>) -> anyhow::Result<Self> {
         Ok(Self {
             dir,
+            at,
             root: triton_release::sigstore::trusted_root()?,
         })
     }
@@ -46,7 +51,7 @@ impl Net for Live {
     }
 
     async fn session(&self, url: &str) -> anyhow::Result<Session> {
-        verify::fetch(url).await
+        verify::fetch(url, self.at).await
     }
 
     async fn release(&self, tag: &str) -> anyhow::Result<Loaded> {
@@ -76,6 +81,8 @@ pub(super) struct Ground {
     /// The URL and the key of the trust document, and the time.
     pub trust_url: String,
     pub trust_key: Option<trust::Key>,
+    /// The handoff authorities that this build knows.
+    pub authorities: Vec<Descriptor>,
     pub now: u64,
     pub config: PathBuf,
 }
@@ -87,6 +94,7 @@ impl Ground {
             floor: triton_attest::tcb::floor,
             trust_url: domain::OFFICIAL.trust_url()?,
             trust_key: domain::OFFICIAL.key()?,
+            authorities: triton_attest::authority::known()?,
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs(),
@@ -159,6 +167,16 @@ async fn accepted(
     Ok((Releases::of(&loaded), record))
 }
 
+/// A verified KBS, with the session that the checks read.
+pub(super) struct Established {
+    pub checked: Checked,
+    pub session: Session,
+    /// The releases that the KBS names, with verified signed files.
+    pub releases: Releases,
+    /// The TCB minimums of the signed trust document.
+    pub minimums: Vec<(Product, Tcb)>,
+}
+
 /// Runs every check against the KBS of the resolved series, then the pin of that series.
 pub(super) async fn run(
     args: &TrustArgs,
@@ -166,6 +184,16 @@ pub(super) async fn run(
     ground: &Ground,
     advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<Checked> {
+    Ok(run_session(args, net, ground, advance).await?.checked)
+}
+
+/// [`run`], with the session.
+pub(super) async fn run_session(
+    args: &TrustArgs,
+    net: &impl Net,
+    ground: &Ground,
+    advance: &mut impl FnMut(Stage),
+) -> anyhow::Result<Established> {
     let mut args = args.clone();
     // An empty flag or environment value is an unset one.
     args.url = args.url.filter(|u| !u.is_empty());
@@ -219,7 +247,14 @@ pub(super) async fn run(
         signed: &minimums,
         raise: args.min_tcb.unwrap_or_default(),
     };
-    let mut checked = verify::check(&session, kds.as_deref(), &policy, &ground.roots, advance)?;
+    let mut checked = verify::check(
+        &session,
+        kds.as_deref(),
+        &policy,
+        &ground.roots,
+        &ground.authorities,
+        advance,
+    )?;
     advance(Stage::SignedPolicy);
     checked.url = url.clone();
     series::check_target(&target, &checked.series)?;
@@ -251,11 +286,16 @@ pub(super) async fn run(
     }
     checked.approval_key = key.id.clone();
     checked.pin = "matched".into();
-    Ok(checked)
+    Ok(Established {
+        checked,
+        session,
+        releases,
+        minimums,
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -280,7 +320,7 @@ mod tests {
     const POLICY: GuestPolicy = GuestPolicy(0x30000);
 
     /// The verified files of a release with one Milan MEASUREMENT of `byte`.
-    fn loaded(tag: &str, byte: u8) -> Loaded {
+    pub(crate) fn loaded(tag: &str, byte: u8) -> Loaded {
         let measured = release::Measured {
             release: tag.to_owned(),
             product: Product::Milan,
@@ -295,13 +335,14 @@ mod tests {
                     policy: POLICY,
                 },
             },
+            files: Default::default(),
         }
     }
 
     /// A network that serves one session and the given releases, and records every read.
-    struct Fake {
+    pub(crate) struct Fake {
         session: Session,
-        releases: BTreeMap<String, Loaded>,
+        pub(crate) releases: BTreeMap<String, Loaded>,
         /// The body of the trust document. None: the read fails.
         document: RefCell<Option<Vec<u8>>>,
         calls: RefCell<Vec<String>>,
@@ -309,7 +350,7 @@ mod tests {
 
     impl Fake {
         /// The fixture KBS of series a at generation 0, with the signed files of its release.
-        fn fixture() -> Self {
+        pub(crate) fn fixture() -> Self {
             Self::with(session(GENESIS, &[LEAF]), &[(V1, 0x11)])
         }
 
@@ -357,12 +398,13 @@ mod tests {
     }
 
     /// The test AMD chain and its TCB, the test approval key, and the config file in `dir`.
-    fn ground(dir: &Path) -> Ground {
+    pub(crate) fn ground(dir: &Path) -> Ground {
         Ground {
             roots: testing::roots(),
             floor: |_| testing::TCB,
             trust_url: domain::OFFICIAL.trust_url().unwrap(),
             trust_key: Some(trust::tests::key()),
+            authorities: authority::known().unwrap(),
             now: NOW,
             config: dir.join("config.toml"),
         }
@@ -377,7 +419,7 @@ mod tests {
     }
 
     /// The genesis hash of the fixture record.
-    fn fixture_genesis() -> String {
+    pub(crate) fn fixture_genesis() -> String {
         hex::encode(GenesisRecord::from_json(GENESIS).unwrap().hash().unwrap())
     }
 
@@ -393,7 +435,7 @@ mod tests {
     }
 
     /// The flags of a run that names series a and nothing else.
-    fn series_a() -> TrustArgs {
+    pub(crate) fn series_a() -> TrustArgs {
         TrustArgs {
             series: Some("a".into()),
             url: None,
@@ -725,7 +767,7 @@ mod tests {
     }
 
     /// A test-only approval key, and the descriptor that requires it after the pipeline.
-    fn approval() -> (p384::ecdsa::SigningKey, Descriptor) {
+    pub(crate) fn approval() -> (p384::ecdsa::SigningKey, Descriptor) {
         use base64::Engine as _;
         let key = p384::ecdsa::SigningKey::from_slice(&[7; 48]).unwrap();
         let der = key.verifying_key().to_public_key_der().unwrap();

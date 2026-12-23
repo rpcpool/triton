@@ -4,6 +4,7 @@ pub mod debug;
 mod domain;
 pub mod entry;
 mod establish;
+pub mod handoff;
 mod http;
 mod predecessors;
 pub mod release;
@@ -55,6 +56,8 @@ pub enum Command {
     /// Write and check a successor entry: the approval of an upgrade handoff.
     #[command(subcommand)]
     Entry(entry::Command),
+    /// Move the identity of a KBS to a VM in receive mode.
+    Handoff(Box<handoff::Args>),
     /// Write and check the list of releases that may hand an identity over to the next KBS build.
     #[command(subcommand)]
     Predecessors(predecessors::Command),
@@ -79,6 +82,7 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Verify(args) => verify::run(args).await,
         Command::Entry(command) => entry::run(command).await,
+        Command::Handoff(args) => handoff::run(*args).await,
         Command::Predecessors(command) => predecessors::run(command).await,
         Command::Trust(command) => trust_tool::run(command).await,
         Command::FetchRelease(args) => {
