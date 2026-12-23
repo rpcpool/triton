@@ -21,7 +21,7 @@ use crate::keyd::{Granted, Keyd, NoGrant};
 pub const NONCE_PATH: &str = "/.well-known/triton-kbs/handoff/nonce";
 pub const GRANT_PATH: &str = "/.well-known/triton-kbs/handoff/grant";
 /// The largest grant request: every field at its bound, as base64 in JSON.
-pub const MAX_BODY: usize = 96 * 1024;
+pub const MAX_BODY: usize = 128 * 1024;
 /// How long the front serves after a grant. Its leaf names the grant count before the grant,
 /// so the front stops and the next front gets a leaf with the new count.
 pub const AFTER_GRANT: Duration = Duration::from_secs(1);

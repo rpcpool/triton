@@ -178,12 +178,7 @@ async fn signed_release(
     dir: &Option<PathBuf>,
     tag: &str,
 ) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
-    let dir = release::dir_or_default(dir.as_deref())?;
-    if !release::complete(&dir.join(tag)) {
-        eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
-        release::fetch(&dir, tag).await?;
-    }
-    release::signed(&dir, tag, &triton_release::sigstore::trusted_root()?)
+    release::signed_or_fetch(&release::dir_or_default(dir.as_deref())?, tag).await
 }
 
 async fn write_entry(a: &ApproveArgs) -> anyhow::Result<()> {

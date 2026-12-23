@@ -7,6 +7,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use triton_attest::measure::{Launch, launch_measurement_hex};
+use triton_attest::predecessors::Predecessors;
+use triton_attest::release::MAX_MEASUREMENTS_LEN;
 
 /// The fields of `launch.json` that enter the MEASUREMENT.
 #[derive(Deserialize)]
@@ -31,6 +33,8 @@ pub struct Inputs<'a> {
     pub trustee_commit: &'a str,
     /// The name and version of the reference tool that reproduces the values.
     pub reference_tool: &'a str,
+    /// The predecessor list that the key holder compiles in.
+    pub predecessors: &'a Path,
     /// The regular files of the initrd, as `(path in the initrd, the file that the build put there)`.
     pub files: &'a [(String, String)],
 }
@@ -59,6 +63,7 @@ struct Document<'a> {
     initrd_files: BTreeMap<&'a str, String>,
     launch: serde_json::Value,
     measurements: BTreeMap<&'a str, String>,
+    predecessors: serde_json::Value,
     tool: &'a str,
     trustee: Trustee<'a>,
 }
@@ -229,6 +234,15 @@ pub fn read_launch(path: &Path) -> Result<(LaunchConfig, serde_json::Value), Str
     Ok((config, value))
 }
 
+/// The releases of the predecessor list with their MEASUREMENTs, as the list file holds them.
+fn predecessors(path: &Path) -> Result<serde_json::Value, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Predecessors::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut list: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(sorted(list["predecessors"].take()))
+}
+
 /// The text of `measurements.json`: two-space indent, sorted keys and a final newline.
 pub fn document(inputs: &Inputs<'_>) -> Result<String, String> {
     let (config, launch) = read_launch(inputs.launch)?;
@@ -257,6 +271,7 @@ pub fn document(inputs: &Inputs<'_>) -> Result<String, String> {
         initrd_files,
         launch: sorted(launch),
         measurements,
+        predecessors: predecessors(inputs.predecessors)?,
         tool: inputs.reference_tool,
         trustee: Trustee {
             commit: inputs.trustee_commit,
@@ -272,7 +287,15 @@ fn render(doc: &Document<'_>) -> Result<String, String> {
     if !text.is_ascii() {
         return Err("measurements.json must be ASCII".into());
     }
-    Ok(text + "\n")
+    let text = text + "\n";
+    if text.len() > MAX_MEASUREMENTS_LEN {
+        return Err(format!(
+            "measurements.json has {} bytes, and a handoff sender reads at most \
+             {MAX_MEASUREMENTS_LEN}: drop the oldest predecessors",
+            text.len()
+        ));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -300,6 +323,7 @@ mod tests {
                 ("EPYC-Genoa", "06".to_owned()),
             ]
             .into(),
+            predecessors: serde_json::json!({"kbs-v0.0.1": {"milan": "08"}}),
             tool: "sev-snp-measure 0.0.13",
             trustee: Trustee {
                 commit: "abc",
@@ -333,6 +357,11 @@ mod tests {
     "EPYC-Genoa": "06",
     "EPYC-Milan": "07"
   },
+  "predecessors": {
+    "kbs-v0.0.1": {
+      "milan": "08"
+    }
+  },
   "tool": "sev-snp-measure 0.0.13",
   "trustee": {
     "commit": "abc",
@@ -345,6 +374,14 @@ mod tests {
             init: "clé", ..doc
         };
         assert!(render(&doc).is_err());
+        // A list that no sender would read fails the build.
+        let long = "0".repeat(MAX_MEASUREMENTS_LEN);
+        let doc = Document {
+            init: "triton-kbs-keyd",
+            predecessors: serde_json::json!({"kbs-v0.0.1": {"milan": long}}),
+            ..doc
+        };
+        assert!(render(&doc).unwrap_err().contains("drop the oldest"));
     }
 
     /// One `newc` entry, as `gen_init_cpio` writes it.

@@ -11,6 +11,7 @@ pub mod genesis;
 pub mod guestvceks;
 pub mod handoff;
 pub mod policy;
+pub mod predecessors;
 pub mod ratls;
 pub mod release;
 pub mod report;

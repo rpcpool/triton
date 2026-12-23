@@ -8,6 +8,8 @@ use crate::{Error, GuestPolicy, Product, Result};
 
 /// The asset of a release that holds its MEASUREMENTs and launch policy.
 pub const MEASUREMENTS_FILE: &str = "measurements.json";
+/// The longest [`MEASUREMENTS_FILE`]. A sender reads no longer one, so no build may publish it.
+pub const MAX_MEASUREMENTS_LEN: usize = 32 * 1024;
 
 fn bad<T>(m: impl Into<String>) -> Result<T> {
     Err(Error::Release(m.into()))
