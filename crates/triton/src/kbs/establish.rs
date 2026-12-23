@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context as _, bail};
 use triton_attest::authority::Descriptor;
+use triton_attest::handoff::ReleaseTag;
 use triton_attest::{Allowlist, GenesisRecord, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
@@ -117,19 +118,31 @@ fn release_failure(tag: &str) -> String {
     )
 }
 
-/// The release tags that the KBS names: the genesis release, then each successor in its chain.
-fn named_releases(genesis_release: &str, handoffs: &[u8]) -> anyhow::Result<Vec<String>> {
-    let mut tags = vec![genesis_release.to_owned()];
-    for tag in verify::entry_releases(handoffs)? {
+/// The most releases that one series may name. Each one costs reads before any signature check.
+const MAX_RELEASES: usize = 16;
+
+/// The release tags that the KBS names: the genesis release, each successor in its chain, then
+/// `next`. More than [`MAX_RELEASES`] are an error.
+pub(super) fn releases_with(
+    genesis: &GenesisRecord,
+    handoffs: &[u8],
+    next: Option<&ReleaseTag>,
+) -> anyhow::Result<Vec<String>> {
+    let mut tags = vec![genesis.doc.release.clone()];
+    let successors = verify::entry_releases(handoffs)?;
+    for tag in successors.into_iter().chain(next.map(ToString::to_string)) {
         if !tags.contains(&tag) {
             tags.push(tag);
         }
     }
+    anyhow::ensure!(
+        tags.len() <= MAX_RELEASES,
+        "{} releases in the genesis record and the handoff chain of this KBS, and this triton \
+         reads at most {MAX_RELEASES}",
+        tags.len()
+    );
     Ok(tags)
 }
-
-/// The most releases that one series may name. Each one costs reads before any signature check.
-const MAX_RELEASES: usize = 16;
 
 /// The releases that this run accepts: the ones the KBS names, each with verified signed files.
 /// `only` is `--release`. When it lists tags, a named release outside it stops the run.
@@ -142,19 +155,13 @@ async fn accepted(
 ) -> anyhow::Result<(Allowlist, GenesisRecord, [u8; 32])> {
     advance(Stage::ReleaseNames);
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
-    let tags = named_releases(&record.doc.release, &session.handoffs)?;
+    let tags = releases_with(&record, &session.handoffs, None)?;
     if let Some(tag) = tags.iter().find(|t| !only.is_empty() && !only.contains(t)) {
         bail!(
             "this KBS names the release {tag}, and --release accepts only {}",
             only.join(", ")
         );
     }
-    anyhow::ensure!(
-        tags.len() <= MAX_RELEASES,
-        "this KBS names {} releases in its genesis record and handoff chain, and this triton \
-         reads at most {MAX_RELEASES}. Nothing was fetched",
-        tags.len()
-    );
     advance(Stage::ReleaseAssets);
     let mut loaded = Vec::new();
     for tag in tags {
@@ -307,7 +314,7 @@ pub(super) mod tests {
     use p384::pkcs8::EncodePublicKey as _;
     use triton_attest::authority::{self, Descriptor};
     use triton_attest::handoff::chain::{Chain, Link};
-    use triton_attest::handoff::{Record, RecordFrom, RecordTo, ReleaseTag, SuccessorEntry};
+    use triton_attest::handoff::{Record, RecordFrom, RecordTo, SuccessorEntry};
     use triton_attest::release::Measurements;
     use triton_attest::{GuestPolicy, Verified, testing};
 
@@ -942,7 +949,7 @@ pub(super) mod tests {
     }
 
     /// The session of [`upgraded`] with a chain whose entries name `count` successor releases.
-    fn naming(count: usize) -> Session {
+    pub(in crate::kbs) fn naming(count: usize) -> Session {
         let mut session = upgraded().session;
         let mut chain = Chain::from_json(&session.handoffs).unwrap();
         let link = chain.records[0].clone();
@@ -978,8 +985,8 @@ pub(super) mod tests {
         let err = accepted_fixture(&mut session, &[], &net).await.unwrap_err();
         assert_eq!(
             err.to_string(),
-            "this KBS names 17 releases in its genesis record and handoff chain, and this \
-             triton reads at most 16. Nothing was fetched"
+            "17 releases in the genesis record and the handoff chain of this KBS, and this \
+             triton reads at most 16"
         );
         assert!(net.calls().is_empty());
     }

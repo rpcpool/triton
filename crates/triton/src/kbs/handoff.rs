@@ -203,8 +203,8 @@ impl Https {
         Ok(Self {
             sender: verify::client(&sender_url, Some(sender), capture(), STEP_TIMEOUT)?,
             receiver: verify::client(&receiver_url, Some(receiver), capture(), STEP_TIMEOUT)?,
-            sender_url,
-            receiver_url,
+            sender_url: verify::url_at(&sender_url, Some(sender))?,
+            receiver_url: verify::url_at(&receiver_url, Some(receiver))?,
         })
     }
 }
@@ -282,6 +282,8 @@ impl Peers for Https {
 struct Sender<'a> {
     checked: &'a Checked,
     genesis: GenesisRecord,
+    /// The chain that it serves.
+    handoffs: &'a [u8],
     release: ReleaseTag,
     /// The hash of the handoff authority of its build.
     authority: String,
@@ -299,6 +301,7 @@ impl<'a> Sender<'a> {
             .context("the KBS has no live leaf")?;
         Ok(Self {
             genesis: GenesisRecord::from_json(&kbs.session.genesis)?,
+            handoffs: &kbs.session.handoffs,
             release: ReleaseTag::parse(&kbs.checked.evidence_release)?,
             authority: live.handoff_authority.clone(),
             head: live.chain_head.clone(),
@@ -436,6 +439,8 @@ fn check_route(
         .verify_approval(&key.key()?, &approved.approval)
         .context("the approval of the entry")?;
     entry.check_measurements(&approved.release.measurements)?;
+    // A client reads a bounded number of releases, and the grant cannot be taken back.
+    establish::releases_with(&sender.genesis, sender.handoffs, Some(&entry.release))?;
     check_succession(&sender.release, &entry.release, &sender.release)?;
     meets("sender", from, &floor(from))?;
     meets("receiver", to, &floor(to))?;
@@ -857,7 +862,7 @@ mod tests {
     use triton_attest::{GuestPolicy, Product, testing};
 
     use super::*;
-    use crate::kbs::establish::tests::{Fake, approval, ground, series_a};
+    use crate::kbs::establish::tests::{Fake, approval, ground, naming, series_a};
 
     const SENDER: [u8; 48] = [0x11; 48];
     const NEXT: [u8; 48] = [0x22; 48];
@@ -1251,6 +1256,23 @@ mod tests {
             let e = route(receiver, approved).unwrap_err();
             assert!(e.contains(want), "{want}: {e}");
         }
+        // A client reads 16 releases. The genesis release and 14 successors leave room for one.
+        let later = receiver(NEXT, "kbs-v0.3.0");
+        let to_later = approved(SENDER, |e| {
+            good(e);
+            e.release = ReleaseTag::parse("kbs-v0.3.0").unwrap();
+        });
+        let floor = |_: &Instance| testing::TCB;
+        let (room, full) = (naming(14), naming(15));
+        for (session, want) in [(&room, None), (&full, Some("17 releases"))] {
+            sender.handoffs = &session.handoffs;
+            let got = check_route(&sender, &later, Some(&to_later), &bench.ground, &floor);
+            match want {
+                None => assert_eq!(got.unwrap(), Route::Upgrade),
+                Some(want) => assert!(got.unwrap_err().to_string().contains(want)),
+            }
+        }
+        sender.handoffs = &kbs.session.handoffs;
         // The key that approves is the one of the sender's build.
         sender.authority = "ab".repeat(64);
         let floor = |_: &Instance| testing::TCB;

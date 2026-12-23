@@ -1002,8 +1002,20 @@ pub(super) async fn fetch_kds_vcek(report: &[u8]) -> anyhow::Result<Vec<u8>> {
     bail!("AMD KDS has no VCEK for this report's chip and TCB")
 }
 
+/// `url` with the port of `at`, because a port in the URL wins over the one of the client.
+pub(super) fn url_at(url: &str, at: Option<SocketAddr>) -> anyhow::Result<String> {
+    let mut parsed = reqwest::Url::parse(url).with_context(|| format!("parse {url}"))?;
+    if let Some(at) = at {
+        ensure!(
+            parsed.set_port(Some(at.port())).is_ok(),
+            "the KBS URL {url:?} takes no port"
+        );
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
 /// A client for the KBS at `url` that records every leaf in `capture`. It connects to `at` in
-/// place of the DNS address when `at` is set.
+/// place of the DNS address when `at` is set. The requests go to [`url_at`].
 pub(super) fn client(
     url: &str,
     at: Option<SocketAddr>,
@@ -1034,16 +1046,17 @@ pub(super) async fn fetch(url: &str, at: Option<SocketAddr>) -> anyhow::Result<S
     let url = check_url(url)?;
     let capture = Arc::new(CaptureLeaves::new());
     let client = client(&url, at, capture.clone(), TIMEOUT)?;
-    let genesis = http::get_bounded(&client, &format!("{url}{GENESIS_PATH}"), MAX_RECORD_LEN)
+    let base = url_at(&url, at)?;
+    let genesis = http::get_bounded(&client, &format!("{base}{GENESIS_PATH}"), MAX_RECORD_LEN)
         .await
         .context("fetch the genesis record")?;
     let mut nonce = [0u8; 32];
     getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random nonce: {e}"))?;
-    let target = format!("{url}{EVIDENCE_PATH}?nonce={}", hex::encode(nonce));
+    let target = format!("{base}{EVIDENCE_PATH}?nonce={}", hex::encode(nonce));
     let evidence = http::get_bounded(&client, &target, MAX_EVIDENCE_LEN)
         .await
         .context("fetch the evidence")?;
-    let target = format!("{url}{CHAIN_PATH}");
+    let target = format!("{base}{CHAIN_PATH}");
     let handoffs = http::get_bounded_if_found(&client, &target, MAX_CHAIN_LEN)
         .await
         .context("fetch the handoff chain")?;
@@ -1233,6 +1246,19 @@ pub(crate) mod tests {
         }
         .to_json()
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_connect_address_wins_over_the_port_of_the_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        for url in ["https://kbs.invalid:1", "https://kbs.invalid"] {
+            let run = tokio::spawn(super::fetch(url, Some(at)));
+            let reached =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept());
+            assert!(reached.await.is_ok(), "{url}");
+            run.abort();
+        }
     }
 
     #[test]
