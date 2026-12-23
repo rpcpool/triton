@@ -31,6 +31,9 @@ const FAILURE_MARKERS: [&str; 5] = [
     "triton-kbs-keyd: fatal:",
     "triton-kbs-keyd: power off failed",
 ];
+/// The last line of a handoff receiver that accepted an identity. It ends the VM as planned.
+const ACCEPTED: &str =
+    "triton-kbs-keyd: fatal: shutdown requested by the accepted handoff; powering off";
 /// The kernel's last line on a clean power-off.
 const POWER_DOWN: &str = "reboot: Power down";
 
@@ -39,6 +42,7 @@ const POWER_DOWN: &str = "reboot: Power down";
 pub struct Console {
     line: Vec<u8>,
     pub powered_off: bool,
+    pub accepted: bool,
     pub failure: Option<String>,
 }
 
@@ -62,7 +66,9 @@ impl Console {
     fn end_line(&mut self) {
         let line = String::from_utf8_lossy(&self.line);
         let line = line.trim_end_matches('\r');
-        if self.failure.is_none() && FAILURE_MARKERS.iter().any(|m| line.contains(m)) {
+        if line == ACCEPTED {
+            self.accepted = true;
+        } else if self.failure.is_none() && FAILURE_MARKERS.iter().any(|m| line.contains(m)) {
             self.failure = Some(line.to_owned());
         }
         if line.contains(POWER_DOWN) {
@@ -93,6 +99,7 @@ pub fn exit_code(status: ExitStatus, forwarded: Option<i32>, console: &Console) 
                 EXIT_GUEST_FAILED,
                 "QEMU exited 0 without a clean guest power-off".into(),
             ),
+            (None, true) if console.accepted => (0, "the receiver accepted the handoff".into()),
             (None, true) => (0, "the guest powered off".into()),
         },
         // 75 stays reserved for a TCB change.
@@ -333,6 +340,21 @@ mod tests {
             exit_code(status(0), None, &Console::default()).0,
             EXIT_GUEST_FAILED
         );
+        let accepted = console(&format!("{ACCEPTED}\r\nreboot: Power down\n"));
+        assert_eq!(exit_code(status(0), None, &accepted).0, 0);
+        // Only that whole line counts, and a failure beside it still fails.
+        for text in [
+            format!("x {ACCEPTED}\nreboot: Power down\n"),
+            format!("{ACCEPTED}\nKernel panic - not syncing: x\nreboot: Power down\n"),
+            format!("{ACCEPTED}\n"),
+        ] {
+            let c = console(&text);
+            assert_eq!(
+                exit_code(status(0), None, &c).0,
+                EXIT_GUEST_FAILED,
+                "{text}"
+            );
+        }
         assert_eq!(exit_code(status(3), None, &clean).0, 3);
         assert_eq!(exit_code(status(75), None, &clean).0, 1);
         assert_eq!(exit_code(status(0), Some(libc::SIGTERM), &clean).0, 143);

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use triton_attest::{CertTable, Product, guestvceks};
 
-use crate::args::{Usage, disk, flags};
-use crate::qemu::{self, Options, cpu_model};
+use crate::args::{Usage, flags, role, take_repeated};
+use crate::qemu::{self, Options, Role, cpu_model};
 use crate::supervise::{self, GRACE, Idle};
 use crate::{Result, app, err, log, shell_join};
 
@@ -21,14 +21,18 @@ pub const MARKER: &str = "INSECURE TEST LAUNCHER";
 pub const USAGE: &str = "\
 usage: triton-kbs-launch-test run --image DIR --certs FILE [--disk FILE] [--memory MIB]
                               [--host-port PORT] [--bind ADDR] [--qemu PATH]
-                              [--guest-vceks FILE] [--series LABEL]
+                              [--guest-vceks FILE] [--series LABEL] [--adopt FILE]
+                              [--receive] [--test-item NAME=FILE]...
+--test-item passes FILE as the fw_cfg item opt/one.triton/test-NAME.
 INSECURE TEST LAUNCHER: QEMU TCG with no SEV-SNP. Never for production.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestRun {
     pub image: PathBuf,
-    pub disk: Option<PathBuf>,
+    pub role: Role,
     pub certs: PathBuf,
+    /// Test items: the name after `opt/one.triton/test-`, and the file.
+    pub items: Vec<(String, PathBuf)>,
     pub opts: Options,
 }
 
@@ -41,11 +45,23 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
             Usage::Bad(format!("unknown command {cmd}"))
         });
     }
+    let (items, rest) = take_repeated(rest, "test-item")?;
+    let items = items
+        .iter()
+        .map(|item| match item.split_once('=') {
+            Some((name, file)) if name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') => {
+                Ok((name.to_owned(), PathBuf::from(file)))
+            }
+            _ => Err(Usage::Bad(format!("--test-item {item}: want NAME=FILE"))),
+        })
+        .collect::<Result<_, _>>()?;
     let f = flags(
-        rest,
+        &rest,
         &[
             ("image", true),
             ("disk", true),
+            ("adopt", true),
+            ("receive", false),
             ("certs", true),
             ("memory", true),
             ("host-port", true),
@@ -57,8 +73,9 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
     )?;
     Ok(TestRun {
         image: f.required("image")?.into(),
-        disk: disk(&f),
+        role: role(&f)?,
         certs: f.required("certs")?.into(),
+        items,
         opts: Options {
             memory: f.number("memory", 512)?,
             host_port: f.number("host-port", 443)?,
@@ -104,10 +121,7 @@ pub async fn run(t: TestRun) -> Result<u8> {
         "{MARKER}: TCG, no SEV-SNP, certificate table {}",
         t.certs.display()
     ));
-    let disk = t
-        .disk
-        .clone()
-        .ok_or_else(|| err!("no data disk: pass --disk or set TRITON_KBS_DISK"))?;
+    app::check_role(&t.role)?;
     let launch = app::image(&t.image)?;
     let raw = std::fs::read(&t.certs).map_err(|e| err!("read {}: {e}", t.certs.display()))?;
     CertTable::parse(&raw).map_err(|e| err!("{}: {e}", t.certs.display()))?;
@@ -119,8 +133,15 @@ pub async fn run(t: TestRun) -> Result<u8> {
         .into_iter()
         .find(|p| launch.vcpu_types.iter().any(|t| t == cpu_model(*p)))
         .ok_or_else(|| err!("launch.json lists no known vCPU type"))?;
-    let snp = qemu::argv(&launch, &t.image, product, &t.certs, &disk, &t.opts)?;
-    let argv = tcg_argv(&snp);
+    let snp = qemu::argv(&launch, &t.image, product, &t.certs, &t.role, &t.opts)?;
+    let mut argv = tcg_argv(&snp);
+    for (name, file) in &t.items {
+        let file = qemu::check_path("test item", file)?;
+        argv.extend([
+            "-fw_cfg".into(),
+            format!("name=opt/one.triton/test-{name},file={file}"),
+        ]);
+    }
     log(format!("qemu {}", shell_join(&argv)));
     supervise::supervise::<Idle>(&argv, None, GRACE).await
 }
@@ -183,6 +204,18 @@ mod tests {
         let t = parse(&a("run --image /i --disk /d --certs /c")).unwrap();
         assert_eq!(t.opts.qemu, "qemu-system-x86_64");
         assert_eq!(t.opts.memory, 512);
+        assert!(t.items.is_empty());
+        let t = parse(&a(
+            "run --image /i --receive --certs /c --test-item mode=/m --test-item=build=/b",
+        ))
+        .unwrap();
+        assert_eq!(t.role, Role::Receive);
+        let items = [("mode", "/m"), ("build", "/b")].map(|(n, f)| (n.to_owned(), f.into()));
+        assert_eq!(t.items, items);
+        assert!(matches!(
+            parse(&a("run --image /i --receive --certs /c --test-item A=/m")),
+            Err(Usage::Bad(_))
+        ));
         assert!(matches!(
             parse(&a("run --image /i --disk /d")),
             Err(Usage::Bad(_))

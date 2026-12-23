@@ -727,6 +727,7 @@ impl Record {
     }
 }
 
+pub mod adopt;
 pub mod chain;
 
 #[cfg(test)]

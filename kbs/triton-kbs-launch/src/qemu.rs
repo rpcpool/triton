@@ -8,13 +8,12 @@ use triton_attest::Product;
 
 use crate::{Result, err};
 
-/// Reserved for handoff: the boot mode of a receiving instance. The launcher never passes it.
+/// The fw_cfg item that starts a handoff receiver.
 pub const FW_CFG_BOOT_MODE: &str = "opt/one.triton/boot-mode";
-/// Reserved for handoff: the transfer seal and chain to adopt. The launcher never passes it.
+/// The boot mode of a handoff receiver.
+pub const BOOT_MODE_RECEIVE: &str = "receive";
+/// The fw_cfg file with the transfer seal and the chain that a boot adopts.
 pub const FW_CFG_ADOPT_SEAL: &str = "opt/one.triton/adopt-seal";
-/// The fw_cfg names that no other feature may take.
-pub const FW_CFG_RESERVED: [&str; 2] = [FW_CFG_BOOT_MODE, FW_CFG_ADOPT_SEAL];
-
 /// The fw_cfg file that the init reads the certificate table from.
 pub const FW_CFG_NAME: &str = "opt/one.triton/snp-certs";
 /// The fw_cfg item that the init reads the series label from.
@@ -88,14 +87,50 @@ pub fn check_path<'a>(what: &str, path: &'a Path) -> Result<&'a str> {
     Ok(s)
 }
 
-/// The QEMU command line for the measured launch, with the data disk, the user-mode network and
-/// the certificate table. `restrict=on` blocks outbound guest traffic.
+/// What the VM holds: the identity on a data disk, or a handoff receiver without a disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    /// Serve from the disk. The adoption file of a handoff moves the disk to this VM.
+    Hold {
+        disk: PathBuf,
+        adopt: Option<PathBuf>,
+    },
+    Receive,
+}
+
+/// Refuses an adoption that the guest would refuse: a malformed file, or a blank data disk.
+pub fn check_adopt(adopt: &Path, disk: &Path) -> Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let raw = std::fs::read(adopt).map_err(|e| err!("read {}: {e}", adopt.display()))?;
+    triton_attest::handoff::adopt::Adopt::parse(&raw)
+        .map_err(|e| err!("{}: {e}", adopt.display()))?;
+    let fail = |e| err!("read {}: {e}", disk.display());
+    let mut file = std::fs::File::open(disk).map_err(fail)?;
+    for slot in HEADER_SLOTS {
+        let mut sector = [0u8; 512];
+        file.seek(SeekFrom::Start(slot)).map_err(fail)?;
+        file.read_exact(&mut sector).map_err(fail)?;
+        if sector.iter().any(|&b| b != 0) {
+            return Ok(());
+        }
+    }
+    Err(err!(
+        "the data disk {} is blank: --adopt needs a copy of the sender's data disk",
+        disk.display()
+    ))
+}
+
+/// The byte offsets of the two header slots on the data disk.
+const HEADER_SLOTS: [u64; 2] = [0, 4096];
+
+/// The QEMU command line for the measured launch, with the data disk or the receive mode, the
+/// user-mode network and the certificate table. `restrict=on` blocks outbound guest traffic.
 pub fn argv(
     launch: &Launch,
     image: &Path,
     product: Product,
     certs: &Path,
-    disk: &Path,
+    role: &Role,
     opts: &Options,
 ) -> Result<Vec<String>> {
     let cpu = cpu_model(product);
@@ -137,7 +172,28 @@ pub fn argv(
     }
     let image_dir = check_path("image", image)?;
     let certs = check_path("certificate table", certs)?;
-    let disk = check_path("disk", disk)?;
+    let data = match role {
+        Role::Hold { disk, .. } => vec![
+            "-drive".to_owned(),
+            format!(
+                "file={},if=none,format=raw,id=data0",
+                check_path("disk", disk)?
+            ),
+            "-device".to_owned(),
+            "virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on".to_owned(),
+        ],
+        Role::Receive => Vec::new(),
+    };
+    let handoff = match role {
+        Role::Hold { adopt: None, .. } => None,
+        Role::Hold { adopt: Some(p), .. } => Some(format!(
+            "name={FW_CFG_ADOPT_SEAL},file={}",
+            check_path("adoption file", p)?
+        )),
+        Role::Receive => Some(format!(
+            "name={FW_CFG_BOOT_MODE},string={BOOT_MODE_RECEIVE}"
+        )),
+    };
     let guest_vceks = opts
         .guest_vceks
         .as_deref()
@@ -188,10 +244,6 @@ pub fn argv(
         &file("initrd.cpio"),
         "-append",
         &cmdline,
-        "-drive",
-        &format!("file={disk},if=none,format=raw,id=data0"),
-        "-device",
-        "virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on",
         "-netdev",
         &format!(
             "user,id=n0,restrict=on,net={subnet}/{},host={},hostfwd=tcp:{bind}:{}-{}:{}",
@@ -206,6 +258,10 @@ pub fn argv(
     ]
     .map(String::from)
     .to_vec();
+    argv.extend(data);
+    if let Some(item) = handoff {
+        argv.extend(["-fw_cfg".into(), item]);
+    }
     if let Some(path) = guest_vceks {
         argv.extend([
             "-fw_cfg".into(),
@@ -243,12 +299,16 @@ mod tests {
         }
 
         fn argv_with(&self, opts: &Options) -> Result<Vec<String>> {
+            self.argv_as(&hold("/d/data.img", None), opts)
+        }
+
+        fn argv_as(&self, role: &Role, opts: &Options) -> Result<Vec<String>> {
             argv(
                 &self.launch,
                 &self.image,
                 Product::Turin,
                 Path::new("/c/snp-certs.bin"),
-                Path::new("/d/data.img"),
+                role,
                 opts,
             )
         }
@@ -261,6 +321,13 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.image);
+        }
+    }
+
+    fn hold(disk: &str, adopt: Option<&str>) -> Role {
+        Role::Hold {
+            disk: disk.into(),
+            adopt: adopt.map(PathBuf::from),
         }
     }
 
@@ -394,7 +461,7 @@ mod tests {
                 &f.image,
                 Product::Turin,
                 Path::new(certs),
-                Path::new(disk),
+                &hold(disk, None),
                 &opts(),
             )
             .unwrap_err();
@@ -408,24 +475,58 @@ mod tests {
     }
 
     #[test]
-    fn reserved_fw_cfg_names_are_never_passed() {
-        assert_eq!(
-            FW_CFG_RESERVED,
-            ["opt/one.triton/boot-mode", "opt/one.triton/adopt-seal"]
+    fn a_receiver_has_no_disk_and_a_holder_no_boot_mode() {
+        let f = Fixture::new("receive");
+        let handoff = [FW_CFG_BOOT_MODE, FW_CFG_ADOPT_SEAL];
+        let plain = f.argv();
+        assert!(!plain.iter().any(|a| handoff.iter().any(|n| a.contains(n))));
+        let argv = f.argv_as(&Role::Receive, &opts()).unwrap();
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a == "-drive" || a.contains("virtio-blk"))
         );
-        assert!(!FW_CFG_RESERVED.contains(&FW_CFG_NAME));
-        let f = Fixture::new("reserved");
-        let argv = f.argv();
-        let files: Vec<&String> = argv
-            .iter()
-            .zip(&argv[1..])
-            .filter_map(|(flag, value)| (flag == "-fw_cfg").then_some(value))
-            .collect();
-        assert!(!files.is_empty());
-        for value in &argv {
-            for name in FW_CFG_RESERVED {
-                assert!(!value.contains(name), "{value}");
-            }
+        assert!(argv.contains(&"name=opt/one.triton/boot-mode,string=receive".into()));
+        assert!(!argv.iter().any(|a| a.contains(FW_CFG_ADOPT_SEAL)));
+    }
+
+    #[test]
+    fn an_adoption_adds_the_file_to_the_normal_boot() {
+        let f = Fixture::new("adopt");
+        let argv = f
+            .argv_as(&hold("/d/data.img", Some("/h/adopt.bin")), &opts())
+            .unwrap();
+        let item = "name=opt/one.triton/adopt-seal,file=/h/adopt.bin";
+        let at = argv.iter().position(|a| a == item).unwrap();
+        let mut rest = argv.clone();
+        assert_eq!(rest.drain(at - 1..=at).next().unwrap(), "-fw_cfg");
+        assert_eq!(rest, f.argv());
+        let bad = hold("/d/data.img", Some("/h/a,b.bin"));
+        assert!(f.argv_as(&bad, &opts()).unwrap_err().0.contains("no comma"));
+    }
+
+    #[test]
+    fn an_adoption_needs_a_whole_file_and_a_disk_with_a_header() {
+        use triton_attest::handoff::{adopt::Adopt, chain::Chain};
+        let f = Fixture::new("adopt-check");
+        let (file, disk) = (f.image.join("adopt.bin"), f.image.join("data.img"));
+        let chain = Chain {
+            genesis: [7; 64],
+            records: Vec::new(),
+        };
+        fs::write(&file, Adopt::encode(&[1; 100], &chain).unwrap()).unwrap();
+        let mut data = vec![0u8; 8192];
+        fs::write(&disk, &data).unwrap();
+        let e = check_adopt(&file, &disk).unwrap_err();
+        assert!(e.0.contains("is blank"), "{e}");
+        for slot in [0, 4096] {
+            data.fill(0);
+            data[slot..slot + 8].copy_from_slice(b"TKBSDISK");
+            fs::write(&disk, &data).unwrap();
+            check_adopt(&file, &disk).unwrap();
         }
+        fs::write(&file, b"TKBSADPT").unwrap();
+        assert!(check_adopt(&file, &disk).is_err());
+        assert!(check_adopt(&f.image.join("none"), &disk).is_err());
     }
 }
