@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use triton_attest::handoff::adopt::Adopt;
-use triton_attest::handoff::chain::{Chain, Link};
+use triton_attest::handoff::chain::{Chain, Link, MAX_RECORDS};
 use triton_attest::handoff::{Offer, Record, ReleaseTag, SuccessorEntry, check_succession};
 use triton_attest::predecessors::Predecessors;
 use triton_attest::{GenesisRecord, Report, Roots, Tcb, Vcek};
@@ -387,6 +387,11 @@ fn check_route(
     floor: &dyn Fn(&Instance) -> Tcb,
 ) -> anyhow::Result<Route> {
     let (from, to) = (&sender.instance, &receiver.instance);
+    ensure!(
+        sender.checked.generation < MAX_RECORDS as u64,
+        "the KBS is at generation {}, and a series takes no more handoffs after {MAX_RECORDS}",
+        sender.checked.generation
+    );
     let meets = |who: &str, vm: &Instance, min: &Tcb| {
         ensure!(
             vm.tcb.meets(min) && vm.committed.meets(min),
@@ -793,6 +798,13 @@ async fn drive<P: Peers>(
         None
     } else {
         let parsed = SuccessorEntry::from_canonical_json(&entry).context("the entry")?;
+        let only: Vec<&str> = args.trust.releases.iter().map(String::as_str).collect();
+        ensure!(
+            only.iter().all(|tag| tag.is_empty()) || only.contains(&parsed.release.as_str()),
+            "the entry names the release {}, and --release accepts only {}",
+            parsed.release,
+            only.join(", ")
+        );
         let release = net.release(parsed.release.as_str()).await?;
         Some(Approved {
             approval: approval.clone(),
@@ -1150,6 +1162,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_release_list_also_holds_the_release_of_the_entry() {
+        let bench = Bench::new().await;
+        let (entry, approval) = (
+            bench.dir.path().join("entry"),
+            bench.dir.path().join("approval"),
+        );
+        let to_v2 = approved(SENDER, |e| e.genesis_id = "ab".repeat(16));
+        std::fs::write(&entry, to_v2.entry.canonical_json().unwrap()).unwrap();
+        std::fs::write(&approval, &to_v2.approval).unwrap();
+        let mut args = Args {
+            trust: series_a(),
+            sender: "127.0.0.1:1".parse().unwrap(),
+            receiver: "127.0.0.1:1".parse().unwrap(),
+            public: None,
+            entry: Some(entry),
+            approval: Some(approval),
+            out: bench.out(),
+            grant: true,
+        };
+        // The list decides before the signed files of the release are read.
+        for (only, refused) in [(vec![V1], true), (vec![V1, V2], false), (vec![""], false)] {
+            args.trust.releases = only.iter().map(|t| (*t).to_owned()).collect();
+            let e = drive(&args, &bench.net, &bench.ground, |_| Ok(&bench.pair))
+                .await
+                .unwrap_err();
+            let listed = format!("{e:#}").contains("--release accepts only");
+            assert_eq!(listed, refused, "{only:?}: {e:#}");
+        }
+        assert!(bench.pair.calls.borrow().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_refused_grant_leaves_no_file() {
         let bench = Bench::new().await;
         for (why, want) in [
@@ -1250,6 +1294,24 @@ mod tests {
         };
         let good = |entry: &mut SuccessorEntry| entry.genesis_id = id.clone();
         let next = receiver(NEXT, V2);
+        // The chain holds MAX_RECORDS moves, whatever the route.
+        let mut full = establish::run_session(&series_a(), &bench.net, &bench.ground, &mut |_| {})
+            .await
+            .unwrap();
+        for (generation, ok) in [(MAX_RECORDS - 1, true), (MAX_RECORDS, false)] {
+            full.checked.generation = generation as u64;
+            let mut sender = Sender::of(&full, &bench.ground.roots).unwrap();
+            sender.authority = authority.clone();
+            let floor = |_: &Instance| testing::TCB;
+            let entry = approved(SENDER, good);
+            for (receiver, entry) in [(&next, Some(&entry)), (&receiver(SENDER, V1), None)] {
+                let got = check_route(&sender, receiver, entry, &bench.ground, &floor);
+                assert_eq!(got.is_ok(), ok, "generation {generation}: {got:?}");
+                if let Err(e) = got {
+                    assert!(e.to_string().contains("no more handoffs"), "{e}");
+                }
+            }
+        }
         assert_eq!(
             route(&next, Some(&approved(SENDER, good))),
             Ok(Route::Upgrade)
