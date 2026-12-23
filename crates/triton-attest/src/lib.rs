@@ -31,7 +31,7 @@ pub use policy::GuestPolicy;
 pub use ratls::{RaTlsEvidence, check_server_name, verify_evidence, verify_leaf};
 pub use report::Report;
 pub use roots::{Product, Roots};
-pub use tcb::Tcb;
+pub use tcb::{Cpu, Tcb};
 pub use vcek::Vcek;
 pub use verify::{Expectations, Verified, verify, verify_with_roots};
 

@@ -9,7 +9,7 @@ use super::{Record, ReleaseTag, SuccessorEntry, VERSION, bad, check_succession};
 use crate::authority::Descriptor;
 use crate::policy::GuestPolicy;
 use crate::release::Measurements;
-use crate::{Error, GenesisDoc, Product, Report, Result, Roots, Tcb, Vcek};
+use crate::{Cpu, Error, GenesisDoc, Product, Report, Result, Roots, Tcb, Vcek};
 
 /// The most records in one chain.
 pub const MAX_RECORDS: usize = 256;
@@ -33,8 +33,8 @@ mod b64 {
     }
 }
 
-/// The product of a VM's chip, the lower of its reported and launch TCB, and its guest policy.
-pub type Platform = (Product, Tcb, GuestPolicy);
+/// The product and CPU of a VM's chip, the lower of its reported and launch TCB, and its guest policy.
+pub type Platform = (Product, Option<Cpu>, Tcb, GuestPolicy);
 
 /// One handoff: the record doc, the sender's report over it, the receiver's acceptance report,
 /// and for an upgrade the successor entry with its approval signature.
@@ -121,8 +121,8 @@ impl Link {
         {
             return bad("the receiver's report does not bind the record");
         }
-        let from = (from_product, from.lowest_tcb()?, from.policy());
-        let to = (to_product, to.lowest_tcb()?, to.policy());
+        let from = (from_product, from.cpu(), from.lowest_tcb()?, from.policy());
+        let to = (to_product, to.cpu(), to.lowest_tcb()?, to.policy());
         Ok((record, from, to))
     }
 }
@@ -156,6 +156,8 @@ pub struct Holder<'a> {
     /// 96 lowercase hex characters.
     pub measurement: &'a str,
     pub product: Product,
+    /// The CPU in the report at the handoff.
+    pub cpu: Option<Cpu>,
     /// The lower of the reported TCB and the launch TCB at the handoff.
     pub tcb: Tcb,
 }
@@ -222,9 +224,13 @@ impl Walk<'_> {
         // The launch policy of the holder's release: genesis, then the policy of each entry.
         let mut release_policy = self.genesis_policy;
         for (i, link) in chain.records.iter().enumerate() {
-            let (record, (from_product, from_tcb, from_policy), (to_product, to_tcb, to_policy)) =
-                link.verify_reports_with_platforms(self.roots)
-                    .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
+            let (
+                record,
+                (from_product, from_cpu, from_tcb, from_policy),
+                (to_product, to_cpu, to_tcb, to_policy),
+            ) = link
+                .verify_reports_with_platforms(self.roots)
+                .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
             if record.from.release != end.release
                 || record.from.measurement != end.measurement
                 || record.from.chip_id != end.chip_id
@@ -246,7 +252,7 @@ impl Walk<'_> {
                     &record,
                     &end.handoff_authority,
                     from_product,
-                    (to_product, to_tcb, to_policy),
+                    (to_product, to_cpu, to_tcb, to_policy),
                 )?;
             } else if to_policy != from_policy {
                 return bad(format!(
@@ -265,20 +271,23 @@ impl Walk<'_> {
                     &record.from.release,
                     &record.from.measurement,
                     from_product,
+                    from_cpu,
                     from_tcb,
                 ),
                 (
                     &record.to.release,
                     &record.to.measurement,
                     to_product,
+                    to_cpu,
                     to_tcb,
                 ),
             ];
-            for (release, measurement, product, tcb) in parties {
+            for (release, measurement, product, cpu, tcb) in parties {
                 (self.holder)(&Holder {
                     release,
                     measurement,
                     product,
+                    cpu,
                     tcb,
                 })
                 .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
@@ -304,7 +313,7 @@ impl Walk<'_> {
         record: &Record,
         authority: &str,
         from_product: Product,
-        (to_product, to_tcb, to_policy): Platform,
+        (to_product, _, to_tcb, to_policy): Platform,
     ) -> Result<GuestPolicy> {
         let fail = |m: &str| bad(format!("record {i}: {m}"));
         let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
@@ -866,7 +875,7 @@ mod tests {
         let (_, from, to) = same.records[0]
             .verify_reports_with_platforms(&testing::roots())
             .unwrap();
-        assert_eq!((from.2, to.2), (POLICY, GuestPolicy(OTHER_POLICY)));
+        assert_eq!((from.3, to.3), (POLICY, GuestPolicy(OTHER_POLICY)));
     }
 
     /// Walks a same-build chain from the test genesis, one record per (sender, receiver) policy.
