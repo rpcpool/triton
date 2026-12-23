@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use triton_attest::handoff::ReleaseTag;
 use triton_attest::measure::{Launch, launch_measurement_hex};
 use triton_attest::predecessors::Predecessors;
 use triton_attest::release::MAX_MEASUREMENTS_LEN;
@@ -281,6 +282,22 @@ pub fn document(inputs: &Inputs<'_>) -> Result<String, String> {
     render(&doc)
 }
 
+/// The newest release whose sender reads only [`EARLY_LEN`] bytes of `measurements.json`.
+const LAST_EARLY: &str = "kbs-v0.2.3";
+const EARLY_LEN: usize = 4 * 1024;
+
+/// The longest document that every listed predecessor reads when it sends.
+fn longest(predecessors: &serde_json::Value) -> Result<usize, String> {
+    let last = ReleaseTag::parse(LAST_EARLY).map_err(|e| e.to_string())?;
+    for tag in predecessors.as_object().into_iter().flat_map(|p| p.keys()) {
+        let tag = ReleaseTag::parse(tag).map_err(|e| e.to_string())?;
+        if tag.precedence(&last).is_le() {
+            return Ok(EARLY_LEN);
+        }
+    }
+    Ok(MAX_MEASUREMENTS_LEN)
+}
+
 /// The text of the document: two-space indent, sorted keys, ASCII and a final newline.
 fn render(doc: &Document<'_>) -> Result<String, String> {
     let text = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
@@ -288,10 +305,11 @@ fn render(doc: &Document<'_>) -> Result<String, String> {
         return Err("measurements.json must be ASCII".into());
     }
     let text = text + "\n";
-    if text.len() > MAX_MEASUREMENTS_LEN {
+    let longest = longest(&doc.predecessors)?;
+    if text.len() > longest {
         return Err(format!(
-            "measurements.json has {} bytes, and a handoff sender reads at most \
-             {MAX_MEASUREMENTS_LEN}: drop the oldest predecessors",
+            "measurements.json has {} bytes, and a listed predecessor reads at most {longest} \
+             when it sends: drop the oldest predecessors",
             text.len()
         ));
     }
@@ -382,6 +400,32 @@ mod tests {
             ..doc
         };
         assert!(render(&doc).unwrap_err().contains("drop the oldest"));
+        // The senders up to kbs-v0.2.3 read 4 KiB, and later ones 32 KiB.
+        let sized = |tag: &str, len: usize| {
+            let mut doc = Document {
+                init: "triton-kbs-keyd",
+                predecessors: serde_json::json!({tag: {"milan": ""}}),
+                artifacts: Artifacts {
+                    ovmf: String::new(),
+                    kernel: String::new(),
+                    initrd: String::new(),
+                },
+                initrd_files: BTreeMap::new(),
+                launch: serde_json::Value::Null,
+                measurements: BTreeMap::new(),
+                tool: "",
+                trustee: Trustee {
+                    commit: "",
+                    tag: "",
+                },
+            };
+            let empty = render(&doc).unwrap().len();
+            doc.predecessors = serde_json::json!({tag: {"milan": "0".repeat(len - empty)}});
+            render(&doc).map(|text| text.len())
+        };
+        assert_eq!(sized("kbs-v0.2.3", 4096), Ok(4096));
+        assert!(sized("kbs-v0.2.3", 4097).unwrap_err().contains("4096"));
+        assert_eq!(sized("kbs-v0.2.4", 4097), Ok(4097));
     }
 
     /// One `newc` entry, as `gen_init_cpio` writes it.

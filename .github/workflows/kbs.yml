@@ -932,15 +932,14 @@ jobs:
             for line in 'its owner: 200' 'another owner: 403' 'its owner, missing tag: 404' 'a foreign signer: 401'; do
               grep -Fx "triton-kbs-keyd: test: stored secret for $line" console.log
             done
-            grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner as a JWE' console.log
             # The operator's registry credential goes to the owner's guest alone, and the audit line names the operator's write.
             for line in 'its owner: 200' 'another owner: 403' 'a guest without an owner: 403' 'its owner, another operator name: 403'; do
               grep -Fx "triton-kbs-keyd: test: operator registry credential for $line" console.log
             done
             grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=45 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log
             grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=0 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=403$' console.log
-            # The second put of the probe secret replaced the first, and the guest gets that value.
-            grep -Fx 'triton-kbs-keyd: test: the released secret is as long as the value of the last put' console.log
+            # The second put of the probe secret replaced the first, and the guest decrypts that value.
+            grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner, who decrypts the value of the last put' console.log
             grep -Fx 'triton-kbs-keyd: test: a stored secret of 262144 bytes reached its owner whole' console.log
             # Each service runs under its own identity, and none opens a key device, another
             # identity's files or another process's memory.

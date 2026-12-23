@@ -21,7 +21,7 @@ use triton_attest::{GenesisRecord, Report, Roots, Tcb, Vcek};
 use super::establish::{self, Established, Ground, Net};
 use super::http;
 use super::release::{self, Loaded};
-use super::verify::{self, CaptureLeaves, Checked, Instance, Policy, TrustArgs};
+use super::verify::{self, CaptureLeaves, Checked, Instance, Policy, Session, TrustArgs};
 
 const NONCE_PATH: &str = "/.well-known/triton-kbs/handoff/nonce";
 const GRANT_PATH: &str = "/.well-known/triton-kbs/handoff/grant";
@@ -77,7 +77,7 @@ pub struct Args {
 }
 
 /// Bytes as unpadded base64url, the form of every handoff route.
-mod b64 {
+pub(super) mod b64 {
     use super::*;
 
     pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -162,10 +162,12 @@ pub(super) struct Accepted {
     pub vcek: Vec<u8>,
 }
 
-/// The saved grant, with the entry that it was granted under.
+/// The saved grant, with the entry that it was granted under and the answers of the sender that
+/// the run before the grant verified. A later run needs no sender.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    session: Session,
     granted: Granted,
     #[serde(with = "b64")]
     entry: Vec<u8>,
@@ -209,8 +211,8 @@ impl Https {
         Ok(Self {
             sender: verify::client(&sender_url, Some(sender), capture(), STEP_TIMEOUT)?,
             receiver: verify::client(&receiver_url, Some(receiver), capture(), STEP_TIMEOUT)?,
-            sender_url,
-            receiver_url,
+            sender_url: verify::url_at(&sender_url, Some(sender))?,
+            receiver_url: verify::url_at(&receiver_url, Some(receiver))?,
         })
     }
 }
@@ -288,6 +290,8 @@ impl Peers for Https {
 struct Sender<'a> {
     checked: &'a Checked,
     genesis: GenesisRecord,
+    /// The chain that it serves.
+    handoffs: &'a [u8],
     release: ReleaseTag,
     /// The hash of the handoff authority of its build.
     authority: String,
@@ -305,6 +309,7 @@ impl<'a> Sender<'a> {
             .context("the KBS has no live leaf")?;
         Ok(Self {
             genesis: GenesisRecord::from_json(&kbs.session.genesis)?,
+            handoffs: &kbs.session.handoffs,
             release: ReleaseTag::parse(&kbs.checked.evidence_release)?,
             authority: live.handoff_authority.clone(),
             head: live.chain_head.clone(),
@@ -463,6 +468,8 @@ fn check_route(
         entry.release
     );
     entry.check_measurements(&approved.release.signed.measurements)?;
+    // A client reads a bounded number of releases, and the grant cannot be taken back.
+    establish::releases_with(&sender.genesis, sender.handoffs, Some(&entry.release))?;
     let named = |vm: &Instance, who: &str| {
         let named = entry
             .product(vm.product)
@@ -475,12 +482,14 @@ fn check_route(
             )
         })?;
         let min = named.min_tcb.context("the entry has no TCB floor for it")?;
-        meets(who, vm, &highest(floor(vm), min))?;
-        anyhow::Ok(named.measurement)
+        anyhow::Ok((named.measurement, min))
     };
-    let own_build = named(from, "sender")? == from.measurement;
+    // The floor of the entry is for the receiver. The sender meets the floor of the build alone.
+    let own_build = named(from, "sender")?.0 == from.measurement;
+    meets("sender", from, &floor(from))?;
     check_succession(&sender.release, &entry.release, own_build, &sender.release)?;
-    let published = named(to, "receiver")?;
+    let (published, min) = named(to, "receiver")?;
+    meets("receiver", to, &highest(floor(to), min))?;
     ensure!(
         receiver.release == entry.release
             && to.measurement == published
@@ -754,6 +763,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The network of a run that continues: the saved answers of the sender in place of new ones.
+struct Resumed<'a, N> {
+    net: &'a N,
+    session: Option<&'a Session>,
+}
+
+impl<N: Net> Net for Resumed<'_, N> {
+    async fn trust_document(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        self.net.trust_document(url).await
+    }
+
+    async fn session(&self, url: &str) -> anyhow::Result<Session> {
+        match self.session {
+            Some(saved) => Ok(saved.clone()),
+            None => self.net.session(url).await,
+        }
+    }
+
+    async fn release(&self, tag: &str) -> anyhow::Result<Loaded> {
+        self.net.release(tag).await
+    }
+
+    async fn kds_vcek(&self, report: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.net.kds_vcek(report).await
+    }
+}
+
 /// Runs one handoff as far as the flags allow. Returns what the operator reads.
 async fn drive<P: Peers>(
     args: &Args,
@@ -766,18 +802,29 @@ async fn drive<P: Peers>(
         let adopt = Adopt::parse(&raw).with_context(|| adopt_path.display().to_string())?;
         return next_steps(&adopt.chain, &adopt_path);
     }
-    let mut kbs = establish::run_session(&args.trust, net, ground, &mut |_| {})
-        .await
-        .context("verify the sender")?;
-    let peers = peers(&kbs.checked.url)?;
     let saved = read_if_there(&grant_path)?
         .map(|raw| serde_json::from_slice::<Saved>(&raw))
         .transpose()
         .with_context(|| grant_path.display().to_string())?;
     let resumed = saved.is_some();
+    let net = Resumed {
+        net,
+        session: saved.as_ref().map(|s| &s.session),
+    };
+    let mut kbs = establish::run_session(&args.trust, &net, ground, &mut |_| {})
+        .await
+        .context("verify the sender")?;
+    let peers = peers(&kbs.checked.url)?;
 
     let sender = Sender::of(&kbs, &ground.roots)?;
-    let nonce = peers.nonce().await.context("ask the sender for a nonce")?;
+    // The sender takes only its own nonce. A saved grant asks the receiver alone.
+    let nonce = if resumed {
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random nonce: {e}"))?;
+        nonce
+    } else {
+        peers.nonce().await.context("ask the sender for a nonce")?
+    };
     let offered = match peers.offer(&sender.checked.genesis_id, &nonce).await {
         Ok(offered) => offered,
         Err(Failure::Refused(403)) if resumed => bail!(
@@ -868,6 +915,7 @@ async fn drive<P: Peers>(
             };
             let granted = peers.grant(&request).await.map_err(Failure::no_grant)?;
             let saved = Saved {
+                session: kbs.session.clone(),
                 granted,
                 entry,
                 approval,
@@ -914,7 +962,7 @@ mod tests {
     use triton_attest::{GuestPolicy, Product, testing};
 
     use super::*;
-    use crate::kbs::establish::tests::{Fake, approval, ground, series_a};
+    use crate::kbs::establish::tests::{Fake, approval, ground, naming, series_a};
 
     const SENDER: [u8; 48] = [0x11; 48];
     const NEXT: [u8; 48] = [0x22; 48];
@@ -936,6 +984,8 @@ mod tests {
         hpke: Cell<u8>,
         nonces: Cell<u8>,
         grants: Cell<u64>,
+        /// The sender answers no more.
+        down: Cell<bool>,
         /// Answers in place of the next grant or acceptance.
         fail_grant: Cell<Option<Failure>>,
         fail_accept: Cell<Option<Failure>>,
@@ -953,6 +1003,7 @@ mod tests {
                 hpke: Cell::new(1),
                 nonces: Cell::new(0),
                 grants: Cell::new(0),
+                down: Cell::new(false),
                 fail_grant: Cell::new(None),
                 fail_accept: Cell::new(None),
                 edit: Cell::new(|_| {}),
@@ -964,6 +1015,7 @@ mod tests {
 
     impl Peers for &Pair {
         async fn nonce(&self) -> anyhow::Result<[u8; 32]> {
+            anyhow::ensure!(!self.down.get(), "connection refused");
             self.nonces.set(self.nonces.get() + 1);
             Ok([self.nonces.get(); 32])
         }
@@ -1133,6 +1185,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_saved_grant_continues_without_the_sender() {
+        let bench = Bench::new().await;
+        let lost = Failure::Unknown(anyhow::anyhow!("timeout"));
+        bench.pair.fail_accept.set(Some(lost));
+        bench.fails(true, "run the command again").await;
+        bench.net.down.set(true);
+        bench.pair.down.set(true);
+        let text = bench.run(false).await.unwrap();
+        assert!(text.contains("accepted the identity"), "{text}");
+        let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
+        assert_eq!(adopt.chain.records.len(), 1);
+        // Without a saved grant, the sender must answer.
+        std::fs::remove_dir_all(bench.out()).unwrap();
+        bench.fails(false, "verify the sender").await;
+    }
+
+    #[tokio::test]
     async fn a_saved_grant_is_spent_when_the_receiver_is_another_one() {
         let bench = Bench::new().await;
         bench.pair.fail_accept.set(Some(Failure::Refused(500)));
@@ -1254,6 +1323,17 @@ mod tests {
         );
         let same = receiver(SENDER, V1);
         assert_eq!(route(&same, None), Ok(Route::SameBuild));
+        // The floor of the entry binds the receiver alone, as in the VM and in every chain check.
+        let raised = approved(SENDER, |e| {
+            good(e);
+            e.products[0].min_tcb.as_mut().unwrap().microcode += 1;
+        });
+        let mut newer = receiver(NEXT, V2);
+        newer.instance.tcb.microcode += 1;
+        newer.instance.committed.microcode += 1;
+        assert_eq!(route(&newer, Some(&raised)), Ok(Route::Upgrade));
+        let e = route(&next, Some(&raised)).unwrap_err();
+        assert!(e.contains("the receiver runs at TCB"), "{e}");
 
         type Edit = fn(&mut SuccessorEntry);
         let edits: [(Edit, &str); 5] = [
@@ -1304,6 +1384,23 @@ mod tests {
             let e = route(receiver, approved).unwrap_err();
             assert!(e.contains(want), "{want}: {e}");
         }
+        // A client reads 16 releases. The genesis release and 14 successors leave room for one.
+        let later = receiver(NEXT, "kbs-v0.3.0");
+        let to_later = approved(SENDER, |e| {
+            good(e);
+            e.release = ReleaseTag::parse("kbs-v0.3.0").unwrap();
+        });
+        let floor = |_: &Instance| testing::TCB;
+        let (room, full) = (naming(14), naming(15));
+        for (session, want) in [(&room, None), (&full, Some("17 releases"))] {
+            sender.handoffs = &session.handoffs;
+            let got = check_route(&sender, &later, Some(&to_later), &bench.ground, &floor);
+            match want {
+                None => assert_eq!(got.unwrap(), Route::Upgrade),
+                Some(want) => assert!(got.unwrap_err().to_string().contains(want)),
+            }
+        }
+        sender.handoffs = &kbs.session.handoffs;
         // The key that approves is the one of the sender's build.
         sender.authority = "ab".repeat(64);
         let floor = |_: &Instance| testing::TCB;
