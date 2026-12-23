@@ -548,14 +548,40 @@ mod tests {
 
     #[test]
     fn an_adoption_needs_a_whole_file_and_a_disk_with_a_header() {
-        use triton_attest::handoff::{adopt::Adopt, chain::Chain};
+        use triton_attest::handoff::{Record, RecordFrom, RecordTo, adopt::Adopt, chain::Link};
         let f = Fixture::new("adopt-check");
         let (file, disk) = (f.image.join("adopt.bin"), f.image.join("data.img"));
-        let chain = Chain {
-            genesis: [7; 64],
-            records: Vec::new(),
+        let record = Record {
+            ca_epoch: 0,
+            entry: String::new(),
+            from: RecordFrom {
+                chip_id: "01".repeat(64),
+                measurement: "02".repeat(48),
+                release: "kbs-v0.1.0".into(),
+            },
+            generation: 1,
+            genesis: "03".repeat(64),
+            grants: 1,
+            parent: "03".repeat(64),
+            to: RecordTo {
+                chip_id: "04".repeat(64),
+                handoff_authority: "05".repeat(64),
+                hpke_pub: "AAAA".into(),
+                measurement: "02".repeat(48),
+                release: "kbs-v0.1.0".into(),
+            },
+            v: 1,
         };
-        fs::write(&file, Adopt::encode(&[1; 100], &chain).unwrap()).unwrap();
+        let link = Link {
+            accept_report: vec![1],
+            accept_vcek: vec![1],
+            approval: Vec::new(),
+            entry: Vec::new(),
+            record: record.canonical_json().unwrap(),
+            report: vec![1],
+            vcek: vec![1],
+        };
+        fs::write(&file, Adopt::encode(&[1; 100], &link).unwrap()).unwrap();
         let mut data = vec![0u8; 8192];
         fs::write(&disk, &data).unwrap();
         let e = check_adopt(&file, &disk).unwrap_err();

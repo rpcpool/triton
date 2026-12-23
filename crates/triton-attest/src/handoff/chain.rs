@@ -506,12 +506,12 @@ impl Chain {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::handoff::{RecordFrom, RecordTo};
     use crate::testing;
 
-    fn record(generation: u64, parent: [u8; 64], genesis: [u8; 64]) -> Record {
+    pub(crate) fn record(generation: u64, parent: [u8; 64], genesis: [u8; 64]) -> Record {
         let fields = testing::ReportFields::default();
         Record {
             ca_epoch: 0,
@@ -536,7 +536,7 @@ mod tests {
         }
     }
 
-    fn link(record: &Record) -> Link {
+    pub(crate) fn link(record: &Record) -> Link {
         let report = |data: [u8; 64]| {
             testing::signed_report(&testing::ReportFields {
                 report_data: data,

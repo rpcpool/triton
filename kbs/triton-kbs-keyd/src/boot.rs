@@ -528,9 +528,8 @@ fn boot_checked(
 /// host can write such a slot, and every later commit needs a generation above the last.
 pub const UNSEALED_GENERATION_MAX: u64 = u64::MAX / 2;
 
-/// Boots a disk with the transfer seal `adopt` of a receiver. The seal wins when it opens
-/// and holds a later generation than every slot that opens: this boot then checks the chain,
-/// stores it and commits the state to a header slot. Any other seal is ignored with a line.
+/// Boots a disk with the adoption file `adopt` of a receiver. A slot at the generation of its
+/// record boots as usual. Otherwise the seal must open, and the chain on the disk must lead to it.
 #[allow(clippy::too_many_arguments)]
 pub fn start_adopting(
     disk: &dyn Storage,
@@ -550,36 +549,58 @@ pub fn start_adopting(
             "a transfer seal needs the data disk of the identity, and the header is blank".into(),
         ));
     };
-    let transfer = match seal::unseal(psp, me, min_tcb, &adopt.seal) {
-        Ok(unsealed) if unsealed.generation == TRANSFER_GENERATION => Ok(unsealed.state),
-        Ok(_) => Err("it is no transfer seal".to_owned()),
-        Err(e @ Error::Firmware(_)) => return Err(e),
-        Err(e) => Err(e.to_string()),
-    };
+    let record = adopt.link.record()?;
+    let (generation, head) = (record.generation, record.hash()?);
     let opened = match newest(slots, psp, me, min_tcb) {
         Ok((slot, unsealed, _)) => Some((slot, unsealed.state, unsealed.generation)),
         Err(e @ Error::Firmware(_)) => return Err(e),
         Err(_) => None,
     };
-    let state = match (transfer, &opened) {
-        (Err(why), _) => {
-            console!("triton-kbs-keyd: transfer seal ignored: {why}");
-            return boot_checked(disk, slots, psp, me, min_tcb, Some(release));
-        }
-        (Ok(state), Some((_, held, _))) if state.generation <= held.generation => {
-            console!(
-                "triton-kbs-keyd: transfer seal ignored: generation {} is in the header",
+    if let Some((_, held, _)) = &opened {
+        if held.generation > generation {
+            return Err(Error::Handoff(format!(
+                "the header is at generation {}, newer than generation {generation} of the \
+                 adoption file; start without the file",
                 held.generation
-            );
+            )));
+        }
+        if held.generation == generation {
+            if held.chain_head != head {
+                return Err(Error::Handoff(format!(
+                    "the header holds another generation {generation} than the adoption file"
+                )));
+            }
+            console!("triton-kbs-keyd: generation {generation} is in the header already");
             return boot_checked(disk, slots, psp, me, min_tcb, Some(release));
         }
-        (Ok(state), Some((_, held, _))) if genesis_id(&state.tmk) != genesis_id(&held.tmk) => {
+    }
+    let state = match seal::unseal(psp, me, min_tcb, &adopt.seal) {
+        Ok(unsealed) if unsealed.generation == TRANSFER_GENERATION => unsealed.state,
+        Ok(_) => {
             return Err(Error::Handoff(
-                "the transfer seal holds another identity than the header".into(),
+                "the seal in the adoption file is no transfer seal".into(),
             ));
         }
-        (Ok(state), _) => state,
+        Err(e @ Error::Firmware(_)) => return Err(e),
+        Err(e) => {
+            return Err(Error::Handoff(format!(
+                "the transfer seal does not open: the adoption file is damaged, or it is for \
+                 another chip or build ({e})"
+            )));
+        }
     };
+    if (state.generation, state.chain_head) != (generation, head) {
+        return Err(Error::Handoff(
+            "the transfer seal is for another record than the one in the adoption file".into(),
+        ));
+    }
+    if let Some((_, held, _)) = &opened
+        && genesis_id(&state.tmk) != genesis_id(&held.tmk)
+    {
+        return Err(Error::Handoff(
+            "the transfer seal holds another identity than the header".into(),
+        ));
+    }
     disk.open(&disk_key(&state.tmk), false)?;
     let dir = disk.state_dir();
     check_format(dir, release)?;
@@ -601,13 +622,10 @@ pub fn start_adopting(
         genesis: record.doc.handoff_authority.clone(),
         known: known.to_vec(),
     };
-    let chain = crate::handoff::adopt::check_chain(
-        &adopt.chain,
-        &record.hash()?,
-        &state,
-        roots,
-        &approvers,
-    )?;
+    let genesis_hash = record.hash()?;
+    let chain = crate::handoff::adopt::join_chain(dir, &genesis_hash, &adopt.link)?;
+    let chain =
+        crate::handoff::adopt::check_chain(&chain, &genesis_hash, &state, roots, &approvers)?;
     // The stored chain stays until the slot is durable.
     crate::handoff::adopt::stage_chain(dir, &chain)?;
     // The slot that opens stays. Otherwise the slot with the older generation goes.
@@ -842,6 +860,23 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The boot stops after this many more writes, like a power loss.
+    pub(crate) static WRITES_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn crash_point() -> Result<()> {
+    match WRITES_LEFT.get() {
+        Some(0) => Err(Error::Disk("stopped after a write".into())),
+        left => {
+            WRITES_LEFT.set(left.map(|n| n - 1));
+            Ok(())
+        }
+    }
+}
+
 /// Writes through a synced temporary file and a rename. Without `replace`, an existing file
 /// is an error.
 pub(crate) fn write_atomic(path: &Path, data: &[u8], replace: bool) -> Result<()> {
@@ -857,7 +892,11 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], replace: bool) -> Result<()
     let mut file = fs::File::create(&tmp).map_err(io)?;
     file.write_all(data).map_err(io)?;
     file.sync_all().map_err(io)?;
+    #[cfg(test)]
+    crash_point()?;
     fs::rename(&tmp, path).map_err(io)?;
+    #[cfg(test)]
+    crash_point()?;
     if let Some(parent) = path.parent() {
         sync_dir(parent).map_err(io)?;
     }

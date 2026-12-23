@@ -1270,32 +1270,33 @@ jobs:
           grant, accepted = json.load(open("grant.json")), json.load(open("accepted.json"))
           chain = json.load(open("sender-chain.json"))
           assert chain["records"] == []
-          chain["records"].append({
+          link = {
               "accept_report": accepted["report"], "accept_vcek": accepted["vcek"],
               "approval": "", "entry": "",
               "record": grant["record"], "report": grant["report"], "vcek": grant["vcek"],
-          })
+          }
+          chain["records"].append(dict(link))
           seal = d(accepted["seal"])
           head = struct.pack("<I", len(seal))
-          open("adopt.bin", "wb").write(b"TKBSADPT" + head + seal + json.dumps(chain).encode())
+          open("adopt.bin", "wb").write(b"TKBSADPT" + head + seal + json.dumps(link).encode())
           json.dump(chain, open("adopt-chain.json", "w"))
           open("head.txt", "w").write(hashlib.sha512(b"triton-kbs/v1 handoff-record" + d(grant["record"])).hexdigest())
           record = d(grant["record"]).replace(b'"generation":1', b'"generation":2')
           assert record != d(grant["record"])
-          chain["records"][0]["record"] = base64.urlsafe_b64encode(record).rstrip(b"=").decode()
-          open("adopt-bad.bin", "wb").write(b"TKBSADPT" + head + seal + json.dumps(chain).encode())
+          link["record"] = base64.urlsafe_b64encode(record).rstrip(b"=").decode()
+          open("adopt-bad.bin", "wb").write(b"TKBSADPT" + head + seal + json.dumps(link).encode())
           PY
           echo '::endgroup::'
 
           adopt() { echo "-fw_cfg name=opt/one.triton/adopt-seal,file=$1"; }
 
-          echo '::group::Test initrd, a changed record in the adopted chain'
+          echo '::group::Test initrd, a changed record in the adoption file'
           cp sender.img changed.img
           head -c 8192 changed.img > changed.header
           # shellcheck disable=SC2046
           boot $test $(disk changed.img) $(adopt adopt-bad.bin) $(testmode)
-          grep -E 'triton-kbs-keyd: fatal: .*(handoff|chain|record)' console.log
-          if grep -E 'generation 1 with|test: (resealed|boot count)' console.log; then bad "a changed record in the chain was adopted"; fi
+          fatal 'handoff: the transfer seal is for another record than the one in the adoption file'
+          if grep -E 'generation 1 with|test: (resealed|boot count)' console.log; then bad "a changed record was adopted"; fi
           cmp changed.header <(head -c 8192 changed.img)
           echo '::endgroup::'
 

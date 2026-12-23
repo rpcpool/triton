@@ -1,6 +1,6 @@
 //! Adoption: the first boot of a receiver on the data disk. The host passes the adoption file
-//! with the transfer seal and the chain over fw_cfg. The seal opens on this chip under this
-//! build alone.
+//! with the transfer seal and the last record over fw_cfg. The data disk holds the records before
+//! it. The seal opens on this chip under this build alone.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -16,7 +16,7 @@ use triton_attest::handoff::chain::{Chain, Link, MAX_CHAIN_LEN};
 use crate::seal::State;
 use crate::{Error, Result};
 
-/// The fw_cfg file with the transfer seal and the chain.
+/// The fw_cfg file with the transfer seal and the last record.
 pub const FW_CFG_ADOPT: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/adopt-seal/raw";
 /// The chain of this instance on the data area. The chain route serves it.
 pub const CHAIN_FILE: &str = "chain.json";
@@ -110,6 +110,54 @@ fn chain_head(state: &State, genesis_hash: &[u8; 64]) -> [u8; 64] {
     }
 }
 
+/// The chain that ends at `link`: the records on the data area up to the parent that `link`
+/// names, then `link`. A disk that holds `link` already must hold the same proofs.
+pub fn join_chain(dir: &Path, genesis_hash: &[u8; 64], link: &Link) -> Result<Chain> {
+    let next = link.record()?;
+    let parent = next.generation.saturating_sub(1);
+    let mut chain = match read_chain(dir, CHAIN_FILE) {
+        Ok(chain) => chain,
+        // Genesis writes no chain file, so the parent of generation 1 has none.
+        Err(Error::Io(_, e)) if e.kind() == std::io::ErrorKind::NotFound && parent == 0 => Chain {
+            genesis: *genesis_hash,
+            records: Vec::new(),
+        },
+        Err(e) => return bad(format!("the data disk has no usable chain: {e}")),
+    };
+    if &chain.genesis != genesis_hash {
+        return bad("the chain on the data disk starts at another genesis");
+    }
+    chain.linked()?;
+    let held = chain.records.len() as u64;
+    if held < parent {
+        return bad(format!(
+            "the data disk is at generation {held}, and the adoption file follows generation \
+             {parent}: copy the disk of the stopped sender again"
+        ));
+    }
+    if held > next.generation {
+        return bad(format!(
+            "the data disk is at generation {held}, newer than generation {} of the adoption file",
+            next.generation
+        ));
+    }
+    if held == next.generation {
+        if chain.records.last() != Some(link) {
+            return bad(format!(
+                "the data disk holds another record for generation {held} than the adoption file"
+            ));
+        }
+        return Ok(chain);
+    }
+    if hex::encode(chain.head()?) != next.parent {
+        return bad(format!(
+            "the adoption file follows another record than generation {held} on the data disk"
+        ));
+    }
+    chain.records.push(link.clone());
+    Ok(chain)
+}
+
 /// Writes the checked chain to the data area.
 pub fn store_chain(dir: &Path, chain: &Chain) -> Result<()> {
     crate::boot::write_atomic(&dir.join(CHAIN_FILE), &chain.to_json()?, true)
@@ -137,12 +185,12 @@ fn read_chain(dir: &Path, file: &str) -> Result<Chain> {
 }
 
 /// The chain of an instance with `state`. Generation 0 has the empty chain. A later
-/// generation reads the data area, and takes the chain of `offered` when that copy is unusable.
+/// generation reads the data area, and adds the record `offered` when only its parent is there.
 pub fn load_chain(
     dir: &Path,
     genesis_hash: &[u8; 64],
     state: &State,
-    offered: Option<&Chain>,
+    offered: Option<&Link>,
     roots: &Roots,
     approvers: &Approvers,
 ) -> Result<Chain> {
@@ -172,8 +220,9 @@ pub fn load_chain(
             state.generation
         ));
     };
-    let chain = check_chain(offered, genesis_hash, state, roots, approvers)?;
+    let chain = join_chain(dir, genesis_hash, offered)?;
+    let chain = check_chain(&chain, genesis_hash, state, roots, approvers)?;
     store_chain(dir, &chain)?;
-    console!("triton-kbs-keyd: restored the chain from the adoption file ({why})");
+    console!("triton-kbs-keyd: added the record of the adoption file to the chain ({why})");
     Ok(chain)
 }

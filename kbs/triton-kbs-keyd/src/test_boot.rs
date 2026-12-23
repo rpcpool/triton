@@ -227,7 +227,7 @@ pub fn run(
             disk.state_dir(),
             &record.hash()?,
             &state,
-            adopt.as_ref().map(|a| &a.chain),
+            adopt.as_ref().map(|a| &a.link),
             &roots(),
             &crate::handoff::adopt::Approvers::of(&record.doc)?,
         )?;

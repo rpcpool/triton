@@ -520,7 +520,7 @@ fn adoption(
     raise: verify::TcbRaise,
 ) -> anyhow::Result<Vec<u8>> {
     let mut chain = Chain::from_json(&kbs.session.handoffs)?;
-    chain.records.push(Link {
+    let link = Link {
         accept_report: accepted.report.clone(),
         accept_vcek: accepted.vcek.clone(),
         approval: saved.approval.clone(),
@@ -528,7 +528,8 @@ fn adoption(
         record: saved.granted.record.clone(),
         report: saved.granted.report.clone(),
         vcek: saved.granted.vcek.clone(),
-    });
+    };
+    chain.records.push(link.clone());
     if let Some((tag, loaded)) = release {
         kbs.session.signed.insert(tag, loaded.measurements);
     }
@@ -552,7 +553,7 @@ fn adoption(
         &ground.roots,
     )
     .context("verify the chain with the new record")?;
-    Ok(Adopt::encode(&accepted.seal, &chain)?)
+    Ok(Adopt::encode(&accepted.seal, &link)?)
 }
 
 /// Makes the names in `dir` survive a power loss. Windows opens no folder as a file.
@@ -680,9 +681,8 @@ fn plan(sender: &Sender<'_>, receiver: &Receiver, route: &Route) -> String {
 }
 
 /// What is left to do by hand once the receiver holds the identity.
-fn next_steps(chain: &Chain, adopt: &Path) -> anyhow::Result<String> {
-    let last = chain.records.last().context("the chain has no record")?;
-    let record = last.record()?;
+fn next_steps(link: &Link, adopt: &Path) -> anyhow::Result<String> {
+    let record = link.record()?;
     let (n, file) = (record.generation, adopt.display());
     Ok(format!(
         "\nThe receiver accepted the identity at generation {n}. No VM serves that generation yet.\n\
@@ -748,7 +748,7 @@ async fn drive<P: Peers>(
     let (grant_path, adopt_path) = (args.out.join(GRANT_FILE), args.out.join(ADOPT_FILE));
     if let Some(raw) = read_if_there(&adopt_path)? {
         let adopt = Adopt::parse(&raw).with_context(|| adopt_path.display().to_string())?;
-        return next_steps(&adopt.chain, &adopt_path);
+        return next_steps(&adopt.link, &adopt_path);
     }
     let saved = read_if_there(&grant_path)?
         .map(|raw| serde_json::from_slice::<Saved>(&raw))
@@ -893,7 +893,7 @@ async fn drive<P: Peers>(
     let release = approved.map(|a| (a.entry.release.to_string(), a.release));
     let adopt = adoption(&mut kbs, &saved, &accepted, release, ground, raise)?;
     let path = save(&args.out, ADOPT_FILE, &adopt)?;
-    out.push_str(&next_steps(&Adopt::parse(&adopt)?.chain, &path)?);
+    out.push_str(&next_steps(&Adopt::parse(&adopt)?.link, &path)?);
     Ok(out)
 }
 
@@ -1105,7 +1105,7 @@ mod tests {
         }
         let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
         assert_eq!(adopt.seal, [7; 100]);
-        assert_eq!(adopt.chain.records.len(), 1);
+        assert_eq!(adopt.link.record().unwrap().generation, 1);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -1143,7 +1143,7 @@ mod tests {
         let text = bench.run(false).await.unwrap();
         assert!(text.contains("accepted the identity"), "{text}");
         let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
-        assert_eq!(adopt.chain.records.len(), 1);
+        assert_eq!(adopt.link.record().unwrap().generation, 1);
         // Without a saved grant, the sender must answer.
         std::fs::remove_dir_all(bench.out()).unwrap();
         bench.fails(false, "verify the sender").await;

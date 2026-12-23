@@ -81,16 +81,9 @@ fn not_accepted(station: &Station, accept: &Accept, why: &str) {
     assert!(!station.accepted());
 }
 
-/// The adoption file for one accepted grant on a chain that had `before`.
-fn adoption(
-    f: &Fixture,
-    before: Vec<Link>,
-    granted: &Granted,
-    accepted: &Accepted,
-    request: &Grant,
-) -> Adopt {
-    let mut records = before;
-    records.push(Link {
+/// The adoption file for one accepted grant.
+fn adoption(granted: &Granted, accepted: &Accepted, request: &Grant) -> Adopt {
+    let link = Link {
         accept_report: accepted.report.clone(),
         accept_vcek: accepted.vcek.clone(),
         approval: request.approval.clone(),
@@ -98,13 +91,17 @@ fn adoption(
         record: granted.record.clone(),
         report: granted.report.clone(),
         vcek: granted.vcek.clone(),
-    });
-    let chain = Records {
-        genesis: f.genesis.hash().unwrap(),
-        records,
     };
     // The file round-trips through its bytes, as the host passes it.
-    Adopt::parse(&Adopt::encode(&accepted.seal, &chain).unwrap()).unwrap()
+    Adopt::parse(&Adopt::encode(&accepted.seal, &link).unwrap()).unwrap()
+}
+
+/// The chain of generation 1: the record of `adopt` after genesis.
+fn whole(f: &Fixture, adopt: &Adopt) -> Records {
+    Records {
+        genesis: f.genesis.hash().unwrap(),
+        records: vec![adopt.link.clone()],
+    }
 }
 
 /// The approvers that the adopting boot of these tests knows: the sender's descriptor.
@@ -122,7 +119,7 @@ fn moved(f: &Fixture) -> (Granted, Accepted, Adopt) {
     let granted = f.grant(&request).unwrap();
     let accepted = station.accept(&accept_of(f, &granted)).unwrap();
     assert!(station.accepted());
-    let adopt = adoption(f, Vec::new(), &granted, &accepted, &request);
+    let adopt = adoption(&granted, &accepted, &request);
     (granted, accepted, adopt)
 }
 
@@ -138,8 +135,20 @@ fn adopt_as(
     adopt: &Adopt,
     series: Option<&str>,
 ) -> Result<boot::Booted> {
+    adopt_with(f, CHIP_SECRET, me, release, adopt, series)
+}
+
+/// [`adopt_as`] on the chip with `secret`.
+fn adopt_with(
+    f: &Fixture,
+    secret: [u8; 32],
+    me: &Identity,
+    release: &str,
+    adopt: &Adopt,
+    series: Option<&str>,
+) -> Result<boot::Booted> {
     let inner = f.disk.inner.lock().unwrap();
-    let psp = FakePsp::new(CHIP_SECRET, me);
+    let psp = FakePsp::new(secret, me);
     let header = boot::read_header(&inner.0)?;
     boot::start_adopting(
         &inner.0,
@@ -153,6 +162,248 @@ fn adopt_as(
         &approvers(f).known,
         series,
     )
+}
+
+/// The chip of another host.
+const OTHER_SECRET: [u8; 32] = [0x6b; 32];
+
+/// The whole boot with the file: the adoption, then the chain that the instance serves.
+fn boots(f: &Fixture, secret: [u8; 32], adopt: &Adopt) -> Result<(State, Records)> {
+    let state = adopt_with(f, secret, &f.disk.me, RELEASE, adopt, None)?.state;
+    let genesis = f.genesis.hash().unwrap();
+    let (roots, approvers) = (testing::roots(), approvers(f));
+    let offered = Some(&adopt.link);
+    let chain = adopt::load_chain(&f.dir, &genesis, &state, offered, &roots, &approvers)?;
+    Ok((state, chain))
+}
+
+/// Everything on the disk: both header slots and every file of the data area.
+type Image = (
+    [[u8; crate::header::SECTOR]; 2],
+    std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>,
+);
+
+fn image(f: &Fixture) -> Image {
+    let files = std::fs::read_dir(&f.dir).unwrap().map(|entry| {
+        let entry = entry.unwrap();
+        (entry.file_name(), std::fs::read(entry.path()).unwrap())
+    });
+    let slots = *f.disk.inner.lock().unwrap().0.slots.borrow();
+    (slots, files.collect())
+}
+
+fn restore(f: &Fixture, (slots, files): &Image) {
+    for entry in std::fs::read_dir(&f.dir).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    for (name, data) in files {
+        std::fs::write(f.dir.join(name), data).unwrap();
+    }
+    *f.disk.inner.lock().unwrap().0.slots.borrow_mut() = *slots;
+}
+
+/// One more same-build handoff from the instance on the disk, to the chip with `secret`.
+fn next_move(f: &mut Fixture, secret: [u8; 32]) -> Adopt {
+    let chain = Arc::new(Chain::of(
+        &f.disk.read().unwrap(),
+        &f.genesis.hash().unwrap(),
+    ));
+    f.sender = Arc::new(Sender::new(
+        f.sender.build.clone(),
+        f.sender.me.clone(),
+        f.disk.clone(),
+        f.sender.reports.clone(),
+        testing::roots(),
+        chain.clone(),
+    ));
+    f.chain = chain;
+    let build = Build {
+        release: RELEASE.into(),
+        descriptor: f.sender.build.descriptor.clone(),
+        ..plain()
+    };
+    let psp = Arc::new(FakePsp::new(secret, &f.disk.me));
+    let station = Station::start(build, psp, f.sender.reports.clone(), testing::roots()).unwrap();
+    let request = request(f, &station);
+    let granted = f.sender.grant(&request, f.start).unwrap();
+    let accepted = station.accept(&accept_of(f, &granted)).unwrap();
+    adoption(&granted, &accepted, &request)
+}
+
+/// A disk at generation 1 whose sender granted generation 2 to the chip with `secret`.
+fn at_generation_one(secret: [u8; 32]) -> (Fixture, Adopt) {
+    let mut f = fixture(Setup::default());
+    let first = next_move(&mut f, CHIP_SECRET);
+    boots(&f, CHIP_SECRET, &first).unwrap();
+    let second = next_move(&mut f, secret);
+    (f, second)
+}
+
+#[test]
+fn the_file_stays_one_record_long_and_the_disk_brings_the_rest() {
+    let (f, second) = at_generation_one(OTHER_SECRET);
+    let (state, chain) = boots(&f, OTHER_SECRET, &second).unwrap();
+    assert_eq!((state.generation, state.grants), (2, 2));
+    assert_eq!(chain.records.len(), 2);
+    assert_eq!(chain.records[1], second.link);
+    assert_eq!(chain.head().unwrap(), state.chain_head);
+    // The same file again changes nothing.
+    let before = image(&f);
+    assert_eq!(boots(&f, OTHER_SECRET, &second).unwrap().1, chain);
+    assert_eq!(image(&f), before);
+}
+
+#[test]
+fn a_disk_whose_chain_does_not_lead_to_the_file_is_refused() {
+    let (mut f, second) = at_generation_one(CHIP_SECRET);
+    let good = image(&f);
+    let genesis = f.genesis.hash().unwrap();
+    let stored = Records::from_json(&good.1[std::ffi::OsStr::new(adopt::CHAIN_FILE)]).unwrap();
+    // The disk after generation 3, and another first record of the same genesis.
+    boots(&f, CHIP_SECRET, &second).unwrap();
+    let third = next_move(&mut f, CHIP_SECRET);
+    let newer = boots(&f, CHIP_SECRET, &third).unwrap().1;
+    let mut record = stored.records[0].record().unwrap();
+    record.grants += 1;
+    let fork = resign(&record);
+    let mut other_proofs = newer.prefix(2).unwrap();
+    other_proofs.records[1].accept_report = other_proofs.records[1].report.clone();
+    let mut damaged = stored.clone();
+    damaged.records[0].report = damaged.records[0].accept_report.clone();
+    let of = |genesis, records| Records { genesis, records };
+    let cases = [
+        (None, "no usable chain"),
+        (Some(b"{".to_vec()), "no usable chain"),
+        (
+            Some(of([3; 64], Vec::new()).to_json().unwrap()),
+            "another genesis",
+        ),
+        (
+            Some(of(genesis, Vec::new()).to_json().unwrap()),
+            "the data disk is at generation 0",
+        ),
+        (
+            Some(of(genesis, vec![fork]).to_json().unwrap()),
+            "follows another record",
+        ),
+        (Some(newer.to_json().unwrap()), "newer than generation 2"),
+        (
+            Some(other_proofs.to_json().unwrap()),
+            "another record for generation 2",
+        ),
+        (Some(damaged.to_json().unwrap()), "does not bind the record"),
+    ];
+    for (chain, why) in cases {
+        restore(&f, &good);
+        let path = f.dir.join(adopt::CHAIN_FILE);
+        match chain {
+            None => std::fs::remove_file(&path).unwrap(),
+            Some(chain) => std::fs::write(&path, chain).unwrap(),
+        }
+        let before = image(&f);
+        let err = boots(&f, CHIP_SECRET, &second).unwrap_err().to_string();
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!(image(&f), before, "{why}");
+    }
+    // The identical record on the disk is the one that the file brings.
+    restore(&f, &good);
+    let whole = newer.prefix(2).unwrap();
+    std::fs::write(f.dir.join(adopt::CHAIN_FILE), whole.to_json().unwrap()).unwrap();
+    assert_eq!(boots(&f, CHIP_SECRET, &second).unwrap().1, whole);
+}
+
+#[test]
+fn a_header_past_the_file_or_with_another_record_is_refused() {
+    let (mut f, second) = at_generation_one(CHIP_SECRET);
+    let good = image(&f);
+    // Another grant for the same generation.
+    let other = next_move(&mut f, CHIP_SECRET);
+    boots(&f, CHIP_SECRET, &other).unwrap();
+    let before = image(&f);
+    let err = boots(&f, CHIP_SECRET, &second).unwrap_err().to_string();
+    assert!(err.contains("another generation 2"), "{err}");
+    assert_eq!(image(&f), before);
+    // A file of an earlier handoff.
+    restore(&f, &good);
+    boots(&f, CHIP_SECRET, &second).unwrap();
+    let third = next_move(&mut f, CHIP_SECRET);
+    boots(&f, CHIP_SECRET, &third).unwrap();
+    let before = image(&f);
+    let err = boots(&f, CHIP_SECRET, &second).unwrap_err().to_string();
+    assert!(err.contains("start without the file"), "{err}");
+    assert_eq!(image(&f), before);
+}
+
+#[test]
+fn a_damaged_seal_never_starts_the_old_generation() {
+    // On the sender's own chip its slot opens. On a copy for another host none does.
+    for secret in [CHIP_SECRET, OTHER_SECRET] {
+        let (f, mut second) = at_generation_one(secret);
+        let before = image(&f);
+        let last = second.seal.len() - 1;
+        second.seal[last] ^= 1;
+        let opens = f.disk.inner.lock().unwrap().0.opens.borrow().len();
+        let err = boots(&f, secret, &second).unwrap_err().to_string();
+        assert!(err.contains("the adoption file is damaged"), "{err}");
+        assert_eq!(image(&f), before);
+        assert_eq!(f.disk.inner.lock().unwrap().0.opens.borrow().len(), opens);
+    }
+}
+
+#[test]
+fn an_adoption_that_stops_after_any_write_continues_with_the_same_file() {
+    for secret in [CHIP_SECRET, OTHER_SECRET] {
+        let (f, second) = at_generation_one(secret);
+        let good = image(&f);
+        let mut stops = 0;
+        let mut slot_without_chain = false;
+        loop {
+            restore(&f, &good);
+            boot::WRITES_LEFT.set(Some(stops));
+            let stopped = boots(&f, secret, &second);
+            boot::WRITES_LEFT.set(None);
+            if stopped.is_ok() {
+                break;
+            }
+            let now = image(&f);
+            let chain = std::ffi::OsStr::new(adopt::CHAIN_FILE);
+            slot_without_chain |= now.0 != good.0 && now.1[chain] == good.1[chain];
+            let (state, chain) = boots(&f, secret, &second).unwrap();
+            assert_eq!((state.generation, chain.records.len()), (2, 2), "{stops}");
+            assert_eq!(chain.head().unwrap(), state.chain_head, "{stops}");
+            // The next boot needs no file.
+            let genesis = f.genesis.hash().unwrap();
+            let (roots, approvers) = (testing::roots(), approvers(&f));
+            let alone = adopt::load_chain(&f.dir, &genesis, &state, None, &roots, &approvers);
+            assert_eq!(alone.unwrap(), chain, "{stops}");
+            stops += 1;
+        }
+        // Two writes for each of three files, and the slot.
+        assert_eq!(stops, 7);
+        assert!(slot_without_chain);
+    }
+}
+
+#[test]
+fn a_slot_whose_chain_is_lost_serves_only_the_chain_of_its_head() {
+    let (f, second) = at_generation_one(CHIP_SECRET);
+    let parent = std::fs::read(f.dir.join(adopt::CHAIN_FILE)).unwrap();
+    let (_, whole) = boots(&f, CHIP_SECRET, &second).unwrap();
+    // The slot is durable, and the disk has the chain before it alone.
+    let path = f.dir.join(adopt::CHAIN_FILE);
+    std::fs::write(&path, &parent).unwrap();
+    assert_eq!(boots(&f, CHIP_SECRET, &second).unwrap().1, whole);
+    assert_eq!(std::fs::read(&path).unwrap(), whole.to_json().unwrap());
+    // A chain that does not lead to the sealed head stops the boot.
+    let mut record = whole.records[0].record().unwrap();
+    record.grants += 1;
+    let fork = Records {
+        genesis: whole.genesis,
+        records: vec![resign(&record)],
+    };
+    std::fs::write(&path, fork.to_json().unwrap()).unwrap();
+    let err = boots(&f, CHIP_SECRET, &second).unwrap_err().to_string();
+    assert!(err.contains("follows another record"), "{err}");
 }
 
 /// A receiver holds no series until it adopts one, and then it presents the series of the
@@ -323,14 +574,14 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
             approval,
             ..request.clone()
         };
-        let adopt = adoption(&f, Vec::new(), &granted, &accepted, &forged);
+        let adopt = adoption(&granted, &accepted, &forged);
         let err = adopt_on(&f, &me, NEXT, &adopt).unwrap_err().to_string();
         assert!(err.contains("record 0") && err.contains(why), "{err}");
         assert_eq!(f.disk.writes(), writes);
         assert!(!f.dir.join(adopt::STAGED_CHAIN_FILE).exists());
         assert!(!f.dir.join(adopt::CHAIN_FILE).exists());
     }
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
+    let adopt = adoption(&granted, &accepted, &request);
     let booted = adopt_on(&f, &me, NEXT, &adopt).unwrap();
     assert_eq!(booted.origin, boot::Origin::Adopted);
     assert_eq!((booted.state.generation, booted.state.grants), (1, 2));
@@ -351,7 +602,7 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
             &approvers,
         )
     };
-    assert_eq!(load(approvers(&f).known).unwrap(), adopt.chain);
+    assert_eq!(load(approvers(&f).known).unwrap(), whole(&f, &adopt));
     for known in [Vec::new(), vec![authority::descriptor_with(None)]] {
         let err = load(known).unwrap_err().to_string();
         assert!(err.contains("unknown to this build"), "{err}");
@@ -382,8 +633,8 @@ fn the_same_build_moves_to_another_cpu_generation_without_an_entry() {
     let request = request(&f, &station);
     let granted = f.grant(&request).unwrap();
     let accepted = station.accept(&accept_of(&f, &granted)).unwrap();
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
-    let end = walk_end(&f, &adopt.chain, &[], None).unwrap();
+    let adopt = adoption(&granted, &accepted, &request);
+    let end = walk_end(&f, &whole(&f, &adopt), &[], None).unwrap();
     assert_eq!(end.chip_id, hex::encode(testing::turin::chip_id()));
     assert_eq!(end.measurement, hex::encode(own));
     assert!(!end.steps[0].upgrade);
@@ -572,37 +823,13 @@ fn the_adopting_boot_checks_the_seal_and_the_chain() {
     let writes = f.disk.writes();
     let head_of = |f: &Fixture| f.disk.state().generation;
 
-    // A chain that does not end at the sealed head, and a chain of another genesis.
-    let empty = Adopt {
-        chain: Records {
-            genesis: adopt.chain.genesis,
-            records: Vec::new(),
-        },
-        ..adopt.clone()
-    };
-    assert!(adopt_on(&f, &me, RELEASE, &empty).is_err());
-    let foreign = Adopt {
-        chain: Records {
-            genesis: [3; 64],
-            ..adopt.chain.clone()
-        },
-        ..adopt.clone()
-    };
-    assert!(adopt_on(&f, &me, RELEASE, &foreign).is_err());
     // An acceptance report that is the grant report.
     let mut forged = adopt.clone();
-    forged.chain.records[0].accept_report = forged.chain.records[0].report.clone();
+    forged.link.accept_report = forged.link.report.clone();
     assert!(adopt_on(&f, &me, RELEASE, &forged).is_err());
     assert_eq!(f.disk.writes(), writes);
     assert_eq!(head_of(&f), 0);
 
-    // A seal that does not open here is ignored: the instance boots as it was.
-    let mut broken = adopt.clone();
-    let last = broken.seal.len() - 1;
-    broken.seal[last] ^= 1;
-    let booted = adopt_on(&f, &me, RELEASE, &broken).unwrap();
-    assert_eq!(booted.origin, boot::Origin::Unsealed { resealed: false });
-    assert_eq!(booted.state.generation, 0);
     // A header slot blob is no transfer seal.
     let slot_blob = {
         let inner = f.disk.inner.lock().unwrap();
@@ -613,11 +840,11 @@ fn the_adopting_boot_checks_the_seal_and_the_chain() {
         seal: slot_blob,
         ..adopt.clone()
     };
-    let booted = adopt_on(&f, &me, RELEASE, &not_transfer).unwrap();
-    assert_eq!(booted.state.generation, 0);
+    let err = adopt_on(&f, &me, RELEASE, &not_transfer).unwrap_err();
+    assert!(err.to_string().contains("no transfer seal"), "{err}");
     assert_eq!(f.disk.writes(), writes);
 
-    // The transfer seal of another identity never lands on this disk.
+    // The transfer seal of another identity never lands on this disk, and neither does its file.
     let elsewhere = fixture(Setup::default());
     let (_, _, theirs) = moved(&elsewhere);
     let crossed = Adopt {
@@ -625,6 +852,8 @@ fn the_adopting_boot_checks_the_seal_and_the_chain() {
         ..adopt.clone()
     };
     let err = adopt_on(&f, &me, RELEASE, &crossed).unwrap_err();
+    assert!(err.to_string().contains("another record"), "{err}");
+    let err = adopt_on(&f, &me, RELEASE, &theirs).unwrap_err();
     assert!(err.to_string().contains("another identity"), "{err}");
     assert_eq!(f.disk.writes(), writes);
 
@@ -656,22 +885,19 @@ fn a_chain_with_an_oversized_record_is_refused_before_adoption() {
 
     let f = fixture(Setup::default());
     let (_, _, adopt) = moved(&f);
-    let good = adopt.chain.to_json().unwrap();
+    let good = adopt.link.to_json().unwrap();
     // The approval bytes are outside the sealed chain head and outside both reports.
     let padding = URL_SAFE_NO_PAD.encode(vec![0u8; MAX_LINK_LEN]);
-    let json = String::from_utf8(good).unwrap().replacen(
+    let json = String::from_utf8(good.clone()).unwrap().replacen(
         r#""approval":"""#,
         &format!(r#""approval":"{padding}""#),
         1,
     );
-    let err = Records::from_json(json.as_bytes()).unwrap_err();
-    assert!(err.to_string().contains("record 0"), "{err}");
-    assert!(err.to_string().contains("too long"), "{err}");
-    // The adoption file with that chain does not parse, so no boot stores it.
-    let mut file = Adopt::encode(&adopt.seal, &adopt.chain).unwrap();
-    file.truncate(file.len() - adopt.chain.to_json().unwrap().len());
+    let mut file = Adopt::encode(&adopt.seal, &adopt.link).unwrap();
+    file.truncate(file.len() - good.len());
     file.extend_from_slice(json.as_bytes());
-    assert!(Adopt::parse(&file).is_err());
+    let err = Adopt::parse(&file).unwrap_err();
+    assert!(err.to_string().contains("too long"), "{err}");
 }
 
 #[test]
@@ -725,13 +951,15 @@ fn the_stored_chain_stays_until_the_adopted_slot_is_durable() {
     let stored = f.dir.join(adopt::CHAIN_FILE);
     let staged = f.dir.join(adopt::STAGED_CHAIN_FILE);
     // The slot write of the adoption tears. The chain that was stored before is untouched.
-    std::fs::write(&stored, b"the chain of the slot that survives").unwrap();
+    let before = Records {
+        genesis: f.genesis.hash().unwrap(),
+        records: Vec::new(),
+    };
+    let before = before.to_json().unwrap();
+    std::fs::write(&stored, &before).unwrap();
     f.disk.inner.lock().unwrap().0.torn.set(true);
     assert!(adopt_on(&f, &me, RELEASE, &adopt).is_err());
-    assert_eq!(
-        std::fs::read(&stored).unwrap(),
-        b"the chain of the slot that survives"
-    );
+    assert_eq!(std::fs::read(&stored).unwrap(), before);
     // The next adopting boot lands, stores the chain and leaves nothing staged.
     adopt_on(&f, &me, RELEASE, &adopt).unwrap();
     assert!(!staged.exists());
@@ -823,7 +1051,7 @@ fn a_client_applies_its_policy_to_every_holder_in_the_chain() {
             release: &|_| None,
             holder,
         }
-        .verify(&adopt.chain)
+        .verify(&whole(&f, &adopt))
     };
     // The walk shows the sender and the receiver of the record, with product and TCB.
     let seen = std::cell::RefCell::new(Vec::new());
@@ -871,16 +1099,12 @@ fn a_later_generation_needs_its_chain_on_the_data_area() {
     let err = load(None).unwrap_err();
     assert!(err.to_string().contains("adoption file again"), "{err}");
     // The adoption file brings the chain back.
-    assert_eq!(load(Some(&adopt.chain)).unwrap().records.len(), 1);
+    assert_eq!(load(Some(&adopt.link)).unwrap().records.len(), 1);
     assert_eq!(load(None).unwrap().records.len(), 1);
-    // A stored chain that does not parse, and an offered chain that does not fit.
+    // A stored chain that does not parse stops the boot, with the file and without it.
     std::fs::write(f.dir.join(adopt::CHAIN_FILE), b"{").unwrap();
     assert!(load(None).is_err());
-    let empty = Records {
-        genesis: genesis_hash,
-        records: Vec::new(),
-    };
-    assert!(load(Some(&empty)).is_err());
+    assert!(load(Some(&adopt.link)).is_err());
     // Generation 0 has the empty chain and reads no file.
     let zero = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
     let chain =
@@ -892,7 +1116,7 @@ fn a_later_generation_needs_its_chain_on_the_data_area() {
 fn the_adoption_file_is_parsed_strictly() {
     let f = fixture(Setup::default());
     let (_, _, adopt) = moved(&f);
-    let raw = Adopt::encode(&adopt.seal, &adopt.chain).unwrap();
+    let raw = Adopt::encode(&adopt.seal, &adopt.link).unwrap();
     assert!(Adopt::parse(&raw).is_ok());
     assert!(Adopt::parse(&raw[..raw.len() - 1]).is_err());
     assert!(Adopt::parse(&raw[..11]).is_err());
@@ -905,8 +1129,8 @@ fn the_adoption_file_is_parsed_strictly() {
     let mut zero = raw.clone();
     zero[8..12].copy_from_slice(&0u32.to_le_bytes());
     assert!(Adopt::parse(&zero).is_err());
-    assert!(Adopt::encode(&[], &adopt.chain).is_err());
-    assert!(Adopt::encode(&[0; 1024], &adopt.chain).is_err());
+    assert!(Adopt::encode(&[], &adopt.link).is_err());
+    assert!(Adopt::encode(&[0; 1024], &adopt.link).is_err());
 }
 
 /// The committed list is part of the measured build, and each MEASUREMENT of a listed release sends.
@@ -1099,7 +1323,7 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
         report: b64(&answer.report),
         vcek: b64(&answer.vcek),
     };
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
+    let adopt = adoption(&granted, &accepted, &request);
     let me = f.disk.me.clone();
     let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
     assert_eq!(booted.state.generation, 1);
@@ -1118,7 +1342,7 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
     let (status, body) = call(&serving, "GET", triton_kbs_front::chain::PATH, vec![]).await;
     assert_eq!(status, 200);
     let served = Records::from_json(&body).unwrap();
-    assert_eq!(served, adopt.chain);
+    assert_eq!(served, whole(&f, &adopt));
     assert_eq!(served.head().unwrap(), booted.state.chain_head);
     served.records[0].verify_reports(&testing::roots()).unwrap();
 }
@@ -1154,44 +1378,47 @@ fn walk_end(
 fn a_client_walks_a_same_build_chain() {
     let f = fixture(Setup::default());
     let (_, _, adopt) = moved(&f);
-    let end = walk_end(&f, &adopt.chain, &[], None).unwrap();
+    let end = walk_end(&f, &whole(&f, &adopt), &[], None).unwrap();
     assert_eq!(end.generation, 1);
-    assert_eq!(end.head, adopt.chain.head().unwrap());
+    assert_eq!(end.head, whole(&f, &adopt).head().unwrap());
     assert_eq!(end.release, RELEASE);
     assert_eq!(end.handoff_authority, f.genesis.doc.handoff_authority);
     assert!(!end.steps[0].upgrade);
     // The empty chain ends at genesis.
     let empty = Records {
-        genesis: adopt.chain.genesis,
+        genesis: f.genesis.hash().unwrap(),
         records: Vec::new(),
     };
     let start = walk_end(&f, &empty, &[], None).unwrap();
-    assert_eq!((start.generation, start.head), (0, adopt.chain.genesis));
+    assert_eq!(
+        (start.generation, start.head),
+        (0, f.genesis.hash().unwrap())
+    );
 
     // A record whose receiver names another authority, signed for both reports.
-    let mut record = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    let mut record = Record::from_canonical_json(&adopt.link.record).unwrap();
     record.to.handoff_authority = "cd".repeat(64);
     let resigned = resign(&record);
     let other = Records {
         records: vec![resigned],
-        ..adopt.chain.clone()
+        ..whole(&f, &adopt)
     };
     let err = walk_end(&f, &other, &[], None).unwrap_err();
     assert!(err.to_string().contains("another build"), "{err}");
     // A sender that is not the genesis instance.
-    record = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    record = Record::from_canonical_json(&adopt.link.record).unwrap();
     record.from.release = "kbs-v9.0.0".into();
     record.to.release = "kbs-v9.0.0".into();
     let other = Records {
         records: vec![resign(&record)],
-        ..adopt.chain.clone()
+        ..whole(&f, &adopt)
     };
     let err = walk_end(&f, &other, &[], None).unwrap_err();
     assert!(err.to_string().contains("not the instance"), "{err}");
     // The chain of another genesis.
     let foreign = Records {
         genesis: [5; 64],
-        ..adopt.chain.clone()
+        ..whole(&f, &adopt)
     };
     assert!(walk_end(&f, &foreign, &[], None).is_err());
 }
@@ -1245,7 +1472,7 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
             ..accept_of(&f, &granted)
         })
         .unwrap();
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
+    let adopt = adoption(&granted, &accepted, &request);
     let descriptor = f.sender.build.descriptor.clone();
     let published = |entry: &SuccessorEntry| Measurements {
         measurements: vec![entry.measurement],
@@ -1253,7 +1480,13 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
     };
     let signed = published(&successor);
     let good = || Some((NEXT, signed.clone()));
-    let end = walk_end(&f, &adopt.chain, std::slice::from_ref(&descriptor), good()).unwrap();
+    let end = walk_end(
+        &f,
+        &whole(&f, &adopt),
+        std::slice::from_ref(&descriptor),
+        good(),
+    )
+    .unwrap();
     assert!(end.steps[0].upgrade);
     assert_eq!(end.release, NEXT);
     assert_eq!(end.measurement, hex::encode(NEXT_MEASUREMENT));
@@ -1264,37 +1497,37 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
             .to_string()
     };
     // An authority that this client does not know, or one without an approval key.
-    assert!(err(&adopt.chain, &[], good()).contains("unknown"));
+    assert!(err(&whole(&f, &adopt), &[], good()).contains("unknown"));
     let pipeline_only = authority::descriptor_with(None);
-    assert!(err(&adopt.chain, &[pipeline_only], good()).contains("unknown"));
+    assert!(err(&whole(&f, &adopt), &[pipeline_only], good()).contains("unknown"));
     // The signed release: missing, or with another MEASUREMENT.
-    assert!(err(&adopt.chain, std::slice::from_ref(&descriptor), None).contains("missing"));
+    assert!(err(&whole(&f, &adopt), std::slice::from_ref(&descriptor), None).contains("missing"));
     let other = Measurements {
         measurements: vec![[0x33; 48]],
         ..signed.clone()
     };
     assert!(
         err(
-            &adopt.chain,
+            &whole(&f, &adopt),
             std::slice::from_ref(&descriptor),
             Some((NEXT, other))
         )
         .contains("the MEASUREMENT of the release")
     );
     // An approval by another key.
-    let mut forged = adopt.chain.clone();
+    let mut forged = whole(&f, &adopt);
     let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
     forged.records[0].approval = sign(&stranger, &successor);
     assert!(err(&forged, std::slice::from_ref(&descriptor), good()).contains("does not verify"));
     // An entry swapped out of the link.
-    let mut swapped = adopt.chain.clone();
+    let mut swapped = whole(&f, &adopt);
     swapped.records[0].entry = super::successor(&f, NEXT, [0x33; 48])
         .canonical_json()
         .unwrap();
     assert!(err(&swapped, std::slice::from_ref(&descriptor), good()).contains("another entry"));
 
     // A chain whose record names `other`, approved and signed like the real one.
-    let base = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    let base = Record::from_canonical_json(&adopt.link.record).unwrap();
     let resigned = |other: &SuccessorEntry| {
         let mut record = base.clone();
         record.entry = hex::encode(other.hash().unwrap());
@@ -1312,11 +1545,11 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
             entry: other.canonical_json().unwrap(),
             record: record.canonical_json().unwrap(),
             report: report(record.grant_report_data().unwrap(), old),
-            ..adopt.chain.records[0].clone()
+            ..adopt.link.clone()
         };
         let chain = Records {
             records: vec![link],
-            ..adopt.chain.clone()
+            ..whole(&f, &adopt)
         };
         (chain, published(other))
     };
