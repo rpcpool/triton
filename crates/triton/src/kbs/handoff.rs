@@ -16,7 +16,7 @@ use triton_attest::handoff::adopt::Adopt;
 use triton_attest::handoff::chain::{Chain, Link};
 use triton_attest::handoff::{Offer, Record, ReleaseTag, SuccessorEntry, check_succession};
 use triton_attest::predecessors::Predecessors;
-use triton_attest::{GenesisRecord, Product, Report, Roots, Tcb, Vcek};
+use triton_attest::{GenesisRecord, Report, Roots, Tcb, Vcek};
 
 use super::establish::{self, Established, Ground, Net};
 use super::http;
@@ -398,7 +398,7 @@ fn check_route(
     receiver: &Receiver,
     approved: Option<&Approved>,
     ground: &Ground,
-    floor: &dyn Fn(Product) -> Tcb,
+    floor: &dyn Fn(&Instance) -> Tcb,
 ) -> anyhow::Result<Route> {
     let (from, to) = (&sender.instance, &receiver.instance);
     let meets = |who: &str, vm: &Instance, min: &Tcb| {
@@ -431,8 +431,8 @@ fn check_route(
             receiver.offer.handoff_authority == sender.authority,
             "the receiver names another handoff authority than the sender"
         );
-        meets("sender", from, &floor(from.product))?;
-        meets("receiver", to, &floor(to.product))?;
+        meets("sender", from, &floor(from))?;
+        meets("receiver", to, &floor(to))?;
         return Ok(Route::SameBuild);
     };
     let entry = &approved.entry;
@@ -474,7 +474,7 @@ fn check_route(
             )
         })?;
         let min = named.min_tcb.context("the entry has no TCB floor for it")?;
-        meets(who, vm, &highest(floor(vm.product), min))?;
+        meets(who, vm, &highest(floor(vm), min))?;
         anyhow::Ok(named.measurement)
     };
     let own_build = named(from, "sender")? == from.measurement;
@@ -816,7 +816,7 @@ async fn drive<P: Peers>(
         signed: &kbs.minimums,
         raise,
     };
-    let floor = |product| policy.min_for(product);
+    let floor = |vm: &Instance| policy.min_for(vm.product, vm.cpu);
     let route = check_route(&sender, &receiver, approved.as_ref(), ground, &floor)?;
 
     let mut out = plan(&sender, &receiver, &route);
@@ -910,7 +910,7 @@ mod tests {
     use p384::ecdsa::signature::Signer as _;
     use sha2::Digest as _;
     use triton_attest::handoff::{ProductEntry, RecordFrom, RecordTo};
-    use triton_attest::{GuestPolicy, testing};
+    use triton_attest::{GuestPolicy, Product, testing};
 
     use super::*;
     use crate::kbs::establish::tests::{Fake, approval, ground, series_a};
@@ -1240,7 +1240,7 @@ mod tests {
             },
         };
         let route = |receiver: &Receiver, approved: Option<&Approved>| {
-            let floor = |_| testing::TCB;
+            let floor = |_: &Instance| testing::TCB;
             check_route(&sender, receiver, approved, &bench.ground, &floor)
                 .map_err(|e| format!("{e:#}"))
         };
@@ -1304,7 +1304,7 @@ mod tests {
         }
         // The key that approves is the one of the sender's build.
         sender.authority = "ab".repeat(64);
-        let floor = |_| testing::TCB;
+        let floor = |_: &Instance| testing::TCB;
         let good = approved(SENDER, good);
         let e = check_route(&sender, &next, Some(&good), &bench.ground, &floor).unwrap_err();
         assert!(

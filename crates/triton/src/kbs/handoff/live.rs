@@ -12,7 +12,7 @@ use p384::ecdsa::signature::Signer as _;
 use sha2::Digest as _;
 use triton_attest::authority::descriptor_with;
 use triton_attest::handoff::ProductEntry;
-use triton_attest::{GuestPolicy, testing};
+use triton_attest::{GuestPolicy, Product, testing};
 
 use super::*;
 use crate::kbs::establish::tests::series_a;
