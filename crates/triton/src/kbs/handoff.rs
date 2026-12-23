@@ -877,6 +877,9 @@ async fn drive<P: Peers>(
     Ok(out)
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod live;
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};

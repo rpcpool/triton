@@ -15,6 +15,7 @@ insecure-test-boot = [
     "dep:triton-kbs-writer",
     "tokio/io-util",
     "tokio/net",
+    "triton-attest/insecure-test-authority",
     "triton-attest/testing",
     "triton-kbs-writer/insecure-test-keys",
 ]

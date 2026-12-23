@@ -70,9 +70,35 @@ The host picks the boot mode with the fw_cfg file `opt/one.triton/boot-mode`.
 - `genesis-prerelease`: genesis may run under a pre-release tag. Without it, genesis needs a stable tag.
 - No file: the VM serves the identity of its data disk.
 
-The driver relays four messages: the sender's nonce, the receiver's offer, the sender's grant and the receiver's acceptance. It then boots the receiver on a copy of the identity's data disk with `opt/one.triton/adopt-seal`: `TKBSADPT`, the seal length as u32 LE, the seal, and the chain JSON with the new record. The boot adopts the seal when it opens on this chip and build and holds a later generation than every slot. It checks the chain from genesis, stores it as `chain.json` and serves it at `/.well-known/triton-kbs/chain`. Its leaf names the series of the genesis record on that disk.
+The driver `triton kbs handoff` relays four messages: the sender's nonce, the receiver's offer, the sender's grant and the receiver's acceptance. The receiver then boots on a copy of the identity's data disk with `opt/one.triton/adopt-seal`: `TKBSADPT`, the seal length as u32 LE, the seal, and the chain JSON with the new record. The boot adopts the seal when it opens on this chip and build and holds a later generation than every slot. It checks the chain from genesis, stores it as `chain.json` and serves it at `/.well-known/triton-kbs/chain`. Its leaf names the series of the genesis record on that disk.
 
 The host supplies the sender address and the genesis id. The receiver trusts neither: it checks the sender's report, chip, TCB floor and build, and it checks that the received TMK derives the keys of the genesis record.
+
+### Move a series to another host
+
+A move to another release or another chip needs an approved successor entry that names both chips. `triton kbs entry` writes it.
+
+1. Start a receiver on the new host: `triton-kbs-launch run --image <image> --receive`. It takes no data disk.
+2. Check the move: `triton kbs handoff --series <label> --receiver <address:port> --entry <entry> --approval <signature> --out <folder>`. The command verifies the sender and the receiver, prints the plan and changes nothing.
+3. Run the same command with `--grant`. The sender counts the grant for good and gives no other for 120 seconds. A refused grant changes nothing. On success the folder holds `adopt.bin`, and the receiver powers off.
+4. Stop the sender. Copy its whole data disk to the new host. The sealed key state moves in `adopt.bin`; the secret store moves with the disk.
+5. Start the new VM on the copy: `triton-kbs-launch run --image <image> --disk <copy> --adopt adopt.bin`. The launcher and the key holder both refuse a blank disk.
+6. Point the host name of the series at the new VM. `triton kbs verify --series <label>` shows the next generation.
+7. Keep the old disk off. It still opens on the old chip at the generation before. Raise `min_generation` of the series in the trust document, so that clients refuse that generation.
+
+Run the command again after a failure. It continues with the grant in the folder while the same receiver runs. A receiver that stopped before it accepted loses that grant: move the folder away and start again with a new receiver.
+
+The later boots need no `--adopt`. The launcher may keep passing it: the boot ignores a seal that is no newer than the disk.
+
+### Test the move
+
+An ignored test of the CLI boots a sender and a receiver under QEMU without SEV-SNP and moves the identity with the driver. It needs the `kbs-image` output and the test launcher:
+
+```sh
+cargo build -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
+TRITON_KBS_TEST_IMAGE=<kbs-image> TRITON_KBS_TEST_LAUNCH=$PWD/target/debug/triton-kbs-launch-test \
+  cargo test -p triton --bin triton -- --ignored handoff::live
+```
 
 ### Lists in the build
 

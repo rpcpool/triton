@@ -12,6 +12,8 @@ on:
       - Cargo.lock
       - crates/triton-attest/**
       - crates/triton-release/**
+      - crates/triton/src/kbs/handoff.rs
+      - crates/triton/src/kbs/handoff/**
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -23,6 +25,8 @@ on:
       - Cargo.lock
       - crates/triton-attest/**
       - crates/triton-release/**
+      - crates/triton/src/kbs/handoff.rs
+      - crates/triton/src/kbs/handoff/**
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -1331,6 +1335,14 @@ jobs:
           cmp changed.header <(head -c 8192 changed.img)
           echo '::endgroup::'
 
+          echo '::group::Test initrd, an adoption on a blank disk'
+          truncate -s 128M adopt-blank.img
+          # shellcheck disable=SC2046
+          boot $test $(disk adopt-blank.img) $(adopt adopt.bin) $(testmode)
+          fatal 'handoff: a transfer seal needs the data disk of the identity, and the header is blank'
+          cmp adopt-blank.img <(head -c 128M /dev/zero)
+          echo '::endgroup::'
+
           echo '::group::Test initrd, the receiver adopts the identity at generation 1'
           cp sender.img receiver.img
           # shellcheck disable=SC2046
@@ -1408,6 +1420,43 @@ jobs:
           if grep -F 'test: boot count' console.log; then exit 1; fi
           no_trustee
           echo '::endgroup::'
+
+  handoff-smoke:
+    name: Handoff between two test VMs (no SNP)
+    # The test launcher boots the VMs under TCG. The CLI moves the identity as an operator does.
+    needs: image
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-image-a
+          path: image
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Build the test launcher and the tests
+        run: |
+          cargo build --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
+          cargo test --locked -p triton --bin triton --no-run
+
+      - name: Move an identity
+        env:
+          TRITON_KBS_TEST_IMAGE: ${{ github.workspace }}/image
+          TRITON_KBS_TEST_LAUNCH: ${{ github.workspace }}/target/debug/triton-kbs-launch-test
+        run: |
+          set -euo pipefail
+          TRITON_KBS_TEST_QEMU=$(nix shell --inputs-from . nixpkgs#qemu_kvm -c which qemu-system-x86_64)
+          export TRITON_KBS_TEST_QEMU
+          cargo test --locked -p triton --bin triton -- --ignored --test-threads=1 handoff::live
 
   matrix-smoke:
     name: SNP check matrix smoke (no SNP)
