@@ -52,7 +52,12 @@ fn main() {
     listener
         .set_nonblocking(true)
         .unwrap_or_else(|e| fail("listen", e));
-    // The key is read and the port is bound. From here the writer reaches Trustee's port and
+    let internal = std::net::TcpListener::bind(triton_kbs_writer::GRANTS)
+        .unwrap_or_else(|e| fail("grant listener", e));
+    internal
+        .set_nonblocking(true)
+        .unwrap_or_else(|e| fail("grant listener", e));
+    // The key is read and the ports are bound. From here the writer reaches Trustee's port and
     // no file. This is the one thread so far, and each later thread inherits it.
     triton_kbs_writer::sandbox::fence().unwrap_or_else(|e| fail("Landlock", e));
     let trustee = Trustee::new(triton_kbs_writer::TRUSTEE, admin);
@@ -65,6 +70,8 @@ fn main() {
     runtime.block_on(async {
         let listener =
             tokio::net::TcpListener::from_std(listener).unwrap_or_else(|e| fail("listen", e));
+        let internal = tokio::net::TcpListener::from_std(internal)
+            .unwrap_or_else(|e| fail("grant listener", e));
         triton_kbs_writer::sandbox::seal().unwrap_or_else(|e| fail("seccomp", e));
         console!(
             "triton-kbs-writer: listening on {} with {} ticket keys [{}]",
@@ -73,7 +80,10 @@ fn main() {
             app.keys.kids().collect::<Vec<_>>().join(" ")
         );
         console!("triton-kbs-writer: accepts tickets for {audience} only");
-        if let Err(e) = axum::serve(listener, api::router(app)).await {
+        if let Err(e) = tokio::try_join!(
+            async { axum::serve(internal, api::grant_router(app.clone())).await },
+            async { axum::serve(listener, api::router(app.clone())).await },
+        ) {
             fail("serve", e);
         }
     })

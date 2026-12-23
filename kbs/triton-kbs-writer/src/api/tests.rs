@@ -211,6 +211,7 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
 
 struct Harness {
     writer: SocketAddr,
+    internal: SocketAddr,
     shared: Shared,
 }
 
@@ -242,8 +243,17 @@ async fn harness_with(store: BTreeMap<String, Vec<u8>>, limit: std::time::Durati
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let writer = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router(Arc::new(app))).await.unwrap() });
-    Harness { writer, shared }
+    let app = Arc::new(app);
+    let grants = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let internal = grants.local_addr().unwrap();
+    let private = grant_router(app.clone());
+    tokio::spawn(async move { axum::serve(grants, private).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, router(app)).await.unwrap() });
+    Harness {
+        writer,
+        internal,
+        shared,
+    }
 }
 
 struct Answer {
@@ -264,6 +274,9 @@ async fn call(
         "{method} {path} HTTP/1.1\r\nHost: kbs.ontriton.io\r\nConnection: close\r\nContent-Length: {}\r\n",
         body.len()
     );
+    if path == "/internal/guest" {
+        head.push_str("Content-Type: application/json\r\n");
+    }
     if let Some(auth) = auth {
         head.push_str(&format!("Authorization: {auth}\r\n"));
     }
@@ -1193,4 +1206,93 @@ fn admin_tokens_verify_with_the_admin_key() {
         .body(axum::body::Body::empty())
         .unwrap();
     assert!(!admin_ok(key.verifying_key(), &request));
+}
+
+#[tokio::test]
+async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let h = harness().await;
+    let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
+    assert_eq!(
+        call(h.writer, "POST", "/internal/guest", None, &body)
+            .await
+            .status,
+        404
+    );
+    let issued = call(h.internal, "POST", "/internal/guest", None, &body).await;
+    assert_eq!(issued.status, 200);
+    let key = issued.body;
+    assert_eq!(key.len(), 64);
+    let value = b"\0\xff\n";
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(value);
+    let auth = format!(
+        "Triton-Guest {}.{}",
+        &key[..16],
+        hex::encode(mac.finalize().into_bytes())
+    );
+    let p = path(TEST_OWNER, "secret", "db");
+    for target in [
+        path(OTHER_OWNER, "secret", "db"),
+        path(TEST_OWNER, "secret", "other"),
+        path(TEST_OWNER, "image-key", "db"),
+        operator_path(TEST_OWNER, "registry-auth"),
+    ] {
+        assert_eq!(
+            call(h.writer, "PUT", &target, Some(&auth), value)
+                .await
+                .status,
+            401
+        );
+    }
+    assert_eq!(
+        call(h.writer, "DELETE", &p, Some(&auth), b"").await.status,
+        401
+    );
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&auth), b"bad").await.status,
+        401
+    );
+    assert!(h.stored().is_empty());
+    for status in [204, 401] {
+        assert_eq!(
+            call(h.writer, "PUT", &p, Some(&auth), value).await.status,
+            status
+        );
+    }
+    assert_eq!(h.stored()[&format!("{TEST_OWNER}/secret/db")], value);
+}
+
+#[tokio::test]
+async fn account_ticket_can_list_names_but_cannot_fetch_values_or_guest_keys() {
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    let p = path(TEST_OWNER, "secret", "db");
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&auth), b"private-value")
+            .await
+            .status,
+        204
+    );
+    let list = call(
+        h.writer,
+        "GET",
+        &format!("/triton/v1/resource/{TEST_OWNER}"),
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(list.status, 200);
+    assert!(list.body.contains("db"));
+    assert!(!list.body.contains("private-value"));
+    for (method, route) in [
+        ("GET", p),
+        ("GET", path("triton-guest", TEST_OWNER, "db")),
+        ("POST", "/internal/guest".to_string()),
+    ] {
+        let result = call(h.writer, method, &route, Some(&auth), b"").await;
+        assert!(matches!(result.status, 404 | 405));
+        assert!(!result.body.contains("private-value"));
+    }
 }

@@ -284,6 +284,39 @@ impl Writer {
         bail!("the KBS resource list has more than {MAX_PAGES} pages")
     }
 
+    /// Store one named secret with a proof from the guest's Confidential Data Hub.
+    pub async fn put_attested(
+        &self,
+        owner: &str,
+        name: &str,
+        value: Vec<u8>,
+        proof: &str,
+    ) -> anyhow::Result<()> {
+        let path = resource_path(owner, Some((Kind::Secret, name)))?;
+        ensure!(
+            (1..=MAX_VALUE).contains(&value.len()),
+            "invalid secret size"
+        );
+        let response = self
+            .send_authorized(
+                Method::PUT,
+                &path,
+                &format!("Triton-Guest {proof}"),
+                Some(value),
+            )
+            .await?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                bail!("the KBS refused the guest write proof")
+            }
+            StatusCode::NO_CONTENT => Ok(()),
+            status if status.is_success() => bail!("unexpected guest write status {status}"),
+            _ => check(response, Method::PUT, Kind::Secret, name)
+                .await
+                .map(drop),
+        }
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -292,7 +325,18 @@ impl Writer {
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<reqwest::Response> {
         check_ticket(ticket, &self.audience)?;
-        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {ticket}"))
+        self.send_authorized(method, path, &format!("Bearer {ticket}"), body)
+            .await
+    }
+
+    async fn send_authorized(
+        &self,
+        method: Method,
+        path: &str,
+        authorization: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<reqwest::Response> {
+        let mut auth = reqwest::header::HeaderValue::from_str(authorization)
             .context("the write ticket is not a valid header value")?;
         auth.set_sensitive(true);
         let mut req = self

@@ -26,6 +26,7 @@ ear = "=0.5.0"
 flate2 = "1"
 getrandom = "0.3"
 hex = "0.4"
+hmac = "0.12"
 humantime = "2"
 jsonwebtoken = { version = "10", default-features = false }
 # The OS credential store: Keychain, Windows Credential Manager, or Secret Service in pure Rust.

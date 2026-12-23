@@ -54,6 +54,40 @@ triton kbs verify --series a --verbose
 - The machine API stores the registry pull credential of a machine in the KBS when it starts the machine. The init-data names where the guest reads it, `kbs:///triton-op/<owner>/registry-auth`, and the CLI never handles it. `--no-registry-auth` leaves that name out.
 - `triton machine policy <id>` fills the template that the API serves now, and prints its canonical SHA-384. `--accept-pod` makes another template an error.
 
+## Machine secrets
+
+Store 1 byte to 256 KiB of binary data per name. A second put replaces the value. The CLI reads the file or stdin exactly, including any trailing newline. Use names that match `[a-z0-9][a-z0-9._-]{0,62}`.
+
+```bash
+triton secret put db-password --series a --from-file ./db-password.bin
+triton secret ls --series a
+```
+
+The put prints `kbs:///<account>/secret/db-password`. Use that account UUID inside the machine. Choose the same KBS series when you create the machine. Every eligible attested machine for the account on that series can request the secret by name. The guest fetches registry credentials automatically. Your application requests other secrets when it needs them. Triton leaves their values out of the Pod, environment and filesystem.
+
+### Read inside the machine
+
+Use the guest's local Confidential Data Hub (CDH). Set `TRITON_ACCOUNT_ID` to your account UUID. This ID selects a path. The KBS checks the owner in the attested guest's init-data. Reads need the guest's CDH resource service and KBS connectivity. Applications request raw bytes directly through CDH without an API token.
+
+```bash
+curl --fail --silent --show-error --noproxy '*' \
+  "http://127.0.0.1:8006/cdh/resource/$TRITON_ACCOUNT_ID/secret/db-password" | my-app
+```
+
+Check that the request succeeds before using a value. Request the value again after rotation.
+
+### Write inside the machine
+
+Any attested guest that can read the account’s secrets can also create or replace any named secret in that account and KBS series. This includes existing guests and every process that can reach their CDH. Treat workloads in the same account as mutually trusted. Account credentials alone provide no direct read endpoint. Anyone who can launch a machine for the account can run a workload that reads and discloses its secrets. The guest write path grants no list, delete or image key access.
+
+Inside the guest, use the same account and KBS series as the machine. Supply the value through stdin or a file.
+
+```bash
+triton secret put db-password --attested --series a --account "$TRITON_ACCOUNT_ID" --from-file ./db-password.bin
+```
+
+The CLI verifies the KBS, requests a one-time write key through CDH and authenticates the exact bytes to the KBS writer. If guest authorization fails the command stops. Keep account credentials outside the guest. Set `HOME` or both `XDG_CONFIG_HOME` and `XDG_CACHE_HOME`. A fresh guest needs access to the trust document, the selected KBS, any missing signed release assets and AMD KDS when the genesis record omits the chip certificate. Run `triton kbs verify --series a` to warm the cache. See the [guest smoke test](tests/guest-secrets/README.md).
+
 ## Registry
 
 `triton registry` gives Docker and other registry tools access to your repositories under `registry.ontriton.io/<account>/`. It uses the same API token as `triton machine`.

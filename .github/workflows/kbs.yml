@@ -163,19 +163,19 @@ jobs:
           git -C trustee checkout -q FETCH_HEAD
           # The patches are the pinned files, there is no other, and they apply to the pinned commit.
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch)"
+          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch guest-write.patch)"
           echo "$pinned" | sha256sum -c -
           test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}' | sort)"
           grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
           grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
           test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
-          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 3
+          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 4
           touched=
           for patch in $(echo "$pinned" | awk '{print $2}'); do
             git -C trustee apply --check "../$patch"
             touched="$touched$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')"
           done
-          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs "
+          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs kbs/src/plugins/implementations/resource/mod.rs "
           ls trustee/attestation-service/src/ear_token/*.rego
           if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
@@ -199,7 +199,7 @@ jobs:
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 3
+          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 4
           echo "$pinned" | sha256sum -c -
           git init -q trustee
           for attempt in 1 2 3; do
@@ -973,10 +973,10 @@ jobs:
             grep -Fx 'triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or listen, no ptrace, mount or namespace; the channel socket pair still opens' console.log
             # Inside each service's sandbox: Landlock closes every path and port outside its rules, and seccomp refuses the calls.
             test "$(grep -cE '^triton-kbs-keyd: test: sandboxed (as|kbs|writer|front): Landlock ABI [0-9]+; [0-9]+ opens and writes outside its rules denied, [0-9]+ of its own paths open; 22 system calls refused$' console.log)" -eq 4
-            ports='of [443, 8080, 8081, 50004, 8082]'
+            ports='of [443, 8080, 8081, 50004, 8083, 8082]'
             grep -Fx "triton-kbs-keyd: test: sandboxed as: binds [50004] and connects to [] $ports" console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed kbs: binds [8080] and connects to [50004] $ports" console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed writer: binds [8081] and connects to [8080] $ports" console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed kbs: binds [8080] and connects to [50004, 8083] $ports" console.log
+            grep -Fx "triton-kbs-keyd: test: sandboxed writer: binds [8081, 8083] and connects to [8080] $ports" console.log
             grep -Fx "triton-kbs-keyd: test: sandboxed front: binds [] and connects to [8080, 8081] $ports" console.log
             # The front and the writer then enter their own layer, and a call outside its list kills each.
             grep -Fx "triton-kbs-keyd: test: sandboxed front: own layer: binds [] and connects to [8080, 8081] $ports; any call outside its list kills it" console.log

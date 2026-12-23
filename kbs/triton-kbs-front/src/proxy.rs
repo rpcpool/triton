@@ -474,6 +474,7 @@ mod tests {
         }
         // Trustee's admin paths reach neither upstream.
         for (method, uri) in [
+            (Method::POST, "/internal/guest"),
             (Method::GET, "/kbs/v0/resource"),
             (Method::POST, "/kbs/v0/resource/a/b/c"),
             (Method::DELETE, "/kbs/v0/resource/a/b/c"),

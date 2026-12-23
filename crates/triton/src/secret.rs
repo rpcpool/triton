@@ -1,6 +1,8 @@
 //! `triton secret`: store, list and delete your secrets in the confidential KBS. A machine reads a
 //! secret at `kbs:///<owner>/secret/<name>`. Values travel over TLS that ends inside the KBS VM.
 
+mod guest;
+
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
@@ -25,8 +27,11 @@ Examples:
   triton secret ls
   triton secret rm api-key
 
+  # Inside an attested machine with TRITON_ACCOUNT_ID set
+  triton secret put db-password --attested --from-file ./db-password.txt
+
   # Inside a machine, read a secret through the Confidential Data Hub
-  curl http://127.0.0.1:8006/cdh/resource/<account>/secret/db-password";
+  curl --fail --noproxy '*' http://127.0.0.1:8006/cdh/resource/$TRITON_ACCOUNT_ID/secret/db-password | my-app";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -56,6 +61,12 @@ pub struct PutArgs {
     /// Read the value from this file instead of stdin. At most 256 KiB.
     #[arg(long, value_name = "PATH")]
     from_file: Option<PathBuf>,
+    /// Inside a machine, authorize through the local Confidential Data Hub.
+    #[arg(long, requires = "account")]
+    attested: bool,
+    /// Expected account UUID. Required with --attested.
+    #[arg(long, env = "TRITON_ACCOUNT_ID")]
+    account: Option<String>,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -110,13 +121,20 @@ impl Session {
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let json = args.opts.json;
-    let root = names_root()?;
     match args.command {
         Command::Put(a) => {
             check_name(&a.name)?;
             let value = read_value(a.from_file.as_deref())?;
+            if a.attested {
+                return guest::put(a, value, json).await;
+            }
+            let root = names_root()?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
+            ensure!(
+                a.account.as_ref().is_none_or(|id| id == &s.owner),
+                "the authenticated account differs from the expected account"
+            );
             let missing = put(&s, &root, &a.name, value).await?;
             let uri = write::uri(&s.owner, Kind::Secret, &a.name);
             if json {
@@ -129,6 +147,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             note_missing(&missing);
         }
         Command::Ls(a) => {
+            let root = names_root()?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
             let (names, missing) = ls(&s, &root).await?;
@@ -150,6 +169,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
         Command::Rm(a) => {
             check_name(&a.name)?;
+            let root = names_root()?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
             rm(&s, &root, &a.name).await?;

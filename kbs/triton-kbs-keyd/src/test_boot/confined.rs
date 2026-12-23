@@ -271,11 +271,12 @@ fn open(path: &Path) -> std::io::Result<()> {
 /// The second argument of a child that runs inside the sandbox of its service.
 const SANDBOXED: &str = "sandboxed";
 /// TCP ports on loopback: the public port, the three services, and one that nothing uses.
-const PORTS: [u16; 5] = [
+const PORTS: [u16; 6] = [
     443,
     config::TRUSTEE_PORT,
     config::WRITER_PORT,
     config::AS_PORT,
+    config::GRANT_PORT,
     8082,
 ];
 

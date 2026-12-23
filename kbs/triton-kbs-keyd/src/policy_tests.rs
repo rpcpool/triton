@@ -418,3 +418,32 @@ fn empty_claims_are_denied() {
         &[OWNER, "registry", "auth"]
     ));
 }
+
+#[test]
+fn attested_guest_can_request_write_keys_for_its_own_secret_names() {
+    let c = genoa();
+    for name in ["db", "a.b_c-2", &"a".repeat(63)] {
+        assert!(allow(&c, &["triton-guest", OWNER, name]));
+    }
+    for name in ["", "Bad", ".hidden", "a/b", &"a".repeat(64)] {
+        assert!(!allow(&c, &["triton-guest", OWNER, name]));
+    }
+    assert!(!allow(
+        &c,
+        &["triton-guest", "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f", "db"]
+    ));
+    assert!(!allow(&c, &["triton-guest", OWNER, "registry", "auth"]));
+}
+
+#[test]
+fn account_credentials_cannot_replace_attestation() {
+    let ticket = json!({"sub": OWNER, "account_id": OWNER, "scope":"kbs:write"});
+    let mut debug = genoa();
+    debug["submods"]["cpu0"]["ear_attester_claims"]["claims"]["policy_debug_allowed"] = json!(true);
+    let mut missing_owner = genoa();
+    missing_owner["submods"]["cpu0"]["ear_verifier_claims"]["init_data"] = json!({});
+    for claims in [ticket, debug, missing_owner] {
+        assert!(!allow(&claims, &[OWNER, "secret", "db"]));
+        assert!(!allow(&claims, &["triton-guest", OWNER, "db"]));
+    }
+}
