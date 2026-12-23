@@ -288,7 +288,13 @@ impl Denied {
 
 /// Verifies the bearer ticket, its owner and its role. 401 for a bad ticket, 403 for another
 /// owner or another role.
-fn authorize(app: &App, headers: &HeaderMap, owner: &str, role: Role) -> Result<Ticket, Denied> {
+fn authorize(
+    app: &App,
+    headers: &HeaderMap,
+    owner: &str,
+    role: Role,
+    secret_put: Option<&str>,
+) -> Result<Ticket, Denied> {
     let unauthorized = |error| Denied {
         status: StatusCode::UNAUTHORIZED,
         jti: "-".into(),
@@ -306,7 +312,11 @@ fn authorize(app: &App, headers: &HeaderMap, owner: &str, role: Role) -> Result<
         .keys
         .verify(token, (app.clock)())
         .map_err(|e| unauthorized(Some(e)))?;
-    if ticket.owner != owner || ticket.role != role {
+    let allowed = match &ticket.role {
+        Role::PutSecret(tag) => role == Role::Customer && secret_put == Some(tag.as_str()),
+        other => *other == role,
+    };
+    if ticket.owner != owner || !allowed {
         return Err(Denied {
             status: StatusCode::FORBIDDEN,
             jti: ticket.jti,
@@ -330,7 +340,7 @@ async fn list(
     if !owner_ok(&owner) {
         return unknown("list");
     }
-    let ticket = match authorize(&app, &headers, &owner, Role::Customer) {
+    let ticket = match authorize(&app, &headers, &owner, Role::Customer, None) {
         Ok(t) => t,
         Err(denied) => return denied.respond("list", &owner, None),
     };
@@ -360,6 +370,7 @@ async fn list(
 
 async fn store(
     State(app): State<Arc<App>>,
+    uri: axum::http::Uri,
     names: Result<Path<(String, String, String)>, PathRejection>,
     headers: HeaderMap,
     body: Body,
@@ -375,7 +386,14 @@ async fn store(
         true => "op-put",
         false => "put",
     };
-    let ticket = match authorize(&app, &headers, &owner, resource.role()) {
+    let secret_put = (resource.kind == "secret").then_some(resource.tag.as_str());
+    let ticket = match authorize(&app, &headers, &owner, resource.role(), secret_put) {
+        Ok(t)
+            if matches!(t.role, Role::PutSecret(_))
+                && (uri.path().contains('%') || uri.query().is_some()) =>
+        {
+            return unknown("put");
+        }
         Ok(t) => t,
         Err(denied) => return denied.respond(op, &owner, Some(&resource)),
     };
@@ -428,7 +446,7 @@ async fn remove(
         true => "op-delete",
         false => "delete",
     };
-    let ticket = match authorize(&app, &headers, &owner, resource.role()) {
+    let ticket = match authorize(&app, &headers, &owner, resource.role(), None) {
         Ok(t) => t,
         Err(denied) => return denied.respond(op, &owner, Some(&resource)),
     };

@@ -1,6 +1,8 @@
 //! `triton secret`: store, list and delete your secrets in the confidential KBS. A machine reads a
 //! secret at `kbs:///<owner>/secret/<name>`. Values travel over TLS that ends inside the KBS VM.
 
+mod guest;
+
 use std::collections::BTreeSet;
 use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
@@ -26,7 +28,10 @@ Examples:
   triton secret rm api-key
 
   # Inside a machine, read a secret through the Confidential Data Hub
-  curl http://127.0.0.1:8006/cdh/resource/<account>/secret/db-password";
+  triton secret get db-password --account <uuid> | my-app
+
+  # Inside a machine, accept a scoped ticket on stdin
+  triton secret put db-password --account <uuid> --ticket-stdin --from-file ./db-password.txt";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -41,7 +46,13 @@ pub enum Command {
     /// Store a secret, or replace its value. The value comes from --from-file or stdin.
     #[command(after_help = EXAMPLES)]
     Put(PutArgs),
-    /// List the names of your secrets. The KBS never returns a value.
+    /// Read raw bytes through the local Confidential Data Hub inside a machine.
+    #[command(after_help = EXAMPLES)]
+    Get(guest::GetArgs),
+    /// Issue a five-minute bearer ticket to put one secret. Pipe stdout to a trusted recipient.
+    #[command(after_help = EXAMPLES)]
+    Ticket(guest::TicketArgs),
+    /// List the names of your secrets.
     #[command(visible_alias = "list", after_help = EXAMPLES)]
     Ls(LsArgs),
     /// Delete a secret.
@@ -56,6 +67,12 @@ pub struct PutArgs {
     /// Read the value from this file instead of stdin. At most 256 KiB.
     #[arg(long, value_name = "PATH")]
     from_file: Option<PathBuf>,
+    /// Read a scoped write ticket on stdin instead of using an API token.
+    #[arg(long, requires_all = ["from_file", "account"])]
+    ticket_stdin: bool,
+    /// Expected account UUID. Required with --ticket-stdin.
+    #[arg(long, env = "TRITON_ACCOUNT_ID")]
+    account: Option<String>,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -110,13 +127,20 @@ impl Session {
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let json = args.opts.json;
-    let root = names_root()?;
     match args.command {
+        Command::Get(a) => return guest::get(a, json).await,
+        Command::Ticket(a) => return guest::issue(a, &args.opts).await,
+        Command::Put(a) if a.ticket_stdin => return guest::put(a, json).await,
         Command::Put(a) => {
+            let root = names_root()?;
             check_name(&a.name)?;
             let value = read_value(a.from_file.as_deref())?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
+            ensure!(
+                a.account.as_ref().is_none_or(|id| id == &s.owner),
+                "the authenticated account differs from the expected account"
+            );
             let missing = put(&s, &root, &a.name, value).await?;
             let uri = write::uri(&s.owner, Kind::Secret, &a.name);
             if json {
@@ -129,6 +153,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             note_missing(&missing);
         }
         Command::Ls(a) => {
+            let root = names_root()?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
             let (names, missing) = ls(&s, &root).await?;
@@ -149,6 +174,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             note_missing(&missing);
         }
         Command::Rm(a) => {
+            let root = names_root()?;
             check_name(&a.name)?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;

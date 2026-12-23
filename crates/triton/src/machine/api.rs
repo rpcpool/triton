@@ -181,7 +181,16 @@ impl Client {
     /// A KBS write ticket for the caller's account and the KBS of `series`. It is valid for
     /// five minutes, and its audience is the host name of that series.
     pub async fn kbs_ticket(&self, series: &str) -> anyhow::Result<KbsTicket> {
-        let body = serde_json::json!({ "series": series });
+        self.request_ticket(serde_json::json!({ "series": series }))
+            .await
+    }
+
+    pub async fn secret_ticket(&self, series: &str, name: &str) -> anyhow::Result<KbsTicket> {
+        self.request_ticket(serde_json::json!({ "series": series, "secret": name }))
+            .await
+    }
+
+    async fn request_ticket(&self, body: serde_json::Value) -> anyhow::Result<KbsTicket> {
         let t: KbsTicket = self
             .must(Method::POST, "/v1/kbs/ticket", Some(&body))
             .await?;

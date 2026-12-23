@@ -781,6 +781,81 @@ fn operator_path(owner: &str, name: &str) -> String {
     format!("/triton/v1/resource/triton-op/{owner}/{name}")
 }
 
+#[tokio::test]
+async fn writer_keeps_customer_and_operator_put_path_handling() {
+    let h = harness().await;
+    for (auth, target, name) in [
+        (
+            bearer(TEST_OWNER),
+            path(TEST_OWNER, "secret", "%64b"),
+            format!("{TEST_OWNER}/secret/db"),
+        ),
+        (
+            operator(TEST_OWNER, &[]),
+            operator_path(TEST_OWNER, "%72egistry-auth"),
+            format!("triton-op/{TEST_OWNER}/registry-auth"),
+        ),
+    ] {
+        for uri in [target.clone(), format!("{target}?x=1")] {
+            assert_eq!(
+                call(h.writer, "PUT", &uri, Some(&auth), b"data")
+                    .await
+                    .status,
+                204
+            );
+            assert_eq!(h.stored()[&name], b"data");
+        }
+    }
+}
+
+#[tokio::test]
+async fn delegated_ticket_only_puts_one_secret() {
+    let h = harness().await;
+    let mut claims = Claims::new(TEST_OWNER, NOW - 10);
+    let p = path(TEST_OWNER, "secret", "db");
+    for scope in [
+        serde_json::json!("kbs:put:secret:db kbs:write"),
+        serde_json::json!(["kbs:op:registry-auth", "kbs:put:secret:db"]),
+        serde_json::json!("kbs:put:secret:../db"),
+        serde_json::json!("kbs:put:secret:"),
+    ] {
+        claims.scope = scope;
+        let auth = format!("Bearer {}", testing::ticket(&claims));
+        assert_eq!(
+            call(h.writer, "PUT", &p, Some(&auth), b"x").await.status,
+            401
+        );
+    }
+    claims.scope = serde_json::json!("kbs:put:secret:db");
+    let auth = format!("Bearer {}", testing::ticket(&claims));
+    for (method, target, status) in [
+        ("PUT", path(OTHER_OWNER, "secret", "db"), 403),
+        ("PUT", path(TEST_OWNER, "secret", "db2"), 403),
+        ("PUT", path(TEST_OWNER, "key", "db"), 403),
+        ("PUT", operator_path(TEST_OWNER, "registry-auth"), 403),
+        ("PUT", path(TEST_OWNER, "secret", "%64b"), 404),
+        ("PUT", format!("{p}?x=1"), 404),
+        ("DELETE", p.clone(), 403),
+        ("GET", format!("/triton/v1/resource/{TEST_OWNER}"), 403),
+    ] {
+        assert_eq!(
+            call(h.writer, method, &target, Some(&auth), b"")
+                .await
+                .status,
+            status,
+            "{method} {target}"
+        );
+    }
+    assert!(h.stored().is_empty());
+    for value in [&b"first"[..], b"\0\xff"] {
+        assert_eq!(
+            call(h.writer, "PUT", &p, Some(&auth), value).await.status,
+            204
+        );
+        assert_eq!(h.stored()[&format!("{TEST_OWNER}/secret/db")], value);
+    }
+}
+
 /// The operator's ticket stores and removes `triton-op/<owner>/registry-auth` for its owner.
 #[tokio::test]
 async fn the_operator_stores_the_registry_credential_of_its_owner() {

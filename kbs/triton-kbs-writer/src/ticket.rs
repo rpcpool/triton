@@ -60,12 +60,42 @@ pub struct Ticket {
 }
 
 /// Who a ticket is for. A ticket has one role.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
+    /// `kbs:put:secret:<tag>` permits PUT of this one secret.
+    PutSecret(String),
     /// `kbs:write`: the owner's own names, `<owner>/<type>/<tag>`, and their list.
     Customer,
     /// `kbs:op:registry-auth`: `triton-op/<owner>/registry-auth` alone.
     Operator,
+}
+
+impl Role {
+    fn parse(scope: Option<&Value>) -> Result<Self, TicketError> {
+        let invalid = TicketError::Claim("scope");
+        let scopes: Vec<_> = match scope {
+            Some(Value::String(s)) => s.split(' ').collect(),
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+            _ => return Err(invalid),
+        };
+        // A delegated ticket must have one exact string scope.
+        if scopes.iter().any(|s| s.starts_with("kbs:put:secret:")) {
+            let tag = scope
+                .and_then(Value::as_str)
+                .and_then(|s| s.strip_prefix("kbs:put:secret:"))
+                .filter(|tag| crate::api::tag_ok(tag))
+                .ok_or(invalid)?;
+            return Ok(Self::PutSecret(tag.to_owned()));
+        }
+        match (
+            scopes.contains(&WRITE_SCOPE),
+            scopes.contains(&OPERATOR_SCOPE),
+        ) {
+            (true, false) => Ok(Self::Customer),
+            (false, true) => Ok(Self::Operator),
+            _ => Err(invalid),
+        }
+    }
 }
 
 /// One entry of `ticket-keys.json`.
@@ -257,17 +287,7 @@ impl Keys {
         if text("account_id")? != sub {
             return Err(TicketError::Claim("account_id"));
         }
-        let has = |scope: &str| match claims.get("scope") {
-            Some(Value::String(s)) => s.split(' ').any(|s| s == scope),
-            Some(Value::Array(a)) => a.iter().any(|v| v == scope),
-            _ => false,
-        };
-        // One role for each ticket. Any other scope value beside it has no meaning here.
-        let role = match (has(WRITE_SCOPE), has(OPERATOR_SCOPE)) {
-            (true, false) => Role::Customer,
-            (false, true) => Role::Operator,
-            _ => return Err(TicketError::Claim("scope")),
-        };
+        let role = Role::parse(claims.get("scope"))?;
         let (iat, exp) = (int("iat")?, int("exp")?);
         // A lifetime that overflows is longer than any limit.
         if !matches!(exp.checked_sub(iat), Some(1..=MAX_LIFETIME)) {
