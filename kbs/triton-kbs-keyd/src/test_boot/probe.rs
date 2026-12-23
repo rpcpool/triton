@@ -7,11 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use triton_kbs_sandbox::console;
 
+use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use anyhow::Context as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use guest_crypto::ec::{EcKeyPair, KeyWrapAlgorithm, P521EcKeyPair};
-use kbs_types::Response as Jwe;
+use p521::elliptic_curve::JwkEcKey;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -26,7 +26,6 @@ use triton_kbs_front::evidence::{self, EvidenceResponse};
 use triton_kbs_front::genesis;
 
 use triton_kbs_writer::testing::{self as writer_testing, Claims};
-use zeroize::Zeroizing;
 
 use super::RELEASE;
 use crate::endorse::Endorsed;
@@ -589,23 +588,36 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
 }
 
 /// The P-521 key that a guest attests, as its `aa.toml` selects. Trustee encrypts each value to it.
-struct Guest(EcKeyPair);
+struct Guest(p521::SecretKey);
+
+/// A released value: a JWE in the flattened JSON form of RFC 7516, with fields in base64url.
+#[derive(serde::Deserialize)]
+struct Jwe {
+    protected: String,
+    encrypted_key: String,
+    iv: String,
+    ciphertext: String,
+    tag: String,
+}
+
+#[derive(serde::Deserialize)]
+struct JweHeader {
+    alg: String,
+    enc: String,
+    epk: JwkEcKey,
+}
 
 impl Guest {
     fn new() -> Self {
-        Self(EcKeyPair::P521(P521EcKeyPair::default()))
+        Self(p521::SecretKey::random(&mut rand_core::OsRng))
     }
 
     /// The EAR claim that names the key.
     fn runtime_data(&self) -> Result<serde_json::Value> {
-        let coordinate = |c: anyhow::Result<Vec<u8>>| c.map(|c| URL_SAFE_NO_PAD.encode(c));
-        let key = || -> anyhow::Result<serde_json::Value> {
-            Ok(serde_json::json!({"tee-pubkey": {
-                "kty": "EC", "crv": self.0.curve().as_ref(), "alg": "ECDH-ES+A256KW",
-                "x": coordinate(self.0.x())?, "y": coordinate(self.0.y())?,
-            }}))
-        };
-        key().map_err(|e| Error::Supervise(format!("test probe: the guest key: {e}")))
+        let mut key = serde_json::to_value(self.0.public_key().to_jwk())
+            .map_err(|e| Error::Supervise(format!("test probe: the guest key: {e}")))?;
+        key["alg"] = "ECDH-ES+A256KW".into();
+        Ok(serde_json::json!({ "tee-pubkey": key }))
     }
 
     /// Decrypts a released value as the guest does.
@@ -616,25 +628,45 @@ impl Guest {
 
     fn decrypt(&self, body: &str) -> anyhow::Result<Vec<u8>> {
         let jwe: Jwe = serde_json::from_str(body)?;
-        let epk = jwe.protected.other_fields.get("epk").context("no epk")?;
-        let field = |name| epk[name].as_str().with_context(|| format!("no epk {name}"));
-        anyhow::ensure!(field("crv")? == self.0.curve().as_ref(), "another curve");
-        let key = self.0.unwrap_key(
-            jwe.encrypted_key,
-            URL_SAFE_NO_PAD.decode(field("x")?)?,
-            URL_SAFE_NO_PAD.decode(field("y")?)?,
-            KeyWrapAlgorithm::EcdhEsA256Kw,
-        )?;
-        let aad = jwe.protected.generate_aad()?;
-        let wrap = guest_crypto::WrapType::Aes256Gcm;
-        guest_crypto::decrypt_aead(
-            Zeroizing::new(key),
-            jwe.ciphertext,
-            jwe.iv,
-            aad,
-            jwe.tag,
-            wrap,
+        let header: JweHeader = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&jwe.protected)?)?;
+        anyhow::ensure!(
+            header.alg == "ECDH-ES+A256KW" && header.enc == "A256GCM",
+            "{} with {}",
+            header.alg,
+            header.enc
+        );
+        let epk = p521::PublicKey::from_jwk(&header.epk).context("the ephemeral key")?;
+        let shared = p521::ecdh::diffie_hellman(self.0.to_nonzero_scalar(), epk.as_affine());
+        // RFC 7518 4.6.2: the algorithm, two empty party names and the key length in bits.
+        let mut info = (header.alg.len() as u32).to_be_bytes().to_vec();
+        info.extend_from_slice(header.alg.as_bytes());
+        info.extend_from_slice(&[0; 8]);
+        info.extend_from_slice(&256u32.to_be_bytes());
+        let mut wrapping = [0u8; 32];
+        concat_kdf::derive_key_into::<sha2_10::Sha256>(
+            shared.raw_secret_bytes(),
+            &info,
+            &mut wrapping,
         )
+        .map_err(|e| anyhow::anyhow!("the wrapping key: {e}"))?;
+        let mut key = [0u8; 32];
+        <aes_kw::KwAes256 as aes_kw::KeyInit>::new(&wrapping.into())
+            .unwrap_key(&URL_SAFE_NO_PAD.decode(&jwe.encrypted_key)?, &mut key)
+            .map_err(|e| anyhow::anyhow!("the wrapped key: {e}"))?;
+        let mut sealed = URL_SAFE_NO_PAD.decode(&jwe.ciphertext)?;
+        sealed.extend(URL_SAFE_NO_PAD.decode(&jwe.tag)?);
+        let iv: [u8; 12] = URL_SAFE_NO_PAD
+            .decode(&jwe.iv)?
+            .try_into()
+            .ok()
+            .context("the length of the IV")?;
+        let payload = Payload {
+            msg: &sealed,
+            aad: jwe.protected.as_bytes(),
+        };
+        aes_gcm::Aes256Gcm::new(&key.into())
+            .decrypt(&iv.into(), payload)
+            .map_err(|e| anyhow::anyhow!("the ciphertext: {e}"))
     }
 }
 

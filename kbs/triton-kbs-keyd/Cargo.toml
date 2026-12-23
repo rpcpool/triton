@@ -9,9 +9,11 @@ version = "0.1.0"
 [features]
 # Test images only: a fake PSP, test-signed reports and genesis at boot. The release image never enables it.
 insecure-test-boot = [
+    "dep:aes-kw",
     "dep:anyhow",
-    "dep:guest-crypto",
-    "dep:kbs-types",
+    "dep:concat-kdf",
+    "dep:p521",
+    "dep:sha2_10",
     "dep:rustls",
     "dep:tokio-rustls",
     "dep:triton-kbs-front",
@@ -33,15 +35,16 @@ path = "src/main.rs"
 # The `zeroize` features wipe the AES round keys, the GHASH key and the hash states on drop.
 aes = { version = "0.8", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
+# Only the test boot decrypts a released value: `aes-kw`, `concat-kdf`, `p521` and `sha2_10`.
+aes-kw = { version = "0.3", optional = true }
 anyhow = { version = "1", optional = true }
 base64 = "0.22"
+concat-kdf = { version = "0.1", optional = true }
 ghash = { version = "0.5", features = ["zeroize"] }
-# Only the test boot decrypts a released value, with the code of the guest.
-guest-crypto = { package = "crypto", git = "https://github.com/confidential-containers/guest-components", rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a", optional = true }
 hex = "0.4"
 hkdf = "0.13"
-kbs-types = { version = "0.18", optional = true }
 p384 = { version = "0.14", features = ["ecdh", "ecdsa", "getrandom", "pem", "pkcs8"] }
+p521 = { version = "0.13", default-features = false, features = ["ecdh", "jwk", "std"], optional = true }
 polyval = { version = "0.6", features = ["zeroize"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 # Only the test boot has a TLS client. The release key holder links no TLS and no HTTP crate.
@@ -49,6 +52,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", features = ["oid", "zeroize"] }
+sha2_10 = { package = "sha2", version = "0.10", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"], optional = true }
