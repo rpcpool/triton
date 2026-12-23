@@ -107,11 +107,14 @@ The later boots need no `--adopt`. The launcher may keep passing it: the boot ig
 
 ### Test the move
 
-An ignored test of the CLI boots a sender and a receiver under QEMU without SEV-SNP and moves the identity with the driver. It needs the `kbs-image` output and the test launcher:
+An ignored test of the CLI boots a sender and a receiver under QEMU without SEV-SNP and moves the identity with the driver. It needs one folder with the `kbs-image` files and the test initrd, and the test launcher:
 
 ```sh
+image=$(nix build --no-link --print-out-paths .#kbs-image)
+test_initrd=$(nix build --no-link --print-out-paths .#kbs-test-initrd)
+mkdir -p target/kbs-image && cp "$image"/* target/kbs-image/ && cp "$test_initrd/initrd.cpio" target/kbs-image/test-initrd.cpio
 cargo build -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
-TRITON_KBS_TEST_IMAGE=<kbs-image> TRITON_KBS_TEST_LAUNCH=$PWD/target/debug/triton-kbs-launch-test \
+TRITON_KBS_TEST_IMAGE=$PWD/target/kbs-image TRITON_KBS_TEST_LAUNCH=$PWD/target/debug/triton-kbs-launch-test \
   cargo test -p triton --bin triton -- --ignored handoff::live
 ```
 
