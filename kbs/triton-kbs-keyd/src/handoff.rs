@@ -1,5 +1,6 @@
 //! The handoff sender: it moves the identity to another attested KBS VM. It checks the
-//! receiver's evidence and, for another release, the successor entry and its approval. It raises the sealed grant counter, and only then seals the state to the receiver's key.
+//! receiver's evidence and, for another release, the successor entry and its approval. It raises
+//! the sealed grant counter, and only then seals the state to the receiver's key.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
