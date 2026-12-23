@@ -306,7 +306,7 @@ pub(super) async fn run_session(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::path::Path;
 
@@ -346,6 +346,8 @@ pub(super) mod tests {
         /// The body of the trust document. None: the read fails.
         document: RefCell<Option<Vec<u8>>>,
         calls: RefCell<Vec<String>>,
+        /// The KBS answers no more.
+        pub(crate) down: Cell<bool>,
     }
 
     impl Fake {
@@ -363,6 +365,7 @@ pub(super) mod tests {
                     .collect(),
                 document: RefCell::new(Some(trust::tests::body(&signed_pin(1)))),
                 calls: RefCell::new(Vec::new()),
+                down: Cell::new(false),
             }
         }
 
@@ -380,6 +383,7 @@ pub(super) mod tests {
 
         async fn session(&self, url: &str) -> anyhow::Result<Session> {
             self.calls.borrow_mut().push(format!("session {url}"));
+            anyhow::ensure!(!self.down.get(), "connection refused");
             Ok(self.session.clone())
         }
 

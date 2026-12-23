@@ -353,17 +353,22 @@ impl Policy<'_> {
     }
 }
 
-/// What the TLS connections to the KBS returned.
-#[derive(Clone)]
+/// What the TLS connections to the KBS returned. A saved one leaves out `signed`, which each run
+/// fills again.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(with = "super::handoff::b64")]
     pub genesis: Vec<u8>,
+    #[serde(with = "super::handoff::b64")]
     pub evidence: Vec<u8>,
     pub nonce: [u8; 32],
     /// Every leaf the server presented, and the other certificates it sent.
     pub leaves: Vec<Vec<u8>>,
     pub chain: Vec<Vec<u8>>,
     /// The handoff chain JSON, and what each release that it names published.
+    #[serde(with = "super::handoff::b64")]
     pub handoffs: Vec<u8>,
+    #[serde(skip)]
     pub signed: BTreeMap<String, Measurements>,
 }
 

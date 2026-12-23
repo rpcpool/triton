@@ -101,7 +101,7 @@ A move to another release needs an approved successor entry. `triton kbs entry` 
 7. Point the host name of the series at the new VM. `triton kbs verify --series <label>` shows the next generation.
 8. Keep the old disk off. It still opens on the old chip at the generation before. Raise `min_generation` of the series in the trust document, so that clients refuse that generation.
 
-Run the command again after a failure. It continues with the grant in the folder while the same receiver runs. A receiver that stopped before it accepted loses that grant: move the folder away and start again with a new receiver.
+Run the command again after a failure. It continues with the grant in the folder while the same receiver runs, also when the sender is stopped. A receiver that stopped before it accepted loses that grant: move the folder away and start again with a new receiver.
 
 The later boots need no `--adopt`. The launcher may keep passing it: the boot ignores a seal that is no newer than the disk.
 

@@ -21,7 +21,7 @@ use triton_attest::{GenesisRecord, Report, Roots, Tcb, Vcek};
 use super::establish::{self, Established, Ground, Net};
 use super::http;
 use super::release::{self, Loaded};
-use super::verify::{self, CaptureLeaves, Checked, Instance, Policy, TrustArgs};
+use super::verify::{self, CaptureLeaves, Checked, Instance, Policy, Session, TrustArgs};
 
 const NONCE_PATH: &str = "/.well-known/triton-kbs/handoff/nonce";
 const GRANT_PATH: &str = "/.well-known/triton-kbs/handoff/grant";
@@ -77,7 +77,7 @@ pub struct Args {
 }
 
 /// Bytes as unpadded base64url, the form of every handoff route.
-mod b64 {
+pub(super) mod b64 {
     use super::*;
 
     pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
@@ -156,10 +156,12 @@ pub(super) struct Accepted {
     pub vcek: Vec<u8>,
 }
 
-/// The saved grant, with the entry that it was granted under.
+/// The saved grant, with the entry that it was granted under and the answers of the sender that
+/// the run before the grant verified. A later run needs no sender.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    session: Session,
     granted: Granted,
     #[serde(with = "b64")]
     entry: Vec<u8>,
@@ -709,6 +711,33 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The network of a run that continues: the saved answers of the sender in place of new ones.
+struct Resumed<'a, N> {
+    net: &'a N,
+    session: Option<&'a Session>,
+}
+
+impl<N: Net> Net for Resumed<'_, N> {
+    async fn trust_document(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        self.net.trust_document(url).await
+    }
+
+    async fn session(&self, url: &str) -> anyhow::Result<Session> {
+        match self.session {
+            Some(saved) => Ok(saved.clone()),
+            None => self.net.session(url).await,
+        }
+    }
+
+    async fn release(&self, tag: &str) -> anyhow::Result<Loaded> {
+        self.net.release(tag).await
+    }
+
+    async fn kds_vcek(&self, report: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.net.kds_vcek(report).await
+    }
+}
+
 /// Runs one handoff as far as the flags allow. Returns what the operator reads.
 async fn drive<P: Peers>(
     args: &Args,
@@ -721,18 +750,29 @@ async fn drive<P: Peers>(
         let adopt = Adopt::parse(&raw).with_context(|| adopt_path.display().to_string())?;
         return next_steps(&adopt.chain, &adopt_path);
     }
-    let mut kbs = establish::run_session(&args.trust, net, ground, &mut |_| {})
-        .await
-        .context("verify the sender")?;
-    let peers = peers(&kbs.checked.url)?;
     let saved = read_if_there(&grant_path)?
         .map(|raw| serde_json::from_slice::<Saved>(&raw))
         .transpose()
         .with_context(|| grant_path.display().to_string())?;
     let resumed = saved.is_some();
+    let net = Resumed {
+        net,
+        session: saved.as_ref().map(|s| &s.session),
+    };
+    let mut kbs = establish::run_session(&args.trust, &net, ground, &mut |_| {})
+        .await
+        .context("verify the sender")?;
+    let peers = peers(&kbs.checked.url)?;
 
     let sender = Sender::of(&kbs, &ground.roots)?;
-    let nonce = peers.nonce().await.context("ask the sender for a nonce")?;
+    // The sender takes only its own nonce. A saved grant asks the receiver alone.
+    let nonce = if resumed {
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random nonce: {e}"))?;
+        nonce
+    } else {
+        peers.nonce().await.context("ask the sender for a nonce")?
+    };
     let offered = match peers.offer(&sender.checked.genesis_id, &nonce).await {
         Ok(offered) => offered,
         Err(Failure::Refused(403)) if resumed => bail!(
@@ -816,6 +856,7 @@ async fn drive<P: Peers>(
             };
             let granted = peers.grant(&request).await.map_err(Failure::no_grant)?;
             let saved = Saved {
+                session: kbs.session.clone(),
                 granted,
                 entry,
                 approval,
@@ -884,6 +925,8 @@ mod tests {
         hpke: Cell<u8>,
         nonces: Cell<u8>,
         grants: Cell<u64>,
+        /// The sender answers no more.
+        down: Cell<bool>,
         /// Answers in place of the next grant or acceptance.
         fail_grant: Cell<Option<Failure>>,
         fail_accept: Cell<Option<Failure>>,
@@ -901,6 +944,7 @@ mod tests {
                 hpke: Cell::new(1),
                 nonces: Cell::new(0),
                 grants: Cell::new(0),
+                down: Cell::new(false),
                 fail_grant: Cell::new(None),
                 fail_accept: Cell::new(None),
                 edit: Cell::new(|_| {}),
@@ -912,6 +956,7 @@ mod tests {
 
     impl Peers for &Pair {
         async fn nonce(&self) -> anyhow::Result<[u8; 32]> {
+            anyhow::ensure!(!self.down.get(), "connection refused");
             self.nonces.set(self.nonces.get() + 1);
             Ok([self.nonces.get(); 32])
         }
@@ -1078,6 +1123,23 @@ mod tests {
         // The saved grant stands for the flag, and the sender gives no second one.
         bench.run(false).await.unwrap();
         assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept", "accept"]);
+    }
+
+    #[tokio::test]
+    async fn a_saved_grant_continues_without_the_sender() {
+        let bench = Bench::new().await;
+        let lost = Failure::Unknown(anyhow::anyhow!("timeout"));
+        bench.pair.fail_accept.set(Some(lost));
+        bench.fails(true, "run the command again").await;
+        bench.net.down.set(true);
+        bench.pair.down.set(true);
+        let text = bench.run(false).await.unwrap();
+        assert!(text.contains("accepted the identity"), "{text}");
+        let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
+        assert_eq!(adopt.chain.records.len(), 1);
+        // Without a saved grant, the sender must answer.
+        std::fs::remove_dir_all(bench.out()).unwrap();
+        bench.fails(false, "verify the sender").await;
     }
 
     #[tokio::test]
