@@ -172,7 +172,8 @@ mod tests {
         }
     }
 
-    /// The committed file holds a P-384 key, and it is the key of this build.
+    /// The committed file must hold a P-384 key. The release build runs this test, so no release
+    /// goes out without a key.
     #[test]
     fn the_committed_file_is_the_key_of_this_build() {
         // The header constant is the DER header of a P-384 key with an uncompressed point.
@@ -183,13 +184,9 @@ mod tests {
             "3076301006072a8648ce3d020106052b8104002203620004"
         );
         assert_eq!(parse(FILE), Ok(APPROVAL_KEY));
-        assert!(parse(include_str!("approval-key.json")).is_ok());
-        let Some((kid, spki)) = APPROVAL_KEY else {
-            return;
-        };
-        let descriptor = crate::authority::descriptor_with(Some((kid, spki)));
-        let key = descriptor.approval_key.unwrap();
-        key.key().unwrap();
-        assert_eq!(key.key_id, kid);
+        let committed = parse(include_str!("approval-key.json")).unwrap();
+        assert!(committed.is_some(), "approval-key.json holds no key");
+        let descriptor = crate::authority::descriptor_with(committed);
+        descriptor.approval_key.unwrap().key().unwrap();
     }
 }

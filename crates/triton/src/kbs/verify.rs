@@ -1407,6 +1407,13 @@ pub(crate) mod tests {
         serde_json::to_vec(&v).unwrap()
     }
 
+    /// What the output calls the authority of this build, which can lack a key in a local build.
+    fn own_label() -> String {
+        triton_attest::authority::APPROVAL_KEY.map_or("no approval key".into(), |(key_id, _)| {
+            format!("the approval key {key_id}")
+        })
+    }
+
     #[test]
     fn a_good_record_leaf_and_evidence_verify() {
         let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
@@ -1425,11 +1432,11 @@ pub(crate) mod tests {
         assert_eq!(c.evidence_release, RELEASE);
         assert_eq!(c.nonce, hex::encode(NONCE));
         let text = render(&c);
-        let key = triton_attest::authority::APPROVAL_KEY.unwrap().0;
+        let key = own_label();
         assert!(text.contains(&format!("genesis      {}\n", c.genesis)));
         assert!(text.contains("fresh for nonce"));
         assert!(text.contains(&format!(
-            "authority    {} at genesis (the approval key {key})\n",
+            "authority    {} at genesis ({key})\n",
             c.handoff_authority
         )));
         // At generation 0 the live authority is the genesis authority.
@@ -1437,7 +1444,7 @@ pub(crate) mod tests {
         assert!(c.live[0].handoff_authority_known);
         assert!(!c.live[0].handoff_authority_rotated);
         assert!(text.contains(&format!(
-            "authority    {} live (the approval key {key}): the genesis authority, verified through the handoff chain\n",
+            "authority    {} live ({key}): the genesis authority, verified through the handoff chain\n",
             c.handoff_authority
         )));
         assert!(text.contains(&format!(
@@ -1489,10 +1496,8 @@ pub(crate) mod tests {
         assert!(!live.handoff_authority_known);
         c.live = vec![live];
         let text = render(&c);
-        let key = triton_attest::authority::APPROVAL_KEY.unwrap().0;
-        assert!(text.contains(&format!(
-            "authority    {own} at genesis (the approval key {key})\n"
-        )));
+        let key = own_label();
+        assert!(text.contains(&format!("authority    {own} at genesis ({key})\n")));
         assert!(text.contains(&format!(
             "authority    {other} live (unknown to this triton build): rotated since genesis, verified through the handoff chain\n"
         )));
