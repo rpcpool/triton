@@ -112,24 +112,32 @@ fn a_changed_or_swapped_piece_does_not_decrypt() {
     refused(&pieces, &[0; 32]);
 }
 
-/// The room covers the stream and what its files take on the disk, also for many small files.
+/// The room covers the peak of a move: the stream, its record and every unpacked file together.
 #[test]
 fn the_room_covers_the_blocks_and_the_inodes_of_every_file() {
-    for (files, size) in [(300, 1), (300, 5000), (3, 3 * CHUNK + 1)] {
+    use std::os::unix::fs::MetadataExt as _;
+    for (files, size) in [(300, 1), (300, 5000), (3, 3 * CHUNK + 1), (3000, 0)] {
         let (a, b) = (dir(), dir());
         put(&a, GENESIS_FILE, b"{}");
         for n in 0..files {
-            put(&a, &format!("trustee/{n}/{n}"), &vec![7; size]);
+            // The long names of one directory fill many blocks of it.
+            let name = match size {
+                0 => format!("trustee/all/{n:0200}"),
+                _ => format!("trustee/{n}/{n}"),
+            };
+            put(&a, &name, &vec![7; size]);
         }
         let mut from = Snapshot::new(&a.0).unwrap();
         let mut to = Inbox::open(&b.0).unwrap();
         send(&mut from, &mut to);
+        to.hold().unwrap();
         to.unpack(from.key()).unwrap();
         let (mut used, mut inodes, mut left) = (0, 0, vec![b.0.clone()]);
         while let Some(path) = left.pop() {
             for entry in fs::read_dir(path).unwrap() {
                 let (path, meta) = entry.map(|e| (e.path(), e.metadata().unwrap())).unwrap();
-                (used, inodes) = (used + meta.len().next_multiple_of(4096), inodes + 1);
+                let blocks = (meta.blocks() * 512).max(meta.len().next_multiple_of(BLOCK));
+                (used, inodes) = (used + blocks, inodes + 1);
                 if meta.is_dir() {
                     left.push(path);
                 }
@@ -162,6 +170,49 @@ fn an_inbox_keeps_the_stream_that_an_offer_named() {
     let file = OpenOptions::new().write(true).open(b.0.join(INCOMING));
     file.unwrap().set_len(PIECE as u64).unwrap();
     assert_eq!(Inbox::open(&b.0).unwrap().position().1, 0);
+}
+
+/// After a failed write the inbox holds nothing, and the same snapshot starts over in it.
+#[test]
+fn a_failed_write_starts_the_stream_over() {
+    let (a, b) = (dir(), dir());
+    put(&a, GENESIS_FILE, &[7; 2 * CHUNK]);
+    let mut from = Snapshot::new(&a.0).unwrap();
+    let mut to = Inbox::open(&b.0).unwrap();
+    let first = from.piece(0).unwrap();
+    to.take(&from.id, 0, &first).unwrap();
+    // A file that is open for reading alone fails each write.
+    to.file = Some(File::open(b.0.join(INCOMING)).unwrap());
+    let second = from.piece(1).unwrap();
+    assert!(to.take(&from.id, 1, &second).is_err());
+    assert_eq!(to.position().1, 0);
+    assert_eq!(to.digest(), Inbox::open(&dir().0).unwrap().digest());
+    assert!(!b.0.join(INCOMING).exists(), "a part keeps its room");
+    send(&mut from, &mut to);
+    to.unpack(from.key()).unwrap();
+    // A new stream whose file cannot be made leaves nothing of the one before it.
+    fs::remove_file(b.0.join(INCOMING)).unwrap();
+    fs::create_dir(b.0.join(INCOMING)).unwrap();
+    assert!(to.take(&[1; 16], 0, &second).is_err());
+    assert_eq!(to.position().1, 0);
+}
+
+/// Files that an interrupted run unpacked take no room from the next one.
+#[test]
+fn a_boot_removes_the_files_of_an_interrupted_run() {
+    let (a, b) = (dir(), dir());
+    put(&a, GENESIS_FILE, b"{}");
+    put(&a, "trustee/a/b", b"x");
+    let mut from = Snapshot::new(&a.0).unwrap();
+    let mut to = Inbox::open(&b.0).unwrap();
+    send(&mut from, &mut to);
+    to.hold().unwrap();
+    to.unpack(from.key()).unwrap();
+    let again = Inbox::open(&b.0).unwrap();
+    assert!(!b.0.join(GENESIS_FILE).exists() && !b.0.join(TREE).exists());
+    assert_eq!(again.position(), (from.id, from.pieces()));
+    again.unpack(from.key()).unwrap();
+    assert_eq!(fs::read(b.0.join("trustee/a/b")).unwrap(), b"x");
 }
 
 #[test]
