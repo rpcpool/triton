@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /etc/ssh
+/usr/local/bin/seed-keys
+unset TRITON_SSH_AUTHORIZED_KEYS
+install -d -m 0755 /run/sshd
+rm -f /run/ssh-host /run/ssh-host.pub
+ssh-keygen -q -t mldsa44-ed25519 -N '' -f /run/ssh-host
+ssh-keygen -lf /run/ssh-host.pub >&2
+if [ ! -f tunnel.conf ]; then
+    exec /usr/sbin/sshd -D -e
+fi
+account=$(cat tunnel.account)
+secret=$(cat tunnel.secret)
+printf '%s\n' "$account" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+printf '%s\n' "$secret" | grep -Eq '^[a-z0-9][a-z0-9._-]{0,62}$'
+[ "${#account}" = 36 ] && [ "${#secret}" -le 63 ]
+work=$(mktemp -d /dev/shm/tunnel.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+curl --fail --silent --show-error --max-time 30 --noproxy '*' \
+    "http://127.0.0.1:8006/cdh/resource/$account/secret/$secret" > "$work/key"
+/usr/sbin/sshd -e
+/usr/local/bin/tunnel "$work/key" /run/ssh-host.pub 22022 2222

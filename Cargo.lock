@@ -6893,6 +6893,7 @@ dependencies = [
  "ocicrypt-rs",
  "p256 0.14.0",
  "p384 0.14.0",
+ "regorus",
  "reqwest 0.12.28",
  "rustls",
  "rustls-webpki",

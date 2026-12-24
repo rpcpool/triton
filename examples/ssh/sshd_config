@@ -1,0 +1,16 @@
+Port 2222
+ListenAddress 127.0.0.1
+PidFile /run/sshd.pid
+HostKey /run/ssh-host
+AuthorizedKeysFile /etc/ssh/guest.keys
+AllowUsers guest
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519
+HostKeyAlgorithms ssh-mldsa44-ed25519
+KexAlgorithms mlkem768x25519-sha256
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+DisableForwarding yes

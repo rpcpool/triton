@@ -1,0 +1,21 @@
+#!/bin/sh
+# Run in a directory controlled by the image, before sshd starts.
+set -eu
+umask 077
+export LC_ALL=C
+keys=${TRITON_SSH_AUTHORIZED_KEYS:?missing SSH public keys}
+unset TRITON_SSH_AUTHORIZED_KEYS
+[ "${#keys}" -le 29583 ] || exit 1
+stage=$(mktemp -d .seed.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+printf '%s\n' "$keys" > "$stage/keys"
+count=0
+while IFS= read -r line; do
+    count=$((count + 1))
+    [ "$count" -le 16 ] || exit 1
+    printf '%s\n' "$line" | grep -Eq '^ssh-mldsa44-ed25519 [A-Za-z0-9+/]{1828}$' || exit 1
+    printf '%s\n' "$line" > "$stage/key"
+    ssh-keygen -lf "$stage/key" >/dev/null 2>&1 || exit 1
+done < "$stage/keys"
+chmod 644 "$stage/keys"
+mv -fT "$stage/keys" guest.keys
