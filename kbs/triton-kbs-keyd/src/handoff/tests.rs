@@ -11,7 +11,7 @@ use p384::ecdsa::signature::Signer as _;
 use p384::ecdsa::{Signature, SigningKey};
 use p384::pkcs8::EncodePublicKey as _;
 use sha2::{Digest as _, Sha384};
-use triton_attest::authority::{self, Authority};
+use triton_attest::authority;
 use triton_attest::handoff::chain::Chain as Links;
 use triton_attest::testing::{self, ReportFields};
 use triton_attest::{BindingDoc, GenesisRecord};
@@ -191,7 +191,7 @@ struct Fixture {
 #[derive(Default)]
 struct Setup {
     release: Option<&'static str>,
-    pipeline_only: bool,
+    no_key: bool,
     floor: Option<Tcb>,
     min_release: Option<&'static str>,
     /// The sender's reports in place of [`FakeReports`].
@@ -236,7 +236,7 @@ fn fixture(setup: Setup) -> Fixture {
     let disk = Arc::new(Disk::blank(own.as_ref()));
     let booted = disk.boot(release, Blank::Genesis(Some("a"))).unwrap();
     let state = booted.contents.state().unwrap().clone();
-    let descriptor = if setup.pipeline_only {
+    let descriptor = if setup.no_key {
         authority::descriptor_with(None)
     } else {
         approval_descriptor(&approval_key())
@@ -271,7 +271,6 @@ fn fixture(setup: Setup) -> Fixture {
     }
     let build = Build {
         release: release.to_owned(),
-        known: vec![descriptor.clone()],
         descriptor,
         floors: vec![
             (Product::Milan, setup.floor.unwrap_or(ZERO_TCB)),
@@ -508,10 +507,10 @@ fn the_compiled_build_follows_the_key_file() {
     };
     assert_eq!((genoa(0x11), genoa(0xa0)), (88, 28));
     // Both states of the approval key constant are valid builds.
-    match authority::APPROVAL_KEY {
-        None => assert_eq!(build.descriptor.approval_key().unwrap(), None),
-        Some(_) => assert!(build.descriptor.approval_key().unwrap().is_some()),
-    }
+    assert_eq!(
+        build.descriptor.approval_key.is_some(),
+        authority::APPROVAL_KEY.is_some()
+    );
 }
 
 #[test]
@@ -603,13 +602,10 @@ fn an_upgrade_needs_the_approved_entry() {
 #[test]
 fn a_build_without_an_approval_key_refuses_every_upgrade() {
     let f = fixture(Setup {
-        pipeline_only: true,
+        no_key: true,
         ..Setup::default()
     });
-    assert_eq!(
-        f.sender.build.descriptor.require,
-        [Authority::SigstoreGithubRelease(authority::pipeline())]
-    );
+    assert_eq!(f.sender.build.descriptor.approval_key, None);
     // An entry that an approval key signed is still refused.
     let next = f.next();
     f.denied(&f.upgrade(&next).request, "no approval key");
@@ -1378,7 +1374,7 @@ fn an_accepted_grant_has_no_void() {
 #[test]
 fn a_build_without_an_approval_key_voids_nothing() {
     let f = fixture(Setup {
-        pipeline_only: true,
+        no_key: true,
         ..Setup::default()
     });
     let granted = f.grant(&f.same_build().request).unwrap();

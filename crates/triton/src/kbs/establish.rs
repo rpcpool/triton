@@ -82,8 +82,8 @@ pub(super) struct Ground {
     /// The URL and the key of the trust document, and the time.
     pub trust_url: String,
     pub trust_key: Option<trust::Key>,
-    /// The handoff authorities that this build knows.
-    pub authorities: Vec<Descriptor>,
+    /// The handoff authority of this build.
+    pub authority: Descriptor,
     pub now: u64,
     pub config: PathBuf,
 }
@@ -95,7 +95,7 @@ impl Ground {
             floor: triton_attest::tcb::floor,
             trust_url: domain::OFFICIAL.trust_url()?,
             trust_key: domain::OFFICIAL.key()?,
-            authorities: triton_attest::authority::known()?,
+            authority: triton_attest::authority::descriptor(),
             now: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_secs(),
@@ -123,12 +123,12 @@ fn release_failure(tag: &str) -> String {
 fn named_releases(
     genesis: &GenesisRecord,
     handoffs: &[u8],
-    authorities: &[Descriptor],
+    authority: &Descriptor,
 ) -> anyhow::Result<Vec<String>> {
     let chain = Chain::from_json(handoffs).context("parse the handoff chain")?;
     let mut tags = vec![genesis.doc.release.clone()];
     for release in chain
-        .approved_releases(&genesis.doc, authorities)
+        .approved_releases(&genesis.doc, authority)
         .context("check the approvals in the handoff chain")?
     {
         let tag = release.to_string();
@@ -145,13 +145,13 @@ fn named_releases(
 async fn accepted(
     session: &mut Session,
     only: &[String],
-    authorities: &[Descriptor],
+    authority: &Descriptor,
     net: &impl Net,
     advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<(Allowlist, GenesisRecord, [u8; 32])> {
     advance(Stage::ReleaseNames);
     let record = GenesisRecord::from_json(&session.genesis).context("parse the genesis record")?;
-    let tags = named_releases(&record, &session.handoffs, authorities)?;
+    let tags = named_releases(&record, &session.handoffs, authority)?;
     if let Some(tag) = tags.iter().find(|t| !only.is_empty() && !only.contains(t)) {
         bail!(
             "this KBS names the release {tag}, and --release accepts only {}",
@@ -275,7 +275,7 @@ async fn verify_target(
     let (releases, record, genesis_sums) = accepted(
         &mut session,
         &args.releases,
-        &ground.authorities,
+        &ground.authority,
         net,
         advance,
     )
@@ -303,7 +303,7 @@ async fn verify_target(
         kds.as_deref(),
         &policy,
         &ground.roots,
-        &ground.authorities,
+        &ground.authority,
         advance,
     )?;
     advance(Stage::SignedPolicy);
@@ -457,7 +457,7 @@ pub(super) mod tests {
             floor: |_| testing::TCB,
             trust_url: domain::OFFICIAL.trust_url().unwrap(),
             trust_key: Some(trust::tests::key()),
-            authorities: authority::known().unwrap(),
+            authority: authority::descriptor(),
             now: NOW,
             config: dir.join("config.toml"),
         }
@@ -506,7 +506,7 @@ pub(super) mod tests {
         only: &[String],
         net: &Fake,
     ) -> anyhow::Result<Allowlist> {
-        accepted(session, only, &known_with_approval(), net, &mut |_| {})
+        accepted(session, only, &approval().1, net, &mut |_| {})
             .await
             .map(|(releases, ..)| releases)
     }
@@ -816,7 +816,7 @@ pub(super) mod tests {
         assert_eq!(net.calls(), want);
     }
 
-    /// A test-only approval key, and the descriptor that requires it after the pipeline.
+    /// A test-only approval key, and the descriptor that names it.
     pub(crate) fn approval() -> (p384::ecdsa::SigningKey, Descriptor) {
         let key = p384::ecdsa::SigningKey::from_slice(&[7; 48]).unwrap();
         let der = key.verifying_key().to_public_key_der().unwrap();
@@ -1115,10 +1115,10 @@ pub(super) mod tests {
         }
     }
 
-    /// [`ground`] of a build that knows the authority of [`LiveKbs`].
+    /// [`ground`] of a build with the authority of [`LiveKbs`].
     pub(crate) fn live_ground(dir: &Path) -> Ground {
         Ground {
-            authorities: known_with_approval(),
+            authority: approval().1,
             ..ground(dir)
         }
     }
@@ -1310,11 +1310,11 @@ pub(super) mod tests {
         }
     }
 
-    /// Walks the chain of `u` with the releases in `releases` and the descriptors in `known`.
+    /// Walks the chain of `u` with the releases in `releases` for a build with the descriptor `own`.
     fn walk_upgraded(
         u: &Upgraded,
         releases: &Allowlist,
-        known: &[Descriptor],
+        own: &Descriptor,
     ) -> anyhow::Result<triton_attest::handoff::chain::End> {
         let policy = Policy {
             releases,
@@ -1323,38 +1323,20 @@ pub(super) mod tests {
             checkpoint: None,
         };
         let roots = testing::roots();
-        verify::walk(
-            &u.session,
-            &u.record.doc,
-            &u.genesis,
-            known,
-            &policy,
-            &roots,
-        )
-        .map(|(end, _)| end)
-    }
-
-    /// The descriptors that a build knows when its list of earlier ones holds [`approval`]'s.
-    fn known_with_approval() -> Vec<Descriptor> {
-        let json = String::from_utf8(approval().1.canonical_json().unwrap()).unwrap();
-        authority::known_with(&[&json]).unwrap()
+        verify::walk(&u.session, &u.record.doc, &u.genesis, own, &policy, &roots)
+            .map(|(end, _)| end)
     }
 
     #[tokio::test]
-    async fn an_upgrade_under_an_earlier_listed_descriptor_verifies() {
+    async fn an_upgrade_verifies_only_under_the_authority_of_this_build() {
         let mut u = upgraded();
         let net = Fake::with(u.session.clone(), &[(V1, 0x11), (V2, 0x22)]);
         let releases = accepted_fixture(&mut u.session, &[], &net).await.unwrap();
-        let known = known_with_approval();
-        assert_ne!(
-            known[0], known[1],
-            "the approval descriptor is not this build's own"
-        );
-        let end = walk_upgraded(&u, &releases, &known).unwrap();
+        let end = walk_upgraded(&u, &releases, &approval().1).unwrap();
         assert_eq!((end.release.as_str(), end.generation), (V2, 1));
         assert!(end.steps[0].upgrade);
-        // A build that knows only its own descriptor refuses the same upgrade.
-        let err = walk_upgraded(&u, &releases, &authority::known().unwrap()).unwrap_err();
+        // A build with another approval key refuses the same upgrade.
+        let err = walk_upgraded(&u, &releases, &authority::descriptor()).unwrap_err();
         assert!(
             format!("{err:#}").contains("unknown to this verifier"),
             "{err:#}"
@@ -1373,7 +1355,7 @@ pub(super) mod tests {
         );
         let live = releases.lookup(&[0x22; 48]).unwrap();
         assert_eq!(live.release, V2);
-        let end = walk_upgraded(&u, &releases, &known_with_approval()).unwrap();
+        let end = walk_upgraded(&u, &releases, &approval().1).unwrap();
         assert_eq!(end.measurement, "22".repeat(48));
         // The successor must have published the MEASUREMENT that the approved entry names.
         let mut other = upgraded();
@@ -1381,7 +1363,7 @@ pub(super) mod tests {
         let releases = accepted_fixture(&mut other.session, &[], &net)
             .await
             .unwrap();
-        let err = walk_upgraded(&other, &releases, &known_with_approval()).unwrap_err();
+        let err = walk_upgraded(&other, &releases, &approval().1).unwrap_err();
         assert!(
             format!("{err:#}").contains("the MEASUREMENT of the release"),
             "{err:#}"
@@ -1407,7 +1389,7 @@ pub(super) mod tests {
         let releases = accepted_fixture(&mut u.session, &[], &net).await.unwrap();
         let read: Vec<_> = named.iter().map(|(t, _)| format!("release {t}")).collect();
         assert_eq!(net.calls(), read);
-        let end = walk_upgraded(&u, &releases, &known_with_approval()).unwrap();
+        let end = walk_upgraded(&u, &releases, &approval().1).unwrap();
         assert_eq!(end.generation, u64::from(COUNT));
         assert_eq!(end.release, successor(COUNT - 1).0);
     }
@@ -1461,7 +1443,7 @@ pub(super) mod tests {
         })
         .await;
         assert!(
-            err.contains("record 1: the sender's handoff authority is unknown"),
+            err.contains("record 1: handoff authority: the sender's is unknown"),
             "{err}"
         );
         // It serves the chain of another genesis.
@@ -1504,7 +1486,7 @@ pub(super) mod tests {
         );
         let only = [V1.to_owned(), V2.to_owned()];
         let releases = accepted_fixture(&mut u.session, &only, &net).await.unwrap();
-        walk_upgraded(&u, &releases, &known_with_approval()).unwrap();
+        walk_upgraded(&u, &releases, &approval().1).unwrap();
     }
     /// A ground whose build names the test key, and a network that serves `signed`.
     fn with_trust(dir: &Path, signed: &trust::Signed) -> (Ground, Fake) {

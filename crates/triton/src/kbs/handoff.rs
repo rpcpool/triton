@@ -232,18 +232,11 @@ fn check_route(
         sender.checked.genesis_id
     );
     // The sender's build decides who approves its successor.
-    let mut authority = None;
-    for descriptor in &ground.authorities {
-        if hex::encode(descriptor.hash()?) == sender.authority {
-            authority = Some(descriptor);
-        }
-    }
-    let key = authority
-        .context("this triton build does not know the handoff authority of the sender")?
-        .approval_key()?
-        .context("the sender's build has no approval key, so it approves no successor")?;
+    let key = ground
+        .authority
+        .successor_key(&sender.authority, "triton build")?;
     entry
-        .verify_approval(&key.key()?, &approved.approval)
+        .verify_approval(&key, &approved.approval)
         .context("the approval of the entry")?;
     entry.check_measurements(&approved.release.measurements)?;
     check_succession(&sender.release, &entry.release, &sender.release)?;
@@ -1595,10 +1588,14 @@ mod tests {
         let mut bench = Bench::new().await;
         let (_, descriptor) = approval();
         let authority = hex::encode(descriptor.hash().unwrap());
-        bench.ground.authorities.push(descriptor);
         let kbs = establish::run_session(&series_a(), &bench.net, &bench.ground, &mut |_| {})
             .await
             .unwrap();
+        let mut full = establish::run_session(&series_a(), &bench.net, &bench.ground, &mut |_| {})
+            .await
+            .unwrap();
+        // From here on, this build and the sender have the test approval key.
+        bench.ground.authority = descriptor;
         let mut sender = Sender::of(&kbs, &bench.ground.roots).unwrap();
         sender.authority = authority.clone();
         let id = kbs.checked.genesis_id.clone();
@@ -1626,9 +1623,6 @@ mod tests {
         let good = |entry: &mut SuccessorEntry| entry.genesis_id = id.clone();
         let next = receiver(NEXT, V2);
         // The chain holds MAX_RECORDS moves, whatever the route.
-        let mut full = establish::run_session(&series_a(), &bench.net, &bench.ground, &mut |_| {})
-            .await
-            .unwrap();
         for (generation, ok) in [(MAX_RECORDS - 1, true), (MAX_RECORDS, false)] {
             full.checked.generation = generation as u64;
             let mut sender = Sender::of(&full, &bench.ground.roots).unwrap();
@@ -1713,7 +1707,7 @@ mod tests {
         let e = check_route(&sender, &next, Some(&good), &bench.ground, &floor).unwrap_err();
         assert!(
             e.to_string()
-                .contains("does not know the handoff authority")
+                .contains("handoff authority: the sender's is unknown to this triton build")
         );
     }
 }

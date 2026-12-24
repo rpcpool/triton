@@ -370,7 +370,7 @@ async fn scene(next: &Release, label: &str) -> Scene {
         },
         trust_url: "https://trust.test".into(),
         trust_key: Some(trust::tests::key()),
-        authorities: vec![descriptor_with(Some(key))],
+        authority: descriptor_with(Some(key)),
         now: trust::tests::NOW,
         config: dir.path().join("config.toml"),
     };

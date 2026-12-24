@@ -128,33 +128,21 @@ impl Link {
 }
 
 /// The entry of upgrade record `i`, once it names `genesis_id` and its approval verifies under
-/// `authority`, the handoff authority of the sender. `known` holds the descriptors to search.
+/// `authority`, the handoff authority of the sender. `own` is the descriptor of this build.
 fn approved_entry(
     i: usize,
     link: &Link,
     genesis_id: &str,
     authority: &str,
-    known: &[Descriptor],
+    own: &Descriptor,
 ) -> Result<SuccessorEntry> {
     let fail = |m: &str| bad(format!("record {i}: {m}"));
     let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
     if entry.genesis_id != genesis_id {
         return fail("the entry names another identity");
     }
-    let mut found = None;
-    for d in known {
-        if hex::encode(d.hash()?) == authority {
-            found = Some(d);
-        }
-    }
-    let Some(descriptor) = found else {
-        return fail("the sender's handoff authority is unknown to this verifier");
-    };
-    let Some(key) = descriptor.approval_key()? else {
-        return fail("the sender's handoff authority has no approval key");
-    };
-    entry
-        .verify_approval(&key.key()?, &link.approval)
+    let key = own.successor_key(authority, "verifier");
+    key.and_then(|key| entry.verify_approval(&key, &link.approval))
         .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
     Ok(entry)
 }
@@ -199,8 +187,8 @@ pub struct Walk<'a> {
     /// The guest policy of the genesis report. Holders before the first entry run under it.
     pub genesis_policy: GuestPolicy,
     pub roots: &'a Roots,
-    /// The authority descriptors that the client knows. An upgrade under another one fails.
-    pub authorities: &'a [Descriptor],
+    /// The authority descriptor of the client's build. An upgrade under another one fails.
+    pub authority: &'a Descriptor,
     /// What the signed files of a release publish, if the client has them.
     pub release: &'a dyn Fn(&str) -> Option<Measurements>,
     /// The client's policy for the sender and the receiver of each record, such as the TCB
@@ -233,7 +221,7 @@ pub struct End {
 impl Walk<'_> {
     /// Verifies every record from genesis: the links, both reports, the sender of each step,
     /// and the authority rule. A step to the sender's build needs no entry. Any other step
-    /// needs an entry that the sender's authority approved for a release that its pipeline signed.
+    /// needs an entry that the sender's authority approved, and the signed files of its release.
     pub fn verify(&self, chain: &Chain) -> Result<End> {
         let genesis_hash = self.genesis.hash()?;
         if chain.genesis != genesis_hash {
@@ -343,7 +331,7 @@ impl Walk<'_> {
     ) -> Result<GuestPolicy> {
         let fail = |m: &str| bad(format!("record {i}: {m}"));
         let genesis_id = &self.genesis.genesis_id;
-        let entry = approved_entry(i, link, genesis_id, authority, self.authorities)?;
+        let entry = approved_entry(i, link, genesis_id, authority, self.authority)?;
         if entry.release.as_str() != record.to.release {
             return fail("the entry names another release than the receiver");
         }
@@ -476,7 +464,7 @@ impl Chain {
     pub fn approved_releases(
         &self,
         genesis: &GenesisDoc,
-        authorities: &[Descriptor],
+        own: &Descriptor,
     ) -> Result<Vec<ReleaseTag>> {
         if self.genesis != genesis.hash()? {
             return bad("the chain starts at another genesis");
@@ -486,7 +474,7 @@ impl Chain {
         for (i, (link, record)) in self.records.iter().zip(self.linked()?).enumerate() {
             if !record.entry.is_empty() {
                 let id = &genesis.genesis_id;
-                releases.push(approved_entry(i, link, id, &authority, authorities)?.release);
+                releases.push(approved_entry(i, link, id, &authority, own)?.release);
             }
             authority = record.to.handoff_authority;
         }
@@ -826,7 +814,7 @@ mod tests {
             genesis_chip: testing::chip_id(),
             genesis_policy: GuestPolicy(parts.genesis_policy),
             roots: &testing::roots().and(testing::turin::roots()),
-            authorities: std::slice::from_ref(&descriptor),
+            authority: &descriptor,
             release: &|tag| (tag == "kbs-v0.2.0").then(|| signed.clone()),
             holder,
         }
@@ -927,7 +915,7 @@ mod tests {
             genesis_chip: testing::chip_id(),
             genesis_policy: GuestPolicy(genesis_policy),
             roots: &testing::roots(),
-            authorities: &[],
+            authority: &crate::authority::descriptor_with(None),
             release: &|_| None,
             holder: &|_| Ok(()),
         }

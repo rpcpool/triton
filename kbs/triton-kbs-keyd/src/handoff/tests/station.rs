@@ -23,7 +23,6 @@ impl Vm {
             build: Build {
                 release: release.to_owned(),
                 descriptor: f.build.descriptor.clone(),
-                known: f.build.known.clone(),
                 ..build
             },
             reports,
@@ -63,7 +62,6 @@ fn plain() -> Build {
     Build {
         release: String::new(),
         descriptor: authority::descriptor_with(None),
-        known: Vec::new(),
         floors: vec![(Product::Milan, ZERO_TCB), (Product::Turin, TURIN_ZERO_TCB)],
         predecessors: Vec::new(),
     }
@@ -221,7 +219,7 @@ fn an_identity_moves_with_all_of_its_data() {
     assert_eq!(same(&third.disk.data()), same(&data));
     assert_eq!((third.chain.generation, third.links.records.len()), (2, 2));
     settle(&new, &third);
-    let end = walk_end(&third, &third.links, &[], None).unwrap();
+    let end = walk_end(&third, &third.links, &f.build.descriptor, None).unwrap();
     assert_eq!((end.generation, end.head), (2, third.chain.head));
 }
 
@@ -311,16 +309,14 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
     settle(&f, &new);
     // A build that does not know the sender's authority has no chain to serve.
     let hash = f.genesis.hash().unwrap();
-    for known in [Vec::new(), vec![authority::descriptor_with(None)]] {
-        let approvers = chain::Approvers {
-            genesis: f.genesis.doc.handoff_authority.clone(),
-            known,
-        };
-        let state = new.disk.state();
-        let err = chain::load_chain(&new.disk.dir, &hash, &state, &roots(), &approvers);
-        let err = err.unwrap_err().to_string();
-        assert!(err.contains("unknown to this build"), "{err}");
-    }
+    let approvers = chain::Approvers {
+        genesis: f.genesis.doc.handoff_authority.clone(),
+        own: authority::descriptor_with(None),
+    };
+    let state = new.disk.state();
+    let err = chain::load_chain(&new.disk.dir, &hash, &state, &roots(), &approvers);
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("unknown to this build"), "{err}");
 }
 
 #[test]
@@ -345,12 +341,12 @@ fn the_same_build_moves_to_another_cpu_generation_and_back() {
         &Vm::new(&f, RELEASE, Arc::new(TurinReports(own)), plain()),
     );
     settle(&f, &new);
-    let end = walk_end(&f, &new.links, &[], None).unwrap();
+    let end = walk_end(&f, &new.links, &f.build.descriptor, None).unwrap();
     assert_eq!(end.chip_id, hex::encode(testing::turin::chip_id()));
     assert_eq!(end.measurement, hex::encode(own));
     assert!(!end.steps[0].upgrade);
     let back = moved(&new, &receiving(&new));
-    let end = walk_end(&f, &back.links, &[], None).unwrap();
+    let end = walk_end(&f, &back.links, &f.build.descriptor, None).unwrap();
     assert_eq!(end.chip_id, hex::encode(testing::chip_id()));
     assert_eq!(back.disk.data()["trustee/policy"], b"package policy");
 }
@@ -797,7 +793,7 @@ fn a_client_applies_its_policy_to_every_holder_in_the_chain() {
             genesis_chip: *genesis.chip_id(),
             genesis_policy: genesis.policy(),
             roots: &testing::roots(),
-            authorities: &[],
+            authority: &f.build.descriptor,
             release: &|_| None,
             holder,
         }
@@ -832,7 +828,7 @@ fn a_later_generation_needs_its_chain_on_the_data_area() {
     let hash = f.genesis.hash().unwrap();
     let approvers = chain::Approvers {
         genesis: f.genesis.doc.handoff_authority.clone(),
-        known: Vec::new(),
+        own: authority::descriptor_with(None),
     };
     let dir = &new.disk.dir;
     let load = |state: &State| chain::load_chain(dir, &hash, state, &roots(), &approvers);
@@ -1086,11 +1082,11 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
     assert_eq!(call(&old, "POST", VOID_PATH, json).await.0, 403);
 }
 
-/// A walk over the fixture's genesis that knows `authorities` and the signed files `signed`.
+/// A walk over the fixture's genesis of a client build with the descriptor `authority` and the signed files `signed`.
 fn walk_end(
     f: &Fixture,
     chain: &Records,
-    authorities: &[Descriptor],
+    authority: &Descriptor,
     signed: Option<(&str, Measurements)>,
 ) -> triton_attest::Result<triton_attest::handoff::chain::End> {
     let release = move |tag: &str| {
@@ -1106,7 +1102,7 @@ fn walk_end(
         genesis_chip: *genesis.chip_id(),
         genesis_policy: genesis.policy(),
         roots: &testing::roots().and(testing::turin::roots()),
-        authorities,
+        authority,
         release: &release,
         holder: &|_| Ok(()),
     }
@@ -1117,7 +1113,7 @@ fn walk_end(
 fn a_client_walks_a_same_build_chain() {
     let f = fixture(Setup::default());
     let new = moved(&f, &receiving(&f));
-    let end = walk_end(&f, &new.links, &[], None).unwrap();
+    let end = walk_end(&f, &new.links, &f.build.descriptor, None).unwrap();
     assert_eq!(end.generation, 1);
     assert_eq!(end.head, new.links.head().unwrap());
     assert_eq!(end.release, RELEASE);
@@ -1128,7 +1124,7 @@ fn a_client_walks_a_same_build_chain() {
         genesis: new.links.genesis,
         records: Vec::new(),
     };
-    let start = walk_end(&f, &empty, &[], None).unwrap();
+    let start = walk_end(&f, &empty, &f.build.descriptor, None).unwrap();
     assert_eq!((start.generation, start.head), (0, new.links.genesis));
 
     // A record whose receiver names another authority, signed for both reports.
@@ -1139,7 +1135,7 @@ fn a_client_walks_a_same_build_chain() {
         records: vec![resigned],
         ..new.links.clone()
     };
-    let err = walk_end(&f, &other, &[], None).unwrap_err();
+    let err = walk_end(&f, &other, &f.build.descriptor, None).unwrap_err();
     assert!(err.to_string().contains("another build"), "{err}");
     // A sender that is not the genesis instance.
     record = Record::from_canonical_json(&new.links.records[0].record).unwrap();
@@ -1149,14 +1145,14 @@ fn a_client_walks_a_same_build_chain() {
         records: vec![resign(&record)],
         ..new.links.clone()
     };
-    let err = walk_end(&f, &other, &[], None).unwrap_err();
+    let err = walk_end(&f, &other, &f.build.descriptor, None).unwrap_err();
     assert!(err.to_string().contains("not the instance"), "{err}");
     // The chain of another genesis.
     let foreign = Records {
         genesis: [5; 64],
         ..new.links.clone()
     };
-    assert!(walk_end(&f, &foreign, &[], None).is_err());
+    assert!(walk_end(&f, &foreign, &f.build.descriptor, None).is_err());
 }
 
 /// The link of `record` with both reports from the test chain over it.
@@ -1191,45 +1187,40 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
     };
     let signed = published(&successor);
     let good = || Some((NEXT, signed.clone()));
-    let end = walk_end(&f, &new.links, std::slice::from_ref(&descriptor), good()).unwrap();
+    let end = walk_end(&f, &new.links, &descriptor, good()).unwrap();
     assert!(end.steps[0].upgrade);
     assert_eq!(end.release, NEXT);
     assert_eq!(end.measurement, hex::encode(NEXT_MEASUREMENT));
 
-    let err = |chain: &Records, authorities: &[Descriptor], signed| {
-        walk_end(&f, chain, authorities, signed)
+    let err = |chain: &Records, authority: &Descriptor, signed| {
+        walk_end(&f, chain, authority, signed)
             .unwrap_err()
             .to_string()
     };
-    // An authority that this client does not know, or one without an approval key.
-    assert!(err(&new.links, &[], good()).contains("unknown"));
-    let pipeline_only = authority::descriptor_with(None);
-    assert!(err(&new.links, &[pipeline_only], good()).contains("unknown"));
+    // An authority that this client does not know.
+    let no_key = authority::descriptor_with(None);
+    assert!(err(&new.links, &no_key, good()).contains("unknown"));
     // The signed release: missing, or with another MEASUREMENT.
-    assert!(err(&new.links, std::slice::from_ref(&descriptor), None).contains("missing"));
+    assert!(err(&new.links, &descriptor, None).contains("missing"));
     let other = Measurements {
         measurements: vec![[0x33; 48]],
         ..signed.clone()
     };
     assert!(
-        err(
-            &new.links,
-            std::slice::from_ref(&descriptor),
-            Some((NEXT, other))
-        )
-        .contains("the MEASUREMENT of the release")
+        err(&new.links, &descriptor, Some((NEXT, other)))
+            .contains("the MEASUREMENT of the release")
     );
     // An approval by another key.
     let mut forged = new.links.clone();
     let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
     forged.records[0].approval = sign(&stranger, &successor);
-    assert!(err(&forged, std::slice::from_ref(&descriptor), good()).contains("does not verify"));
+    assert!(err(&forged, &descriptor, good()).contains("does not verify"));
     // An entry swapped out of the link.
     let mut swapped = new.links.clone();
     swapped.records[0].entry = super::successor(&f, NEXT, [0x33; 48])
         .canonical_json()
         .unwrap();
-    assert!(err(&swapped, std::slice::from_ref(&descriptor), good()).contains("another entry"));
+    assert!(err(&swapped, &descriptor, good()).contains("another entry"));
 
     // A chain whose record names `other`, approved and signed like the real one.
     let base = Record::from_canonical_json(&new.links.records[0].record).unwrap();
@@ -1260,12 +1251,7 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
     };
     let walked = |other: &SuccessorEntry, tag: &'static str| {
         let (chain, signed) = resigned(other);
-        walk_end(
-            &f,
-            &chain,
-            std::slice::from_ref(&descriptor),
-            Some((tag, signed)),
-        )
+        walk_end(&f, &chain, &descriptor, Some((tag, signed)))
     };
     // The helper makes a chain that verifies.
     walked(&successor, NEXT).unwrap();
