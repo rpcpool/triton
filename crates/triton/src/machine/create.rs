@@ -232,6 +232,22 @@ async fn run_in(
             )
         })?;
     let host_data = init.host_data_hex();
+    check_answer(&machine, &id, args.name.as_deref(), &host_data, &owner)?;
+    Ok(Created {
+        machine,
+        host_data,
+        dir,
+    })
+}
+
+/// Checks that the machine of the answer is the one that this create asked for.
+fn check_answer(
+    machine: &Machine,
+    id: &str,
+    name: Option<&str>,
+    host_data: &str,
+    owner: &str,
+) -> anyhow::Result<()> {
     if machine.id != id || machine.init_data_sha256 != host_data {
         bail!(
             "the scheduler answered machine {} with init-data sha256 {}, want {id} and {host_data}",
@@ -245,17 +261,13 @@ async fn run_in(
             machine.owner
         );
     }
-    if let Some(name) = args.name.filter(|n| *n != machine.name) {
+    if let Some(name) = name.filter(|n| *n != machine.name) {
         bail!(
             "the scheduler made machine {id} with the name {:?}, want {name:?}; delete it",
             machine.name
         );
     }
-    Ok(Created {
-        machine,
-        host_data,
-        dir,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -263,6 +275,46 @@ mod tests {
     use super::*;
     use crate::machine::accept::tests::Script;
     use crate::machine::api::mock;
+
+    #[test]
+    fn the_answer_must_carry_the_requested_name() {
+        let answer = |name: Option<&str>| -> Machine {
+            let mut m = serde_json::json!({
+                "id": "0123456789abcdef", "owner": "a", "status": "pending",
+                "init_data_sha256": "ab", "spec": {"image": "i", "vcpus": 1, "memory_mb": 512},
+            });
+            if let Some(name) = name {
+                m["name"] = name.into();
+            }
+            serde_json::from_value(m).unwrap()
+        };
+        let check = |answered, wanted| {
+            check_answer(&answer(answered), "0123456789abcdef", wanted, "ab", "a")
+        };
+        check(Some("web"), Some("web")).unwrap();
+        check(Some("m-0123456789abcdef"), None).unwrap();
+        check(None, None).unwrap();
+        // An API without machine names answers none.
+        for answered in [None, Some("db")] {
+            let err = check(answered, Some("web")).unwrap_err().to_string();
+            assert!(err.contains("machine 0123456789abcdef"), "{err}");
+            assert!(err.ends_with("want \"web\"; delete it"), "{err}");
+        }
+    }
+
+    #[test]
+    fn create_takes_a_name_and_refuses_a_bad_one() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let parse = |more: &[&str]| Cli::try_parse_from([&["t", "--image", "i"], more].concat());
+        assert_eq!(parse(&["--name", "web"]).unwrap().args.name.unwrap(), "web");
+        assert_eq!(parse(&[]).unwrap().args.name, None);
+        assert!(parse(&["--name", "Web"]).is_err());
+    }
 
     /// A stand-in for genpolicy that records each Pod it gets and makes no init-data.
     #[derive(Default)]
