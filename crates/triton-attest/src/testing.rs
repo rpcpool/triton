@@ -67,6 +67,15 @@ impl Default for ReportFields {
     }
 }
 
+/// The key of `test-approval-key.json`, for successor entries. Anyone can derive it.
+pub fn approval_key() -> p384::ecdsa::SigningKey {
+    let scalar = Sha384::digest(b"triton-attest test approval");
+    p384::ecdsa::SigningKey::from_slice(&scalar).expect("scalar below the group order")
+}
+
+/// `test-approval-key.json`, the form of `approval-key.json`.
+pub const APPROVAL_KEY_JSON: &str = include_str!("../tests/data/test-approval-key.json");
+
 /// The Turin test chain. Its VCEK has the key of the Milan one and an 8-byte hwID.
 pub mod turin {
     use super::*;
@@ -87,6 +96,17 @@ pub mod turin {
     /// Roots that hold only the Turin test chain.
     pub fn roots() -> Roots {
         Roots::unpinned(Product::Turin, ARK_PEM, ASK_PEM).expect("test chain")
+    }
+
+    /// The certificate table that a host with the Turin test chip passes.
+    pub fn cert_table() -> Vec<u8> {
+        let (ark, ask) = roots().chain_der(Product::Turin).expect("test chain");
+        crate::certtable::CertTable {
+            vcek: VCEK_DER.to_vec(),
+            ask,
+            ark,
+        }
+        .to_bytes()
     }
 
     /// The CHIP_ID of a report from the Turin test chip: the 8-byte hwID, then zeros.

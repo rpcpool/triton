@@ -483,10 +483,11 @@ mod link {
     use super::{Context, Served};
     use crate::{Error, Result};
 
-    /// What the key holder gives each front process: the bound listener, which it never accepts
+    /// What the key holder gives each front process: the bound listeners, which it never accepts
     /// on itself, and a new channel.
     pub struct Link {
-        listener: OwnedFd,
+        /// The public listener, then the handoff listener. A receiver has the second alone.
+        listeners: Vec<std::net::TcpListener>,
         served: Served,
     }
 
@@ -518,19 +519,25 @@ mod link {
         Ok(())
     }
 
+    fn listen(address: &str) -> Result<std::net::TcpListener> {
+        std::net::TcpListener::bind(address).map_err(|e| Error::Io(address.to_owned(), e))
+    }
+
     impl Link {
-        /// Binds the public listener. Only root binds port 443, so no service can take the port.
-        pub fn bind(address: &str, context: Arc<Context>) -> Result<Self> {
-            Self::bind_for(address, Served::Identity(context))
+        /// Binds the public and the handoff listener of an identity. Only root binds these
+        /// ports, so no service can take one.
+        pub fn bind(public: &str, handoff: &str, context: Arc<Context>) -> Result<Self> {
+            Ok(Self {
+                listeners: vec![listen(public)?, listen(handoff)?],
+                served: Served::Identity(context),
+            })
         }
 
-        /// [`Link::bind`] for an identity or for a receiver.
-        pub fn bind_for(address: &str, served: Served) -> Result<Self> {
-            let listener = std::net::TcpListener::bind(address)
-                .map_err(|e| Error::Io(address.to_owned(), e))?;
+        /// Binds the handoff listener of a receiver. A receiver has no public listener.
+        pub fn receiver(handoff: &str, reception: Arc<super::Reception>) -> Result<Self> {
             Ok(Self {
-                listener: listener.into(),
-                served,
+                listeners: vec![listen(handoff)?],
+                served: Served::Receive(reception),
             })
         }
 
@@ -539,43 +546,34 @@ mod link {
             matches!(self.served, Served::Receive(_))
         }
 
-        /// The same listener with another context, for the test boot's probe child.
+        /// The same listeners with another context, for the test boot's probe child.
         #[cfg(feature = "insecure-test-boot")]
         pub fn with_context(&self, context: Arc<Context>) -> Result<Self> {
-            let listener = self
-                .listener
-                .try_clone()
-                .map_err(|e| Error::Io("listener".into(), e))?;
+            let listeners = self.listeners.iter().map(|l| l.try_clone()).collect();
             Ok(Self {
-                listener,
+                listeners: io::Result::map_err(listeners, |e| Error::Io("listener".into(), e))?,
                 served: Served::Identity(context),
             })
         }
 
-        /// The address that the listener is bound to.
-        pub fn local_addr(&self) -> Result<std::net::SocketAddr> {
-            let io = |e| Error::Io("listener".into(), e);
-            let listener = self.listener.try_clone().map_err(io)?;
-            std::net::TcpListener::from(listener)
-                .local_addr()
-                .map_err(io)
+        /// The addresses of the listeners, in the order of the front's arguments.
+        pub fn local_addrs(&self) -> io::Result<Vec<std::net::SocketAddr>> {
+            self.listeners.iter().map(|l| l.local_addr()).collect()
         }
 
-        /// Makes a new channel and adds its front end and the listener to `command`, as the
-        /// last two arguments. Every other descriptor of the key holder closes at exec.
+        /// Makes a new channel and adds its front end and the listeners to `command`, as its
+        /// last arguments. Every other descriptor of the key holder closes at exec.
         pub fn attach(&self, command: &mut tokio::process::Command) -> io::Result<Attached> {
             let (ours, theirs) = pair()?;
-            let (channel, listener) = (theirs.as_raw_fd(), self.listener.as_raw_fd());
-            command.arg(channel.to_string()).arg(listener.to_string());
+            let mut fds = vec![theirs.as_raw_fd()];
+            fds.extend(self.listeners.iter().map(|l| l.as_raw_fd()));
+            command.args(fds.iter().map(ToString::to_string));
             if self.receives() {
                 command.arg(triton_kbs_ipc::RECEIVE_ARG);
             }
-            // SAFETY: the closure makes two fcntl calls and allocates nothing.
+            // SAFETY: the closure makes fcntl calls alone and allocates nothing.
             unsafe {
-                command.pre_exec(move || {
-                    inherit(channel)?;
-                    inherit(listener)
-                });
+                command.pre_exec(move || fds.iter().try_for_each(|fd| inherit(*fd)));
             }
             Ok(Attached {
                 theirs,

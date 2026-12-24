@@ -2,9 +2,14 @@
 //! the one place that sets it, and the build reads no other source. A file with an empty key
 //! makes a pipeline-only build: its sender refuses every upgrade handoff.
 
+#[cfg(not(feature = "insecure-test-authority"))]
+const FILE: &str = include_str!("approval-key.json");
+#[cfg(feature = "insecure-test-authority")]
+const FILE: &str = include_str!("../../tests/data/test-approval-key.json");
+
 /// The key ID with its version, and the unpadded base64url DER SubjectPublicKeyInfo of the
 /// ECDSA P-384 key. An offline approval key signs each successor entry with ES384.
-pub const APPROVAL_KEY: Option<(&str, &str)> = match parse(include_str!("approval-key.json")) {
+pub const APPROVAL_KEY: Option<(&str, &str)> = match parse(FILE) {
     Ok(key) => key,
     Err(why) => panic!("{}", why),
 };
@@ -177,8 +182,8 @@ mod tests {
             hex::encode(head.unwrap()),
             "3076301006072a8648ce3d020106052b8104002203620004"
         );
-        let committed = include_str!("approval-key.json");
-        assert_eq!(parse(committed), Ok(APPROVAL_KEY));
+        assert_eq!(parse(FILE), Ok(APPROVAL_KEY));
+        assert!(parse(include_str!("approval-key.json")).is_ok());
         let Some((kid, spki)) = APPROVAL_KEY else {
             return;
         };

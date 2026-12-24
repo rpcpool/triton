@@ -31,7 +31,7 @@ test "$(sed -n '/pname = "sev-snp-measure";/{n;s/^ *version = "\(.*\)";$/\1/p}' 
 wheel_sri=$(sed -n '/sev_snp_measure-/{n;s/^ *hash = "sha256-\(.*\)";$/\1/p}' "$nix_file")
 wheel_sha256=$(base64 -d <<<"$wheel_sri" | od -An -v -tx1 | tr -d ' \n')
 [[ $wheel_sha256 =~ ^[0-9a-f]{64}$ ]]
-types=$(jq -r '.launch.vcpu_types | join(" ")' "$m")
+vcpu_type=$(jq -r .launch.vcpu_type "$m")
 cmdline=$(cat "$assets/cmdline")
 
 measurements_table() {
@@ -96,13 +96,11 @@ python3 -m venv snp-measure && . snp-measure/bin/activate
 echo 'sev-snp-measure==$tool_version --hash=sha256:$wheel_sha256' > snp-measure.txt
 python3 -m pip install --require-hashes --no-deps -r snp-measure.txt
 python3 -m pip install cryptography
-for t in $types; do
-  sev-snp-measure --mode $mode --vcpus $vcpus --vcpu-type "\$t" --vmm-type $vmm --guest-features $features \\
-    --ovmf OVMF.fd --kernel bzImage --initrd initrd.cpio --append "\$(cat cmdline)" --output-format hex
-done
+sev-snp-measure --mode $mode --vcpus $vcpus --vcpu-type $vcpu_type --vmm-type $vmm --guest-features $features \\
+  --ovmf OVMF.fd --kernel bzImage --initrd initrd.cpio --append "\$(cat cmdline)" --output-format hex
 \`\`\`
 
-Each value must match \`measurements.json\` and the \`MEASUREMENT\` in a report from the running KBS.
+The value must match \`measurements.json\` and the \`MEASUREMENT\` in a report from the running KBS.
 
 $(measurements_table)
 
@@ -140,7 +138,7 @@ EOF
 cat > "$notes" <<EOF
 Confidential KBS image $tag, built twice from source on clean runners with identical results. Unmodified nixpkgs packages can come from the NixOS binary cache; \`VERIFY.md\` describes a full rebuild.
 
-## Launch measurements
+## Launch measurement
 
 $vcpus vCPUs, \`$tool\`.
 

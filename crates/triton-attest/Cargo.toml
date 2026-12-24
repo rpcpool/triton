@@ -9,6 +9,8 @@ version = "0.1.0"
 [features]
 # A fake AMD chain and report signer for tests. Never enable it in a release build.
 testing = []
+# Replaces the approval key of the build with a public test key. Test images only.
+insecure-test-authority = ["testing"]
 # The launch MEASUREMENT from the image files. It reads files; build and check tools enable it.
 measure = []
 

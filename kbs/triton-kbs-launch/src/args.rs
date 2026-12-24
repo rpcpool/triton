@@ -9,6 +9,7 @@ use triton_attest::{Product, Tcb};
 
 use crate::cache::Want;
 use crate::platform::{parse_product, tcb_prefix};
+use crate::qemu::Role;
 
 pub const DEFAULT_CACHE: &str = "/var/cache/triton-kbs-launch";
 /// Guest chips when no `--guest-chip` is given, separated by commas or white space.
@@ -25,9 +26,16 @@ run options:
   --series LABEL       the series label, such as a; default $TRITON_KBS_SERIES. A blank disk
                        needs it: genesis binds it for good. On a later boot it is only
                        compared with the series of the disk.
+  --adopt FILE         finish a handoff: boot the copy of the sender's data disk with the
+                       adoption file that `triton kbs handoff` wrote
+  --receive            start a handoff receiver. It has no data disk and holds no identity. It
+                       powers off after it accepted one.
   --memory MIB         guest memory; default 2048
-  --host-port PORT     the host port forwarded to the guest listener; default 443
-  --bind ADDR          the IPv4 address for the forwarded port; default all
+  --host-port PORT     the host port forwarded to the public listener; default 443
+  --bind ADDR          the IPv4 address for --host-port; default all. A receiver has no public
+                       listener and ignores both.
+  --handoff-port PORT  the port on 127.0.0.1 forwarded to the handoff listener; default 444.
+                       No option binds it to another address.
   --qemu PATH          default qemu-system-x86_64
   --tcb-interval SECS  seconds between REPORTED_TCB checks; default 300
   --dry-run            print the QEMU command and exit
@@ -64,10 +72,11 @@ pub struct Common {
 pub struct Run {
     pub common: Common,
     pub image: PathBuf,
-    pub disk: Option<PathBuf>,
+    pub role: Role,
     pub series: Option<String>,
     pub memory: u32,
     pub host_port: u16,
+    pub handoff_port: u16,
     pub bind: Option<Ipv4Addr>,
     pub qemu: String,
     pub tcb_interval: Duration,
@@ -166,12 +175,15 @@ impl Flags {
 }
 
 const COMMON: [(&str, bool); 3] = [("cache", true), ("device", true), ("product", true)];
-const RUN: [(&str, bool); 9] = [
+const RUN: [(&str, bool); 12] = [
     ("image", true),
     ("disk", true),
+    ("adopt", true),
+    ("receive", false),
     ("series", true),
     ("memory", true),
     ("host-port", true),
+    ("handoff-port", true),
     ("bind", true),
     ("qemu", true),
     ("tcb-interval", true),
@@ -194,12 +206,32 @@ fn common(f: &Flags) -> Result<Common, Usage> {
     })
 }
 
-/// The data disk: `--disk`, else `$TRITON_KBS_DISK`.
-pub fn disk(f: &Flags) -> Option<PathBuf> {
-    f.get("disk")
+/// The role of the VM: `--receive`, else the data disk with an optional `--adopt`. The disk is
+/// `--disk`, else `$TRITON_KBS_DISK`. A receiver ignores the environment and refuses the flags.
+pub fn role(f: &Flags) -> Result<Role, Usage> {
+    role_from(f, std::env::var_os("TRITON_KBS_DISK").map(PathBuf::from))
+}
+
+fn role_from(f: &Flags, env: Option<PathBuf>) -> Result<Role, Usage> {
+    if f.has("receive") {
+        if let Some(flag) = ["disk", "adopt"].into_iter().find(|n| f.has(n)) {
+            return Err(Usage::Bad(format!(
+                "--receive takes no --{flag}: a receiver has no data disk"
+            )));
+        }
+        return Ok(Role::Receive);
+    }
+    let disk = f
+        .get("disk")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("TRITON_KBS_DISK").map(PathBuf::from))
+        .or(env)
         .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| Usage::Bad("no data disk: pass --disk or set TRITON_KBS_DISK".into()))?;
+    let adopt = f.get("adopt").map(PathBuf::from);
+    if adopt.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
+        return Err(Usage::Bad("--adopt needs a file".into()));
+    }
+    Ok(Role::Hold { disk, adopt })
 }
 
 /// The series label: `--series`, else `$TRITON_KBS_SERIES`. A malformed label is a usage error.
@@ -301,24 +333,25 @@ pub fn guest_chips(flags: &[String], env: Option<&str>) -> Result<Vec<Want>, Usa
     Ok(out)
 }
 
-/// Splits the repeatable `--guest-chip` values from the other arguments.
-fn take_guest_chips(args: &[String]) -> Result<(Vec<String>, Vec<String>), Usage> {
-    let (mut chips, mut rest) = (Vec::new(), Vec::new());
+/// Splits the values of the repeatable flag `--name` from the other arguments.
+pub fn take_repeated(args: &[String], name: &str) -> Result<(Vec<String>, Vec<String>), Usage> {
+    let flag = format!("--{name}");
+    let (mut values, mut rest) = (Vec::new(), Vec::new());
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if arg == "--guest-chip" {
-            chips.push(
+        if *arg == flag {
+            values.push(
                 it.next()
                     .cloned()
-                    .ok_or_else(|| Usage::Bad("--guest-chip needs a value".into()))?,
+                    .ok_or_else(|| Usage::Bad(format!("{flag} needs a value")))?,
             );
-        } else if let Some(v) = arg.strip_prefix("--guest-chip=") {
-            chips.push(v.to_owned());
+        } else if let Some(v) = arg.strip_prefix(&flag).and_then(|r| r.strip_prefix('=')) {
+            values.push(v.to_owned());
         } else {
             rest.push(arg.clone());
         }
     }
-    Ok((chips, rest))
+    Ok((values, rest))
 }
 
 pub fn parse(args: &[String]) -> Result<Command, Usage> {
@@ -345,7 +378,7 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
         "certs" => Ok(Command::Certs(common(&flags(rest, &COMMON)?)?)),
         "run" => {
             let spec: Vec<_> = RUN.iter().chain(COMMON.iter()).copied().collect();
-            let (chips, rest) = take_guest_chips(rest)?;
+            let (chips, rest) = take_repeated(rest, "guest-chip")?;
             let f = flags(&rest, &spec)?;
             let env = std::env::var(GUEST_CHIPS_ENV).ok();
             let secs: f64 = f.number("tcb-interval", 300.0)?;
@@ -355,10 +388,11 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
             Ok(Command::Run(Run {
                 common: common(&f)?,
                 image: f.required("image")?.into(),
-                disk: disk(&f),
+                role: role(&f)?,
                 series: series(&f)?,
                 memory: f.number("memory", 2048)?,
                 host_port: f.number("host-port", 443)?,
+                handoff_port: f.number("handoff-port", 444)?,
                 bind: f.bind()?,
                 qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
                 tcb_interval: Duration::from_secs_f64(secs),
@@ -385,14 +419,15 @@ mod tests {
             panic!()
         };
         assert_eq!(r.image, PathBuf::from("/i"));
-        assert_eq!(r.disk, Some("/d".into()));
+        assert_eq!(r.role, hold("/d", None));
         assert_eq!((r.memory, r.host_port, r.bind), (2048, 443, None));
+        assert_eq!(r.handoff_port, 444);
         assert_eq!(r.tcb_interval, Duration::from_secs(300));
         assert_eq!(r.common.product, Some(Product::Milan));
         assert_eq!(r.common.device, PathBuf::from("/dev/sev"));
         assert!(!r.dry_run);
         let Command::Run(r) = parse(&args(
-            "run --image=/i --bind 127.0.0.1 --host-port 8443 --tcb-interval 0.5 --dry-run",
+            "run --image=/i --disk /d --bind 127.0.0.1 --host-port 8443 --tcb-interval 0.5 --dry-run",
         ))
         .unwrap() else {
             panic!()
@@ -403,9 +438,36 @@ mod tests {
         assert!(r.dry_run);
     }
 
+    fn hold(disk: &str, adopt: Option<&str>) -> Role {
+        Role::Hold {
+            disk: disk.into(),
+            adopt: adopt.map(PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn the_role_comes_from_the_flags_then_the_environment() {
+        let role = |s: &str, env: Option<&str>| {
+            let spec = [("disk", true), ("adopt", true), ("receive", false)];
+            role_from(&flags(&args(s), &spec).unwrap(), env.map(PathBuf::from))
+        };
+        assert_eq!(role("", Some("/e")).unwrap(), hold("/e", None));
+        assert_eq!(role("--disk /d", Some("/e")).unwrap(), hold("/d", None));
+        assert_eq!(
+            role("--adopt /a", Some("/e")).unwrap(),
+            hold("/e", Some("/a"))
+        );
+        // A receiver on a host whose environment names the disk of a holder leaves it alone.
+        assert_eq!(role("--receive", Some("/e")).unwrap(), Role::Receive);
+        for bad in ["", "--adopt /a", "--receive --disk /d"] {
+            assert!(role(bad, None).is_err(), "{bad}");
+        }
+        assert!(role("", Some("")).is_err());
+    }
+
     #[test]
     fn the_series_label_comes_from_the_flag_then_the_environment() {
-        let Command::Run(r) = parse(&args("run --image /i --series b2")).unwrap() else {
+        let Command::Run(r) = parse(&args("run --image /i --disk /d --series b2")).unwrap() else {
             panic!()
         };
         assert_eq!(r.series.as_deref(), Some("b2"));
@@ -430,19 +492,24 @@ mod tests {
     #[test]
     fn bad_usage_fails() {
         for bad in [
-            "run --image /i --certs /x",
-            "run --image /i --series A",
-            "run --image /i --series a-b",
-            "run --image /i --series a,string=b",
-            "run --image /i --series a23456789",
-            "run --image /i --series",
-            "run --image /i --series=",
+            "run --image /i --disk /d --certs /x",
+            "run --image /i --disk /d --series A",
+            "run --image /i --disk /d --series a-b",
+            "run --image /i --disk /d --series a,string=b",
+            "run --image /i --disk /d --series a23456789",
+            "run --image /i --disk /d --series",
+            "run --image /i --disk /d --series=",
             "run --disk /d",
-            "run --image /i --image /j",
-            "run --image /i --memory lots",
-            "run --image /i --bind ::1",
-            "run --image /i --tcb-interval 0",
-            "run --image /i --product Rome",
+            "run --image /i --disk=",
+            "run --image /i --receive --disk /d",
+            "run --image /i --receive --adopt /a",
+            "run --image /i --receive=yes",
+            "run --image /i --disk /d --adopt=",
+            "run --image /i --disk /d --image /j",
+            "run --image /i --disk /d --memory lots",
+            "run --image /i --disk /d --bind ::1",
+            "run --image /i --disk /d --tcb-interval 0",
+            "run --image /i --disk /d --product Rome",
             "run --image",
             "frob",
             "blob --vcek a --ask b",
@@ -464,7 +531,7 @@ mod tests {
             "1e550a8ee5cf9f4d"
         );
         let Command::Run(r) = parse(&args(&format!(
-            "run --image /i --guest-chip {} --guest-chip={turin}",
+            "run --image /i --disk /d --guest-chip {} --guest-chip={turin}",
             genoa()
         )))
         .unwrap() else {
@@ -526,7 +593,7 @@ mod tests {
         assert!(matches!(guest_chips(&many, None), Err(Usage::Bad(_))));
         assert!(guest_chips(&many[..16], None).is_ok());
         assert!(matches!(
-            parse(&args("run --image /i --guest-chip")),
+            parse(&args("run --image /i --disk /d --guest-chip")),
             Err(Usage::Bad(_))
         ));
     }

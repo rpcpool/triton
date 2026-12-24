@@ -1,6 +1,6 @@
 //! The handoff sender: it moves the identity to another attested KBS VM. It checks the
-//! receiver's evidence and, for another build, the successor entry and both of its signatures.
-//! It raises the sealed grant counter, and only then seals the state to the receiver's key.
+//! receiver's evidence and, for another release, the successor entry and its approval. It raises
+//! the sealed grant counter, and only then seals the state to the receiver's key.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,19 +8,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use p384::pkcs8::DecodePublicKey as _;
-use sha2::{Digest as _, Sha256};
 use triton_attest::authority::Descriptor;
 use triton_attest::handoff::{
     Offer, Record, RecordFrom, RecordTo, ReleaseTag, SEAL_INFO, SuccessorEntry, check_succession,
-    product_key,
 };
 use triton_attest::predecessors::Predecessors;
 use triton_attest::{
     Allowlist, AllowlistEntry, Cpu, Expectations, GuestPolicy, Product, Report, Roots, Tcb, Vcek,
     verify_with_roots,
 };
-use triton_kbs_ipc::relverify::{Question, Verdict};
-use triton_kbs_ipc::{Grant, MAX_MEASUREMENTS, NONCE_LEN};
+use triton_kbs_ipc::{Grant, NONCE_LEN};
 
 use crate::front::Bucket;
 use crate::seal::{Identity, State};
@@ -30,8 +27,6 @@ use crate::{Error, Result};
 pub mod adopt;
 pub mod hpke;
 pub mod receive;
-#[cfg(target_os = "linux")]
-pub mod relverify;
 
 /// The format version of the sealed payload: this byte, then [`State::encode`].
 pub const PAYLOAD_VERSION: u8 = 1;
@@ -39,62 +34,18 @@ pub const PAYLOAD_VERSION: u8 = 1;
 pub const MAX_NONCES: usize = 64;
 /// The shortest time between two grants.
 pub const GRANT_INTERVAL: Duration = Duration::from_secs(120);
-/// A grant request must carry every `measurements.json` that a build may publish.
-const _: () = assert!(MAX_MEASUREMENTS == triton_attest::release::MAX_MEASUREMENTS_LEN);
-
-/// The chips that may hold the identity under this build with no signature, by product.
-/// `kbs/handoff/chips.json` lists them: `{"chips":{"<product>":["<128 hex>",..]},"v":1}`.
-const CHIPS_JSON: &str = include_str!("../../handoff/chips.json");
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChipsFile {
-    chips: std::collections::BTreeMap<String, Vec<String>>,
-    v: u32,
-}
-
-/// Parses a chip list file. A product may appear once, and a chip once per product.
-pub fn parse_chips(json: &str) -> Result<Vec<(Product, [u8; 64])>> {
-    let bad = |m: &str| Error::Config(format!("chip list: {m}"));
-    let file: ChipsFile = serde_json::from_str(json).map_err(|e| bad(&e.to_string()))?;
-    if file.v != 1 {
-        return Err(bad("unknown version"));
-    }
-    let mut chips = Vec::new();
-    for (key, list) in &file.chips {
-        let product = Product::ALL
-            .into_iter()
-            .find(|p| product_key(*p) == key)
-            .ok_or_else(|| bad("unknown product"))?;
-        for hex_chip in list {
-            let mut chip = [0u8; 64];
-            let lower = hex_chip
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !lower || hex::decode_to_slice(hex_chip, &mut chip).is_err() {
-                return Err(bad("a chip is not 128 lowercase hex characters"));
-            }
-            if chips.contains(&(product, chip)) {
-                return Err(bad("a chip repeats"));
-            }
-            chips.push((product, chip));
-        }
-    }
-    Ok(chips)
-}
 
 /// The releases that may send the identity to this build, as [`Predecessors`] reads them.
 const PREDECESSORS_JSON: &str = include_str!("../../handoff/predecessors.json");
 
-/// What the build compiles into its sender and its receiver: its tag, its authority, its chip
-/// list, its TCB floors and its predecessors.
+/// What the build compiles into its sender and its receiver: its tag, its authority, its TCB
+/// floors and its predecessors.
 #[derive(Debug, Clone)]
 pub struct Build {
     pub release: String,
     pub descriptor: Descriptor,
-    pub chips: Vec<(Product, [u8; 64])>,
     pub floors: Vec<(Product, Tcb)>,
-    pub predecessors: Vec<(Product, [u8; 48])>,
+    pub predecessors: Vec<[u8; 48]>,
 }
 
 impl Build {
@@ -105,9 +56,8 @@ impl Build {
         Ok(Self {
             release: release.to_owned(),
             descriptor,
-            chips: parse_chips(CHIPS_JSON)?,
             floors: triton_attest::tcb::FLOORS.to_vec(),
-            predecessors: Predecessors::parse(PREDECESSORS_JSON)?.measurements()?,
+            predecessors: Predecessors::parse(PREDECESSORS_JSON)?.measurements(),
         })
     }
 
@@ -129,7 +79,6 @@ impl Build {
 #[derive(Debug, Clone)]
 pub struct Me {
     pub identity: Identity,
-    pub product: Product,
     pub chip_id: [u8; 64],
     pub genesis_id: String,
     pub genesis_hash: [u8; 64],
@@ -138,7 +87,7 @@ pub struct Me {
 }
 
 impl Me {
-    /// Reads the identity, the product and the chip from a fresh report of this VM.
+    /// Reads the identity and the chip from a fresh report of this VM.
     pub fn from_report(
         reports: &dyn ReportSource,
         roots: &Roots,
@@ -154,7 +103,6 @@ impl Me {
         report.check_matches_vcek(&vcek, product)?;
         Ok(Self {
             identity: Identity::from_report(&evidence.report)?,
-            product,
             chip_id: *report.chip_id(),
             genesis_id: genesis_id.to_owned(),
             genesis_hash,
@@ -224,12 +172,6 @@ where
     fn hold_landed(&self, landed: &Held) -> Result<()> {
         crate::boot::hold_landed(&*self.disk, &*self.psp, &self.me, &self.min_tcb, landed)
     }
-}
-
-/// Asks the release verifier one question frame and returns its raw answer frame. The sender
-/// parses the answer and trusts no part of it that it can check itself.
-pub trait ReleaseVerifier: Send + Sync {
-    fn ask(&self, question: &[u8]) -> Result<Vec<u8>>;
 }
 
 /// The chain position that the binding doc publishes. The sender raises `grants`.
@@ -314,7 +256,6 @@ pub struct Sender {
     sealed: Arc<dyn Sealed>,
     reports: Arc<dyn ReportSource>,
     roots: Roots,
-    verifier: Arc<dyn ReleaseVerifier>,
     chain: Arc<Chain>,
     live: Mutex<Live>,
     /// Held for the length of one grant.
@@ -322,19 +263,13 @@ pub struct Sender {
 }
 
 /// What the receiver's evidence must show.
-struct Accept<'a> {
-    release: &'a str,
+struct Accept {
+    release: String,
     measurement: [u8; 48],
     policy: GuestPolicy,
     min_tcb: Tcb,
     /// The successor entry hash, or empty for the sender's own build.
     entry: String,
-}
-
-/// The upgrade fields of a request after the checks that need no evidence.
-struct Upgrade<'a> {
-    entry: SuccessorEntry,
-    grant: &'a Grant,
 }
 
 impl Sender {
@@ -347,7 +282,6 @@ impl Sender {
         sealed: Arc<dyn Sealed>,
         reports: Arc<dyn ReportSource>,
         roots: Roots,
-        verifier: Arc<dyn ReleaseVerifier>,
     ) -> Result<(Arc<Self>, Arc<Chain>)> {
         let genesis_hash = record.hash()?;
         let me = Me::from_report(
@@ -358,7 +292,7 @@ impl Sender {
             &state.min_release,
         )?;
         let chain = Arc::new(Chain::of(state, &genesis_hash));
-        let sender = Self::new(build, me, sealed, reports, roots, verifier, chain.clone());
+        let sender = Self::new(build, me, sealed, reports, roots, chain.clone());
         Ok((Arc::new(sender), chain))
     }
 
@@ -368,7 +302,6 @@ impl Sender {
         sealed: Arc<dyn Sealed>,
         reports: Arc<dyn ReportSource>,
         roots: Roots,
-        verifier: Arc<dyn ReleaseVerifier>,
         chain: Arc<Chain>,
     ) -> Self {
         Self {
@@ -377,7 +310,6 @@ impl Sender {
             sealed,
             reports,
             roots,
-            verifier,
             chain,
             live: Mutex::new(Live {
                 nonces: VecDeque::new(),
@@ -437,26 +369,23 @@ impl Sender {
         let receiver_key = p384::PublicKey::from_public_key_der(&offer.hpke_spki().map_err(deny)?)
             .map_err(|_| deny("the offer key is not a P-384 public key"))?;
 
-        let upgrade = if request.is_upgrade() {
-            Some(self.check_entry(request)?)
-        } else {
-            None
-        };
         let vcek = Vcek::from_der(&request.vcek).map_err(deny)?;
         let product = vcek.chain_to(&self.roots).map_err(deny)?;
         // `check_evidence` verifies the signature of this report before it uses the floor.
         let cpu = Report::from_bytes(&request.report).map_err(deny)?.cpu();
-        let floor = self.build.floor(product, cpu)?;
-        let accept = match &upgrade {
-            Some(upgrade) => {
-                self.accept_successor(&upgrade.entry, &offer, product, &vcek, floor)?
-            }
-            None => self.accept_own_build(&offer, product, &vcek, floor)?,
+        let min_tcb = self.build.floor(product, cpu)?;
+        let accept = if request.is_upgrade() {
+            self.accept_successor(request, min_tcb)?
+        } else {
+            self.accept_own_build(&offer, min_tcb)?
         };
-        let to = self.check_evidence(request, &offer, &accept)?;
-        if let Some(upgrade) = &upgrade {
-            self.check_pipeline(upgrade)?;
+        if offer.release != accept.release {
+            return denied(format!(
+                "the offer names {}, and this handoff goes to {}",
+                offer.release, accept.release
+            ));
         }
+        let to = self.check_evidence(request, &offer, &accept)?;
 
         {
             let mut live = self.live.lock().map_err(failed)?;
@@ -506,8 +435,13 @@ impl Sender {
         self.chain.grants.load(Ordering::SeqCst)
     }
 
-    /// The entry form, the approval signature, the release files and the order rule.
-    fn check_entry<'a>(&self, request: &'a Grant) -> std::result::Result<Upgrade<'a>, Refused> {
+    /// What a receiver must show under the entry of `request`: the MEASUREMENT and the policy
+    /// that the approval key signed for this identity, in a newer release.
+    fn accept_successor(
+        &self,
+        request: &Grant,
+        min_tcb: Tcb,
+    ) -> std::result::Result<Accept, Refused> {
         // A build without an approval key authorises no successor at all.
         let Some(approval_key) = self.build.descriptor.approval_key().map_err(deny)? else {
             return denied("this build has no approval key and grants only to its own build");
@@ -520,100 +454,35 @@ impl Sender {
         entry
             .verify_approval(&key, &request.approval)
             .map_err(deny)?;
-        if <[u8; 32]>::from(Sha256::digest(&request.sums)) != entry.sums_sha256 {
-            return denied("SHA256SUMS does not have the hash that the entry names");
-        }
-        let published =
-            triton_attest::release::listed_measurements(&request.sums, &request.measurements)
-                .map_err(deny)?;
-        entry.check_measurements(&published).map_err(deny)?;
-
         let own = ReleaseTag::parse(&self.build.release).map_err(deny)?;
-        let own_build = entry
-            .product(self.me.product)
-            .is_some_and(|p| p.measurement == self.me.identity.measurement);
-        let floor = ReleaseTag::parse(&self.me.min_release).map_err(deny)?;
-        check_succession(&own, &entry.release, own_build, &floor).map_err(deny)?;
-        Ok(Upgrade {
-            entry,
-            grant: request,
+        let lowest = ReleaseTag::parse(&self.me.min_release).map_err(deny)?;
+        check_succession(&own, &entry.release, &lowest).map_err(deny)?;
+        Ok(Accept {
+            release: entry.release.as_str().to_owned(),
+            measurement: entry.measurement,
+            policy: entry.policy,
+            min_tcb,
+            entry: hex::encode(entry.hash().map_err(deny)?),
         })
     }
 
-    /// What a receiver of the sender's own build must show: this MEASUREMENT on a compiled chip.
+    /// What a receiver of the sender's own build must show: this MEASUREMENT, this policy and
+    /// this authority, on any chip at or above the compiled TCB floor of its CPU.
     fn accept_own_build(
         &self,
         offer: &Offer,
-        product: Product,
-        vcek: &Vcek,
         min_tcb: Tcb,
-    ) -> std::result::Result<Accept<'_>, Refused> {
-        let chip = vcek.chip_id(product).map_err(deny)?;
-        let compiled = self
-            .build
-            .chips
-            .iter()
-            .any(|(p, c)| *p == product && *c == chip);
-        let own = product == self.me.product && chip == self.me.chip_id;
-        if !compiled && !own {
-            return denied("the chip is not in the chip list of this build");
-        }
-        if offer.release != self.build.release {
-            return denied("the offer names another release and carries no entry");
-        }
+    ) -> std::result::Result<Accept, Refused> {
         let authority = hex::encode(self.build.descriptor.hash().map_err(deny)?);
         if offer.handoff_authority != authority {
             return denied("the offer names another handoff authority than this build");
         }
         Ok(Accept {
-            release: &self.build.release,
+            release: self.build.release.clone(),
             measurement: self.me.identity.measurement,
             policy: GuestPolicy(self.me.identity.policy),
             min_tcb,
             entry: String::new(),
-        })
-    }
-
-    /// What a receiver must show under `entry`: the entry's MEASUREMENT for its product on one
-    /// of the entry's chips, at or above the higher of the two TCB floors.
-    fn accept_successor<'a>(
-        &self,
-        entry: &'a SuccessorEntry,
-        offer: &Offer,
-        product: Product,
-        vcek: &Vcek,
-        compiled: Tcb,
-    ) -> std::result::Result<Accept<'a>, Refused> {
-        let Some(named) = entry.product(product) else {
-            return denied(format!("the entry has no MEASUREMENT for {product}"));
-        };
-        if !named.chips.contains(&vcek.chip_id(product).map_err(deny)?) {
-            return denied("the chip is not in the entry");
-        }
-        // The receiver and every verifier need the sender's chip in the entry too.
-        let mine = entry.product(self.me.product);
-        if !mine.is_some_and(|p| p.chips.contains(&self.me.chip_id)) {
-            return denied("the entry does not name this chip, the sender");
-        }
-        let Some(entry_floor) = named.min_tcb else {
-            return denied("the entry has no TCB floor for the chip");
-        };
-        if offer.release != entry.release.as_str() {
-            return denied("the offer and the entry name different releases");
-        }
-        let higher = |a: u8, b: u8| a.max(b);
-        Ok(Accept {
-            release: entry.release.as_str(),
-            measurement: named.measurement,
-            policy: entry.policy,
-            min_tcb: Tcb {
-                bootloader: higher(compiled.bootloader, entry_floor.bootloader),
-                tee: higher(compiled.tee, entry_floor.tee),
-                snp: higher(compiled.snp, entry_floor.snp),
-                microcode: higher(compiled.microcode, entry_floor.microcode),
-                fmc: compiled.fmc.max(entry_floor.fmc),
-            },
-            entry: hex::encode(entry.hash().map_err(deny)?),
         })
     }
 
@@ -623,12 +492,12 @@ impl Sender {
         &self,
         request: &Grant,
         offer: &Offer,
-        accept: &Accept<'_>,
+        accept: &Accept,
     ) -> std::result::Result<RecordTo, Refused> {
         let allowlist = Allowlist {
             version: 1,
             releases: vec![AllowlistEntry {
-                release: accept.release.to_owned(),
+                release: accept.release.clone(),
                 measurement: accept.measurement,
                 policy: accept.policy,
             }],
@@ -656,49 +525,8 @@ impl Sender {
             handoff_authority: offer.handoff_authority.clone(),
             hpke_pub: offer.hpke_pub.clone(),
             measurement: hex::encode(verified.measurement),
-            release: accept.release.to_owned(),
+            release: accept.release.clone(),
         })
-    }
-
-    /// The pipeline signature over `SHA256SUMS`, through the release verifier. The answer is
-    /// input: it must be the one answer to this question, about this file and the pinned root.
-    fn check_pipeline(&self, upgrade: &Upgrade<'_>) -> std::result::Result<(), Refused> {
-        let pipeline = self.build.descriptor.release_pipeline().map_err(deny)?;
-        let workflow = pipeline
-            .workflow
-            .strip_prefix(".github/workflows/")
-            .ok_or_else(|| deny("the pipeline workflow is outside .github/workflows"))?;
-        let question = Question {
-            repository: pipeline.repository.clone(),
-            repository_id: pipeline.repository_id.clone(),
-            workflow: workflow.to_owned(),
-            issuer: pipeline.issuer.clone(),
-            tag: upgrade.entry.release.as_str().to_owned(),
-            sums: upgrade.grant.sums.clone(),
-            bundle: upgrade.grant.bundle.clone(),
-        };
-        let id = 1;
-        let frame = question
-            .encode(id)
-            .ok_or_else(|| deny("the release files are over their bounds"))?;
-        let answer = self.verifier.ask(&frame).map_err(failed)?;
-        let (got, verdict) = Verdict::decode(&answer)
-            .map_err(|e| failed(format!("the release verifier answered badly: {e}")))?;
-        let question_sha256: [u8; 32] = Sha256::digest(&frame).into();
-        if got != id || verdict.question_sha256 != question_sha256 {
-            return Err(failed("the release verifier answered another question"));
-        }
-        if !verdict.verified {
-            return denied("the release workflow did not sign SHA256SUMS for this tag");
-        }
-        let mut root = [0u8; 32];
-        hex::decode_to_slice(&pipeline.trusted_root_sha256, &mut root).map_err(deny)?;
-        if verdict.sums_sha256 != upgrade.entry.sums_sha256 || verdict.root_sha256 != root {
-            return Err(failed(
-                "the release verifier checked another file or another trusted root",
-            ));
-        }
-        Ok(())
     }
 
     /// Builds the record for the counted `state`, gets the report over it and seals the payload.
@@ -706,7 +534,7 @@ impl Sender {
         &self,
         state: State,
         to: RecordTo,
-        accept: &Accept<'_>,
+        accept: &Accept,
         receiver: &p384::PublicKey,
     ) -> Result<Granted> {
         let generation = state

@@ -1,4 +1,4 @@
-//! The one Sigstore verifier of this repository. The `triton` CLI and the KBS release verifier
-//! `triton-kbs-relverify` both call [`sigstore::verify_blob`], with the same pinned trusted root.
+//! The one Sigstore verifier of this repository: [`sigstore::verify_blob`] with a pinned trusted
+//! root. The `triton` CLI checks every KBS release with it.
 
 pub mod sigstore;

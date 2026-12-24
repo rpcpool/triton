@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pulls images encrypted by the push engine through the Confidential Data Hub that Kata 4.2.0 ships.
-# See README.md. Usage: run.sh [work-dir]. Set CDH_BIN and CDH_TOOL to skip the CDH build.
+# Usage: run.sh [work-dir]. Set CDH_BIN and CDH_TOOL to skip the CDH build.
 set -euo pipefail
 
 GC_REPO=https://github.com/confidential-containers/guest-components

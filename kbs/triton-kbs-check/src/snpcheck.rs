@@ -52,7 +52,10 @@ pub struct Config {
     pub release_timeout: Duration,
     pub debug_lines: usize,
     pub cert_cache: PathBuf,
+    /// The host port of the public listener.
     pub port: u16,
+    /// The host port of the handoff listener.
+    pub handoff_port: u16,
 }
 
 impl Config {
@@ -66,7 +69,7 @@ impl Config {
     }
 
     /// Reads `KBS_CHECK_WORK`, `_RUN_TIMEOUT`, `_RELEASE_TIMEOUT`, `_DEBUGCON_LINES`, `_CERT_CACHE`
-    /// and `_PORT` through `env`, with the defaults of the check image.
+    /// `_PORT` and `_HANDOFF_PORT` through `env`, with the defaults of the check image.
     pub fn new(
         paths: &BTreeMap<String, String>,
         env: impl Fn(&str) -> Option<String>,
@@ -105,6 +108,7 @@ impl Config {
             debug_lines: number(&env, "KBS_CHECK_DEBUGCON_LINES", 200)?,
             cert_cache,
             port: number(&env, "KBS_CHECK_PORT", 18443)?,
+            handoff_port: number(&env, "KBS_CHECK_HANDOFF_PORT", 18444)?,
             work,
         })
     }
@@ -144,7 +148,7 @@ impl Spec {
             fw: "ours".into(),
             kernel: "ours".into(),
             cmd: "a".into(),
-            cpu: "EPYC-Turin".into(),
+            cpu: "EPYC-v4".into(),
             hashes: "on".into(),
             style: "ours".into(),
             image: "matrix".into(),
@@ -176,7 +180,7 @@ impl Spec {
     fn mkey(&self) -> String {
         if self.image == "matrix"
             && self.style == "ours"
-            && self.cpu == "EPYC-Turin"
+            && self.cpu == "EPYC-v4"
             && self.hashes == "on"
         {
             format!("{}/{}/{}", self.fw, self.kernel, self.cmd)
@@ -670,6 +674,8 @@ impl<W: Write> Check<'_, W> {
         argv.extend(["--memory", "2048", "--host-port"].map(str::to_owned));
         argv.extend([
             cfg.port.to_string(),
+            "--handoff-port".into(),
+            cfg.handoff_port.to_string(),
             "--bind".into(),
             "127.0.0.1".into(),
             "--qemu".into(),

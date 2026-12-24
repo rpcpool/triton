@@ -25,9 +25,19 @@ exit 1
 
 /// A launcher whose diagnostic runs reach the report when `$REPORT` names their QEMU. The
 /// measurement follows the command line of the image folder. The release run stops at the init.
+/// Another program holds port 444 of the host, which the launcher forwards by default.
 const LAUNCHER: &str = r#"#!/bin/sh
 image=$3
-for last; do :; done
+handoff=444
+while [ $# -gt 1 ]; do
+  if [ "$1" = --handoff-port ]; then handoff=$2; fi
+  last=$2
+  shift
+done
+if [ "$handoff" = 444 ]; then
+  echo 'qemu: -netdev user: Could not set up host forwarding rule' >&2
+  exit 1
+fi
 echo "triton-kbs-launch: image $image matches SHA256SUMS" >&2
 if [ -e "$image/release" ]; then
   echo 'triton-kbs-keyd: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off'
@@ -71,7 +81,7 @@ impl Fixture {
         let dir =
             std::env::temp_dir().join(format!("triton-kbs-check-snp-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let launch = r#"{"cmdline": "console=ttyS0 rdinit=/sbin/tini", "vcpu_types": ["EPYC-Milan"], "vcpus": 4}"#;
+        let launch = r#"{"cmdline": "console=ttyS0 rdinit=/sbin/tini", "vcpu_type": "EPYC-Milan", "vcpus": 4}"#;
         let release = [
             ("OVMF.fd", "ovmf"),
             ("bzImage", "kernel"),
@@ -219,28 +229,24 @@ fn a_base_run_that_reaches_the_report_boots_again_and_with_the_b_command_line() 
     ));
     has("qemu nix: cpu models EPYC EPYC-Genoa EPYC-Turin-v1 ");
     has("qemu kata: isa-debugcon 1");
-    has("run base start launcher qemu=nix image=matrix cpu=EPYC-Turin measurement-key=ours/ours/a");
+    has("run base start launcher qemu=nix image=matrix cpu=EPYC-v4 measurement-key=ours/ours/a");
     has(
-        "run kata-kernel start launcher qemu=nix image=matrix cpu=EPYC-Turin measurement-key=ours/kata/e",
+        "run kata-kernel start launcher qemu=nix image=matrix cpu=EPYC-v4 measurement-key=ours/kata/e",
     );
-    has(
-        "run release-blank start launcher qemu=nix image=release cpu=EPYC-Turin measurement-key=none",
-    );
+    has("run release-blank start launcher qemu=nix image=release cpu=EPYC-v4 measurement-key=none");
     has("run release-blank: no genesis record through the forwarded port");
     has("run base console: Linux version 6.18");
     has("run base console: Run /sbin/tini as init process");
     has("run base debugcon 0 lines; key lines, then the last 200");
     has("run base exit 0 reached report");
     has("items use run base (defaults)");
-    has(
-        "run base-b start launcher qemu=nix image=matrix cpu=EPYC-Turin measurement-key=ours/ours/b",
-    );
+    has("run base-b start launcher qemu=nix image=matrix cpu=EPYC-v4 measurement-key=ours/ours/b");
     has("RESULT item1-measurement PASS base: two boots and base-b match the prediction");
     has("RESULT item1-release-boot FAIL the release image did not boot through the launcher");
     assert_eq!(lines.last().unwrap(), "VERDICT FAIL");
     let work = f.cfg.work.display();
     let argv = format!(
-        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --series a --cache {work}/kds-cache --memory 2048 --host-port 1 --bind 127.0.0.1 --qemu {} ",
+        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --series a --cache {work}/kds-cache --memory 2048 --host-port 1 --handoff-port 18444 --bind 127.0.0.1 --qemu {} ",
         f.cfg.launcher.display(),
         f.cfg.qemu.display()
     );
@@ -267,7 +273,7 @@ fn a_base_run_that_reaches_the_report_boots_again_and_with_the_b_command_line() 
         launch["cmdline"],
         "console=ttyS0 triton.diag=b rdinit=/sbin/tini"
     );
-    assert_eq!(launch["vcpu_types"], serde_json::json!(["EPYC-Turin"]));
+    assert_eq!(launch["vcpu_type"], "EPYC-v4");
     assert_eq!(launch["vcpus"], 4);
     assert_eq!(f.cfg.file("base.disk").metadata().unwrap().len(), 1 << 20);
     assert!(!f.cfg.file("scratch.img").exists());
@@ -315,15 +321,15 @@ fn a_base_run_that_stops_early_changes_one_layer_per_run() {
     };
     has("items use run kata-qemu (qemu=kata kernel=earlycon cmd=e)");
     has(
-        "run kata-qemu-b start launcher qemu=kata image=matrix cpu=EPYC-Turin measurement-key=ours/earlycon/f",
+        "run kata-qemu-b start launcher qemu=kata image=matrix cpu=EPYC-v4 measurement-key=ours/earlycon/f",
     );
     has(
-        "run kata-fw start qemu=nix fw=kata kernel=earlycon cmdline=e cpu=EPYC-Turin hashes=on style=ours image=matrix measurement-key=kata/earlycon/e",
+        "run kata-fw start qemu=nix fw=kata kernel=earlycon cmdline=e cpu=EPYC-v4 hashes=on style=ours image=matrix measurement-key=kata/earlycon/e",
     );
     let (work, matrix) = (f.cfg.work.display(), f.cfg.matrix.display());
     let argv = format!(
         "run kata-fw argv {} -enable-kvm -nodefaults -display none -monitor none -no-reboot \
-         -machine q35\\,confidential-guest-support=sev0\\,memory-backend=ram0 -cpu EPYC-Turin -smp 4\\,maxcpus=4 -m 1024 \
+         -machine q35\\,confidential-guest-support=sev0\\,memory-backend=ram0 -cpu EPYC-v4 -smp 4\\,maxcpus=4 -m 1024 \
          -object memory-backend-memfd\\,id=ram0\\,size=1024M\\,share=true\\,prealloc=false \
          -object sev-snp-guest\\,id=sev0\\,cbitpos=51\\,reduced-phys-bits=1\\,policy=0x30000\\,kernel-hashes=on \
          -bios {matrix}/OVMF-kata.fd -kernel {matrix}/bzImage-earlycon -initrd {matrix}/initrd.cpio \
@@ -543,6 +549,7 @@ fn settings_come_from_the_environment() {
         (120, 300)
     );
     assert_eq!((cfg.debug_lines, cfg.port), (200, 18443));
+    assert_eq!(cfg.handoff_port, 18444);
     let cfg = Config::new(&paths, |name| {
         Some(
             match name {
@@ -552,6 +559,7 @@ fn settings_come_from_the_environment() {
                 "KBS_CHECK_DEBUGCON_LINES" => "3",
                 "KBS_CHECK_CERT_CACHE" => "/cache",
                 "KBS_CHECK_PORT" => "443",
+                "KBS_CHECK_HANDOFF_PORT" => "8444",
                 _ => return None,
             }
             .to_owned(),
@@ -567,6 +575,7 @@ fn settings_come_from_the_environment() {
         (7, 9)
     );
     assert_eq!((cfg.debug_lines, cfg.port), (3, 443));
+    assert_eq!(cfg.handoff_port, 8444);
     assert!(Config::new(&paths, |n| (n == "KBS_CHECK_PORT").then(|| "https".into())).is_err());
 }
 

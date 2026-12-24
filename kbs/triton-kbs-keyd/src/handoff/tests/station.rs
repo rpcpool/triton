@@ -2,6 +2,7 @@
 
 use triton_attest::Report;
 use triton_attest::handoff::chain::{Chain as Records, Link};
+use triton_attest::release::Measurements;
 use triton_kbs_ipc::Accept;
 
 use super::super::adopt::{self, Adopt};
@@ -20,14 +21,14 @@ fn station_with(f: &Fixture, release: &str, fields: &ReportFields, build: Build)
         descriptor: f.sender.build.descriptor.clone(),
         ..build
     };
-    Station::start(build, psp, reports, testing::roots()).unwrap()
+    let roots = testing::roots().and(testing::turin::roots());
+    Station::start(build, psp, reports, roots).unwrap()
 }
 
 fn plain() -> Build {
     Build {
         release: String::new(),
         descriptor: authority::descriptor_with(None),
-        chips: Vec::new(),
         floors: vec![(Product::Milan, ZERO_TCB)],
         predecessors: Vec::new(),
     }
@@ -271,11 +272,8 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
     };
     let old = ReportFields::default().measurement;
     let upgrade = |station: &Station| Grant {
-        entry: successor.entry.canonical_json().unwrap(),
-        approval: sign(&f.approval, &successor.entry),
-        sums: successor.sums.clone(),
-        bundle: b"{\"a bundle\":1}".to_vec(),
-        measurements: successor.measurements.clone(),
+        entry: successor.canonical_json().unwrap(),
+        approval: sign(&f.approval, &successor),
         ..request(&f, station)
     };
 
@@ -288,18 +286,8 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
         ..accept_of(&f, &granted)
     };
     not_accepted(&stranger, &accept, "no predecessor");
-    // A predecessor that the list names for another product is no predecessor on this one.
-    let elsewhere = station_with(&f, NEXT, &fields, build(vec![(Product::Genoa, old)]));
-    f.sender.live.lock().unwrap().last_grant = None;
-    let request = upgrade(&elsewhere);
-    let granted = f.grant(&request).unwrap();
-    let accept = Accept {
-        entry: request.entry.clone(),
-        ..accept_of(&f, &granted)
-    };
-    not_accepted(&elsewhere, &accept, "no predecessor");
 
-    let station = station_with(&f, NEXT, &fields, build(vec![(Product::Milan, old)]));
+    let station = station_with(&f, NEXT, &fields, build(vec![old]));
     f.sender.live.lock().unwrap().last_grant = None;
     let request = upgrade(&station);
     let granted = f.grant(&request).unwrap();
@@ -307,11 +295,11 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
         entry: request.entry.clone(),
         ..accept_of(&f, &granted)
     };
-    // The entry is the one that the record names, for this build and both chips.
+    // The entry is the one that the record names, for this build.
     not_accepted(&station, &accept_of(&f, &granted), "successor entry");
     let other = super::successor(&f, NEXT, [0x33; 48]);
     let wrong = Accept {
-        entry: other.entry.canonical_json().unwrap(),
+        entry: other.canonical_json().unwrap(),
         ..good.clone()
     };
     not_accepted(&station, &wrong, "another entry");
@@ -326,8 +314,8 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
     let writes = f.disk.writes();
     let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
     for (approval, why) in [
-        (sign(&stranger, &successor.entry), "does not verify"),
-        (sign(&f.approval, &other.entry), "does not verify"),
+        (sign(&stranger, &successor), "does not verify"),
+        (sign(&f.approval, &other), "does not verify"),
         (vec![0; 96], "the approval signature"),
         (Vec::new(), "96 bytes"),
     ] {
@@ -345,7 +333,7 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
     let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
     let booted = adopt_on(&f, &me, NEXT, &adopt).unwrap();
     assert_eq!(booted.origin, boot::Origin::Adopted);
-    assert_eq!((booted.state.generation, booted.state.grants), (1, 3));
+    assert_eq!((booted.state.generation, booted.state.grants), (1, 2));
     // A later boot checks the stored chain the same way. A build that does not know the
     // sender's authority has no chain to serve.
     let genesis_hash = f.genesis.hash().unwrap();
@@ -369,9 +357,81 @@ fn a_successor_build_takes_the_identity_with_an_entry() {
         assert!(err.contains("unknown to this build"), "{err}");
     }
     // The sender's slots do not open under the new build. Its older slot goes, its newer stays.
-    assert_eq!(booted.slot, Slot::A);
-    assert_eq!(f.disk.state().grants, 3);
+    assert_eq!(booted.slot, Slot::B);
+    assert_eq!(f.disk.state().grants, 2);
     assert_eq!(f.disk.state().generation, 0);
+}
+
+/// The test chips are of two CPU generations. The same build moves between them on its
+/// MEASUREMENT alone, and a client walks the chain.
+#[test]
+fn the_same_build_moves_to_another_cpu_generation_without_an_entry() {
+    let f = fixture(Setup::default());
+    let own = ReportFields::default().measurement;
+    let reports = Arc::new(TurinReports(own));
+    let identity = Identity::from_report(&reports.report(&[0; 64]).unwrap().report).unwrap();
+    let build = Build {
+        release: RELEASE.into(),
+        descriptor: f.sender.build.descriptor.clone(),
+        floors: vec![(Product::Milan, ZERO_TCB), (Product::Turin, TURIN_ZERO_TCB)],
+        ..plain()
+    };
+    let roots = testing::roots().and(testing::turin::roots());
+    let psp = Arc::new(FakePsp::new(CHIP_SECRET, &identity));
+    let station = Station::start(build, psp, reports, roots).unwrap();
+    let request = request(&f, &station);
+    let granted = f.grant(&request).unwrap();
+    let accepted = station.accept(&accept_of(&f, &granted)).unwrap();
+    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
+    let end = walk_end(&f, &adopt.chain, &[], None).unwrap();
+    assert_eq!(end.chip_id, hex::encode(testing::turin::chip_id()));
+    assert_eq!(end.measurement, hex::encode(own));
+    assert!(!end.steps[0].upgrade);
+}
+
+/// Reports of a VM with this MEASUREMENT on the Turin test chip.
+struct TurinReports([u8; 48]);
+
+impl ReportSource for TurinReports {
+    fn report(&self, report_data: &[u8; 64]) -> Result<crate::snp::Evidence> {
+        Ok(crate::snp::Evidence {
+            report: testing::turin::signed_report(&ReportFields {
+                measurement: self.0,
+                report_data: *report_data,
+                ..testing::turin::fields()
+            }),
+            vcek: testing::turin::VCEK_DER.to_vec(),
+        })
+    }
+}
+
+/// A predecessor under this build's tag needs an entry: only the MEASUREMENT names a build.
+#[test]
+fn a_predecessor_without_an_entry_is_refused() {
+    let f = fixture(Setup::default());
+    let old = [0x44; 48];
+    let build = Build {
+        predecessors: vec![old],
+        ..plain()
+    };
+    let station = station_with(&f, RELEASE, &ReportFields::default(), build);
+    let granted = f.grant(&request(&f, &station)).unwrap();
+    let mut record = Record::from_canonical_json(&granted.record).unwrap();
+    record.from.measurement = hex::encode(old);
+    let from_old = Granted {
+        record: record.canonical_json().unwrap(),
+        report: testing::signed_report(&ReportFields {
+            measurement: old,
+            report_data: record.grant_report_data().unwrap(),
+            ..ReportFields::default()
+        }),
+        ..granted
+    };
+    not_accepted(
+        &station,
+        &accept_of(&f, &from_old),
+        "a sender of another build needs a successor entry",
+    );
 }
 
 #[test]
@@ -413,7 +473,7 @@ fn the_receiver_checks_the_grant() {
     not_accepted(&station, &no_genesis, "");
     // An entry beside a record that names none.
     let with_entry = Accept {
-        entry: f.next().entry.canonical_json().unwrap(),
+        entry: f.next().canonical_json().unwrap(),
         ..good.clone()
     };
     not_accepted(&station, &with_entry, "came with one");
@@ -468,7 +528,7 @@ fn the_receiver_checks_the_sender_build_floor_and_release() {
     let later = station_with(&f, NEXT, &ReportFields::default(), plain());
     let mut request = request(&f, &later);
     // The sender refuses the offer itself, so the record comes from an offer under its tag.
-    f.denied_after(&request, "another release");
+    f.denied_after(&request, "this handoff goes to kbs-v1.2.3");
     let same = station(&f);
     request = super::station::request(&f, &same);
     let granted = f.grant(&request).unwrap();
@@ -723,7 +783,6 @@ fn a_sender_at_the_last_generation_gives_no_grant() {
             f.disk.clone(),
             f.sender.reports.clone(),
             testing::roots(),
-            f.verifier.clone(),
             Arc::new(chain),
         )
     };
@@ -850,31 +909,40 @@ fn the_adoption_file_is_parsed_strictly() {
     assert!(Adopt::encode(&[0; 1024], &adopt.chain).is_err());
 }
 
-/// The committed list is part of the measured build, and each product of a listed release sends.
+/// The committed list is part of the measured build, and each MEASUREMENT of a listed release sends.
 #[test]
 fn the_build_compiles_the_committed_predecessors() {
     let committed = include_str!("../../../../handoff/predecessors.json");
     let list = triton_attest::predecessors::Predecessors::parse(committed).unwrap();
     let compiled = Build::compiled("kbs-v0.0.0-dev").unwrap().predecessors;
-    assert_eq!(compiled, list.measurements().unwrap());
-    assert!(compiled.iter().any(|(p, _)| *p == Product::Genoa));
-    assert!(compiled.iter().any(|(p, _)| *p == Product::Turin));
+    assert_eq!(compiled, list.measurements());
 }
 
-/// The routes of a front over a real channel to `served`.
-fn routes(served: crate::front::Served, receive: bool) -> axum::Router {
+/// What a front serves over a real channel to `served`. Nothing answers behind its proxy.
+fn front(served: crate::front::Served) -> triton_kbs_front::Front {
+    let receive = matches!(served, crate::front::Served::Receive(_));
     let (ours, theirs) = crate::front::pair().unwrap();
     std::thread::spawn(move || crate::front::serve(&triton_kbs_ipc::Channel::new(ours), served));
     let broken: fn(&triton_kbs_front::Error) = |e| panic!("the channel broke: {e}");
     let client = triton_kbs_front::keyd::Client::new(triton_kbs_ipc::Channel::new(theirs), broken);
     let client = Arc::new(client.unwrap());
     if receive {
-        triton_kbs_front::receive::router(client, || {})
-    } else {
-        let chain = client.chain().unwrap();
-        triton_kbs_front::handoff::router(client, || {})
-            .merge(triton_kbs_front::chain::router(&chain))
+        return triton_kbs_front::prepare_receive(client, || {}).unwrap();
     }
+    let nowhere = "127.0.0.1:1".parse().unwrap();
+    let upstreams = triton_kbs_front::proxy::Upstreams {
+        trustee: nowhere,
+        writer: nowhere,
+    };
+    triton_kbs_front::prepare(client, upstreams, || {}).unwrap()
+}
+
+/// The front of a VM in receive mode.
+fn receiver_front(station: Arc<Station>) -> triton_kbs_front::Front {
+    let names = ServerNames::for_receive(triton_attest::series::HOST_TEMPLATE).unwrap();
+    let tls = crate::ratls::Unattested::new(&names).unwrap();
+    let reception = crate::front::Reception { station, tls };
+    front(crate::front::Served::Receive(Arc::new(reception)))
 }
 
 async fn call(routes: &axum::Router, method: &str, uri: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
@@ -909,6 +977,58 @@ fn sender_context(f: &Fixture, chain: Option<&Records>) -> crate::front::Served 
     crate::front::Served::Identity(Arc::new(context))
 }
 
+/// The public listener answers every handoff path as an unknown one and reaches no key holder
+/// state. A VM in receive mode has no public listener.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_listener_has_no_handoff_route() {
+    use triton_kbs_front::handoff::{GRANT_PATH, GrantRequest, NONCE_PATH};
+    use triton_kbs_front::receive::{ACCEPT_PATH, OFFER_PATH};
+
+    let f = fixture(Setup::default());
+    let sender = front(sender_context(&f, None));
+    let public = sender.public.unwrap();
+    // This request gets a grant on the handoff listener.
+    let nonce = f.sender.nonce(Instant::now()).unwrap();
+    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
+    let json = serde_json::to_vec(&GrantRequest::encode(&peer.request)).unwrap();
+    let offer = format!(
+        "{OFFER_PATH}?genesis_id={}&nonce={}",
+        f.genesis.doc.genesis_id,
+        "5c".repeat(32)
+    );
+    for method in ["GET", "POST", "PUT", "HEAD"] {
+        for path in [NONCE_PATH, GRANT_PATH, &offer, ACCEPT_PATH] {
+            let (status, body) = call(&public, method, path, json.clone()).await;
+            assert_eq!((status, body), (404, Vec::new()), "{method} {path}");
+        }
+    }
+    assert_eq!(f.sender.grants(), 0);
+    let (status, _) = call(&sender.handoff, "POST", GRANT_PATH, json).await;
+    assert_eq!((status, f.sender.grants()), (200, 1));
+    assert!(receiver_front(Arc::new(station(&f))).public.is_none());
+}
+
+/// The handoff listener has the handoff routes and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_handoff_listener_has_no_public_route() {
+    let f = fixture(Setup::default());
+    let handoff = front(sender_context(&f, None)).handoff;
+    let evidence = format!(
+        "{}?nonce={}",
+        triton_kbs_front::evidence::PATH,
+        "5c".repeat(32)
+    );
+    for path in [
+        &evidence,
+        triton_kbs_front::genesis::PATH,
+        triton_kbs_front::chain::PATH,
+        "/kbs/v0/auth",
+        "/triton/v1/secrets",
+    ] {
+        assert_eq!(call(&handoff, "GET", path, vec![]).await.0, 404, "{path}");
+    }
+}
+
 /// The driver's four messages through the routes of both fronts, then the adoption and the
 /// chain route of the receiver.
 #[tokio::test(flavor = "multi_thread")]
@@ -920,19 +1040,13 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
     let b64 = |text: &str| URL_SAFE_NO_PAD.decode(text).unwrap();
 
     let f = fixture(Setup::default());
-    let old = routes(sender_context(&f, None), false);
+    let sender = front(sender_context(&f, None));
+    let (public, old) = (sender.public.unwrap(), sender.handoff);
     let station = Arc::new(station(&f));
-    let reception = crate::front::Reception {
-        station: station.clone(),
-        tls: crate::ratls::Unattested::new(
-            &ServerNames::for_receive(triton_attest::series::HOST_TEMPLATE).unwrap(),
-        )
-        .unwrap(),
-    };
-    let new = routes(crate::front::Served::Receive(Arc::new(reception)), true);
+    let new = receiver_front(station.clone()).handoff;
 
     // The old instance serves the empty chain, and a receiver has no sender routes.
-    let (status, body) = call(&old, "GET", triton_kbs_front::chain::PATH, vec![]).await;
+    let (status, body) = call(&public, "GET", triton_kbs_front::chain::PATH, vec![]).await;
     assert_eq!(status, 200);
     assert!(Records::from_json(&body).unwrap().records.is_empty());
     assert_eq!(call(&old, "GET", OFFER_PATH, vec![]).await.0, 404);
@@ -999,7 +1113,7 @@ async fn a_driver_relays_a_handoff_between_two_fronts() {
         &approvers(&f),
     )
     .unwrap();
-    let serving = routes(sender_context(&f, Some(&chain)), false);
+    let serving = front(sender_context(&f, Some(&chain))).public.unwrap();
     let (status, body) = call(&serving, "GET", triton_kbs_front::chain::PATH, vec![]).await;
     assert_eq!(status, 200);
     let served = Records::from_json(&body).unwrap();
@@ -1013,7 +1127,7 @@ fn walk_end(
     f: &Fixture,
     chain: &Records,
     authorities: &[Descriptor],
-    signed: Option<(&str, triton_attest::handoff::chain::SignedRelease)>,
+    signed: Option<(&str, Measurements)>,
 ) -> triton_attest::Result<triton_attest::handoff::chain::End> {
     let release = move |tag: &str| {
         signed
@@ -1027,7 +1141,7 @@ fn walk_end(
         genesis_measurement: *genesis.measurement(),
         genesis_chip: *genesis.chip_id(),
         genesis_policy: genesis.policy(),
-        roots: &testing::roots(),
+        roots: &testing::roots().and(testing::turin::roots()),
         authorities,
         release: &release,
         holder: &|_| Ok(()),
@@ -1101,7 +1215,7 @@ fn resign(record: &Record) -> Link {
 }
 
 #[test]
-fn a_client_walks_an_upgrade_only_with_both_signatures() {
+fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
     let f = fixture(Setup::default());
     let successor = f.next();
     let fields = ReportFields {
@@ -1114,16 +1228,13 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
         NEXT,
         &fields,
         Build {
-            predecessors: vec![(Product::Milan, old)],
+            predecessors: vec![old],
             ..plain()
         },
     );
     let request = Grant {
-        entry: successor.entry.canonical_json().unwrap(),
-        approval: sign(&f.approval, &successor.entry),
-        sums: successor.sums.clone(),
-        bundle: b"{\"a bundle\":1}".to_vec(),
-        measurements: successor.measurements.clone(),
+        entry: successor.canonical_json().unwrap(),
+        approval: sign(&f.approval, &successor),
         ..request(&f, &station)
     };
     let granted = f.grant(&request).unwrap();
@@ -1135,14 +1246,11 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
         .unwrap();
     let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
     let descriptor = f.sender.build.descriptor.clone();
-    let signed = triton_attest::handoff::chain::SignedRelease {
-        sums_sha256: Sha256::digest(&successor.sums).into(),
-        measurements: triton_attest::release::listed_measurements(
-            &successor.sums,
-            &successor.measurements,
-        )
-        .unwrap(),
+    let published = |entry: &SuccessorEntry| Measurements {
+        measurements: vec![entry.measurement],
+        policy: entry.policy,
     };
+    let signed = published(&successor);
     let good = || Some((NEXT, signed.clone()));
     let end = walk_end(&f, &adopt.chain, std::slice::from_ref(&descriptor), good()).unwrap();
     assert!(end.steps[0].upgrade);
@@ -1158,10 +1266,10 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
     assert!(err(&adopt.chain, &[], good()).contains("unknown"));
     let pipeline_only = authority::descriptor_with(None);
     assert!(err(&adopt.chain, &[pipeline_only], good()).contains("unknown"));
-    // The release files: missing, or another SHA256SUMS.
+    // The signed release: missing, or with another MEASUREMENT.
     assert!(err(&adopt.chain, std::slice::from_ref(&descriptor), None).contains("missing"));
-    let other = triton_attest::handoff::chain::SignedRelease {
-        sums_sha256: [1; 32],
+    let other = Measurements {
+        measurements: vec![[0x33; 48]],
         ..signed.clone()
     };
     assert!(
@@ -1170,27 +1278,26 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
             std::slice::from_ref(&descriptor),
             Some((NEXT, other))
         )
-        .contains("another SHA256SUMS")
+        .contains("the MEASUREMENT of the release")
     );
     // An approval by another key.
     let mut forged = adopt.chain.clone();
     let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
-    forged.records[0].approval = sign(&stranger, &successor.entry);
+    forged.records[0].approval = sign(&stranger, &successor);
     assert!(err(&forged, std::slice::from_ref(&descriptor), good()).contains("does not verify"));
     // An entry swapped out of the link.
     let mut swapped = adopt.chain.clone();
     swapped.records[0].entry = super::successor(&f, NEXT, [0x33; 48])
-        .entry
         .canonical_json()
         .unwrap();
     assert!(err(&swapped, std::slice::from_ref(&descriptor), good()).contains("another entry"));
 
     // A chain whose record names `other`, approved and signed like the real one.
     let base = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
-    let resigned = |other: &super::Successor| {
+    let resigned = |other: &SuccessorEntry| {
         let mut record = base.clone();
-        record.entry = hex::encode(other.entry.hash().unwrap());
-        record.to.release = other.entry.release.as_str().to_owned();
+        record.entry = hex::encode(other.hash().unwrap());
+        record.to.release = other.release.as_str().to_owned();
         let report = |data: [u8; 64], measurement| {
             testing::signed_report(&ReportFields {
                 report_data: data,
@@ -1200,8 +1307,8 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
         };
         let link = Link {
             accept_report: report(record.accept_report_data().unwrap(), NEXT_MEASUREMENT),
-            approval: sign(&f.approval, &other.entry),
-            entry: other.entry.canonical_json().unwrap(),
+            approval: sign(&f.approval, other),
+            entry: other.canonical_json().unwrap(),
             record: record.canonical_json().unwrap(),
             report: report(record.grant_report_data().unwrap(), old),
             ..adopt.chain.records[0].clone()
@@ -1210,17 +1317,9 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
             records: vec![link],
             ..adopt.chain.clone()
         };
-        let signed = triton_attest::handoff::chain::SignedRelease {
-            sums_sha256: Sha256::digest(&other.sums).into(),
-            measurements: triton_attest::release::listed_measurements(
-                &other.sums,
-                &other.measurements,
-            )
-            .unwrap(),
-        };
-        (chain, signed)
+        (chain, published(other))
     };
-    let walked = |other: &super::Successor, tag: &'static str| {
+    let walked = |other: &SuccessorEntry, tag: &'static str| {
         let (chain, signed) = resigned(other);
         walk_end(
             &f,
@@ -1240,14 +1339,6 @@ fn a_client_walks_an_upgrade_only_with_both_signatures() {
         .unwrap_err()
         .to_string();
     assert!(why.contains("never succeeds the stable"), "{why}");
-    // A receiver below the TCB floor that the entry sets for its product.
-    let mut strict = f.next();
-    strict.entry.products[0].min_tcb = Some(Tcb {
-        snp: 200,
-        ..testing::TCB
-    });
-    let why = walked(&strict, NEXT).unwrap_err().to_string();
-    assert!(why.contains("below the floor of the entry"), "{why}");
 }
 
 #[test]

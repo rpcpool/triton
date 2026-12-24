@@ -4,17 +4,15 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use triton_attest::Product;
 
 use crate::{Result, err};
 
-/// Reserved for handoff: the boot mode of a receiving instance. The launcher never passes it.
+/// The fw_cfg item that starts a handoff receiver.
 pub const FW_CFG_BOOT_MODE: &str = "opt/one.triton/boot-mode";
-/// Reserved for handoff: the transfer seal and chain to adopt. The launcher never passes it.
+/// The boot mode of a handoff receiver.
+pub const BOOT_MODE_RECEIVE: &str = "receive";
+/// The fw_cfg file with the transfer seal and the chain that a boot adopts.
 pub const FW_CFG_ADOPT_SEAL: &str = "opt/one.triton/adopt-seal";
-/// The fw_cfg names that no other feature may take.
-pub const FW_CFG_RESERVED: [&str; 2] = [FW_CFG_BOOT_MODE, FW_CFG_ADOPT_SEAL];
-
 /// The fw_cfg file that the init reads the certificate table from.
 pub const FW_CFG_NAME: &str = "opt/one.triton/snp-certs";
 /// The fw_cfg item that the init reads the series label from.
@@ -31,7 +29,7 @@ pub struct Launch {
     pub mode: String,
     pub net: Net,
     pub policy: String,
-    pub vcpu_types: Vec<String>,
+    pub vcpu_type: String,
     pub vcpus: u32,
     pub vmm_type: String,
 }
@@ -41,6 +39,7 @@ pub struct Net {
     pub address: Ipv4Addr,
     pub gateway: Ipv4Addr,
     pub port: u16,
+    pub handoff_port: u16,
     pub prefix: u8,
 }
 
@@ -59,19 +58,12 @@ impl Launch {
 pub struct Options {
     pub memory: u32,
     pub host_port: u16,
+    /// The port on 127.0.0.1 that reaches the handoff listener.
+    pub handoff_port: u16,
     pub bind: Option<Ipv4Addr>,
     pub qemu: String,
     pub guest_vceks: Option<PathBuf>,
     pub series: Option<String>,
-}
-
-/// The vCPU model for each product. `launch.json` lists the measured ones.
-pub fn cpu_model(product: Product) -> &'static str {
-    match product {
-        Product::Milan => "EPYC-Milan",
-        Product::Genoa => "EPYC-Genoa",
-        Product::Turin => "EPYC-Turin",
-    }
 }
 
 /// An operator-supplied path that goes into a QEMU argument. QEMU splits option values on
@@ -88,19 +80,54 @@ pub fn check_path<'a>(what: &str, path: &'a Path) -> Result<&'a str> {
     Ok(s)
 }
 
-/// The QEMU command line for the measured launch, with the data disk, the user-mode network and
-/// the certificate table. `restrict=on` blocks outbound guest traffic.
+/// What the VM holds: the identity on a data disk, or a handoff receiver without a disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    /// Serve from the disk. The adoption file of a handoff moves the disk to this VM.
+    Hold {
+        disk: PathBuf,
+        adopt: Option<PathBuf>,
+    },
+    Receive,
+}
+
+/// Refuses an adoption that the guest would refuse: a malformed file, or a blank data disk.
+pub fn check_adopt(adopt: &Path, disk: &Path) -> Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let raw = std::fs::read(adopt).map_err(|e| err!("read {}: {e}", adopt.display()))?;
+    triton_attest::handoff::adopt::Adopt::parse(&raw)
+        .map_err(|e| err!("{}: {e}", adopt.display()))?;
+    let fail = |e| err!("read {}: {e}", disk.display());
+    let mut file = std::fs::File::open(disk).map_err(fail)?;
+    for slot in HEADER_SLOTS {
+        let mut sector = [0u8; 512];
+        file.seek(SeekFrom::Start(slot)).map_err(fail)?;
+        file.read_exact(&mut sector).map_err(fail)?;
+        if sector.iter().any(|&b| b != 0) {
+            return Ok(());
+        }
+    }
+    Err(err!(
+        "the data disk {} is blank: --adopt needs a copy of the sender's data disk",
+        disk.display()
+    ))
+}
+
+/// The byte offsets of the two header slots on the data disk.
+const HEADER_SLOTS: [u64; 2] = [0, 4096];
+
+/// The QEMU command line for the measured launch, with the data disk or the receive mode, the
+/// user-mode network and the certificate table. `restrict=on` blocks outbound guest traffic.
 pub fn argv(
     launch: &Launch,
     image: &Path,
-    product: Product,
     certs: &Path,
-    disk: &Path,
+    role: &Role,
     opts: &Options,
 ) -> Result<Vec<String>> {
-    let cpu = cpu_model(product);
-    if !launch.vcpu_types.iter().any(|t| t == cpu) {
-        return Err(err!("{cpu} is not a measured vCPU type"));
+    let cpu = launch.vcpu_type.as_str();
+    if cpu.is_empty() || !cpu.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(err!("{cpu:?} is not a vCPU type"));
     }
     if launch.guest_features != "0x1" || launch.mode != "snp" || launch.vmm_type != "QEMU" {
         return Err(err!(
@@ -126,9 +153,9 @@ pub fn argv(
     if net.prefix > 30 || launch.vcpus == 0 || launch.vcpus > 512 {
         return Err(err!("launch.json has a bad vCPU count or network prefix"));
     }
-    if opts.memory < 128 || opts.host_port == 0 {
+    if opts.memory < 128 || opts.host_port == 0 || opts.handoff_port == 0 {
         return Err(err!(
-            "--memory must be at least 128 and --host-port nonzero"
+            "--memory must be at least 128, and --host-port and --handoff-port nonzero"
         ));
     }
     // The label goes into a QEMU argument, so only a well-formed one reaches the command.
@@ -137,7 +164,28 @@ pub fn argv(
     }
     let image_dir = check_path("image", image)?;
     let certs = check_path("certificate table", certs)?;
-    let disk = check_path("disk", disk)?;
+    let data = match role {
+        Role::Hold { disk, .. } => vec![
+            "-drive".to_owned(),
+            format!(
+                "file={},if=none,format=raw,id=data0",
+                check_path("disk", disk)?
+            ),
+            "-device".to_owned(),
+            "virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on".to_owned(),
+        ],
+        Role::Receive => Vec::new(),
+    };
+    let handoff = match role {
+        Role::Hold { adopt: None, .. } => None,
+        Role::Hold { adopt: Some(p), .. } => Some(format!(
+            "name={FW_CFG_ADOPT_SEAL},file={}",
+            check_path("adoption file", p)?
+        )),
+        Role::Receive => Some(format!(
+            "name={FW_CFG_BOOT_MODE},string={BOOT_MODE_RECEIVE}"
+        )),
+    };
     let guest_vceks = opts
         .guest_vceks
         .as_deref()
@@ -154,6 +202,21 @@ pub fn argv(
         .unwrap_or(0);
     let subnet = Ipv4Addr::from(u32::from(net.address) & mask);
     let bind = opts.bind.map(|a| a.to_string()).unwrap_or_default();
+    let public = match role {
+        Role::Hold { .. } => format!(
+            ",hostfwd=tcp:{bind}:{}-{}:{}",
+            opts.host_port, net.address, net.port
+        ),
+        Role::Receive => String::new(),
+    };
+    // Whoever reaches the handoff listener can ask for a grant, so loopback is fixed here.
+    let handoff_forward = format!(
+        "hostfwd=tcp:{}:{}-{}:{}",
+        Ipv4Addr::LOCALHOST,
+        opts.handoff_port,
+        net.address,
+        net.handoff_port
+    );
     let (vcpus, memory) = (launch.vcpus, opts.memory);
     let file = |n: &str| Path::new(image_dir).join(n).to_string_lossy().into_owned();
     let mut argv: Vec<String> = [
@@ -188,14 +251,10 @@ pub fn argv(
         &file("initrd.cpio"),
         "-append",
         &cmdline,
-        "-drive",
-        &format!("file={disk},if=none,format=raw,id=data0"),
-        "-device",
-        "virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on",
         "-netdev",
         &format!(
-            "user,id=n0,restrict=on,net={subnet}/{},host={},hostfwd=tcp:{bind}:{}-{}:{}",
-            net.prefix, net.gateway, opts.host_port, net.address, net.port
+            "user,id=n0,restrict=on,net={subnet}/{},host={}{public},{handoff_forward}",
+            net.prefix, net.gateway
         ),
         "-device",
         "virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=",
@@ -206,6 +265,10 @@ pub fn argv(
     ]
     .map(String::from)
     .to_vec();
+    argv.extend(data);
+    if let Some(item) = handoff {
+        argv.extend(["-fw_cfg".into(), item]);
+    }
     if let Some(path) = guest_vceks {
         argv.extend([
             "-fw_cfg".into(),
@@ -243,12 +306,15 @@ mod tests {
         }
 
         fn argv_with(&self, opts: &Options) -> Result<Vec<String>> {
+            self.argv_as(&hold("/d/data.img", None), opts)
+        }
+
+        fn argv_as(&self, role: &Role, opts: &Options) -> Result<Vec<String>> {
             argv(
                 &self.launch,
                 &self.image,
-                Product::Turin,
                 Path::new("/c/snp-certs.bin"),
-                Path::new("/d/data.img"),
+                role,
                 opts,
             )
         }
@@ -264,10 +330,18 @@ mod tests {
         }
     }
 
+    fn hold(disk: &str, adopt: Option<&str>) -> Role {
+        Role::Hold {
+            disk: disk.into(),
+            adopt: adopt.map(PathBuf::from),
+        }
+    }
+
     fn opts() -> Options {
         Options {
             memory: 2048,
             host_port: 443,
+            handoff_port: 444,
             bind: None,
             qemu: "qemu-system-x86_64".into(),
             guest_vceks: None,
@@ -285,7 +359,8 @@ mod tests {
         let argv = f.argv();
         assert_eq!(
             after(&argv, "-netdev"),
-            "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp::443-10.0.2.15:443"
+            "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp::443-10.0.2.15:443,\
+             hostfwd=tcp:127.0.0.1:444-10.0.2.15:444"
         );
         assert!(argv.contains(
             &"virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile=".into()
@@ -297,12 +372,46 @@ mod tests {
         assert!(after(&argv, "-netdev").contains("hostfwd=tcp:127.0.0.1:8443-10.0.2.15:443"));
     }
 
+    /// The forwards of a command line: the host address, the host port and the guest port.
+    fn forwards(argv: &[String]) -> Vec<(&str, &str, &str)> {
+        after(argv, "-netdev")
+            .split(',')
+            .filter(|item| item.starts_with("hostfwd="))
+            .map(|item| {
+                let (host, guest) = item.split_once('-').unwrap();
+                let (address, port) = host["hostfwd=tcp:".len()..].split_once(':').unwrap();
+                (address, port, guest.split_once(':').unwrap().1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_handoff_listener_is_on_loopback_whatever_the_public_bind_is() {
+        let f = Fixture::new("handoff-net");
+        for bind in [
+            None,
+            Some(Ipv4Addr::UNSPECIFIED),
+            Some(Ipv4Addr::new(192, 0, 2, 5)),
+        ] {
+            let mut o = opts();
+            o.bind = bind;
+            o.handoff_port = 8444;
+            let handoff = ("127.0.0.1", "8444", "444");
+            let argv = f.argv_with(&o).unwrap();
+            let all = forwards(&argv);
+            assert_eq!((all.len(), all[1]), (2, handoff), "{bind:?}");
+            // A receiver has no public listener, so nothing forwards to it.
+            let argv = f.argv_as(&Role::Receive, &o).unwrap();
+            assert_eq!(forwards(&argv), [handoff], "{bind:?}");
+        }
+    }
+
     #[test]
     fn measured_parameters_come_from_launch_json() {
         let f = Fixture::new("measured");
         let argv = f.argv();
         assert_eq!(argv[0], "qemu-system-x86_64");
-        assert_eq!(after(&argv, "-cpu"), "EPYC-Turin");
+        assert_eq!(after(&argv, "-cpu"), "EPYC-v4");
         assert_eq!(after(&argv, "-smp"), "4,maxcpus=4");
         assert_eq!(after(&argv, "-append"), f.launch.cmdline);
         assert!(argv.contains(
@@ -374,7 +483,7 @@ mod tests {
         f.launch.policy = "0x30000,kernel-hashes=off".into();
         assert!(f.argv_with(&opts()).is_err());
         f.launch = good.clone();
-        f.launch.vcpu_types = vec!["EPYC-Milan".into()];
+        f.launch.vcpu_type = "EPYC-v4,pmu=on".into();
         assert!(f.argv_with(&opts()).is_err());
         f.launch = good;
         f.argv();
@@ -392,9 +501,8 @@ mod tests {
             let e = argv(
                 &f.launch,
                 &f.image,
-                Product::Turin,
                 Path::new(certs),
-                Path::new(disk),
+                &hold(disk, None),
                 &opts(),
             )
             .unwrap_err();
@@ -408,24 +516,58 @@ mod tests {
     }
 
     #[test]
-    fn reserved_fw_cfg_names_are_never_passed() {
-        assert_eq!(
-            FW_CFG_RESERVED,
-            ["opt/one.triton/boot-mode", "opt/one.triton/adopt-seal"]
+    fn a_receiver_has_no_disk_and_a_holder_no_boot_mode() {
+        let f = Fixture::new("receive");
+        let handoff = [FW_CFG_BOOT_MODE, FW_CFG_ADOPT_SEAL];
+        let plain = f.argv();
+        assert!(!plain.iter().any(|a| handoff.iter().any(|n| a.contains(n))));
+        let argv = f.argv_as(&Role::Receive, &opts()).unwrap();
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a == "-drive" || a.contains("virtio-blk"))
         );
-        assert!(!FW_CFG_RESERVED.contains(&FW_CFG_NAME));
-        let f = Fixture::new("reserved");
-        let argv = f.argv();
-        let files: Vec<&String> = argv
-            .iter()
-            .zip(&argv[1..])
-            .filter_map(|(flag, value)| (flag == "-fw_cfg").then_some(value))
-            .collect();
-        assert!(!files.is_empty());
-        for value in &argv {
-            for name in FW_CFG_RESERVED {
-                assert!(!value.contains(name), "{value}");
-            }
+        assert!(argv.contains(&"name=opt/one.triton/boot-mode,string=receive".into()));
+        assert!(!argv.iter().any(|a| a.contains(FW_CFG_ADOPT_SEAL)));
+    }
+
+    #[test]
+    fn an_adoption_adds_the_file_to_the_normal_boot() {
+        let f = Fixture::new("adopt");
+        let argv = f
+            .argv_as(&hold("/d/data.img", Some("/h/adopt.bin")), &opts())
+            .unwrap();
+        let item = "name=opt/one.triton/adopt-seal,file=/h/adopt.bin";
+        let at = argv.iter().position(|a| a == item).unwrap();
+        let mut rest = argv.clone();
+        assert_eq!(rest.drain(at - 1..=at).next().unwrap(), "-fw_cfg");
+        assert_eq!(rest, f.argv());
+        let bad = hold("/d/data.img", Some("/h/a,b.bin"));
+        assert!(f.argv_as(&bad, &opts()).unwrap_err().0.contains("no comma"));
+    }
+
+    #[test]
+    fn an_adoption_needs_a_whole_file_and_a_disk_with_a_header() {
+        use triton_attest::handoff::{adopt::Adopt, chain::Chain};
+        let f = Fixture::new("adopt-check");
+        let (file, disk) = (f.image.join("adopt.bin"), f.image.join("data.img"));
+        let chain = Chain {
+            genesis: [7; 64],
+            records: Vec::new(),
+        };
+        fs::write(&file, Adopt::encode(&[1; 100], &chain).unwrap()).unwrap();
+        let mut data = vec![0u8; 8192];
+        fs::write(&disk, &data).unwrap();
+        let e = check_adopt(&file, &disk).unwrap_err();
+        assert!(e.0.contains("is blank"), "{e}");
+        for slot in [0, 4096] {
+            data.fill(0);
+            data[slot..slot + 8].copy_from_slice(b"TKBSDISK");
+            fs::write(&disk, &data).unwrap();
+            check_adopt(&file, &disk).unwrap();
         }
+        fs::write(&file, b"TKBSADPT").unwrap();
+        assert!(check_adopt(&file, &disk).is_err());
+        assert!(check_adopt(&f.image.join("none"), &disk).is_err());
     }
 }

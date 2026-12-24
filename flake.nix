@@ -12,11 +12,8 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
-      # The members of the KBS workspace: the shared crates and every crate folder under kbs/.
-      members = [
-        "crates/triton-attest"
-        "crates/triton-release"
-      ]
+      # The members of the KBS workspace: the shared crate and every crate folder under kbs/.
+      members = [ "crates/triton-attest" ]
       ++ map (n: "kbs/${n}") (
         lib.attrNames (lib.filterAttrs (n: t: t == "directory" && lib.hasPrefix "triton-kbs-" n) (builtins.readDir ./kbs))
       );
@@ -26,7 +23,6 @@
         fileset = lib.fileset.unions [
           ./kbs
           ./crates/triton-attest
-          ./crates/triton-release
           ./Cargo.lock
           (lib.fileset.maybeMissing ./flake.lock)
         ];
@@ -89,8 +85,6 @@
         testWriter = "${kbs-test}/bin/triton-kbs-writer";
         # The front has no test build: the test initrd boots the released bytes.
         front = "${kbs}/bin/triton-kbs-front";
-        # The release verifier is one binary for every initrd too.
-        relverify = "${kbs-relverify}/bin/triton-kbs-relverify";
         # The build tool that writes measurements.json. No initrd holds it.
         check = "${kbs-check}/bin/triton-kbs-check";
         dmsetup = "${dmsetup}/libexec/dmsetup";
@@ -146,8 +140,6 @@
             install -Dm555 "$(find . -name bpf-linker -type f | head -1)" $out/bin/bpf-linker
           '';
       musl = "x86_64-unknown-linux-musl";
-      # The Sigstore crates compile hosted C code, which the freestanding musl build cannot link.
-      noSigstore = "--exclude triton-kbs-relverify --exclude triton-release";
 
       # Every crate of the lock file. Cargo builds only the ones that the KBS members need.
       vendor = pkgs.rustPlatform.importCargoLock {
@@ -168,11 +160,9 @@
           features ? [ ],
           release ? true,
           test ? false,
-          packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check ${noSigstore}",
+          packages ? "--workspace --exclude triton-kbs-launch --exclude triton-kbs-check",
           only ? null,
           noRefs ? false,
-          # The Rust target. The gnu target links glibc statically, for a crate with hosted C code.
-          target ? musl,
         }:
         pkgs.stdenv.mkDerivation (
         lib.optionalAttrs noRefs { allowedReferences = [ ]; }
@@ -184,7 +174,7 @@
         hardeningDisable = [ "all" ];
         dontFixup = true;
         env = {
-          CARGO_BUILD_TARGET = target;
+          CARGO_BUILD_TARGET = musl;
           # ring's build script compiles C; the default cc builds freestanding code for musl.
           CC_x86_64_unknown_linux_musl = "cc";
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
@@ -221,10 +211,7 @@
           replace-with = "vendored-sources"
           EOF
           # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.
-          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor${
-            # Only the target link sees the static libc. Build scripts link the shared one.
-            lib.optionalString (target != musl) " -C target-feature=+crt-static -L native=${pkgs.glibc.static}/lib"
-          }"
+          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor"
           runHook postConfigure
         '';
         buildPhase = ''
@@ -242,9 +229,9 @@
             if test then
               "touch $out/tests-passed"
             else if only == null then
-              "find target/${target}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +"
+              "find target/${musl}/release -maxdepth 1 -type f -perm -u+x -exec install -m555 -t $out/bin {} +"
             else
-              "install -m555 -t $out/bin target/${target}/release/${only}"
+              "install -m555 -t $out/bin target/${musl}/release/${only}"
           }
           ${lib.optionalString (release && !test) ''
             # A release binary names the tag of kbs/RELEASE, never the tag of a build without one.
@@ -260,21 +247,7 @@
       kbs-tests = mkKbs {
         pname = "triton-kbs-tests";
         test = true;
-        packages = "--workspace ${noSigstore}";
-      };
-      # The release verifier: a static glibc binary, the one crate of the image with Sigstore.
-      kbs-relverify = mkKbs {
-        pname = "triton-kbs-relverify";
-        packages = "-p triton-kbs-relverify";
-        only = "triton-kbs-relverify";
-        target = "x86_64-unknown-linux-gnu";
-      };
-      # Its tests and those of the Sigstore check, with the same static link.
-      kbs-relverify-tests = mkKbs {
-        pname = "triton-kbs-relverify-tests";
-        test = true;
-        packages = "-p triton-kbs-relverify -p triton-release";
-        target = "x86_64-unknown-linux-gnu";
+        packages = "--workspace";
       };
       # The INSECURE test init for the boot smoke only. It is never released or measured.
       kbs-test = mkKbs {
@@ -313,7 +286,7 @@
     in
     {
       packages.${system} = {
-        inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
+        inherit kbs kbs-tests;
         kbs-src = src;
         kbs-tini = tini;
         kbs-image = image.image;
@@ -354,7 +327,7 @@
         SOURCE_DATE_EPOCH = "1";
       };
       checks.${system} = {
-        inherit kbs kbs-tests kbs-relverify kbs-relverify-tests;
+        inherit kbs kbs-tests;
         kbs-image = image.image;
         # The Python reference tool gives every MEASUREMENT that triton-kbs-check wrote.
         kbs-measurements-check = image.measurementsCheck;

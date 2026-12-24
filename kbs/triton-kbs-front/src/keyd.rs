@@ -75,7 +75,7 @@ pub enum NoGrant {
     Busy,
     /// This key holder has no sender.
     Unsupported,
-    /// The firmware, the disk or the release verifier failed.
+    /// The firmware or the disk failed.
     Failed,
     /// The grant failed after the count rose. The leaf is spent, and the front must stop.
     Spent,
@@ -319,7 +319,7 @@ impl Client {
                     if index >= count {
                         return Ok(parts);
                     }
-                    if link.is_empty() || count as usize > crate::chain::MAX_RECORDS {
+                    if link.is_empty() {
                         return Err(Error::Keyd("chain: a record is missing".into()));
                     }
                     parts.links.push(link);

@@ -10,7 +10,7 @@ use anyhow::{Context as _, ensure};
 use sha2::Digest as _;
 use triton_attest::allowlist::check_release_tag;
 use triton_attest::release::{Measurements, listed_measurements};
-use triton_attest::{Allowlist, AllowlistEntry, GuestPolicy, Product};
+use triton_attest::{Allowlist, AllowlistEntry};
 
 use triton_release::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer, TrustedRoot};
 
@@ -53,60 +53,6 @@ pub fn dir_or_default(dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// One allowed MEASUREMENT: the release that publishes it and the CPU product it runs on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Measured {
-    pub release: String,
-    pub product: Product,
-    pub measurement: [u8; 48],
-}
-
-/// The MEASUREMENTs of every verified release, with the allowlist that `triton-attest` reads.
-#[derive(Debug, Clone)]
-pub struct Releases {
-    pub allowlist: Allowlist,
-    pub measured: Vec<Measured>,
-}
-
-impl Releases {
-    /// Checks that `release` publishes `measurement` for `product`.
-    pub fn check_product(
-        &self,
-        release: &str,
-        measurement: &[u8; 48],
-        product: Product,
-    ) -> anyhow::Result<()> {
-        let ok = self
-            .measured
-            .iter()
-            .any(|m| m.release == release && m.measurement == *measurement && m.product == product);
-        ensure!(
-            ok,
-            "{release} does not publish MEASUREMENT {} for {product}",
-            hex::encode(measurement)
-        );
-        Ok(())
-    }
-}
-
-/// Parses a `measurements.json` that is already verified for `tag`.
-pub fn parse_measurements(tag: &str, raw: &[u8]) -> anyhow::Result<Vec<(Measured, GuestPolicy)>> {
-    check_release_tag(tag)?;
-    let parsed = Measurements::parse(raw)?;
-    Ok(parsed
-        .products
-        .into_iter()
-        .map(|(product, measurement)| {
-            let measured = Measured {
-                release: tag.to_owned(),
-                product,
-                measurement,
-            };
-            (measured, parsed.policy)
-        })
-        .collect())
-}
-
 /// Verifies the three release assets of `tag` and returns its MEASUREMENTs.
 pub fn verify_assets(
     tag: &str,
@@ -114,44 +60,37 @@ pub fn verify_assets(
     bundle: &[u8],
     measurements: &[u8],
     root: &TrustedRoot,
-) -> anyhow::Result<Vec<(Measured, GuestPolicy)>> {
+) -> anyhow::Result<Measurements> {
     check_release_tag(tag)?;
     sigstore::verify_blob(sums, bundle, &signer(tag), root)
         .with_context(|| format!("the cosign bundle of {tag} SHA256SUMS"))?;
     listed_measurements(sums, measurements)
-        .with_context(|| format!("the {tag} measurements.json and its signed SHA256SUMS"))?;
-    parse_measurements(tag, measurements)
+        .with_context(|| format!("the {tag} measurements.json and its signed SHA256SUMS"))
 }
 
-/// The verified signed files of one release: its MEASUREMENTs, and the form that a chain walk reads.
+/// The verified signed files of one release.
 #[derive(Debug, Clone)]
 pub struct Loaded {
-    pub measured: Vec<(Measured, GuestPolicy)>,
-    pub signed: triton_attest::handoff::chain::SignedRelease,
+    pub measurements: Measurements,
+    /// The hash of its `SHA256SUMS`.
+    pub sums_sha256: [u8; 32],
+    /// Its `measurements.json`.
+    pub json: Vec<u8>,
 }
 
-impl Releases {
-    /// The releases that a run accepts: each tag with its verified files, in order.
-    pub fn of(loaded: &[(String, Loaded)]) -> Self {
-        let mut releases = Vec::new();
-        let mut measured = Vec::new();
-        for (tag, one) in loaded {
-            for (m, policy) in &one.measured {
-                releases.push(AllowlistEntry {
-                    release: tag.clone(),
-                    measurement: m.measurement,
-                    policy: *policy,
-                });
-                measured.push(m.clone());
-            }
-        }
-        Self {
-            allowlist: Allowlist {
-                version: 1,
-                releases,
-            },
-            measured,
-        }
+/// The allowlist of a run: every MEASUREMENT of each release in `loaded`, in order.
+pub fn allowlist(loaded: &[(String, Loaded)]) -> Allowlist {
+    let releases = loaded.iter().flat_map(|(tag, one)| {
+        let published = &one.measurements;
+        published.measurements.iter().map(|m| AllowlistEntry {
+            release: tag.clone(),
+            measurement: *m,
+            policy: published.policy,
+        })
+    });
+    Allowlist {
+        version: 1,
+        releases: releases.collect(),
     }
 }
 
@@ -159,18 +98,15 @@ impl Releases {
 pub fn load(dir: &Path, tag: &str, root: &TrustedRoot) -> anyhow::Result<Loaded> {
     check_release_tag(tag)?;
     let [sums, bundle, json] = read_assets(dir, tag)?;
-    let measured = verify_assets(tag, &sums, &bundle, &json, root)?;
     Ok(Loaded {
-        measured,
-        signed: triton_attest::handoff::chain::SignedRelease {
-            sums_sha256: sha2::Sha256::digest(&sums).into(),
-            measurements: listed_measurements(&sums, &json)?,
-        },
+        measurements: verify_assets(tag, &sums, &bundle, &json, root)?,
+        sums_sha256: sha2::Sha256::digest(&sums).into(),
+        json,
     })
 }
 
 /// Downloads the assets of `tag`, verifies them, and saves them to `dir/<tag>/`.
-pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Vec<Measured>> {
+pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Measurements> {
     check_release_tag(tag)?;
     let client = reqwest::Client::builder()
         .https_only(true)
@@ -186,7 +122,7 @@ pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Vec<Measured>> {
 }
 
 /// Reads the assets of `tag` from the folder `from`, verifies them, and saves them to `dir/<tag>/`.
-pub fn import(dir: &Path, tag: &str, from: &Path) -> anyhow::Result<Vec<Measured>> {
+pub fn import(dir: &Path, tag: &str, from: &Path) -> anyhow::Result<Measurements> {
     check_release_tag(tag)?;
     let mut assets = Vec::new();
     for name in ASSETS {
@@ -206,11 +142,11 @@ pub fn import(dir: &Path, tag: &str, from: &Path) -> anyhow::Result<Vec<Measured
 }
 
 /// Verifies the assets of `tag` and saves them to `dir/<tag>/`.
-fn keep(dir: &Path, tag: &str, assets: &[Vec<u8>]) -> anyhow::Result<Vec<Measured>> {
+fn keep(dir: &Path, tag: &str, assets: &[Vec<u8>]) -> anyhow::Result<Measurements> {
     let root = sigstore::trusted_root()?;
-    let measured = verify_assets(tag, &assets[0], &assets[1], &assets[2], &root)?;
+    let measurements = verify_assets(tag, &assets[0], &assets[1], &assets[2], &root)?;
     save(dir, tag, assets, |f| verifies(f, tag, &root))?;
-    Ok(measured.into_iter().map(|(m, _)| m).collect())
+    Ok(measurements)
 }
 
 /// Whether `folder` holds every release asset. A partial folder is a cache miss.
@@ -272,16 +208,13 @@ fn open_lock(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("open {}", path.display()))
 }
 
-/// The verified files of `tag` from `dir/<tag>/`. A release that is not there is fetched first.
-pub async fn signed_or_fetch(
-    dir: &Path,
-    tag: &str,
-) -> anyhow::Result<triton_attest::handoff::chain::SignedRelease> {
+/// The verified MEASUREMENTs of `tag` from `dir/<tag>/`. A release that is not there is fetched first.
+pub async fn signed_or_fetch(dir: &Path, tag: &str) -> anyhow::Result<Measurements> {
     if !complete(&dir.join(tag)) {
         eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
         fetch(dir, tag).await?;
     }
-    Ok(load(dir, tag, &sigstore::trusted_root()?)?.signed)
+    Ok(load(dir, tag, &sigstore::trusted_root()?)?.measurements)
 }
 
 /// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.
@@ -335,38 +268,20 @@ mod tests {
 
     use super::*;
     use sha2::Sha256;
-    use triton_attest::testing;
 
     pub(crate) const TAG: &str = "kbs-v0.1.0";
 
-    pub(crate) fn measurements_json(milan: [u8; 48]) -> String {
+    fn measurements_json() -> String {
         format!(
-            r#"{{"artifacts":{{}},"launch":{{"policy":"0x30000","vcpus":4}},"measurements":{{"EPYC-Milan":"{}","EPYC-Turin":"{}","EPYC-v4":"{}"}}}}"#,
-            hex::encode(milan),
-            hex::encode([0x33; 48]),
+            r#"{{"artifacts":{{}},"launch":{{"policy":"0x30000","vcpus":4}},"measurements":{{"EPYC-v4":"{}"}}}}"#,
             hex::encode([0x44; 48])
         )
     }
 
     #[test]
-    fn measurements_keep_their_product() {
-        let m = testing::ReportFields::default().measurement;
-        let parsed = parse_measurements(TAG, measurements_json(m).as_bytes()).unwrap();
-        assert_eq!(parsed.len(), 2, "EPYC-v4 names no product");
-        assert_eq!(parsed[0].0.product, Product::Milan);
-        assert_eq!(parsed[0].0.measurement, m);
-        assert_eq!(parsed[1].0.product, Product::Turin);
-        assert!(parse_measurements("v0.1.0", measurements_json(m).as_bytes()).is_err());
-        let debug = measurements_json(m).replace("0x30000", "0xb0000");
-        assert!(parse_measurements(TAG, debug.as_bytes()).is_err());
-        let none = r#"{"launch":{"policy":"0x30000"},"measurements":{"EPYC-v4":"00"}}"#;
-        assert!(parse_measurements(TAG, none.as_bytes()).is_err());
-    }
-
-    #[test]
     fn unsigned_or_mismatched_assets_fail() {
         let root = sigstore::trusted_root().unwrap();
-        let json = measurements_json(testing::ReportFields::default().measurement);
+        let json = measurements_json();
         let sums = format!(
             "{}  measurements.json\n",
             hex::encode(Sha256::digest(&json))
@@ -529,17 +444,26 @@ mod tests {
     fn a_folder_with_the_published_p384_release_imports() {
         let dir = tempfile::tempdir().unwrap();
         let measured = import(dir.path(), "kbs-v0.2.2", &published()).unwrap();
-        let milan = measured
-            .iter()
-            .find(|m| m.product == Product::Milan)
-            .unwrap();
+        // Its three vCPU models, in the order of the names. The second is EPYC-Milan.
+        assert_eq!(measured.measurements.len(), 3);
         assert_eq!(
-            hex::encode(milan.measurement),
+            hex::encode(measured.measurements[1]),
             "06e2c1b85744af4258ff336d0b0534eb9f3b481b2ca8c0add96c492ef9a231b00b6532ac77d4ee550bfd68dd3dcb859b"
         );
         let root = sigstore::trusted_root().unwrap();
         assert!(complete(&dir.path().join("kbs-v0.2.2")));
-        load(dir.path(), "kbs-v0.2.2", &root).unwrap();
+        let loaded = load(dir.path(), "kbs-v0.2.2", &root).unwrap();
+        assert_eq!(loaded.measurements, measured);
+        let sums = std::fs::read(published().join(ASSETS[0])).unwrap();
+        assert_eq!(loaded.sums_sha256[..], Sha256::digest(&sums)[..]);
+        let allowed = allowlist(&[("kbs-v0.2.2".into(), loaded)]);
+        for m in &measured.measurements {
+            let entry = allowed.lookup(m).unwrap();
+            assert_eq!(
+                (entry.release.as_str(), entry.policy),
+                ("kbs-v0.2.2", measured.policy)
+            );
+        }
     }
 
     #[test]
@@ -560,25 +484,5 @@ mod tests {
         std::os::unix::fs::symlink("/dev/zero", from.path().join(ASSETS[0])).unwrap();
         let err = import(dir.path(), "kbs-v0.2.2", from.path()).unwrap_err();
         assert!(format!("{err:#}").contains("larger than"), "{err:#}");
-    }
-
-    #[test]
-    fn products_bind_to_measurements() {
-        let m = testing::ReportFields::default().measurement;
-        let measured: Vec<Measured> = parse_measurements(TAG, measurements_json(m).as_bytes())
-            .unwrap()
-            .into_iter()
-            .map(|(m, _)| m)
-            .collect();
-        let r = Releases {
-            allowlist: Allowlist {
-                version: 1,
-                releases: vec![],
-            },
-            measured,
-        };
-        r.check_product(TAG, &m, Product::Milan).unwrap();
-        assert!(r.check_product(TAG, &m, Product::Turin).is_err());
-        assert!(r.check_product("kbs-v0.2.0", &m, Product::Milan).is_err());
     }
 }

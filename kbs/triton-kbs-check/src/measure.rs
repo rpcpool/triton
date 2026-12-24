@@ -1,4 +1,4 @@
-//! `measurements.json`: the expected launch MEASUREMENT for each vCPU type in `launch.json`,
+//! `measurements.json`: the expected launch MEASUREMENT for the vCPU type in `launch.json`,
 //! with the sha256 of every file that enters it.
 
 use std::collections::BTreeMap;
@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use triton_attest::measure::{Launch, launch_measurement_hex};
 use triton_attest::predecessors::Predecessors;
-use triton_attest::release::MAX_MEASUREMENTS_LEN;
 
 /// The fields of `launch.json` that enter the MEASUREMENT.
 #[derive(Deserialize)]
@@ -16,7 +15,7 @@ pub struct LaunchConfig {
     pub cmdline: String,
     pub guest_features: String,
     pub mode: String,
-    pub vcpu_types: Vec<String>,
+    pub vcpu_type: String,
     pub vcpus: u32,
     pub vmm_type: String,
 }
@@ -201,10 +200,9 @@ fn sorted(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// The MEASUREMENT of the launch in `config` for one vCPU type and command line.
+/// The MEASUREMENT of the launch in `config` with one command line.
 pub fn digest(
     config: &LaunchConfig,
-    vcpu_type: &str,
     cmdline: &str,
     ovmf: &Path,
     kernel: &Path,
@@ -219,7 +217,7 @@ pub fn digest(
         initrd,
         cmdline,
         vcpus: config.vcpus,
-        vcpu_type,
+        vcpu_type: &config.vcpu_type,
         guest_features: number(&config.guest_features)?,
         vmm_type: &config.vmm_type,
     })
@@ -246,18 +244,13 @@ fn predecessors(path: &Path) -> Result<serde_json::Value, String> {
 /// The text of `measurements.json`: two-space indent, sorted keys and a final newline.
 pub fn document(inputs: &Inputs<'_>) -> Result<String, String> {
     let (config, launch) = read_launch(inputs.launch)?;
-    let mut measurements = BTreeMap::new();
-    for t in &config.vcpu_types {
-        let m = digest(
-            &config,
-            t,
-            &config.cmdline,
-            inputs.ovmf,
-            inputs.kernel,
-            inputs.initrd,
-        )?;
-        measurements.insert(t.as_str(), m);
-    }
+    let measurement = digest(
+        &config,
+        &config.cmdline,
+        inputs.ovmf,
+        inputs.kernel,
+        inputs.initrd,
+    )?;
     let initrd = std::fs::read(inputs.initrd)
         .map_err(|e| format!("read {}: {e}", inputs.initrd.display()))?;
     let initrd_files = initrd_files(&initrd, inputs.files)?;
@@ -270,7 +263,7 @@ pub fn document(inputs: &Inputs<'_>) -> Result<String, String> {
         init: inputs.init,
         initrd_files,
         launch: sorted(launch),
-        measurements,
+        measurements: [(config.vcpu_type.as_str(), measurement)].into(),
         predecessors: predecessors(inputs.predecessors)?,
         tool: inputs.reference_tool,
         trustee: Trustee {
@@ -287,15 +280,7 @@ fn render(doc: &Document<'_>) -> Result<String, String> {
     if !text.is_ascii() {
         return Err("measurements.json must be ASCII".into());
     }
-    let text = text + "\n";
-    if text.len() > MAX_MEASUREMENTS_LEN {
-        return Err(format!(
-            "measurements.json has {} bytes, and a handoff sender reads at most \
-             {MAX_MEASUREMENTS_LEN}: drop the oldest predecessors",
-            text.len()
-        ));
-    }
-    Ok(text)
+    Ok(text + "\n")
 }
 
 #[cfg(test)]
@@ -304,7 +289,7 @@ mod tests {
 
     #[test]
     fn the_document_has_sorted_keys_and_the_layout_of_the_reference_file() {
-        let launch = serde_json::json!({"vcpus": 4, "net": {"port": 443, "address": "10.0.2.15"}, "cmdline": "a -- b", "vcpu_types": ["EPYC-Milan", "EPYC-Genoa"]});
+        let launch = serde_json::json!({"vcpus": 4, "net": {"port": 443, "address": "10.0.2.15"}, "cmdline": "a -- b", "vcpu_type": "EPYC-v4"});
         let doc = Document {
             artifacts: Artifacts {
                 ovmf: "01".into(),
@@ -318,12 +303,8 @@ mod tests {
             ]
             .into(),
             launch: sorted(launch),
-            measurements: [
-                ("EPYC-Milan", "07".to_owned()),
-                ("EPYC-Genoa", "06".to_owned()),
-            ]
-            .into(),
-            predecessors: serde_json::json!({"kbs-v0.0.1": {"milan": "08"}}),
+            measurements: [("EPYC-v4", "06".to_owned())].into(),
+            predecessors: serde_json::json!({"kbs-v0.0.1": ["08"]}),
             tool: "sev-snp-measure 0.0.13",
             trustee: Trustee {
                 commit: "abc",
@@ -347,20 +328,16 @@ mod tests {
       "address": "10.0.2.15",
       "port": 443
     },
-    "vcpu_types": [
-      "EPYC-Milan",
-      "EPYC-Genoa"
-    ],
+    "vcpu_type": "EPYC-v4",
     "vcpus": 4
   },
   "measurements": {
-    "EPYC-Genoa": "06",
-    "EPYC-Milan": "07"
+    "EPYC-v4": "06"
   },
   "predecessors": {
-    "kbs-v0.0.1": {
-      "milan": "08"
-    }
+    "kbs-v0.0.1": [
+      "08"
+    ]
   },
   "tool": "sev-snp-measure 0.0.13",
   "trustee": {
@@ -374,14 +351,6 @@ mod tests {
             init: "clé", ..doc
         };
         assert!(render(&doc).is_err());
-        // A list that no sender would read fails the build.
-        let long = "0".repeat(MAX_MEASUREMENTS_LEN);
-        let doc = Document {
-            init: "triton-kbs-keyd",
-            predecessors: serde_json::json!({"kbs-v0.0.1": {"milan": long}}),
-            ..doc
-        };
-        assert!(render(&doc).unwrap_err().contains("drop the oldest"));
     }
 
     /// One `newc` entry, as `gen_init_cpio` writes it.
@@ -500,33 +469,29 @@ mod tests {
         );
         assert!(number("one").is_err() && number("0xg").is_err());
         let config: LaunchConfig = serde_json::from_str(
-            r#"{"cmdline": "c", "guest_features": "0x1", "mode": "sev", "vcpu_types": [], "vcpus": 4, "vmm_type": "QEMU", "policy": "0x30000"}"#,
+            r#"{"cmdline": "c", "guest_features": "0x1", "mode": "sev", "vcpu_type": "EPYC-v4", "vcpus": 4, "vmm_type": "QEMU", "policy": "0x30000"}"#,
         )
         .unwrap();
         let none = Path::new("/nonexistent");
         assert_eq!(
-            digest(&config, "EPYC-Milan", "c", none, none, none).unwrap_err(),
+            digest(&config, "c", none, none, none).unwrap_err(),
             "launch mode sev is not snp"
         );
         let config = LaunchConfig {
             mode: "snp".into(),
             ..config
         };
-        for (vcpu, vmm) in [
-            ("EPYC-Milan", "QEMU"),
-            ("Xeon", "QEMU"),
-            ("EPYC-Milan", "bhyve"),
-        ] {
+        for (vcpu, vmm) in [("EPYC-v4", "QEMU"), ("Xeon", "QEMU"), ("EPYC-v4", "bhyve")] {
             let config = LaunchConfig {
                 vmm_type: vmm.into(),
                 mode: "snp".into(),
                 cmdline: String::new(),
                 guest_features: "0x1".into(),
-                vcpu_types: vec![],
+                vcpu_type: vcpu.into(),
                 vcpus: config.vcpus,
             };
             assert!(
-                digest(&config, vcpu, "c", none, none, none)
+                digest(&config, "c", none, none, none)
                     .unwrap_err()
                     .starts_with("launch measurement: "),
                 "{vcpu} {vmm}"

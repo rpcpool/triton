@@ -11,28 +11,8 @@ fn entry() -> SuccessorEntry {
     SuccessorEntry {
         genesis_id: "ab".repeat(16),
         release: tag("kbs-v1.2.3"),
-        products: vec![
-            ProductEntry {
-                product: Product::Genoa,
-                measurement: [0x22; 48],
-                chips: vec![],
-                min_tcb: None,
-            },
-            ProductEntry {
-                product: Product::Milan,
-                measurement: [0x11; 48],
-                chips: vec![[0x01; 64], [0x02; 64]],
-                min_tcb: Some(Tcb {
-                    bootloader: 4,
-                    tee: 0,
-                    snp: 24,
-                    microcode: 219,
-                    fmc: None,
-                }),
-            },
-        ],
+        measurement: [0x22; 48],
         policy: GuestPolicy(0x30000),
-        sums_sha256: [0x5a; 32],
     }
 }
 
@@ -120,60 +100,36 @@ fn seq_and_precedence() {
 #[test]
 fn the_order_rule() {
     let floor = tag("kbs-v0.0.0-a");
-    let ok = |from: &str, to: &str, own: bool| {
-        check_succession(&tag(from), &tag(to), own, &floor).is_ok()
-    };
+    let ok = |from: &str, to: &str| check_succession(&tag(from), &tag(to), &floor).is_ok();
     // A stable sender accepts only a strictly greater stable release.
-    assert!(ok("kbs-v1.2.3", "kbs-v1.2.4", false));
-    assert!(ok("kbs-v1.2.3", "kbs-v2.0.0", false));
-    assert!(!ok("kbs-v1.2.3", "kbs-v1.2.2", false), "lower seq");
-    assert!(
-        !ok("kbs-v1.2.3", "kbs-v1.2.3", false),
-        "equal seq, other build"
-    );
-    assert!(
-        !ok("kbs-v1.2.3", "kbs-v1.2.4-rc.1", false),
-        "rc after stable"
-    );
-    assert!(
-        !ok("kbs-v1.2.3", "kbs-v9.0.0-rc.1", false),
-        "rc after stable"
-    );
-    assert!(
-        !ok("kbs-v1.2.3", "kbs-v1.2.3-rc.1", false),
-        "rc after stable"
-    );
-    // The same tag passes only with the sender's own MEASUREMENT.
-    assert!(ok("kbs-v1.2.3", "kbs-v1.2.3", true));
-    assert!(ok("kbs-v1.2.3-rc.1", "kbs-v1.2.3-rc.1", true));
-    assert!(!ok("kbs-v1.2.3", "kbs-v1.2.4", true), "own build renamed");
+    assert!(ok("kbs-v1.2.3", "kbs-v1.2.4"));
+    assert!(ok("kbs-v1.2.3", "kbs-v2.0.0"));
+    assert!(!ok("kbs-v1.2.3", "kbs-v1.2.2"), "lower seq");
+    assert!(!ok("kbs-v1.2.3", "kbs-v1.2.3"), "the same release");
+    assert!(!ok("kbs-v1.2.3", "kbs-v1.2.4-rc.1"), "rc after stable");
+    assert!(!ok("kbs-v1.2.3", "kbs-v9.0.0-rc.1"), "rc after stable");
+    assert!(!ok("kbs-v1.2.3", "kbs-v1.2.3-rc.1"), "rc after stable");
     // A pre-release sender accepts a tag of higher precedence.
-    assert!(ok("kbs-v1.2.3-rc.1", "kbs-v1.2.3-rc.2", false));
-    assert!(ok("kbs-v1.2.3-rc.1", "kbs-v1.2.3", false));
-    assert!(ok("kbs-v1.2.3-rc.1", "kbs-v1.3.0-rc.1", false));
-    assert!(!ok("kbs-v1.2.3-rc.2", "kbs-v1.2.3-rc.1", false));
-    assert!(!ok("kbs-v1.2.3-rc.1", "kbs-v1.2.2", false));
-    // The sealed floor refuses a lower successor, own build included.
+    assert!(ok("kbs-v1.2.3-rc.1", "kbs-v1.2.3-rc.2"));
+    assert!(ok("kbs-v1.2.3-rc.1", "kbs-v1.2.3"));
+    assert!(ok("kbs-v1.2.3-rc.1", "kbs-v1.3.0-rc.1"));
+    assert!(!ok("kbs-v1.2.3-rc.1", "kbs-v1.2.3-rc.1"));
+    assert!(!ok("kbs-v1.2.3-rc.2", "kbs-v1.2.3-rc.1"));
+    assert!(!ok("kbs-v1.2.3-rc.1", "kbs-v1.2.2"));
+    // The sealed floor refuses a lower successor.
     let floor = tag("kbs-v2.0.0");
-    assert!(check_succession(&tag("kbs-v1.0.0"), &tag("kbs-v1.5.0"), false, &floor).is_err());
-    assert!(check_succession(&tag("kbs-v1.0.0"), &tag("kbs-v1.0.0"), true, &floor).is_err());
-    assert!(check_succession(&tag("kbs-v1.0.0"), &tag("kbs-v2.0.0"), false, &floor).is_ok());
+    assert!(check_succession(&tag("kbs-v1.0.0"), &tag("kbs-v1.5.0"), &floor).is_err());
+    assert!(check_succession(&tag("kbs-v1.0.0"), &tag("kbs-v2.0.0"), &floor).is_ok());
 }
 
 const ENTRY_JSON: &str = concat!(
-    r#"{"chips":{"milan":[""#,
-    "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101",
-    r#"",""#,
-    "02020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202020202",
-    r#""]},"genesis_id":"abababababababababababababababab","measurements":{"genoa":""#,
+    r#"{"genesis_id":"abababababababababababababababab","measurement":""#,
     "222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222",
-    r#"","milan":""#,
-    "111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
-    r#""},"min_tcb":{"milan":{"bootloader":4,"microcode":219,"snp":24,"tee":0}},"policy":"0x30000","release":"kbs-v1.2.3","seq":1000002000003,"sums_sha256":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a","v":1}"#
+    r#"","policy":"0x30000","release":"kbs-v1.2.3","seq":1000002000003,"v":1}"#
 );
 
 /// Known answer of the entry hash. A change to it is a format change.
-const ENTRY_HASH: &str = "a8016e404025bb19832484463da79e223460c6b9dc8acb8e5a8118e164b80e4f143b62cb7d27ede8644a2751afc228f026b69a82657c4cc83ee8d6cb36b31255";
+const ENTRY_HASH: &str = "0fb1b9e16e68f7f817822f11c6c53859ef2748b70628145bd2efcc09bd60373b9f921a116777967c7479b458c0e8a8e3316cd202a34e9ae9387745663a295e8e";
 
 #[test]
 fn entry_known_answer() {
@@ -190,32 +146,6 @@ fn entry_known_answer() {
         e.approval_message().unwrap(),
         [b"triton-kbs/v1 handoff-approval".as_slice(), &json].concat()
     );
-}
-
-#[test]
-fn turin_floor_carries_fmc() {
-    let mut e = entry();
-    e.products.push(ProductEntry {
-        product: Product::Turin,
-        measurement: [0x33; 48],
-        chips: vec![[0x09; 64]],
-        min_tcb: Some(Tcb {
-            bootloader: 1,
-            tee: 2,
-            snp: 3,
-            microcode: 4,
-            fmc: Some(5),
-        }),
-    });
-    let json = e.canonical_json().unwrap();
-    let text = std::str::from_utf8(&json).unwrap();
-    assert!(text.contains(r#""turin":{"bootloader":1,"fmc":5,"microcode":4,"snp":3,"tee":2}"#));
-    assert_eq!(SuccessorEntry::from_canonical_json(&json).unwrap(), e);
-    e.products[2].min_tcb.as_mut().unwrap().fmc = None;
-    assert!(e.canonical_json().is_err());
-    let mut milan = entry();
-    milan.products[1].min_tcb.as_mut().unwrap().fmc = Some(1);
-    assert!(milan.canonical_json().is_err());
 }
 
 #[test]
@@ -244,79 +174,26 @@ fn entries_parse_strictly() {
             ENTRY_JSON.replace(&"ab".repeat(16), "abab"),
         ),
         (
-            "sums",
-            ENTRY_JSON.replace(&"5a".repeat(32), &"5A".repeat(32)),
-        ),
-        (
             "measurement",
             ENTRY_JSON.replace(&"22".repeat(48), &"22".repeat(47)),
-        ),
-        ("product", ENTRY_JSON.replace("\"genoa\"", "\"epyc\"")),
-        (
-            "chip",
-            ENTRY_JSON.replace(&"01".repeat(64), &"01".repeat(63)),
-        ),
-        (
-            "chip order",
-            ENTRY_JSON
-                .replace(&"01".repeat(64), &"zz".repeat(64))
-                .replace(&"02".repeat(64), &"01".repeat(64))
-                .replace(&"zz".repeat(64), &"02".repeat(64)),
-        ),
-        (
-            "chip twice",
-            ENTRY_JSON.replace(&"02".repeat(64), &"01".repeat(64)),
-        ),
-        (
-            "chips without a MEASUREMENT",
-            ENTRY_JSON.replace("\"chips\":{\"milan\"", "\"chips\":{\"turin\""),
-        ),
-        (
-            "floor without chips",
-            ENTRY_JSON.replace("\"min_tcb\":{\"milan\"", "\"min_tcb\":{\"genoa\""),
         ),
         (
             "key order",
             ENTRY_JSON.replace(
-                r#""bootloader":4,"microcode":219"#,
-                r#""microcode":219,"bootloader":4"#,
+                r#""seq":1000002000003,"v":1"#,
+                r#""v":1,"seq":1000002000003"#,
             ),
         ),
-        (
-            "fmc on Milan",
-            ENTRY_JSON.replace("\"microcode\":219", "\"fmc\":1,\"microcode\":219"),
-        ),
-        ("tcb range", ENTRY_JSON.replace("\"snp\":24", "\"snp\":256")),
         ("trailing", format!("{ENTRY_JSON}\n")),
     ];
     for (name, json) in cases {
         assert_ne!(json, ENTRY_JSON, "{name}");
         assert!(parse(&json).is_err(), "{name}");
     }
-    // An entry needs a chip, and a MEASUREMENT.
-    let mut e = entry();
-    e.products[1].chips.clear();
-    e.products[1].min_tcb = None;
-    assert!(e.canonical_json().is_err());
-    let mut e = entry();
-    e.products.clear();
-    assert!(e.canonical_json().is_err());
-    let mut e = entry();
-    e.products.swap(0, 1);
-    assert!(e.canonical_json().is_err());
 }
 
 #[test]
 fn an_oversize_entry_is_refused() {
-    let mut e = entry();
-    e.products[1].chips = (0u16..200)
-        .map(|i| {
-            let mut chip = [0u8; 64];
-            chip[..2].copy_from_slice(&i.to_be_bytes());
-            chip
-        })
-        .collect();
-    assert!(e.canonical_json().is_err());
     let padded = format!("{ENTRY_JSON}{}", " ".repeat(MAX_ENTRY_LEN));
     assert!(SuccessorEntry::from_canonical_json(padded.as_bytes()).is_err());
 }
@@ -335,7 +212,7 @@ fn the_approval_covers_the_whole_entry() {
             .is_err()
     );
     let mut changed = entry();
-    changed.products[1].chips.pop();
+    changed.measurement[47] ^= 1;
     assert!(
         changed
             .verify_approval(key.verifying_key(), &signature)
@@ -388,24 +265,19 @@ fn an_approval_has_one_encoding() {
 }
 
 #[test]
-fn the_entry_names_the_release_measurements() {
-    let published = crate::release::Measurements {
-        products: vec![(Product::Milan, [0x11; 48]), (Product::Genoa, [0x22; 48])],
+fn the_entry_names_the_one_measurement_of_the_release() {
+    let published = |measurements: &[[u8; 48]]| crate::release::Measurements {
+        measurements: measurements.to_vec(),
         policy: GuestPolicy(0x30000),
     };
-    entry().check_measurements(&published).unwrap();
-    let mut other = published.clone();
-    other.products[0].1 = [0x12; 48];
-    assert!(entry().check_measurements(&other).is_err());
-    let mut fewer = published.clone();
-    fewer.products.pop();
-    assert!(entry().check_measurements(&fewer).is_err());
-    let mut more = published.clone();
-    more.products.push((Product::Turin, [0x33; 48]));
-    assert!(entry().check_measurements(&more).is_err());
-    let mut policy = published;
+    let check = |release| entry().check_measurements(&release);
+    check(published(&[[0x22; 48]])).unwrap();
+    assert!(check(published(&[[0x12; 48]])).is_err());
+    assert!(check(published(&[])).is_err());
+    assert!(check(published(&[[0x22; 48], [0x33; 48]])).is_err());
+    let mut policy = published(&[[0x22; 48]]);
     policy.policy = GuestPolicy(0x20000);
-    assert!(entry().check_measurements(&policy).is_err());
+    assert!(check(policy).is_err());
 }
 
 fn offer() -> Offer {

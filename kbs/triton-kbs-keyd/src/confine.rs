@@ -39,15 +39,6 @@ pub const FRONT: User = User {
     id: 604,
 };
 
-/// `triton-kbs-relverify`. It owns no file and reaches no port: it gets one socket.
-pub const RELVERIFY: User = User {
-    name: "relverify",
-    id: 605,
-};
-
-/// The release verifier's binary. The key holder starts it for one question, never as a service.
-pub const RELVERIFY_BINARY: &str = "/sbin/triton-kbs-relverify";
-
 /// The front's binary. The supervisor links this one service to the key holder.
 pub const FRONT_BINARY: &str = "/sbin/triton-kbs-front";
 
@@ -56,20 +47,12 @@ pub const WRITER_BINARY: &str = "/sbin/triton-kbs-writer";
 
 /// The identity of each binary that the key holder starts. A command outside this table does
 /// not start.
-pub const SERVICES: [(&str, User); 5] = [
+pub const SERVICES: [(&str, User); 4] = [
     ("/sbin/grpc-as", AS),
     ("/sbin/kbs", KBS),
     (WRITER_BINARY, WRITER),
     (FRONT_BINARY, FRONT),
-    (RELVERIFY_BINARY, RELVERIFY),
 ];
-
-/// The services that run for the life of the VM: every binary of [`SERVICES`] but the verifier.
-pub fn supervised() -> impl Iterator<Item = (&'static str, User)> {
-    SERVICES
-        .into_iter()
-        .filter(|(binary, _)| *binary != RELVERIFY_BINARY)
-}
 
 /// The identity that the service binary `path` runs under.
 pub fn service_user(path: &str) -> Result<User> {
@@ -81,8 +64,8 @@ pub fn service_user(path: &str) -> Result<User> {
 }
 
 /// The files and TCP ports of the service that runs `program` as `user`. Trustee's two services
-/// get the paths that their configs name. The writer gets its key and no other file. The front and
-/// the release verifier get no file at all, and the verifier no port.
+/// get the paths that their configs name. The writer gets its key and no other file. The front
+/// gets no file at all.
 #[cfg(target_os = "linux")]
 pub fn rules(user: User, program: &str) -> triton_kbs_sandbox::fence::Rules {
     use crate::config::{
@@ -324,10 +307,6 @@ mod tests {
         assert_eq!(service_user("/sbin/grpc-as").unwrap(), AS);
         assert_eq!(service_user("/sbin/triton-kbs-writer").unwrap(), WRITER);
         assert_eq!(service_user("/sbin/triton-kbs-front").unwrap(), FRONT);
-        assert_eq!(
-            service_user("/sbin/triton-kbs-relverify").unwrap(),
-            RELVERIFY
-        );
         for other in ["/sbin/tini", "/bin/sh", "kbs", "/sbin/kbs "] {
             assert!(service_user(other).is_err(), "{other}");
         }
@@ -340,12 +319,9 @@ mod tests {
                     /sbin/kbs --config-file /etc/trustee/kbs.toml; /sbin/triton-kbs-writer; \
                     /sbin/triton-kbs-front";
         let services = crate::supervise::services(Some(spec)).unwrap();
-        assert_eq!(services.len(), supervised().count());
-        assert_eq!(supervised().count(), SERVICES.len() - 1);
+        assert_eq!(services.len(), SERVICES.len());
         assert_eq!(services.iter().filter(|s| s.is_front()).count(), 1);
         assert!(crate::supervise::services(Some("/sbin/kbs; /bin/sh")).is_err());
-        // The verifier runs once per question. It is never a supervised service.
-        assert!(crate::supervise::services(Some(RELVERIFY_BINARY)).is_err());
         // A build that sets the services names only binaries from the table.
         crate::supervise::services(crate::config::CHILD_COMMAND).unwrap();
     }
@@ -379,11 +355,13 @@ mod tests {
             assert_eq!(binders, 1, "{port}");
         }
         for (user, rules) in &all {
-            // No service binds the public port: the key holder passes the bound listener.
-            assert!(!rules.bind.contains(&443), "{}", user.name);
+            // No service binds a port of the front: the key holder passes the bound listeners.
+            for port in [443, 444] {
+                assert!(!rules.bind.contains(&port), "{}", user.name);
+            }
             assert_eq!(
                 rules.bind.len(),
-                usize::from(*user != FRONT && *user != RELVERIFY) + usize::from(*user == WRITER),
+                usize::from(*user != FRONT) + usize::from(*user == WRITER),
                 "{}",
                 user.name
             );
@@ -395,14 +373,6 @@ mod tests {
         assert_eq!(of(WRITER).connect, [8080]);
         assert_eq!(of(FRONT).connect, [8080, 8081]);
         assert!(of(FRONT).read.is_empty() && of(FRONT).write.is_empty());
-        // The verifier executes its own binary and reaches nothing else.
-        assert_eq!(
-            *of(RELVERIFY),
-            triton_kbs_sandbox::fence::Rules {
-                execute: vec![RELVERIFY_BINARY.into()],
-                ..Default::default()
-            }
-        );
         // The KBS alone writes a tree, and only the AS reads the token key.
         for (user, rules) in &all {
             assert_eq!(rules.write.is_empty(), *user != KBS, "{}", user.name);

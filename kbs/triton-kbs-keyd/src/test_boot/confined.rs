@@ -137,25 +137,30 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
             .and_then(|a| a.parse().ok())
             .ok_or_else(|| format!("no descriptor argument {i}"))
     };
-    let (channel_fd, listener_fd) = (fd(0)?, fd(1)?);
-    let mut want = vec![0, 1, 2, channel_fd, listener_fd];
+    let (channel_fd, public_fd, handoff_fd) = (fd(0)?, fd(1)?, fd(2)?);
+    let mut want = vec![0, 1, 2, channel_fd, public_fd, handoff_fd];
     want.sort_unstable();
     let open = open_fds();
     if open != want {
         return Err(format!("open descriptors {open:?}, want {want:?}"));
     }
-    // The listener is the bound public socket, and this identity cannot bind one itself.
-    // SAFETY: the descriptor is open for the life of this process.
-    let listener = unsafe { BorrowedFd::borrow_raw(listener_fd) };
-    let local = listener
-        .try_clone_to_owned()
-        .map(std::net::TcpListener::from)
-        .and_then(|l| l.local_addr())
-        .map_err(|e| format!("listener: {e}"))?;
-    if local.to_string() != config::LISTEN {
-        return Err(format!("the listener is bound to {local}"));
+    // Each listener is the bound socket of its address, and this identity cannot bind one itself.
+    for (fd, want) in [
+        (public_fd, config::LISTEN),
+        (handoff_fd, config::HANDOFF_LISTEN),
+    ] {
+        // SAFETY: the descriptor is open for the life of this process.
+        let listener = unsafe { BorrowedFd::borrow_raw(fd) };
+        let local = listener
+            .try_clone_to_owned()
+            .map(std::net::TcpListener::from)
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("listener: {e}"))?;
+        if local.to_string() != want {
+            return Err(format!("the listener of {want} is bound to {local}"));
+        }
     }
-    for address in [config::LISTEN, "127.0.0.1:444"] {
+    for address in [config::LISTEN, config::HANDOFF_LISTEN, "127.0.0.1:445"] {
         match std::net::TcpListener::bind(address) {
             Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
             other => return Err(format!("bind {address}: {:?}", other.map(drop))),
@@ -253,7 +258,7 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
         return Err("the closed channel still answers".into());
     }
     Ok(format!(
-        "only its channel and the listener, no bind; no evidence before a leaf, no handoff \
+        "only its channel and the listeners, no bind; no evidence before a leaf, no handoff \
          without a sender, unknown kinds refused, one leaf for its key, {answered} evidence answers then busy, \
          closed after a malformed frame"
     ))
@@ -270,9 +275,10 @@ fn open(path: &Path) -> std::io::Result<()> {
 
 /// The second argument of a child that runs inside the sandbox of its service.
 const SANDBOXED: &str = "sandboxed";
-/// TCP ports on loopback: the public port, the three services, and one that nothing uses.
-const PORTS: [u16; 6] = [
+/// TCP ports on loopback: the two of the front, the services, and one that nothing uses.
+const PORTS: [u16; 7] = [
     443,
+    444,
     config::TRUSTEE_PORT,
     config::WRITER_PORT,
     config::AS_PORT,
@@ -492,7 +498,6 @@ fn sandboxed(user: User) -> i32 {
     let own = match user {
         confine::WRITER => own_layer_of_the_writer(),
         confine::FRONT => own_layer_of_the_front(),
-        confine::RELVERIFY => own_layer_of_the_verifier(),
         _ => return 0,
     };
     match own {
@@ -503,46 +508,9 @@ fn sandboxed(user: User) -> i32 {
         }
     }
     // A call outside the allow filter. The kernel kills this process here, and the parent
-    // checks the signal. The verifier ends at a new socket, the others at an exec.
-    if user == confine::RELVERIFY {
-        let kind = (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64;
-        raw(libc::SYS_socket, libc::AF_UNIX as u64, kind, 0);
-    } else {
-        raw(libc::SYS_execve, 0, 0, 0);
-    }
+    // checks the signal.
+    raw(libc::SYS_execve, 0, 0, 0);
     3
-}
-
-/// Enters the release verifier's own rules and filter around a socket pair, as the verifier
-/// does before it reads its question.
-fn own_layer_of_the_verifier() -> std::result::Result<String, String> {
-    use std::os::fd::AsRawFd as _;
-    let (ours, theirs) = crate::front::pair().map_err(|e| format!("socket pair: {e}"))?;
-    triton_kbs_sandbox::verifier::fence().map_err(|e| format!("Landlock: {e}"))?;
-    let mut denied = 0;
-    for path in [
-        SELF,
-        confine::RELVERIFY_BINARY,
-        "/",
-        "/dev/null",
-        "/proc/self/status",
-    ] {
-        match open(Path::new(path)) {
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => denied += 1,
-            other => return Err(format!("open {path}: {other:?}")),
-        }
-    }
-    let summary = ports(&[], &[])?;
-    let fd = ours.as_raw_fd() as u32;
-    // Both ends stay open to the end: a close-time check would be a call outside the list.
-    let channel = std::mem::ManuallyDrop::new(Channel::new(ours));
-    let _peer = std::mem::ManuallyDrop::new(theirs);
-    triton_kbs_sandbox::verifier::seal(fd).map_err(|e| format!("seccomp: {e}"))?;
-    channel.send(b"answer").map_err(|e| format!("send: {e}"))?;
-    Ok(format!(
-        "{denied} opens denied; {summary}; its socket still sends; any call outside its list \
-         kills it"
-    ))
 }
 
 /// Enters the front's own rules and filter, as the front does after its start.
@@ -775,7 +743,7 @@ fn running(binary: &str, user: User) -> Result<()> {
 }
 
 /// Checks every running service, then runs the probe child under each identity. The child under
-/// the front's identity gets `link`: a channel of its own and the listener.
+/// the front's identity gets `link`: a channel of its own and the listeners.
 pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
     let scope = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
         .map_err(|e| Error::Io("ptrace_scope".into(), e))?;
@@ -784,7 +752,7 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
             "test probe: ptrace scope {scope:?}"
         )));
     }
-    for (binary, user) in confine::supervised() {
+    for (binary, user) in confine::SERVICES {
         running(binary, user)?;
     }
     for (_, user) in confine::SERVICES {
@@ -808,9 +776,9 @@ pub async fn probe(link: std::sync::Arc<Link>) -> Result<()> {
         let io = |e| Error::Io(format!("sandboxed probe as {}", user.name), e);
         let service = Service::as_service(argv, user);
         let status = service.complete().await.map_err(io)?;
-        // The front, the writer and the verifier end at a call that their own allow filter kills.
+        // The front and the writer end at a call that their own allow filter kills.
         use std::os::unix::process::ExitStatusExt as _;
-        let own = [confine::FRONT, confine::WRITER, confine::RELVERIFY].contains(&user);
+        let own = user == confine::FRONT || user == confine::WRITER;
         let passed = if own {
             status.signal() == Some(libc::SIGSYS)
         } else {

@@ -52,9 +52,6 @@ fn full_grant() -> Grant {
         vcek: vec![3; MAX_VCEK_DER],
         entry: vec![4; MAX_ENTRY],
         approval: vec![5; MAX_APPROVAL],
-        sums: vec![6; MAX_SUMS],
-        bundle: vec![7; MAX_BUNDLE],
-        measurements: vec![8; MAX_MEASUREMENTS],
     }
 }
 
@@ -184,15 +181,12 @@ fn a_grant_field_over_its_bound_never_decodes() {
     assert!(full_grant().is_upgrade());
     assert!(!Grant::default().is_upgrade());
     type Field = fn(&mut Grant) -> &mut Vec<u8>;
-    let fields: [Field; 8] = [
+    let fields: [Field; 5] = [
         |g| &mut g.offer,
         |g| &mut g.report,
         |g| &mut g.vcek,
         |g| &mut g.entry,
         |g| &mut g.approval,
-        |g| &mut g.sums,
-        |g| &mut g.bundle,
-        |g| &mut g.measurements,
     ];
     for (i, field) in fields.iter().enumerate() {
         let mut grant = Grant::default();
@@ -311,7 +305,7 @@ fn only_the_defined_kinds_and_version_decode() {
     for k in 0..=u8::MAX {
         // Each body length that some kind accepts, so only the kind decides.
         // 65 bytes is a P-256 point, which no kind accepts.
-        for body in [0, 1, 4, 24, NONCE_LEN, 48, 65, PUBLIC_KEY_LEN] {
+        for body in [0, 1, 4, 20, 24, NONCE_LEN, 48, 65, PUBLIC_KEY_LEN] {
             let mut frame = vec![VERSION, k, 0, 0, 0, 0];
             frame.resize(HEAD_LEN + body, 0);
             let request = Request::decode(&frame);
@@ -320,7 +314,7 @@ fn only_the_defined_kinds_and_version_decode() {
                 kind::EVIDENCE => assert_eq!(request.is_ok(), body == NONCE_LEN),
                 kind::DOCUMENTS => assert_eq!(request.is_ok(), body == 0),
                 kind::HANDOFF_NONCE => assert_eq!(request.is_ok(), body == 0),
-                kind::GRANT => assert_eq!(request.is_ok(), body == NONCE_LEN),
+                kind::GRANT => assert_eq!(request.is_ok(), body == 20),
                 kind::OFFER => assert_eq!(request.is_ok(), body == GENESIS_ID_LEN + NONCE_LEN),
                 kind::ACCEPT => assert_eq!(request.is_ok(), body == 24),
                 kind::CHAIN_LINK => assert_eq!(request.is_ok(), body == 4),

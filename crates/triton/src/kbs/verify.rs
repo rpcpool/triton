@@ -3,6 +3,7 @@
 //! `triton machine` runs the same checks before it trusts the KBS. Crypto checks come from `triton-attest`.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,18 +16,19 @@ use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_t
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
+use triton_attest::authority::Descriptor;
 use triton_attest::genesis::{MAX_RECORD_LEN, MAX_VCEK_LEN, check_issued_by, kds_vcek_urls};
-use triton_attest::handoff::SuccessorEntry;
-use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, SignedRelease, Walk};
+use triton_attest::handoff::chain::{Chain, End, Holder, MAX_CHAIN_LEN, Walk};
+use triton_attest::release::Measurements;
 use triton_attest::{
-    BindingDoc, Cpu, Expectations, GenesisDoc, GenesisRecord, Product, Roots, Tcb, Verified,
-    check_server_name, verify_evidence, verify_leaf_for_genesis,
+    Allowlist, BindingDoc, Cpu, Expectations, GenesisDoc, GenesisRecord, Product,
+    Report as SnpReport, Roots, Tcb, Vcek, Verified, check_server_name, verify_evidence,
+    verify_leaf_for_genesis,
 };
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
 
-use super::http;
-use super::release::{self, Releases};
+use super::{http, release};
 
 /// The path where the KBS serves its genesis record.
 pub const GENESIS_PATH: &str = "/.well-known/triton-kbs/genesis";
@@ -278,7 +280,7 @@ pub fn parse_tcb_raise(s: &str) -> Result<TcbRaise, String> {
 
 /// What a report must meet beyond `triton-attest`'s checks.
 pub struct Policy<'a> {
-    pub releases: &'a Releases,
+    pub releases: &'a Allowlist,
     /// The per-product floor: `triton_attest::tcb::floor` outside tests.
     pub floor: fn(Product) -> Tcb,
     /// The minimums of the signed trust document. They only raise the floor.
@@ -298,7 +300,7 @@ impl Policy<'_> {
                 microcode: 0,
                 fmc: None,
             },
-            allowlist: &self.releases.allowlist,
+            allowlist: self.releases,
             report_data: [0; 64],
             host_data: [0; 32],
             vmpl: 0,
@@ -307,7 +309,7 @@ impl Policy<'_> {
 
     /// The TCB minimum for `product` on `cpu`: the shared floor, raised by the signed minimum of the
     /// product and by `--min-tcb`.
-    fn min_for(&self, product: Product, cpu: Option<Cpu>) -> Tcb {
+    pub(super) fn min_for(&self, product: Product, cpu: Option<Cpu>) -> Tcb {
         let mut min = (self.floor)(product).on_cpu(product, cpu);
         for (_, signed) in self.signed.iter().filter(|(p, _)| *p == product) {
             let raise = TcbRaise {
@@ -322,10 +324,8 @@ impl Policy<'_> {
         self.raise.apply(min, product)
     }
 
-    /// Checks the product binding of the MEASUREMENT and the product's TCB minimum.
+    /// Checks the TCB minimum of the VM's CPU.
     fn check(&self, v: &Verified) -> anyhow::Result<()> {
-        self.releases
-            .check_product(&v.release, &v.measurement, v.product)?;
         let min = self.min_for(v.product, v.cpu);
         ensure!(
             v.tcb.meets(&min),
@@ -352,18 +352,23 @@ impl Policy<'_> {
     }
 }
 
-/// What the TLS connections to the KBS returned.
-#[derive(Clone)]
+/// What the TLS connections to the KBS returned. A saved one leaves out `signed`, which each run
+/// fills again.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(with = "super::handoff::b64")]
     pub genesis: Vec<u8>,
+    #[serde(with = "super::handoff::b64")]
     pub evidence: Vec<u8>,
     pub nonce: [u8; 32],
     /// Every leaf the server presented, and the other certificates it sent.
     pub leaves: Vec<Vec<u8>>,
     pub chain: Vec<Vec<u8>>,
-    /// The handoff chain JSON, and the signed files of each release that an entry in it names.
+    /// The handoff chain JSON, and what each release that it names published.
+    #[serde(with = "super::handoff::b64")]
     pub handoffs: Vec<u8>,
-    pub signed: BTreeMap<String, SignedRelease>,
+    #[serde(skip)]
+    pub signed: BTreeMap<String, Measurements>,
 }
 
 /// The evidence endpoint's answer. `report` is standard base64 of the raw report.
@@ -444,6 +449,9 @@ pub struct Checked {
     /// The DER of every leaf this run verified. The writer connects only to one of them.
     #[serde(skip)]
     pub leaves: Vec<Vec<u8>>,
+    /// The verified genesis report, where a walk of the handoff chain starts.
+    #[serde(skip)]
+    pub(super) root: Verified,
 }
 
 /// Resolves the series once, runs every check against its KBS and handles the pin of that
@@ -457,7 +465,7 @@ async fn establish_with_progress(
     advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<Checked> {
     let dir = release::dir_or_default(args.measurements.as_deref())?;
-    let net = super::establish::Live::new(dir)?;
+    let net = super::establish::Live::new(dir, None)?;
     super::establish::run(args, &net, &super::establish::Ground::compiled()?, advance).await
 }
 
@@ -482,6 +490,7 @@ pub(super) fn check(
     kds_vcek: Option<&[u8]>,
     policy: &Policy<'_>,
     roots: &Roots,
+    known: &[Descriptor],
     advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<Checked> {
     advance(Stage::Genesis);
@@ -501,8 +510,7 @@ pub(super) fn check(
     advance(Stage::HandoffChain);
     let own = triton_attest::authority::descriptor();
     let own_authority = hex::encode(own.hash()?);
-    let known = triton_attest::authority::known()?;
-    let end = walk(session, &record.doc, &genesis, &known, policy, roots)
+    let end = walk(session, &record.doc, &genesis, known, policy, roots)
         .context("verify the handoff chain from genesis")?;
     let marks = Marks::of(&session.handoffs)?;
     advance(Stage::LiveRaTls);
@@ -537,7 +545,7 @@ pub(super) fn check(
         generation: end.generation,
         genesis: hex::encode(record.hash()?),
         genesis_id: record.doc.genesis_id.clone(),
-        genesis_release: genesis.release,
+        genesis_release: genesis.release.clone(),
         genesis_measurement: hex::encode(genesis.measurement),
         genesis_tcb: genesis.tcb.to_string(),
         handoff_authority_known: record.doc.handoff_authority == own_authority,
@@ -564,6 +572,7 @@ pub(super) fn check(
         pin: String::new(),
         approval_key: String::new(),
         leaves: session.leaves.clone(),
+        root: genesis,
     })
 }
 
@@ -577,14 +586,7 @@ fn check_evidence(
     end: &End,
     marks: &Marks,
 ) -> anyhow::Result<Fresh> {
-    let answer: EvidenceResponse =
-        serde_json::from_slice(&session.evidence).context("parse the evidence answer")?;
-    let report = STANDARD
-        .decode(&answer.report)
-        .context("the evidence report is not base64")?;
-    let vcek = Certificate::from_pem(answer.vcek_pem.as_bytes())
-        .context("the evidence VCEK")?
-        .to_der()?;
+    let (answer, report, vcek) = session.answer()?;
     let expect = policy.expectations();
     let mut last = None;
     for (at, leaf) in session.leaves.iter().enumerate() {
@@ -615,6 +617,57 @@ fn check_evidence(
         || anyhow::anyhow!("the session has no leaf"),
         anyhow::Error::new,
     ))
+}
+
+/// The live instance, as its report in the evidence answer shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Instance {
+    pub product: Product,
+    /// The CPU in the report. It selects the TCB floor within a product.
+    pub cpu: Option<Cpu>,
+    pub chip_id: [u8; 64],
+    pub measurement: [u8; 48],
+    /// The lower of the reported and the launch TCB, and the committed TCB.
+    pub tcb: Tcb,
+    pub committed: Tcb,
+    pub policy: triton_attest::GuestPolicy,
+}
+
+impl Instance {
+    /// The instance of a raw report and its DER VCEK. The caller verified both.
+    pub(super) fn of(report: &[u8], vcek: &[u8], roots: &Roots) -> anyhow::Result<Self> {
+        let report = SnpReport::from_bytes(report)?;
+        Ok(Self {
+            product: Vcek::from_der(vcek)?.chain_to(roots)?,
+            cpu: report.cpu(),
+            chip_id: *report.chip_id(),
+            measurement: *report.measurement(),
+            tcb: report.lowest_tcb()?,
+            committed: report.committed_tcb()?,
+            policy: report.policy(),
+        })
+    }
+}
+
+impl Session {
+    /// The live instance of a session that [`check`] accepted.
+    pub(super) fn instance(&self, roots: &Roots) -> anyhow::Result<Instance> {
+        let (_, report, vcek) = self.answer()?;
+        Instance::of(&report, &vcek, roots)
+    }
+
+    /// The evidence answer with its raw report and DER VCEK.
+    fn answer(&self) -> anyhow::Result<(EvidenceResponse, Vec<u8>, Vec<u8>)> {
+        let answer: EvidenceResponse =
+            serde_json::from_slice(&self.evidence).context("parse the evidence answer")?;
+        let report = STANDARD
+            .decode(&answer.report)
+            .context("the evidence report is not base64")?;
+        let vcek = Certificate::from_pem(answer.vcek_pem.as_bytes())
+            .context("the evidence VCEK")?
+            .to_der()?;
+        Ok((answer, report, vcek))
+    }
 }
 
 /// A verified evidence answer: the leaf it answered through, and the grants it names.
@@ -669,21 +722,6 @@ fn check_live(end: &End, marks: &Marks, v: &Verified, binding: &BindingDoc) -> a
     marks.open_grants(binding)
 }
 
-/// The release tags of the successor entries in a chain.
-pub(super) fn entry_releases(json: &[u8]) -> anyhow::Result<Vec<String>> {
-    let chain = Chain::from_json(json).context("parse the handoff chain")?;
-    let mut tags = Vec::new();
-    for link in &chain.records {
-        if !link.entry.is_empty() {
-            let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
-            tags.push(entry.release.as_str().to_owned());
-        }
-    }
-    tags.sort();
-    tags.dedup();
-    Ok(tags)
-}
-
 /// The fetched chain. A KBS without the chain route gets the empty chain of its genesis
 /// record, and the live binding must then name generation 0.
 fn chain_or_empty(fetched: Option<Vec<u8>>, genesis: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -704,7 +742,7 @@ pub(super) fn walk(
     session: &Session,
     doc: &GenesisDoc,
     genesis: &Verified,
-    authorities: &[triton_attest::authority::Descriptor],
+    authorities: &[Descriptor],
     policy: &Policy<'_>,
     roots: &Roots,
 ) -> anyhow::Result<End> {
@@ -953,32 +991,61 @@ pub(super) async fn fetch_kds_vcek(report: &[u8]) -> anyhow::Result<Vec<u8>> {
     bail!("AMD KDS has no VCEK for this report's chip and TCB")
 }
 
-/// Fetches the genesis record and an evidence answer for a fresh random nonce, and returns them
-/// with every certificate the server presented.
-pub(super) async fn fetch(url: &str) -> anyhow::Result<Session> {
-    let url = check_url(url)?;
-    let capture = Arc::new(CaptureLeaves::new());
+/// `url` with the port of `at`, because a port in the URL wins over the one of the client.
+pub(super) fn url_at(url: &str, at: Option<SocketAddr>) -> anyhow::Result<String> {
+    let mut parsed = reqwest::Url::parse(url).with_context(|| format!("parse {url}"))?;
+    if let Some(at) = at {
+        ensure!(
+            parsed.set_port(Some(at.port())).is_ok(),
+            "the KBS URL {url:?} takes no port"
+        );
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// A client for the KBS at `url` that records every leaf in `capture`. It connects to `at` in
+/// place of the DNS address when `at` is set. The requests go to [`url_at`].
+pub(super) fn client(
+    url: &str,
+    at: Option<SocketAddr>,
+    capture: Arc<CaptureLeaves>,
+    timeout: Duration,
+) -> anyhow::Result<reqwest::Client> {
     let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(capture.clone())
+        .with_custom_certificate_verifier(capture)
         .with_no_client_auth();
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
-        .timeout(TIMEOUT)
-        .build()?;
-    let genesis = http::get_bounded(&client, &format!("{url}{GENESIS_PATH}"), MAX_RECORD_LEN)
+        .timeout(timeout);
+    if let Some(at) = at {
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("parse {url}"))?;
+        let host = parsed.host_str().context("the KBS URL names no host")?;
+        builder = builder.resolve(host, at);
+    }
+    Ok(builder.build()?)
+}
+
+/// Fetches the genesis record and an evidence answer for a fresh random nonce, and returns them
+/// with every certificate the server presented.
+pub(super) async fn fetch(url: &str, at: Option<SocketAddr>) -> anyhow::Result<Session> {
+    let url = check_url(url)?;
+    let capture = Arc::new(CaptureLeaves::new());
+    let client = client(&url, at, capture.clone(), TIMEOUT)?;
+    let base = url_at(&url, at)?;
+    let genesis = http::get_bounded(&client, &format!("{base}{GENESIS_PATH}"), MAX_RECORD_LEN)
         .await
         .context("fetch the genesis record")?;
     let mut nonce = [0u8; 32];
     getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random nonce: {e}"))?;
-    let target = format!("{url}{EVIDENCE_PATH}?nonce={}", hex::encode(nonce));
+    let target = format!("{base}{EVIDENCE_PATH}?nonce={}", hex::encode(nonce));
     let evidence = http::get_bounded(&client, &target, MAX_EVIDENCE_LEN)
         .await
         .context("fetch the evidence")?;
-    let target = format!("{url}{CHAIN_PATH}");
+    let target = format!("{base}{CHAIN_PATH}");
     let handoffs = http::get_bounded_if_found(&client, &target, MAX_CHAIN_LEN)
         .await
         .context("fetch the handoff chain")?;
@@ -1091,32 +1158,31 @@ pub(crate) mod tests {
     const RELEASE: &str = "kbs-v0.1.0";
     const NONCE: [u8; 32] = [0x5a; 32];
 
-    fn releases(entries: &[([u8; 48], Product)]) -> Releases {
-        Releases {
-            allowlist: triton_attest::Allowlist {
-                version: 1,
-                releases: entries
-                    .iter()
-                    .map(|(m, _)| AllowlistEntry {
-                        release: RELEASE.into(),
-                        measurement: *m,
-                        policy: triton_attest::GuestPolicy(0x30000),
-                    })
-                    .collect(),
-            },
-            measured: entries
-                .iter()
-                .map(|(m, p)| release::Measured {
-                    release: RELEASE.into(),
-                    product: *p,
-                    measurement: *m,
-                })
-                .collect(),
+    /// [`super::check`] with the authorities of this build.
+    fn check(
+        session: &Session,
+        kds_vcek: Option<&[u8]>,
+        policy: &Policy<'_>,
+        roots: &Roots,
+        advance: &mut impl FnMut(Stage),
+    ) -> anyhow::Result<Checked> {
+        let known = triton_attest::authority::known()?;
+        super::check(session, kds_vcek, policy, roots, &known, advance)
+    }
+
+    fn releases(measurement: [u8; 48]) -> Allowlist {
+        Allowlist {
+            version: 1,
+            releases: vec![AllowlistEntry {
+                release: RELEASE.into(),
+                measurement,
+                policy: triton_attest::GuestPolicy(0x30000),
+            }],
         }
     }
 
-    pub(crate) fn good_releases() -> Releases {
-        releases(&[(testing::ReportFields::default().measurement, Product::Milan)])
+    pub(crate) fn good_releases() -> Allowlist {
+        releases(testing::ReportFields::default().measurement)
     }
 
     /// An evidence answer for `nonce` from the instance that holds `leaf`.
@@ -1171,6 +1237,19 @@ pub(crate) mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn a_connect_address_wins_over_the_port_of_the_url() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        for url in ["https://kbs.invalid:1", "https://kbs.invalid"] {
+            let run = tokio::spawn(super::fetch(url, Some(at)));
+            let reached =
+                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept());
+            assert!(reached.await.is_ok(), "{url}");
+            run.abort();
+        }
+    }
+
     #[test]
     fn a_kbs_without_the_chain_route_has_the_empty_chain() {
         // A fetched chain stays as it came.
@@ -1188,7 +1267,7 @@ pub(crate) mod tests {
         testing::TCB
     }
 
-    fn run_with(s: &Session, r: &Releases, floor: fn(Product) -> Tcb) -> anyhow::Result<Checked> {
+    fn run_with(s: &Session, r: &Allowlist, floor: fn(Product) -> Tcb) -> anyhow::Result<Checked> {
         let policy = Policy {
             releases: r,
             floor,
@@ -1198,7 +1277,7 @@ pub(crate) mod tests {
         check(s, None, &policy, &testing::roots(), &mut |_| {})
     }
 
-    fn run_check(record: &[u8], leaves: &[&[u8]], r: &Releases) -> anyhow::Result<Checked> {
+    fn run_check(record: &[u8], leaves: &[&[u8]], r: &Allowlist) -> anyhow::Result<Checked> {
         run_with(&session(record, leaves), r, test_floor)
     }
 
@@ -1465,14 +1544,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_measurement_must_match_the_vcek_product() {
-        let m = testing::ReportFields::default().measurement;
-        let turin = releases(&[(m, Product::Turin)]);
-        let err = run_check(GENESIS, &[LEAF], &turin).unwrap_err();
-        assert!(format!("{err:#}").contains("for Milan"), "{err:#}");
-    }
-
-    #[test]
     fn each_product_has_its_tcb_minimum() {
         // The test chain's Milan TCB is below the shared Milan floor.
         let s = session(GENESIS, &[LEAF]);
@@ -1655,7 +1726,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wrong_measurement_fails() {
-        let r = releases(&[([0x22; 48], Product::Milan)]);
+        let r = releases([0x22; 48]);
         let err = run_check(GENESIS, &[LEAF], &r).unwrap_err();
         assert!(
             format!("{err:#}").contains("not in the allowlist"),

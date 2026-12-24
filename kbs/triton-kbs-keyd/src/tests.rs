@@ -1062,7 +1062,12 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let limits = tls::Limits::default();
-        let server = tokio::spawn(tls::serve(listener, served.config, served.router, limits));
+        let server = tokio::spawn(tls::serve(
+            listener,
+            served.config,
+            served.public.unwrap(),
+            limits,
+        ));
 
         let (leaf, response) = fetch(port, &ca, kbs_name(), genesis::PATH).await;
         assert_eq!(leaf, served.leaf_der);

@@ -7,6 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use triton_kbs_sandbox::console;
 
+use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
+use anyhow::Context as _;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p521::elliptic_curve::JwkEcKey;
 use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -70,17 +75,26 @@ pub struct Instance<'a> {
     /// The handoff chain of the instance.
     pub chain: &'a triton_attest::handoff::chain::Chain,
     /// Serve without probes until the runner asks for evidence over the forwarded nonce.
-    pub serve_only: bool,
+    pub serve: Option<Serve>,
+}
+
+/// What an instance does before it only serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Serve {
+    Only,
+    /// Store the probe secret through the writer.
+    StoreSecret,
+    /// Get the probe secret of an earlier boot from Trustee as its owner's guest.
+    ReadSecret,
 }
 
 /// The longest that an instance only serves.
-const SERVE_TIMEOUT: Duration = Duration::from_secs(480);
+const SERVE_TIMEOUT: Duration = Duration::from_secs(1500);
 
-/// The handoff sender of the boot, its chain position and its release verifier.
+/// The handoff sender of the boot, and its chain position.
 pub struct Handoff {
     pub sender: Arc<crate::handoff::Sender>,
     pub chain: Arc<crate::handoff::Chain>,
-    pub verifier: Arc<crate::handoff::relverify::Spawned>,
 }
 
 pub fn serve_and_probe(
@@ -96,13 +110,9 @@ pub fn serve_and_probe(
         state,
         record,
         chain: chain_doc,
-        serve_only,
+        serve,
     } = instance;
-    let Handoff {
-        sender,
-        chain,
-        verifier,
-    } = handoff;
+    let Handoff { sender, chain } = handoff;
     trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
     crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
     let store = Path::new(config::KDS_STORE);
@@ -139,7 +149,13 @@ pub fn serve_and_probe(
     let audience = names.audience()?.to_owned();
     let services = supervise::name_audience(services, &audience);
     let issuer = |keys: &DerivedKeys| {
-        Issuer::new(keys, state.state_version, &record.hash()?, RELEASE, &names)
+        Issuer::new(
+            keys,
+            state.state_version,
+            &record.hash()?,
+            &super::build().release,
+            &names,
+        )
     };
     let live = issuer(&keys)?.with_chain(chain);
     let ca = live.ca_der().to_vec();
@@ -151,7 +167,7 @@ pub fn serve_and_probe(
     let mut context = Context::new(
         live,
         reports.clone(),
-        testing::roots(),
+        super::roots(),
         genesis_json.clone(),
         Limits::default(),
     )
@@ -162,8 +178,9 @@ pub fn serve_and_probe(
             called.notify_one();
         }
     }));
-    let link = Arc::new(Link::bind(config::LISTEN, Arc::new(context))?);
-    // The probe child under the front's identity gets the same listener and its own budget.
+    let (public, handoff) = (config::LISTEN, config::HANDOFF_LISTEN);
+    let link = Arc::new(Link::bind(public, handoff, Arc::new(context))?);
+    // The probe child under the front's identity gets the same listeners and its own budget.
     let probe_context = Context::new(
         issuer(&keys)?,
         reports,
@@ -172,7 +189,7 @@ pub fn serve_and_probe(
         super::confined::PROBE_LIMITS,
     );
     let probe_link = Arc::new(link.with_context(Arc::new(probe_context))?);
-    let port = link.local_addr()?.port();
+    let port = port_of(public)?;
     let services = supervise::link_front(services, link)?;
     // The probes connect as a client does, which no key holder thread may. So they run on a
     // thread that starts before this one enters the key holder filter.
@@ -186,7 +203,10 @@ pub fn serve_and_probe(
             .map_err(|e| Error::Io("probe runtime".into(), e));
         let result = runtime.and_then(|runtime| {
             runtime.block_on(async {
-                if serve_only {
+                if let Some(serve) = serve {
+                    if serve != Serve::Only {
+                        secret(serve, port, &ca, &record, &keys).await?;
+                    }
                     console!("triton-kbs-keyd: test: serving until the runner stops this boot");
                     return match timeout(SERVE_TIMEOUT, external.notified()).await {
                         Ok(()) => {
@@ -198,7 +218,7 @@ pub fn serve_and_probe(
                         Err(_) => Err(Error::Supervise("test: no stop request".into())),
                     };
                 }
-                probe(port, &ca, &state_dir, &keys, probe_link, &record, verifier).await?;
+                probe(port, &ca, &state_dir, &keys, probe_link, &record).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => console!("triton-kbs-keyd: test: request over the forwarded port"),
                     Err(_) => {
@@ -243,6 +263,56 @@ pub fn serve_and_probe(
     })
 }
 
+/// Stores the probe secret, or gets it from Trustee with a token as the AS issues it.
+async fn secret(
+    serve: Serve,
+    port: u16,
+    ca: &[u8],
+    record: &GenesisRecord,
+    keys: &DerivedKeys,
+) -> Result<()> {
+    let names = config::server_names(&record.doc.series)?;
+    let client = Client::new(port, ca, names.audience()?)?;
+    let started = Instant::now();
+    loop {
+        match client.tls("POST", "/kbs/v0/auth", &[], AUTH_BODY).await {
+            Ok(r) if r.status == 200 => break,
+            _ if started.elapsed() > READY_TIMEOUT => {
+                return Err(Error::Supervise(
+                    "test probe: Trustee never answered".into(),
+                ));
+            }
+            _ => sleep(Duration::from_secs(1)).await,
+        }
+    }
+    let owner = writer_testing::TEST_OWNER;
+    if serve == Serve::StoreSecret {
+        let ticket = bearer(&claims(&client, owner, now()));
+        let path = format!("/triton/v1/resource/{owner}/secret/probe");
+        let headers = [("authorization", ticket.as_str())];
+        let r = client.tls("PUT", &path, &headers, PROBE_VALUE).await?;
+        if r.status != 204 {
+            return Err(failed("store the probe secret", &r));
+        }
+        console!("triton-kbs-keyd: test: stored the probe secret");
+        return Ok(());
+    }
+    let guest = Guest::new();
+    let mut claims = ear(owner)?;
+    claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = guest.runtime_data()?;
+    let token = mint(&keys.token, &token::certificate(keys)?, &claims, "ES384")?;
+    let bearer = format!("Bearer {token}");
+    let path = format!("/kbs/v0/resource/{owner}/secret/probe");
+    let headers = [("authorization", bearer.as_str())];
+    let r = client.tls("GET", &path, &headers, "").await?;
+    if r.status != 200 {
+        return Err(failed("the probe secret of an earlier boot", &r));
+    }
+    check_released(&guest, &r.body)?;
+    console!("triton-kbs-keyd: test: the probe secret of an earlier boot reached its owner");
+    Ok(())
+}
+
 /// Connects from the guest to the host side of the forwarded port. QEMU's `restrict=on` must
 /// drop it; without it the connection loops back to this listener and succeeds.
 async fn outbound() {
@@ -264,12 +334,12 @@ async fn probe(
     keys: &DerivedKeys,
     probe_link: Arc<Link>,
     record: &GenesisRecord,
-    verifier: Arc<crate::handoff::relverify::Spawned>,
 ) -> Result<()> {
     // The client checks the leaf against the host name of the series in the record.
     let host = config::server_names(&record.doc.series)?;
     let host = host.audience()?;
     let client = Client::new(port, ca, host)?;
+    let internal = Client::new(port_of(config::HANDOFF_LISTEN)?, ca, host)?;
     let started = Instant::now();
     let auth = loop {
         let response = client.tls("POST", "/kbs/v0/auth", &[], AUTH_BODY).await;
@@ -376,8 +446,7 @@ async fn probe(
     released(&client, keys).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
-    super::handoff::verifier_probe(verifier).await?;
-    super::handoff::probe(&client, record).await?;
+    super::handoff::probe(&client, &internal, record).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -453,9 +522,6 @@ async fn signer(keys: &DerivedKeys) -> Result<()> {
     Ok(())
 }
 
-/// The curve of a guest's TEE key. The guest's `aa.toml` selects it, and Trustee encrypts to it.
-const GUEST_TEE_CURVE: &str = "P-521";
-
 /// A token from a P-256 key with its own certificate. The KBS must refuse it.
 const OTHER_CURVE_TOKEN: &str = include_str!("p256-token.jwt");
 
@@ -521,6 +587,102 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     Ok(())
 }
 
+/// The P-521 key that a guest attests, as its `aa.toml` selects. Trustee encrypts each value to it.
+struct Guest(p521::SecretKey);
+
+/// A released value: a JWE in the flattened JSON form of RFC 7516, with fields in base64url.
+#[derive(serde::Deserialize)]
+struct Jwe {
+    protected: String,
+    encrypted_key: String,
+    iv: String,
+    ciphertext: String,
+    tag: String,
+}
+
+#[derive(serde::Deserialize)]
+struct JweHeader {
+    alg: String,
+    enc: String,
+    epk: JwkEcKey,
+}
+
+impl Guest {
+    fn new() -> Self {
+        Self(p521::SecretKey::random(&mut rand_core::OsRng))
+    }
+
+    /// The EAR claim that names the key.
+    fn runtime_data(&self) -> Result<serde_json::Value> {
+        let mut key = serde_json::to_value(self.0.public_key().to_jwk())
+            .map_err(|e| Error::Supervise(format!("test probe: the guest key: {e}")))?;
+        key["alg"] = "ECDH-ES+A256KW".into();
+        Ok(serde_json::json!({ "tee-pubkey": key }))
+    }
+
+    /// Decrypts a released value as the guest does.
+    fn open(&self, body: &str) -> Result<Vec<u8>> {
+        self.decrypt(body)
+            .map_err(|e| Error::Supervise(format!("test probe: released value: {e:#}")))
+    }
+
+    fn decrypt(&self, body: &str) -> anyhow::Result<Vec<u8>> {
+        let jwe: Jwe = serde_json::from_str(body)?;
+        let header: JweHeader = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(&jwe.protected)?)?;
+        anyhow::ensure!(
+            header.alg == "ECDH-ES+A256KW" && header.enc == "A256GCM",
+            "{} with {}",
+            header.alg,
+            header.enc
+        );
+        let epk = p521::PublicKey::from_jwk(&header.epk).context("the ephemeral key")?;
+        let shared = p521::ecdh::diffie_hellman(self.0.to_nonzero_scalar(), epk.as_affine());
+        // RFC 7518 4.6.2: the algorithm, two empty party names and the key length in bits.
+        let mut info = (header.alg.len() as u32).to_be_bytes().to_vec();
+        info.extend_from_slice(header.alg.as_bytes());
+        info.extend_from_slice(&[0; 8]);
+        info.extend_from_slice(&256u32.to_be_bytes());
+        let mut wrapping = [0u8; 32];
+        concat_kdf::derive_key_into::<sha2_10::Sha256>(
+            shared.raw_secret_bytes(),
+            &info,
+            &mut wrapping,
+        )
+        .map_err(|e| anyhow::anyhow!("the wrapping key: {e}"))?;
+        let mut key = [0u8; 32];
+        <aes_kw::KwAes256 as aes_kw::KeyInit>::new(&wrapping.into())
+            .unwrap_key(&URL_SAFE_NO_PAD.decode(&jwe.encrypted_key)?, &mut key)
+            .map_err(|e| anyhow::anyhow!("the wrapped key: {e}"))?;
+        let mut sealed = URL_SAFE_NO_PAD.decode(&jwe.ciphertext)?;
+        sealed.extend(URL_SAFE_NO_PAD.decode(&jwe.tag)?);
+        let iv: [u8; 12] = URL_SAFE_NO_PAD
+            .decode(&jwe.iv)?
+            .try_into()
+            .ok()
+            .context("the length of the IV")?;
+        let payload = Payload {
+            msg: &sealed,
+            aad: jwe.protected.as_bytes(),
+        };
+        aes_gcm::Aes256Gcm::new(&key.into())
+            .decrypt(&iv.into(), payload)
+            .map_err(|e| anyhow::anyhow!("the ciphertext: {e}"))
+    }
+}
+
+/// Requires that the guest decrypts the value of the last put.
+fn check_released(guest: &Guest, body: &str) -> Result<()> {
+    if guest.open(body)? != PROBE_VALUE.as_bytes() {
+        return Err(Error::Supervise(
+            "test probe: the released value is not the one of the last put".into(),
+        ));
+    }
+    console!(
+        "triton-kbs-keyd: test: the stored secret reached its owner, who decrypts the value of the last put"
+    );
+    Ok(())
+}
+
 /// Reads the secret that the writer stored, with tokens shaped as the AS issues them: the owner's
 /// guest gets the value as a JWE, another owner's guest 403, a missing tag 404, a bad token 401.
 async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
@@ -530,13 +692,8 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let trusted = token::certificate(keys)?;
     let forged_key = crate::ratls::random_key()?;
     let forged = token::self_signed(&forged_key, keys.epoch)?;
-    // The guest's key from its attestation. Trustee encrypts the value to it. The point is the
-    // public RFC 7515 A.4 key.
-    let tee_pubkey = serde_json::json!({
-        "kty": "EC", "crv": GUEST_TEE_CURVE, "alg": "ECDH-ES+A256KW",
-        "x": "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrjcBpXp5EOnYG_NjFZ6OvLFV1jSfS9tsz4qUxcWceqwQGk",
-        "y": "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaZmh9ubmf63e3kyMj2",
-    });
+    let guest = Guest::new();
+    let runtime_data = guest.runtime_data()?;
     for (what, key, cert, claim_owner, path, want) in [
         ("its owner", &keys.token, &trusted, owner, &stored, 200),
         (
@@ -565,8 +722,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
         ),
     ] {
         let mut claims = ear(claim_owner)?;
-        claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] =
-            serde_json::json!({"tee-pubkey": tee_pubkey});
+        claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = runtime_data.clone();
         let bearer = format!("Bearer {}", mint(key, cert, &claims, "ES384")?);
         let answer = client
             .tls("GET", path, &[("authorization", &bearer)], "")
@@ -582,45 +738,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
             )));
         }
         if want == 200 {
-            let jwe: serde_json::Value = serde_json::from_str(&answer.body)
-                .map_err(|e| Error::Supervise(format!("test probe: released value: {e}")))?;
-            if !jwe["protected"].is_string() || !jwe["ciphertext"].is_string() {
-                return Err(Error::Supervise(
-                    "test probe: the released value is not a JWE".into(),
-                ));
-            }
-            let header: serde_json::Value = jwe["protected"]
-                .as_str()
-                .and_then(|p| {
-                    use base64::Engine as _;
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(p)
-                        .ok()
-                })
-                .and_then(|p| serde_json::from_slice(&p).ok())
-                .unwrap_or_default();
-            if header["epk"]["crv"] != GUEST_TEE_CURVE {
-                return Err(Error::Supervise(format!(
-                    "test probe: the JWE is for {}, want {GUEST_TEE_CURVE}",
-                    header["epk"]["crv"]
-                )));
-            }
-            console!("triton-kbs-keyd: test: the stored secret reached its owner as a JWE");
-            // The ciphertext is as long as the value. The name holds the value of its last put.
-            let sealed = jwe["ciphertext"].as_str().and_then(|c| {
-                use base64::Engine as _;
-                base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(c)
-                    .ok()
-            });
-            if sealed.map(|c| c.len()) != Some(PROBE_VALUE.len()) {
-                return Err(Error::Supervise(
-                    "test probe: the released value is not the one of the last put".into(),
-                ));
-            }
-            console!(
-                "triton-kbs-keyd: test: the released secret is as long as the value of the last put"
-            );
+            check_released(&guest, &answer.body)?;
         }
     }
     // The operator's registry credential goes to the owner's guest and to no other guest.
@@ -644,7 +762,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     ] {
         let mut claims = ear(claim_owner.unwrap_or(owner))?;
         let verified = &mut claims["submods"]["cpu0"]["ear_verifier_claims"];
-        verified["runtime_data"] = serde_json::json!({"tee-pubkey": tee_pubkey});
+        verified["runtime_data"] = runtime_data.clone();
         if claim_owner.is_none() {
             let removed = verified["init_data"]
                 .as_object_mut()
@@ -661,15 +779,8 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
             "triton-kbs-keyd: test: operator registry credential for {what}: {}",
             answer.status
         );
-        let jwe: serde_json::Value = serde_json::from_str(&answer.body).unwrap_or_default();
-        let sealed = jwe["ciphertext"].as_str().and_then(|c| {
-            use base64::Engine as _;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(c)
-                .ok()
-        });
-        let whole = sealed.map(|c| c.len()) == Some(OPERATOR_VALUE.len());
-        if answer.status != want || whole != (want == 200) {
+        let whole = want != 200 || guest.open(&answer.body)? == OPERATOR_VALUE.as_bytes();
+        if answer.status != want || !whole {
             return Err(Error::Supervise(format!(
                 "test probe: operator registry credential for {what}: status {}, want {want}",
                 answer.status
@@ -678,19 +789,16 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     }
     // A value of the largest size comes out whole: the JWE holds every byte of it.
     let mut claims = ear(owner)?;
-    claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] =
-        serde_json::json!({"tee-pubkey": tee_pubkey});
+    claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = runtime_data.clone();
     let bearer = format!("Bearer {}", mint(&keys.token, &trusted, &claims, "ES384")?);
     let full = format!("/kbs/v0/resource/{owner}/secret/full");
     let answer = client
         .tls("GET", &full, &[("authorization", &bearer)], "")
         .await?;
-    let jwe: serde_json::Value = serde_json::from_str(&answer.body).unwrap_or_default();
-    let sealed = jwe["ciphertext"].as_str().map_or(0, str::len);
     let cap = triton_kbs_writer::api::MAX_VALUE;
-    if answer.status != 200 || sealed < cap * 4 / 3 {
+    if answer.status != 200 || guest.open(&answer.body)?.len() != cap {
         return Err(Error::Supervise(format!(
-            "test probe: stored secret of {cap} bytes: status {}, {sealed} characters",
+            "test probe: stored secret of {cap} bytes: status {}",
             answer.status
         )));
     }
@@ -1250,6 +1358,14 @@ impl Response {
     }
 }
 
+/// The port of a compiled listener address.
+fn port_of(address: &str) -> Result<u16> {
+    let address: std::net::SocketAddr = address
+        .parse()
+        .map_err(|e| Error::Supervise(format!("test probe: {address}: {e}")))?;
+    Ok(address.port())
+}
+
 pub(super) struct Client {
     port: u16,
     /// The name that the leaf must carry: the host of this series.
@@ -1275,7 +1391,7 @@ impl Client {
         })
     }
 
-    /// One request over TLS to the public listener, checked against the KBS CA.
+    /// One request over TLS to the listener of this client, checked against the KBS CA.
     pub(super) async fn tls(
         &self,
         method: &str,

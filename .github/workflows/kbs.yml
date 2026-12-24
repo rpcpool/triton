@@ -11,7 +11,8 @@ on:
       - .github/workflows/kbs.yml
       - Cargo.lock
       - crates/triton-attest/**
-      - crates/triton-release/**
+      - crates/triton/src/kbs/handoff.rs
+      - crates/triton/src/kbs/handoff/**
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -22,7 +23,8 @@ on:
       - .github/workflows/kbs.yml
       - Cargo.lock
       - crates/triton-attest/**
-      - crates/triton-release/**
+      - crates/triton/src/kbs/handoff.rs
+      - crates/triton/src/kbs/handoff/**
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -51,13 +53,13 @@ jobs:
         run: cargo fetch --locked
 
       - name: Check formatting
-        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox -p triton-kbs-relverify -p triton-release --check
+        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --check
 
       - name: Run clippy
-        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox -p triton-kbs-relverify -p triton-release --all-targets -- -D warnings
+        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox -p triton-kbs-relverify -p triton-release
+        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox
 
       - name: Lint and test the insecure test boot build
         # The boot smoke test image enables this feature. The release image never does.
@@ -82,21 +84,6 @@ jobs:
         run: |
           cargo clippy --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
-
-      - name: Build and test the release verifier as a static binary
-        # The image ships this one binary linked statically against glibc: its Sigstore crates compile hosted C code.
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: |
-          set -euo pipefail
-          cargo test --locked --release --target x86_64-unknown-linux-gnu -p triton-kbs-relverify -p triton-release
-          cargo build --locked --release --target x86_64-unknown-linux-gnu -p triton-kbs-relverify
-          if readelf -lW target/x86_64-unknown-linux-gnu/release/triton-kbs-relverify | grep -q 'Requesting program interpreter'; then
-            echo "the release verifier is dynamic"; exit 1
-          fi
-          # The key holder starts that binary through its spawn thread, as a grant does.
-          TRITON_KBS_RELVERIFY_BIN="$PWD/target/x86_64-unknown-linux-gnu/release/triton-kbs-relverify" \
-            cargo test --locked --release --target x86_64-unknown-linux-gnu -p triton-kbs-keyd the_spawned_verifier
 
       - name: Build for musl
         # The image ships the musl build, so a musl-only compile error fails here before the Nix legs.
@@ -123,15 +110,6 @@ jobs:
           grep -qx triton-kbs-ipc keyd-crates.txt
           if grep -xE 'rustls.*|tokio-rustls|ring|aws-lc.*|hyper.*|axum.*|http|http-body.*|httparse|h2|tower.*|webpki.*|triton-kbs-front|triton-kbs-writer' keyd-crates.txt; then
             echo "the key holder links a TLS, HTTP or C crypto crate"; exit 1
-          fi
-          # Sigstore and its C crypto live in the one-run verifier alone.
-          cargo tree --locked -e normal --target x86_64-unknown-linux-gnu -p triton-kbs-relverify --prefix none | sed 's/ .*//' | sort -u > relverify-crates.txt
-          grep -qx sigstore-verify relverify-crates.txt
-          if grep -xE 'sigstore.*|triton-release|triton-kbs-relverify' keyd-crates.txt; then
-            echo "the key holder links the Sigstore check"; exit 1
-          fi
-          if grep -xE 'triton-attest|triton-kbs-keyd|p384|hyper.*|axum.*|tokio.*|reqwest' relverify-crates.txt; then
-            echo "the release verifier links a key, a network or an HTTP crate"; exit 1
           fi
           # The channel codec has no dependency at all.
           test "$(cargo tree --locked -e normal -p triton-kbs-ipc --prefix none | wc -l)" -eq 1
@@ -557,7 +535,7 @@ jobs:
             printf '%s  %s\n' "$in_initrd" "sbin/$tool" >> tools.sha256
           done
           trustee=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-trustee)
-          for f in sbin/triton-kbs-writer:target/kbs/bin/triton-kbs-writer sbin/triton-kbs-front:target/kbs/bin/triton-kbs-front sbin/triton-kbs-relverify:target/kbs/bin/triton-kbs-relverify sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
+          for f in sbin/triton-kbs-writer:target/kbs/bin/triton-kbs-writer sbin/triton-kbs-front:target/kbs/bin/triton-kbs-front sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
             in_initrd=$(cpio -i --quiet --to-stdout "${f%%:*}" < result/initrd.cpio | sha256sum | cut -d' ' -f1)
             built=$(sha256sum < "${f#*:}" | cut -d' ' -f1)
             measured=$(jq -r ".initrd_files[\"/${f%%:*}\"]" result/measurements.json)
@@ -581,14 +559,8 @@ jobs:
           if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' front.bin; then echo "the release front holds a test or diagnostic marker"; exit 1; fi
           grep -aqF 'triton-kbs-front: serving with a new leaf' front.bin
           cpio -i --quiet --to-stdout sbin/triton-kbs-front < "$test_initrd/initrd.cpio" | cmp - front.bin
-          # The release verifier has no test build either, and it is static.
-          cpio -i --quiet --to-stdout sbin/triton-kbs-relverify < result/initrd.cpio > relverify.bin
-          test -s relverify.bin
-          grep -aqF 'usage: triton-kbs-relverify <socket fd>' relverify.bin
-          if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD|/lib64/ld-linux' relverify.bin; then echo "the release verifier holds a test marker or a loader path"; exit 1; fi
-          cpio -i --quiet --to-stdout sbin/triton-kbs-relverify < "$test_initrd/initrd.cpio" | cmp - relverify.bin
           # The services have no read bit, and the key holder is the only init.
-          for svc in triton-kbs-front triton-kbs-relverify triton-kbs-writer kbs grpc-as; do
+          for svc in triton-kbs-front triton-kbs-writer kbs grpc-as; do
             cpio -itv < result/initrd.cpio | grep -E "^---x--x--x +[0-9]+ +(0|root) +(0|root) .* sbin/$svc\$"
           done
           # The release key holder holds no TLS stack: its only peer is the front's channel.
@@ -597,7 +569,7 @@ jobs:
           if grep -aq -e '-cargo-vendor-dir' result/initrd.cpio; then echo "the initrd names the cargo vendor folder"; exit 1; fi
           # The store paths that the initrd still names.
           { grep -ao '/nix/store/[a-z0-9]\{32\}-[A-Za-z0-9._+-]*' result/initrd.cpio || true; } | sort | uniq -c
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-relverify /sbin/triton-kbs-writer"
+          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-writer"
           printf '%s  %s\n' "$init_initrd" sbin/triton-kbs-keyd "$tini_initrd" sbin/tini > init.sha256
           cat tools.sha256 >> init.sha256
 
@@ -619,9 +591,9 @@ jobs:
           for v in a b; do
             jq -e '.init == "triton-kbs-diag"' "$diag/measurements-$v.json"
             jq -e --arg d "$(sha256sum < diag-init.bin | cut -d' ' -f1)" '.initrd_files["/sbin/triton-kbs-keyd"] == $d' "$diag/measurements-$v.json"
-            jq -e --slurpfile r result/measurements.json '.measurements["EPYC-Turin"] != $r[0].measurements["EPYC-Turin"]' "$diag/measurements-$v.json"
+            jq -e --slurpfile r result/measurements.json '.measurements["EPYC-v4"] != $r[0].measurements["EPYC-v4"]' "$diag/measurements-$v.json"
           done
-          jq -e -s '.[0].measurements["EPYC-Turin"] != .[1].measurements["EPYC-Turin"]' "$diag/measurements-a.json" "$diag/measurements-b.json"
+          jq -e -s '.[0].measurements["EPYC-v4"] != .[1].measurements["EPYC-v4"]' "$diag/measurements-a.json" "$diag/measurements-b.json"
           # The release packages neither the diagnostic init nor its image.
           if grep -i diag dist/triton-kbs-checksums.txt; then echo "the release lists a diagnostic file"; exit 1; fi
           for f in target/kbs/bin/* target/kbs/image/*; do
@@ -650,10 +622,10 @@ jobs:
           if grep -E 'earlycon|earlyprintk|ignore_loglevel|triton.diag' result/cmdline; then echo "the release command line has a diagnostic option"; exit 1; fi
           grep -qF 'earlycon=uart8250,io,0x3f8' "$matrix/cmdline-e"
           # The predictions for ours/ours equal the diagnostic image's; every other one differs from the release.
-          jq -e --slurpfile d "$diag/measurements-a.json" '.["ours/ours/a"] == $d[0].measurements["EPYC-Turin"]' "$matrix/measurements.json"
-          jq -e --slurpfile d "$diag/measurements-b.json" '.["ours/ours/b"] == $d[0].measurements["EPYC-Turin"]' "$matrix/measurements.json"
+          jq -e --slurpfile d "$diag/measurements-a.json" '.["ours/ours/a"] == $d[0].measurements["EPYC-v4"]' "$matrix/measurements.json"
+          jq -e --slurpfile d "$diag/measurements-b.json" '.["ours/ours/b"] == $d[0].measurements["EPYC-v4"]' "$matrix/measurements.json"
           jq -e 'length == 24 and ([.[]] | unique | length) == 24' "$matrix/measurements.json"
-          jq -e --slurpfile r result/measurements.json 'any(.[]; . == $r[0].measurements["EPYC-Turin"]) | not' "$matrix/measurements.json"
+          jq -e --slurpfile r result/measurements.json 'any(.[]; . == $r[0].measurements["EPYC-v4"]) | not' "$matrix/measurements.json"
           release_files=$(sha256sum result/OVMF.fd result/bzImage result/initrd.cpio | cut -d' ' -f1)
           for f in "$matrix"/OVMF-kata.fd "$matrix"/bzImage-earlycon "$matrix"/bzImage-kata; do
             if grep -qxF "$(sha256sum < "$f" | cut -d' ' -f1)" <<<"$release_files"; then echo "$f is a release file"; exit 1; fi
@@ -928,15 +900,14 @@ jobs:
             for line in 'its owner: 200' 'another owner: 403' 'its owner, missing tag: 404' 'a foreign signer: 401'; do
               grep -Fx "triton-kbs-keyd: test: stored secret for $line" console.log
             done
-            grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner as a JWE' console.log
             # The operator's registry credential goes to the owner's guest alone, and the audit line names the operator's write.
             for line in 'its owner: 200' 'another owner: 403' 'a guest without an owner: 403' 'its owner, another operator name: 403'; do
               grep -Fx "triton-kbs-keyd: test: operator registry credential for $line" console.log
             done
             grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=45 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log
             grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=0 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=403$' console.log
-            # The second put of the probe secret replaced the first, and the guest gets that value.
-            grep -Fx 'triton-kbs-keyd: test: the released secret is as long as the value of the last put' console.log
+            # The second put of the probe secret replaced the first, and the guest decrypts that value.
+            grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner, who decrypts the value of the last put' console.log
             grep -Fx 'triton-kbs-keyd: test: a stored secret of 262144 bytes reached its owner whole' console.log
             # Each service runs under its own identity, and none opens a key device, another
             # identity's files or another process's memory.
@@ -952,7 +923,7 @@ jobs:
             # The front owns no file. It holds its channel and the listener and nothing else, it cannot
             # bind a port itself, and the key holder answers it only the typed requests.
             grep -xE 'triton-kbs-keyd: test: confined front: uid 604 alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, 0 of its own paths open, the memory of [0-9]+ processes denied' console.log
-            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listener, no bind; no evidence before a leaf, no handoff without a sender, unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
+            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listeners, no bind; no evidence before a leaf, no handoff without a sender, unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
             grep -Fx 'triton-kbs-keyd: front: unknown kind 0x7f; channel closed' console.log
             # The front serves with a leaf that the key holder issued, and a killed front comes back
             # with a new leaf from the same CA. The VM stays up.
@@ -973,7 +944,7 @@ jobs:
             grep -Fx 'triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or listen, no ptrace, mount or namespace; the channel socket pair still opens' console.log
             # Inside each service's sandbox: Landlock closes every path and port outside its rules, and seccomp refuses the calls.
             test "$(grep -cE '^triton-kbs-keyd: test: sandboxed (as|kbs|writer|front): Landlock ABI [0-9]+; [0-9]+ opens and writes outside its rules denied, [0-9]+ of its own paths open; 22 system calls refused$' console.log)" -eq 4
-            ports='of [443, 8080, 8081, 50004, 8083, 8082]'
+            ports='of [443, 444, 8080, 8081, 50004, 8083, 8082]'
             grep -Fx "triton-kbs-keyd: test: sandboxed as: binds [50004] and connects to [] $ports" console.log
             grep -Fx "triton-kbs-keyd: test: sandboxed kbs: binds [8080] and connects to [50004, 8083] $ports" console.log
             grep -Fx "triton-kbs-keyd: test: sandboxed writer: binds [8081, 8083] and connects to [8080] $ports" console.log
@@ -981,23 +952,13 @@ jobs:
             # The front and the writer then enter their own layer, and a call outside its list kills each.
             grep -Fx "triton-kbs-keyd: test: sandboxed front: own layer: binds [] and connects to [8080, 8081] $ports; any call outside its list kills it" console.log
             grep -Fx "triton-kbs-keyd: test: sandboxed writer: own layer: the admin key is closed, no file is open; binds [] and connects to [8080] $ports; any call outside its list kills it" console.log
-            for svc in front writer relverify; do
+            for svc in front writer; do
               grep -Fx "triton-kbs-keyd: test: sandboxed $svc: killed by SIGSYS at a call outside its list" console.log
             done
-            # The release verifier's identity owns no file and reaches no port. Its own layer closes every
-            # file and port, keeps its one socket, and a new socket kills it.
-            grep -xE 'triton-kbs-keyd: test: confined relverify: uid 605 alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, 0 of its own paths open, the memory of [0-9]+ processes denied' console.log
-            grep -xE 'triton-kbs-keyd: test: sandboxed relverify: Landlock ABI [0-9]+; [0-9]+ opens and writes outside its rules denied, 0 of its own paths open; 22 system calls refused' console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed relverify: binds [] and connects to [] $ports" console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed relverify: own layer: 5 opens denied; binds [] and connects to [] $ports; its socket still sends; any call outside its list kills it" console.log
-            # The image's verifier runs once per question under that sandbox: it accepts a signed file and refuses the rest.
-            grep -Fx 'triton-kbs-keyd: test: /sbin/triton-kbs-relverify runs as relverify (uid 605) under 4 seccomp filters with one socket and cannot be dumped' console.log
-            grep -xE 'triton-kbs-keyd: test: the release verifier accepted a signed file, signed at [0-9]+, and exited' console.log
-            grep -Fx 'triton-kbs-keyd: test: the release verifier refused a changed file and a malformed question' console.log
-            test "$(grep -c '^triton-kbs-relverify: refused: ' console.log)" -eq 2
-            # A handoff through the public listener: no upgrade without signatures, the identity moves to the same build, no replay.
-            grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without signatures refused 403' console.log
+            # A handoff through the handoff listener: no upgrade without an approval, the identity moves to the same build, no replay.
+            grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without an approval refused 403' console.log
             grep -xE 'triton-kbs-keyd: handoff: no grant: .*the approval signature is not 96 bytes.*' console.log
+            grep -Fx 'triton-kbs-keyd: test: handoff: the public listener answers 404 on every path' console.log
             grep -xE 'triton-kbs-keyd: test: handoff: a receiver of the same build got the identity: generation 1 after 0, the record and the sender.s report verified' console.log
             grep -xE 'triton-kbs-keyd: handoff: granted \{"ca_epoch":0,.*' console.log
             grep -Fx 'triton-kbs-keyd: test: handoff: a replayed request refused 403' console.log
@@ -1213,17 +1174,18 @@ jobs:
           echo '::endgroup::'
 
           echo '::group::Two test VMs, a same-build handoff'
-          # The sender serves the disk on one port. The receiver boots in receive mode on another.
+          # The sender serves the disk on 18445 and its handoff routes on 18447. The receiver boots in receive
+          # mode with its handoff routes on 18446. Its port 443 is forwarded to 18448, and nothing listens there.
           cp data.img sender.img
           printf receive > boot-mode.txt
           vm() {
-            local name=$1 port=$2
-            shift 2
+            local name=$1 port=$2 handoff=$3
+            shift 3
             nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 900 qemu-system-x86_64 \
               -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
               -nodefaults -display none -monitor none -no-reboot \
               -kernel image/bzImage -initrd "$test" -append "$(cat image/cmdline)" \
-              -netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:443" \
+              -netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:443,hostfwd=tcp:127.0.0.1:$handoff-10.0.2.15:444" \
               -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile= \
               "$@" -serial "file:$name.raw"
           }
@@ -1238,10 +1200,10 @@ jobs:
           }
           evidence() { at "$1" "evidence?nonce=$2" -o "$3"; jq -r ".binding | fromjson | \"\\(.generation) \\(.grants)\"" "$3"; }
           # shellcheck disable=SC2046
-          vm sender 18445 $(disk sender.img) $(testmode) & sender_pid=$!
+          vm sender 18445 18447 $(disk sender.img) $(testmode) & sender_pid=$!
           # The host starts the receiver for series a. The label is a guard: the receiver holds no series yet.
           # shellcheck disable=SC2046
-          vm receiver 18446 -fw_cfg name=opt/one.triton/boot-mode,file=boot-mode.txt $(series a) & receiver_pid=$!
+          vm receiver 18448 18446 -fw_cfg name=opt/one.triton/boot-mode,file=boot-mode.txt $(series a) & receiver_pid=$!
           up 18445
           up 18446
           # The sender's leaf names series a. The leaf of a VM in receive mode names no series.
@@ -1254,10 +1216,16 @@ jobs:
           at 18445 chain -o sender-chain.json
           before=$(evidence 18445 "$(printf 'e1%.0s' $(seq 32))" before.json)
           test "$before" = '0 3' || bad "the sender names generation and grants $before, not 0 3"
-          at 18445 handoff/nonce -o nonce.json
+          # The public listener has no handoff route, and a VM in receive mode has no public listener.
+          for path in nonce grant offer accept; do
+            code=$(at 18445 "handoff/$path" -o /dev/null -w '%{http_code}' || true)
+            test "$code" = 404 || bad "the public listener answers handoff/$path with $code, not 404"
+          done
+          if curl -sk --max-time 10 -o /dev/null https://127.0.0.1:18448/; then bad "a VM in receive mode serves port 443"; fi
+          at 18447 handoff/nonce -o nonce.json
           genesis_id=$(jq -r '.doc | fromjson | .genesis_id' sender-genesis.json)
           at 18446 "handoff/offer?genesis_id=$genesis_id&nonce=$(jq -r .nonce nonce.json)" -o offer.json
-          at 18445 handoff/grant -H 'content-type: application/json' --data-binary @offer.json -o grant.json
+          at 18447 handoff/grant -H 'content-type: application/json' --data-binary @offer.json -o grant.json
           python3 - <<'PY'
           import base64, json
           b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
@@ -1329,6 +1297,14 @@ jobs:
           grep -E 'triton-kbs-keyd: fatal: .*(handoff|chain|record)' console.log
           if grep -E 'generation 1 with|test: (resealed|boot count)' console.log; then bad "a changed record in the chain was adopted"; fi
           cmp changed.header <(head -c 8192 changed.img)
+          echo '::endgroup::'
+
+          echo '::group::Test initrd, an adoption on a blank disk'
+          truncate -s 128M adopt-blank.img
+          # shellcheck disable=SC2046
+          boot $test $(disk adopt-blank.img) $(adopt adopt.bin) $(testmode)
+          fatal 'handoff: a transfer seal needs the data disk of the identity, and the header is blank'
+          cmp adopt-blank.img <(head -c 128M /dev/zero)
           echo '::endgroup::'
 
           echo '::group::Test initrd, the receiver adopts the identity at generation 1'
@@ -1408,6 +1384,46 @@ jobs:
           if grep -F 'test: boot count' console.log; then exit 1; fi
           no_trustee
           echo '::endgroup::'
+
+  handoff-smoke:
+    name: Handoff between two test VMs (no SNP)
+    # The test launcher boots the VMs under TCG. The CLI moves the identity as an operator does.
+    needs: image
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: kbs-image-a
+          path: image
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Build the test launcher and the tests
+        run: |
+          cargo build --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
+          cargo test --locked -p triton --bin triton --no-run
+
+      - name: Move an identity
+        env:
+          TRITON_KBS_TEST_IMAGE: ${{ github.workspace }}/image
+          TRITON_KBS_TEST_LAUNCH: ${{ github.workspace }}/target/debug/triton-kbs-launch-test
+        run: |
+          set -euo pipefail
+          TRITON_KBS_TEST_QEMU=$(nix shell --inputs-from . nixpkgs#qemu_kvm -c which qemu-system-x86_64)
+          export TRITON_KBS_TEST_QEMU
+          cargo test --locked -p triton --bin triton -- --ignored --test-threads=1 handoff::live
 
   matrix-smoke:
     name: SNP check matrix smoke (no SNP)
@@ -1758,7 +1774,7 @@ jobs:
               jq -r --arg v "$v" '.measurements | to_entries[] | "| \($v) | \(.key) | `\(.value)` |"' "verified/diag/measurements-$v.json"
             done
             echo
-            echo 'SNP check matrix predictions, EPYC-Turin, diagnostic initrd (firmware/kernel/cmdline):'
+            echo 'SNP check matrix predictions, diagnostic initrd (firmware/kernel/cmdline):'
             echo
             echo '| Firmware/kernel/cmdline | Predicted MEASUREMENT |'
             echo '|---|---|'

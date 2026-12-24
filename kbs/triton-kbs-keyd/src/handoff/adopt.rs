@@ -1,6 +1,6 @@
-//! Adoption: the first boot of a receiver on the data disk. The host passes the transfer seal
-//! and the chain in one fw_cfg file. The file is `TKBSADPT`, the seal length (u32 LE), the
-//! seal, then the chain JSON. The seal opens on this chip under this build alone.
+//! Adoption: the first boot of a receiver on the data disk. The host passes the adoption file
+//! with the transfer seal and the chain over fw_cfg. The seal opens on this chip under this
+//! build alone.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -9,6 +9,8 @@ use triton_kbs_sandbox::console;
 use triton_attest::Roots;
 use triton_attest::authority::Descriptor;
 use triton_attest::handoff::SuccessorEntry;
+pub use triton_attest::handoff::adopt::Adopt;
+use triton_attest::handoff::adopt::{MAX_LEN, MAX_SEAL};
 use triton_attest::handoff::chain::{Chain, Link, MAX_CHAIN_LEN};
 
 use crate::seal::State;
@@ -20,64 +22,18 @@ pub const FW_CFG_ADOPT: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton
 pub const CHAIN_FILE: &str = "chain.json";
 /// The chain of an adoption whose slot write is not yet durable.
 pub const STAGED_CHAIN_FILE: &str = "chain.next.json";
-const MAGIC: &[u8; 8] = b"TKBSADPT";
-/// The largest transfer seal: one that a header slot holds.
-const MAX_SEAL: usize = crate::header::MAX_BLOB;
-/// The largest adoption file.
-pub const MAX_LEN: usize = MAGIC.len() + 4 + MAX_SEAL + MAX_CHAIN_LEN;
+/// A header slot must hold every transfer seal.
+const _: () = assert!(MAX_SEAL == crate::header::MAX_BLOB);
 
 /// Reads the adoption file that the host passed, if any.
 pub fn read() -> Result<Option<Adopt>> {
     crate::endorse::read_fw_cfg_bounded(FW_CFG_ADOPT, MAX_LEN)?
-        .map(|raw| Adopt::parse(&raw))
+        .map(|raw| Ok(Adopt::parse(&raw)?))
         .transpose()
 }
 
 fn bad<T>(m: impl Into<String>) -> Result<T> {
     Err(Error::Handoff(m.into()))
-}
-
-/// A parsed adoption file.
-#[derive(Debug, Clone)]
-pub struct Adopt {
-    pub seal: Vec<u8>,
-    pub chain: Chain,
-}
-
-impl Adopt {
-    pub fn encode(seal: &[u8], chain: &Chain) -> Result<Vec<u8>> {
-        if seal.is_empty() || seal.len() > MAX_SEAL {
-            return bad("the transfer seal does not fit");
-        }
-        let mut out = MAGIC.to_vec();
-        out.extend_from_slice(&(seal.len() as u32).to_le_bytes());
-        out.extend_from_slice(seal);
-        out.extend_from_slice(&chain.to_json()?);
-        Ok(out)
-    }
-
-    pub fn parse(raw: &[u8]) -> Result<Self> {
-        if raw.len() > MAX_LEN {
-            return bad("the adoption file is too long");
-        }
-        let Some((MAGIC, rest)) = raw.split_first_chunk::<8>() else {
-            return bad("the adoption file has an unknown magic");
-        };
-        let Some((len, rest)) = rest.split_first_chunk::<4>() else {
-            return bad("the adoption file is truncated");
-        };
-        let len = u32::from_le_bytes(*len) as usize;
-        if len == 0 || len > MAX_SEAL {
-            return bad("the transfer seal length is out of range");
-        }
-        let Some((seal, chain)) = rest.split_at_checked(len) else {
-            return bad("the adoption file is truncated");
-        };
-        Ok(Self {
-            seal: seal.to_vec(),
-            chain: Chain::from_json(chain)?,
-        })
-    }
 }
 
 /// Who approves the upgrades in a chain: the handoff authority of the genesis build, as the

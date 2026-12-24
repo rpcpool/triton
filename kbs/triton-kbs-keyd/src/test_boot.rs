@@ -4,12 +4,13 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use triton_kbs_sandbox::console;
 
 use hkdf::Hkdf;
 use sha2::Sha256;
-use triton_attest::{GenesisRecord, testing};
+use triton_attest::predecessors::Predecessors;
+use triton_attest::{GenesisRecord, Product, testing};
 use zeroize::Zeroizing;
 
 use crate::boot::{self, Header, Origin};
@@ -33,21 +34,102 @@ const _: () = assert!(
 /// Printed at every test boot. A release init must not contain it.
 pub const MARKER: &str = "INSECURE TEST BUILD";
 const COUNT_FILE: &str = "test-boot-count";
-/// The release tag of every test boot.
+/// The release tag of a test boot without a test build file.
 pub const RELEASE: &str = "kbs-v0.0.0-test";
 
-/// Test-signed reports from the fake AMD chain in `triton_attest::testing`.
+/// The build and the chip that this test VM shows in its reports. The host may pass another one,
+/// so one image stands for two releases or two CPU generations.
+pub(crate) struct TestBuild {
+    pub release: String,
+    pub product: Product,
+    pub measurement: [u8; 48],
+    pub predecessors: Vec<[u8; 48]>,
+}
+
+/// The test build file: `{"release","product","measurement"}` and `predecessors` in the form of
+/// `measurements.json`.
+const FW_CFG_TEST_BUILD: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/test-build/raw";
+
+impl TestBuild {
+    fn parse(raw: &[u8]) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            release: String,
+            product: String,
+            measurement: String,
+        }
+        let bad = |e: String| Error::Config(format!("test build: {e}"));
+        let file: File = serde_json::from_slice(raw).map_err(|e| bad(e.to_string()))?;
+        let mut measurement = [0u8; 48];
+        hex::decode_to_slice(&file.measurement, &mut measurement)
+            .map_err(|e| bad(e.to_string()))?;
+        Ok(Self {
+            product: match file.product.as_str() {
+                "milan" => Product::Milan,
+                "turin" => Product::Turin,
+                other => return Err(bad(format!("no test chain for {other}"))),
+            },
+            release: file.release,
+            measurement,
+            predecessors: Predecessors::listed(raw)?.measurements(),
+        })
+    }
+
+    /// The handoff rules of this build. The test chains are below every release floor.
+    fn rules(&self) -> Result<crate::handoff::Build> {
+        Ok(crate::handoff::Build {
+            floors: [Product::Milan, Product::Turin]
+                .map(|p| (p, handoff::ZERO_TCB))
+                .into(),
+            predecessors: self.predecessors.clone(),
+            ..crate::handoff::Build::compiled(&self.release)?
+        })
+    }
+}
+
+/// The build of this boot. It is the default one until [`run`] read the test build file.
+pub(crate) fn build() -> &'static TestBuild {
+    BUILD.get_or_init(|| TestBuild {
+        release: RELEASE.into(),
+        product: Product::Milan,
+        measurement: testing::ReportFields::default().measurement,
+        predecessors: Vec::new(),
+    })
+}
+
+static BUILD: OnceLock<TestBuild> = OnceLock::new();
+
+/// Both test chains: a peer may run on the other generation.
+pub(crate) fn roots() -> triton_attest::Roots {
+    testing::roots().and(testing::turin::roots())
+}
+
+/// Test-signed reports from the fake AMD chains in `triton_attest::testing`.
 pub(crate) struct TestReports;
 
 impl ReportSource for TestReports {
     fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
+        let build = build();
+        let turin = build.product == Product::Turin;
         let fields = testing::ReportFields {
             report_data: *report_data,
-            ..testing::ReportFields::default()
+            measurement: build.measurement,
+            ..if turin {
+                testing::turin::fields()
+            } else {
+                testing::ReportFields::default()
+            }
         };
-        Ok(Evidence {
-            report: testing::signed_report(&fields),
-            vcek: testing::VCEK_DER.to_vec(),
+        Ok(if turin {
+            Evidence {
+                report: testing::turin::signed_report(&fields),
+                vcek: testing::turin::VCEK_DER.to_vec(),
+            }
+        } else {
+            Evidence {
+                report: testing::signed_report(&fields),
+                vcek: testing::VCEK_DER.to_vec(),
+            }
         })
     }
 }
@@ -66,7 +148,7 @@ impl ReportSource for NoTableReports {
 /// The release VCEK path with the test chain: a fw_cfg certificate table when the host passes
 /// one, otherwise the test VCEK as a host certificate table would carry it.
 fn endorsed() -> Result<Arc<Endorsed>> {
-    let roots = testing::roots();
+    let roots = roots();
     let reports = match endorse::read_fw_cfg(endorse::FW_CFG_CERTS)? {
         Some(raw) => Endorsed::new(Arc::new(NoTableReports), &roots, &move || {
             Ok(Some(raw.clone()))
@@ -88,8 +170,15 @@ struct FixedPsp;
 impl DerivedKeySource for FixedPsp {
     fn derived_key(&self, req: &KeyRequest) -> Result<Zeroizing<[u8; 32]>> {
         let mut key = Zeroizing::new([0u8; 32]);
-        Hkdf::<Sha256>::new(Some(MARKER.as_bytes()), &[0; 32])
-            .expand(&req.tcb_version, key.as_mut())
+        // As the firmware does, another chip or another MEASUREMENT gets another key.
+        let build = build();
+        let chip = if build.product == Product::Turin {
+            testing::turin::chip_id()
+        } else {
+            testing::chip_id()
+        };
+        Hkdf::<Sha256>::new(Some(MARKER.as_bytes()), &build.measurement)
+            .expand_multi_info(&[&req.tcb_version, &chip], key.as_mut())
             .map_err(|_| Error::Firmware("fixed PSP".into()))?;
         Ok(key)
     }
@@ -104,6 +193,22 @@ pub fn run(
     mode: boot::BootMode,
     series: Option<String>,
 ) -> Error {
+    let file = endorse::read_fw_cfg_bounded(FW_CFG_TEST_BUILD, 64 * 1024);
+    match file.and_then(|raw| raw.as_deref().map(TestBuild::parse).transpose()) {
+        Ok(Some(build)) => {
+            console!(
+                "triton-kbs-keyd: test: build {} on {} with MEASUREMENT {}",
+                build.release,
+                build.product,
+                hex::encode(build.measurement)
+            );
+            if BUILD.set(build).is_err() {
+                return Error::Config("test build: set twice".into());
+            }
+        }
+        Ok(None) => {}
+        Err(e) => return e,
+    }
     if mode == boot::BootMode::Receive {
         return receive(runtime, services, series);
     }
@@ -113,7 +218,7 @@ pub fn run(
             endorse::FW_CFG_GUEST_VCEKS,
             triton_attest::guestvceks::MAX_LEN,
         )?;
-        let guests = trustee::guest_vceks(raw.as_deref(), &testing::roots())?;
+        let guests = trustee::guest_vceks(raw.as_deref(), &roots())?;
         let adopt = crate::handoff::adopt::read()?;
         // As in the release boot, the seal identity is the build that the reports name.
         let me = boot::identity(reports.as_ref())?;
@@ -123,7 +228,7 @@ pub fn run(
             &record.hash()?,
             &state,
             adopt.as_ref().map(|a| &a.chain),
-            &testing::roots(),
+            &roots(),
             &crate::handoff::adopt::Approvers::of(&record.doc)?,
         )?;
         console!(
@@ -135,15 +240,12 @@ pub fn run(
             return Ok(());
         }
         // The two-VM handoff test keeps an instance up until the runner ends it.
-        let serve_only = endorse::read_fw_cfg_bounded(FW_CFG_TEST_MODE, 16)?
-            .is_some_and(|raw| raw.strip_suffix(b"\n").unwrap_or(&raw) == b"serve");
-        let verifier = Arc::new(crate::handoff::relverify::Spawned::new(
-            runtime.handle().clone(),
-        )?);
-        // The test chain's TCB is below every release floor, so this sender has none.
-        let build = crate::handoff::Build {
-            floors: vec![(reports.product(), handoff::ZERO_TCB)],
-            ..crate::handoff::Build::compiled(RELEASE)?
+        let serve = match endorse::read_fw_cfg_bounded(FW_CFG_TEST_MODE, 16)?.as_deref() {
+            None => None,
+            Some(b"serve") => Some(probe::Serve::Only),
+            Some(b"store") => Some(probe::Serve::StoreSecret),
+            Some(b"read") => Some(probe::Serve::ReadSecret),
+            Some(_) => return Err(Error::Config("unknown test mode".into())),
         };
         let sealed = Arc::new(crate::handoff::OnDisk {
             disk: disk.clone(),
@@ -152,13 +254,12 @@ pub fn run(
             min_tcb: handoff::ZERO_TCB,
         });
         let (sender, chain) = crate::handoff::Sender::start(
-            build,
+            build().rules()?,
             &state,
             &record,
             sealed,
             reports.clone(),
-            testing::roots(),
-            verifier.clone(),
+            roots(),
         )?;
         probe::serve_and_probe(
             runtime,
@@ -167,16 +268,12 @@ pub fn run(
                 state: &state,
                 record: &record,
                 chain: &chain_doc,
-                serve_only,
+                serve,
             },
             reports,
             &guests,
             services,
-            probe::Handoff {
-                sender,
-                chain,
-                verifier,
-            },
+            probe::Handoff { sender, chain },
         )
     });
     match probed {
@@ -185,7 +282,7 @@ pub fn run(
     }
 }
 
-/// The test file that keeps an instance serving: `serve`.
+/// The test file that keeps an instance serving: `serve`, or `store` or `read` for a secret.
 const FW_CFG_TEST_MODE: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/test-mode/raw";
 
 /// Receive mode with the test chain and the fake PSP: the release receiver and its routes.
@@ -196,15 +293,11 @@ fn receive(
 ) -> Error {
     console!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let station = endorsed().and_then(|reports| {
-        let build = crate::handoff::Build {
-            floors: vec![(reports.product(), handoff::ZERO_TCB)],
-            ..crate::handoff::Build::compiled(RELEASE)?
-        };
         let station = crate::handoff::receive::Station::start(
-            build,
+            build().rules()?,
             Arc::new(FixedPsp),
             reports,
-            testing::roots(),
+            roots(),
         )?
         .for_series(series);
         let locked = crate::confine::lock_devices(std::path::Path::new("/dev"))?;
@@ -228,19 +321,20 @@ fn boot_once(
 ) -> Result<(State, GenesisRecord)> {
     console!("triton-kbs-keyd: {MARKER}: fixed fake PSP, not for release");
     let min = handoff::ZERO_TCB;
+    let release = &build().release;
     // The same header rules as the release boot: only a blank header runs genesis.
     let header = boot::read_header(disk)?;
     let booted = match adopt {
-        None => boot::start(disk, &header, &FixedPsp, me, RELEASE, &min, series)?,
+        None => boot::start(disk, &header, &FixedPsp, me, release, &min, series)?,
         Some(adopt) => boot::start_adopting(
             disk,
             &header,
             &FixedPsp,
             me,
-            RELEASE,
+            release,
             &min,
             adopt,
-            &testing::roots(),
+            &roots(),
             &triton_attest::authority::known()?,
             series,
         )?,
@@ -272,8 +366,8 @@ fn boot_once(
     let dir = disk.state_dir();
     if booted.origin == Origin::Genesis {
         let label = boot::pending_series(dir)?;
-        let roots = testing::roots();
-        boot::write_genesis_record(dir, &state.tmk, RELEASE, &label, &TestReports, &roots)?;
+        let roots = roots();
+        boot::write_genesis_record(dir, &state.tmk, release, &label, &TestReports, &roots)?;
         console!("triton-kbs-keyd: test: wrote the genesis record");
     }
     let record = boot::load_genesis_record(dir, &state.tmk)?;

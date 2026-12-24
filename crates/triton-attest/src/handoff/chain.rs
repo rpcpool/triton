@@ -12,11 +12,11 @@ use crate::release::Measurements;
 use crate::{Cpu, Error, GenesisDoc, Product, Report, Result, Roots, Tcb, Vcek};
 
 /// The most records in one chain.
-pub const MAX_RECORDS: usize = 256;
+pub const MAX_RECORDS: usize = 512;
 /// The longest JSON form of one record with its proofs.
-pub const MAX_LINK_LEN: usize = 56 * 1024;
-/// The longest JSON form of a chain.
-pub const MAX_CHAIN_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_LINK_LEN: usize = 32 * 1024;
+/// The longest JSON form of a chain: every record at its bound, a comma each and the envelope.
+pub const MAX_CHAIN_LEN: usize = MAX_RECORDS * (MAX_LINK_LEN + 1) + 256;
 
 mod b64 {
     use super::*;
@@ -127,6 +127,38 @@ impl Link {
     }
 }
 
+/// The entry of upgrade record `i`, once it names `genesis_id` and its approval verifies under
+/// `authority`, the handoff authority of the sender. `known` holds the descriptors to search.
+fn approved_entry(
+    i: usize,
+    link: &Link,
+    genesis_id: &str,
+    authority: &str,
+    known: &[Descriptor],
+) -> Result<SuccessorEntry> {
+    let fail = |m: &str| bad(format!("record {i}: {m}"));
+    let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
+    if entry.genesis_id != genesis_id {
+        return fail("the entry names another identity");
+    }
+    let mut found = None;
+    for d in known {
+        if hex::encode(d.hash()?) == authority {
+            found = Some(d);
+        }
+    }
+    let Some(descriptor) = found else {
+        return fail("the sender's handoff authority is unknown to this verifier");
+    };
+    let Some(key) = descriptor.approval_key()? else {
+        return fail("the sender's handoff authority has no approval key");
+    };
+    entry
+        .verify_approval(&key.key()?, &link.approval)
+        .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
+    Ok(entry)
+}
+
 /// A report whose VCEK chains to `roots` and signs it, from a confidential VMPL 0 guest.
 fn attested(report: &[u8], vcek: &[u8], roots: &Roots) -> Result<(Report, Product)> {
     let report = Report::from_bytes(report)?;
@@ -139,14 +171,6 @@ fn attested(report: &[u8], vcek: &[u8], roots: &Roots) -> Result<(Report, Produc
         return bad("the report is not a VMPL 0 report with zero HOST_DATA");
     }
     Ok((report, product))
-}
-
-/// A release whose signed files the verifier checked: the SHA-256 of its `SHA256SUMS`, which
-/// the release workflow signed, and its `measurements.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedRelease {
-    pub sums_sha256: [u8; 32],
-    pub measurements: Measurements,
 }
 
 /// One VM that held the identity, as a report in the chain shows it.
@@ -173,8 +197,8 @@ pub struct Walk<'a> {
     pub roots: &'a Roots,
     /// The authority descriptors that the client knows. An upgrade under another one fails.
     pub authorities: &'a [Descriptor],
-    /// The signed release files of a tag, if the client has them.
-    pub release: &'a dyn Fn(&str) -> Option<SignedRelease>,
+    /// What the signed files of a release publish, if the client has them.
+    pub release: &'a dyn Fn(&str) -> Option<Measurements>,
     /// The client's policy for the sender and the receiver of each record, such as the TCB
     /// minimum.
     pub holder: &'a dyn Fn(&Holder<'_>) -> Result<()>,
@@ -246,14 +270,8 @@ impl Walk<'_> {
             }
             let upgrade = !record.entry.is_empty();
             if upgrade {
-                release_policy = self.check_upgrade(
-                    i,
-                    link,
-                    &record,
-                    &end.handoff_authority,
-                    from_product,
-                    (to_product, to_cpu, to_tcb, to_policy),
-                )?;
+                release_policy =
+                    self.check_upgrade(i, link, &record, &end.handoff_authority, to_policy)?;
             } else if to_policy != from_policy {
                 return bad(format!(
                     "record {i}: the receiver's guest policy {to_policy} is not the sender's {from_policy}"
@@ -312,27 +330,11 @@ impl Walk<'_> {
         link: &Link,
         record: &Record,
         authority: &str,
-        from_product: Product,
-        (to_product, _, to_tcb, to_policy): Platform,
+        to_policy: GuestPolicy,
     ) -> Result<GuestPolicy> {
         let fail = |m: &str| bad(format!("record {i}: {m}"));
-        let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
-        if entry.genesis_id != self.genesis.genesis_id {
-            return fail("the entry names another identity");
-        }
-        let mut known = None;
-        for d in self.authorities {
-            if hex::encode(d.hash()?) == authority {
-                known = Some(d);
-            }
-        }
-        let Some(descriptor) = known else {
-            return fail("the sender's handoff authority is unknown to this verifier");
-        };
-        let Some(key) = descriptor.approval_key()? else {
-            return fail("the sender's handoff authority has no approval key");
-        };
-        entry.verify_approval(&key.key()?, &link.approval)?;
+        let genesis_id = &self.genesis.genesis_id;
+        let entry = approved_entry(i, link, genesis_id, authority, self.authorities)?;
         if entry.release.as_str() != record.to.release {
             return fail("the entry names another release than the receiver");
         }
@@ -340,34 +342,14 @@ impl Walk<'_> {
             return fail("the receiver's guest policy is not the policy of the entry");
         }
         // The sender's order rule. The lowest release of an identity is never below genesis.
-        let own_build = entry
-            .product(from_product)
-            .is_some_and(|p| hex::encode(p.measurement) == record.from.measurement);
         check_succession(
             &ReleaseTag::parse(&record.from.release)?,
             &entry.release,
-            own_build,
             &ReleaseTag::parse(&self.genesis.release)?,
         )
         .map_err(|e| Error::Handoff(format!("record {i}: {e}")))?;
-        let to = entry.product(to_product).ok_or_else(|| {
-            Error::Handoff(format!("record {i}: the entry has no receiver product"))
-        })?;
-        if hex::encode(to.measurement) != record.to.measurement
-            || !to.chips.iter().any(|c| hex::encode(c) == record.to.chip_id)
-        {
-            return fail("the entry does not name the receiver's build and chip");
-        }
-        if to.min_tcb.is_some_and(|min| !to_tcb.meets(&min)) {
-            return fail("the receiver's TCB is below the floor of the entry");
-        }
-        let from_named = entry.product(from_product).is_some_and(|p| {
-            p.chips
-                .iter()
-                .any(|c| hex::encode(c) == record.from.chip_id)
-        });
-        if !from_named {
-            return fail("the entry does not name the sender's chip");
+        if hex::encode(entry.measurement) != record.to.measurement {
+            return fail("the entry does not name the receiver's build");
         }
         let Some(signed) = (self.release)(entry.release.as_str()) else {
             return fail(&format!(
@@ -375,10 +357,7 @@ impl Walk<'_> {
                 entry.release
             ));
         };
-        if signed.sums_sha256 != entry.sums_sha256 {
-            return fail("the entry names another SHA256SUMS than the signed release");
-        }
-        entry.check_measurements(&signed.measurements)?;
+        entry.check_measurements(&signed)?;
         Ok(entry.policy)
     }
 }
@@ -483,6 +462,28 @@ impl Chain {
         Ok(records)
     }
 
+    /// The releases that the upgrades of this chain name, in order, each under an approval that
+    /// verifies. It needs no release files. It checks no report, so the chain proves nothing else.
+    pub fn approved_releases(
+        &self,
+        genesis: &GenesisDoc,
+        authorities: &[Descriptor],
+    ) -> Result<Vec<ReleaseTag>> {
+        if self.genesis != genesis.hash()? {
+            return bad("the chain starts at another genesis");
+        }
+        let mut authority = genesis.handoff_authority.clone();
+        let mut releases = Vec::new();
+        for (i, (link, record)) in self.records.iter().zip(self.linked()?).enumerate() {
+            if !record.entry.is_empty() {
+                let id = &genesis.genesis_id;
+                releases.push(approved_entry(i, link, id, &authority, authorities)?.release);
+            }
+            authority = record.to.handoff_authority;
+        }
+        Ok(releases)
+    }
+
     /// The chain head after [`Chain::linked`]: the hash of the last record, or the genesis hash.
     pub fn head(&self) -> Result<[u8; 64]> {
         match self.linked()?.last() {
@@ -585,6 +586,33 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_holds_512_records_of_the_largest_size_and_no_more() {
+        let mut full = chain(1);
+        let link = &mut full.records[0];
+        let spare = MAX_LINK_LEN - link.to_json().unwrap().len();
+        link.accept_vcek.extend(vec![0; spare / 4 * 3]);
+        let len = link.to_json().unwrap().len();
+        assert!(len > MAX_LINK_LEN - 4, "{len}");
+        let link = link.clone();
+        full.records.resize(512, link.clone());
+        let json = full.to_json().unwrap();
+        assert_eq!(Chain::from_json(&json).unwrap().records.len(), 512);
+        full.records.push(link);
+        assert!(full.to_json().is_err());
+
+        // The count alone refuses record 513, far below the size bound.
+        let small = |n: u64| {
+            let one = serde_json::to_string(&chain(1).records[0]).unwrap();
+            let records = vec![one; n as usize].join(",");
+            let genesis = hex::encode([7u8; 64]);
+            format!(r#"{{"genesis":"{genesis}","records":[{records}],"v":1}}"#)
+        };
+        Chain::from_json(small(512).as_bytes()).unwrap();
+        let err = Chain::from_json(small(513).as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("too many records"), "{err}");
+    }
+
+    #[test]
     fn a_broken_link_is_refused() {
         let good = chain(3);
         let mut swapped = good.clone();
@@ -675,22 +703,8 @@ mod tests {
             entry: SuccessorEntry {
                 genesis_id: crate::genesis::tests::doc().genesis_id,
                 release: ReleaseTag::parse("kbs-v0.2.0").unwrap(),
-                products: vec![
-                    crate::handoff::ProductEntry {
-                        product: Product::Milan,
-                        measurement: [0x33; 48],
-                        chips: vec![testing::chip_id()],
-                        min_tcb: Some(testing::TCB),
-                    },
-                    crate::handoff::ProductEntry {
-                        product: Product::Turin,
-                        measurement: NEW,
-                        chips: vec![testing::turin::chip_id()],
-                        min_tcb: Some(testing::turin::TCB),
-                    },
-                ],
+                measurement: NEW,
                 policy: POLICY,
-                sums_sha256: [0x5a; 32],
             },
             sender: testing::ReportFields {
                 measurement: OLD,
@@ -738,7 +752,7 @@ mod tests {
                 chip_id: turin.clone(),
                 handoff_authority: authority.clone(),
                 hpke_pub: "AAAA".into(),
-                measurement: hex::encode(NEW),
+                measurement: hex::encode(parts.receiver.measurement),
                 release: "kbs-v0.2.0".into(),
             },
             v: VERSION,
@@ -791,12 +805,9 @@ mod tests {
                 vcek: testing::turin::VCEK_DER.to_vec(),
             });
         }
-        let signed = SignedRelease {
-            sums_sha256: parts.entry.sums_sha256,
-            measurements: Measurements {
-                products: vec![(Product::Milan, [0x33; 48]), (Product::Turin, NEW)],
-                policy: POLICY,
-            },
+        let signed = Measurements {
+            measurements: vec![NEW],
+            policy: POLICY,
         };
         Walk {
             genesis: &doc,
@@ -828,17 +839,15 @@ mod tests {
     }
 
     #[test]
-    fn the_entry_names_the_chip_of_the_sender_too() {
+    fn an_upgrade_goes_to_the_measurement_that_the_release_published() {
+        // The entry names another build than the receiver runs.
         let mut p = parts();
-        p.entry.products[0].chips = vec![[0x01; 64]];
-        refused(&p, "the entry does not name the sender's chip");
-        p.entry.products[0].chips = Vec::new();
-        p.entry.products[0].min_tcb = None;
-        refused(&p, "the entry does not name the sender's chip");
-        // The receiver's chip under the sender's product is another chip.
-        p.entry.products[0].chips = vec![testing::turin::chip_id()];
-        p.entry.products[0].min_tcb = Some(testing::TCB);
-        refused(&p, "the entry does not name the sender's chip");
+        p.entry.measurement = [0x33; 48];
+        refused(&p, "the entry does not name the receiver's build");
+        // The receiver runs the build of the entry, and the signed release has another one.
+        p.receiver.measurement = [0x33; 48];
+        p.second = None;
+        refused(&p, "the entry does not name the MEASUREMENT of the release");
     }
 
     #[test]
@@ -970,13 +979,8 @@ mod tests {
         // The receiver launched under a firmware below the client's minimum.
         let mut p = parts();
         p.receiver.launch_tcb = Some(low);
-        p.entry.products[1].min_tcb = Some(low);
         let err = walk(&p, &floor).unwrap_err().to_string();
         assert!(err.contains("record 0: handoff: the TCB"), "{err}");
-        // The floor of the entry holds for the launch TCB too.
-        let mut p = parts();
-        p.receiver.launch_tcb = Some(low);
-        refused(&p, "the receiver's TCB is below the floor of the entry");
         // A sender in the same state.
         let mut p = parts();
         p.second.as_mut().unwrap().0.launch_tcb = Some(low);

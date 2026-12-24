@@ -8,7 +8,6 @@ use p384::ecdsa::signature::Signer as _;
 use p384::ecdsa::{Signature, SigningKey};
 use p384::pkcs8::EncodePublicKey as _;
 use triton_attest::authority::{self, Authority};
-use triton_attest::handoff::ProductEntry;
 use triton_attest::testing::{self, ReportFields};
 use triton_attest::{BindingDoc, GenesisRecord};
 
@@ -30,6 +29,10 @@ const ZERO_TCB: Tcb = Tcb {
     snp: 0,
     microcode: 0,
     fmc: None,
+};
+const TURIN_ZERO_TCB: Tcb = Tcb {
+    fmc: Some(0),
+    ..ZERO_TCB
 };
 /// The MEASUREMENT of the successor build in these tests.
 const NEXT_MEASUREMENT: [u8; 48] = [0x22; 48];
@@ -119,98 +122,9 @@ impl Disk {
     }
 }
 
-/// How the fake release verifier answers.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Verifier {
-    /// The pipeline signed the file: an honest answer about the question.
-    Signed,
-    /// The pipeline did not sign it.
-    Unsigned,
-    Truncated,
-    Trailing,
-    OtherQuestion,
-    OtherFile,
-    OtherRoot,
-    OtherId,
-    RefusalWithHashes,
-    Garbage,
-    Dead,
-    /// The built verifier that `TRITON_KBS_RELVERIFY_BIN` names answers.
-    Binary,
-}
-
-struct FakeVerifier {
-    mode: Mutex<Verifier>,
-    asked: AtomicUsize,
-    /// The tag of the last question.
-    tag: Mutex<String>,
-}
-
-impl ReleaseVerifier for FakeVerifier {
-    fn ask(&self, frame: &[u8]) -> Result<Vec<u8>> {
-        self.asked.fetch_add(1, Ordering::SeqCst);
-        let (id, question) = Question::decode(frame).unwrap();
-        // The sender asks about the pipeline of its own descriptor.
-        let pipeline = authority::pipeline();
-        assert_eq!(question.repository, pipeline.repository);
-        assert_eq!(question.repository_id, pipeline.repository_id);
-        assert_eq!(question.workflow, "kbs-release.yml");
-        assert_eq!(question.issuer, pipeline.issuer);
-        *self.tag.lock().unwrap() = question.tag.clone();
-        let mut root = [0u8; 32];
-        hex::decode_to_slice(pipeline.trusted_root_sha256, &mut root).unwrap();
-        let good = Verdict {
-            verified: true,
-            question_sha256: Sha256::digest(frame).into(),
-            sums_sha256: Sha256::digest(&question.sums).into(),
-            root_sha256: root,
-            signed_time: 1_796_537_424,
-        };
-        let mode = *self.mode.lock().unwrap();
-        if mode == Verifier::Binary {
-            let binary = std::env::var("TRITON_KBS_RELVERIFY_BIN").unwrap();
-            let runtime = tokio::runtime::Runtime::new().unwrap();
-            return super::relverify::Spawned::unconfined(runtime.handle().clone(), &binary)
-                .start()?
-                .ask(frame);
-        }
-        Ok(match mode {
-            Verifier::Signed => good.encode(id),
-            Verifier::Unsigned => Verdict::refused(good.question_sha256).encode(id),
-            Verifier::Truncated => good.encode(id)[..40].to_vec(),
-            Verifier::Trailing => [good.encode(id), vec![0]].concat(),
-            Verifier::OtherQuestion => Verdict {
-                question_sha256: [9; 32],
-                ..good
-            }
-            .encode(id),
-            Verifier::OtherFile => Verdict {
-                sums_sha256: [9; 32],
-                ..good
-            }
-            .encode(id),
-            Verifier::OtherRoot => Verdict {
-                root_sha256: [9; 32],
-                ..good
-            }
-            .encode(id),
-            Verifier::OtherId => good.encode(id + 1),
-            Verifier::RefusalWithHashes => {
-                let mut frame = good.encode(id);
-                frame[triton_kbs_ipc::HEAD_LEN] = 0;
-                frame
-            }
-            Verifier::Garbage => b"verified".to_vec(),
-            Verifier::Dead => return Err(Error::Handoff("the verifier died".into())),
-            Verifier::Binary => unreachable!(),
-        })
-    }
-}
-
 struct Fixture {
     sender: Arc<Sender>,
     disk: Arc<Disk>,
-    verifier: Arc<FakeVerifier>,
     chain: Arc<Chain>,
     genesis: GenesisRecord,
     tmk: [u8; 32],
@@ -232,10 +146,7 @@ impl Drop for Fixture {
 struct Setup {
     release: Option<&'static str>,
     pipeline_only: bool,
-    chips: Vec<(Product, [u8; 64])>,
     floor: Option<Tcb>,
-    /// The sender believes that it runs on this chip.
-    own_chip: Option<[u8; 64]>,
     min_release: Option<&'static str>,
     /// The sender's reports fail after this many more.
     reports: Option<Arc<dyn ReportSource>>,
@@ -296,7 +207,7 @@ fn fixture(setup: Setup) -> Fixture {
     let genesis = boot::load_genesis_record(&dir, &booted.state.tmk).unwrap();
     assert_eq!(genesis, record);
     let genesis_hash = genesis.hash().unwrap();
-    let mut me = Me::from_report(
+    let me = Me::from_report(
         own.as_ref(),
         &roots,
         &genesis.doc.genesis_id,
@@ -305,14 +216,9 @@ fn fixture(setup: Setup) -> Fixture {
     )
     .unwrap();
     assert_eq!(me.chip_id, testing::chip_id());
-    assert_eq!(me.product, Product::Milan);
-    if let Some(chip) = setup.own_chip {
-        me.chip_id = chip;
-    }
     let build = Build {
         release: release.to_owned(),
         descriptor,
-        chips: setup.chips,
         floors: vec![
             (Product::Milan, setup.floor.unwrap_or(ZERO_TCB)),
             (Product::Turin, TURIN_ZERO_TCB),
@@ -330,24 +236,17 @@ fn fixture(setup: Setup) -> Fixture {
         landed_floor_unsynced: false.into(),
         landed_replaced: Mutex::new(None),
     });
-    let verifier = Arc::new(FakeVerifier {
-        mode: Mutex::new(Verifier::Signed),
-        asked: AtomicUsize::new(0),
-        tag: Mutex::new(String::new()),
-    });
     let sender = Arc::new(Sender::new(
         build,
         me,
         disk.clone(),
         setup.reports.unwrap_or(own),
         roots,
-        verifier.clone(),
         chain.clone(),
     ));
     Fixture {
         sender,
         disk,
-        verifier,
         chain,
         genesis,
         tmk,
@@ -365,41 +264,13 @@ struct Peer {
     expect: Expect,
 }
 
-/// The successor release of these tests: its files and its entry.
-struct Successor {
-    entry: SuccessorEntry,
-    sums: Vec<u8>,
-    measurements: Vec<u8>,
-}
-
-fn successor(f: &Fixture, release: &str, measurement: [u8; 48]) -> Successor {
-    let measurements = format!(
-        r#"{{"artifacts":{{}},"launch":{{"policy":"0x30000","vcpus":4}},"measurements":{{"EPYC-Milan":"{}"}}}}"#,
-        hex::encode(measurement)
-    )
-    .into_bytes();
-    let sums = format!(
-        "{}  OVMF.fd\n{}  measurements.json\n",
-        "ab".repeat(32),
-        hex::encode(Sha256::digest(&measurements))
-    )
-    .into_bytes();
-    let entry = SuccessorEntry {
+/// The entry for a successor release with `measurement`.
+fn successor(f: &Fixture, release: &str, measurement: [u8; 48]) -> SuccessorEntry {
+    SuccessorEntry {
         genesis_id: f.genesis.doc.genesis_id.clone(),
         release: ReleaseTag::parse(release).unwrap(),
-        products: vec![ProductEntry {
-            product: Product::Milan,
-            measurement,
-            chips: vec![testing::chip_id()],
-            min_tcb: Some(ZERO_TCB),
-        }],
+        measurement,
         policy: GuestPolicy(0x30000),
-        sums_sha256: Sha256::digest(&sums).into(),
-    };
-    Successor {
-        entry,
-        sums,
-        measurements,
     }
 }
 
@@ -444,30 +315,22 @@ impl Fixture {
         self.peer(&self.sender.build.release, &ReportFields::default())
     }
 
-    /// A receiver of `successor`, with the entry, the approval and the release files.
-    fn upgrade(&self, successor: &Successor) -> Peer {
+    /// A receiver of `successor`, with the entry and its approval.
+    fn upgrade(&self, successor: &SuccessorEntry) -> Peer {
         let fields = ReportFields {
-            // The receivers run on a Milan chip: its MEASUREMENT, or the first one.
-            measurement: successor
-                .entry
-                .product(Product::Milan)
-                .unwrap_or(&successor.entry.products[0])
-                .measurement,
+            measurement: successor.measurement,
             ..ReportFields::default()
         };
-        let mut peer = self.peer(successor.entry.release.as_str(), &fields);
+        let mut peer = self.peer(successor.release.as_str(), &fields);
         peer.request = Grant {
-            entry: successor.entry.canonical_json().unwrap(),
-            approval: sign(&self.approval, &successor.entry),
-            sums: successor.sums.clone(),
-            bundle: b"{\"a bundle\":1}".to_vec(),
-            measurements: successor.measurements.clone(),
+            entry: successor.canonical_json().unwrap(),
+            approval: sign(&self.approval, successor),
             ..peer.request
         };
         peer
     }
 
-    fn next(&self) -> Successor {
+    fn next(&self) -> SuccessorEntry {
         successor(self, NEXT, NEXT_MEASUREMENT)
     }
 
@@ -495,10 +358,6 @@ impl Fixture {
         }
     }
 
-    fn asked(&self) -> usize {
-        self.verifier.asked.load(Ordering::SeqCst)
-    }
-
     fn accept(&self, peer: &Peer, granted: &Granted) -> Result<State> {
         peer.receiver
             .accept(&peer.expect, granted, &self.genesis, &testing::roots())
@@ -520,7 +379,7 @@ fn offer_request(offer: &Offer, fields: &ReportFields) -> Grant {
 }
 
 #[test]
-fn the_compiled_build_follows_the_key_file_and_has_no_chip() {
+fn the_compiled_build_follows_the_key_file() {
     let build = Build::compiled("kbs-v0.0.0-dev").unwrap();
     assert_eq!(build.floors, triton_attest::tcb::FLOORS);
     // The CPU model in the report selects the microcode floor within Genoa.
@@ -537,27 +396,6 @@ fn the_compiled_build_follows_the_key_file_and_has_no_chip() {
         None => assert_eq!(build.descriptor.approval_key().unwrap(), None),
         Some(_) => assert!(build.descriptor.approval_key().unwrap().is_some()),
     }
-    assert_eq!(
-        build.chips,
-        parse_chips(include_str!("../../../handoff/chips.json")).unwrap()
-    );
-    let chip = "ab".repeat(64);
-    let two = format!(r#"{{"chips":{{"genoa":["{chip}"],"milan":["{chip}"]}},"v":1}}"#);
-    assert_eq!(
-        parse_chips(&two).unwrap(),
-        [(Product::Genoa, [0xab; 64]), (Product::Milan, [0xab; 64])]
-    );
-    for bad in [
-        r#"{"chips":{},"v":2}"#.to_owned(),
-        r#"{"chips":{}}"#.to_owned(),
-        r#"{"chips":{},"v":1,"x":1}"#.to_owned(),
-        r#"{"chips":{"epyc":[]},"v":1}"#.to_owned(),
-        format!(r#"{{"chips":{{"milan":["{}"]}},"v":1}}"#, "AB".repeat(64)),
-        format!(r#"{{"chips":{{"milan":["{}"]}},"v":1}}"#, "ab".repeat(63)),
-        format!(r#"{{"chips":{{"milan":["{chip}","{chip}"]}},"v":1}}"#),
-    ] {
-        assert!(parse_chips(&bad).is_err(), "{bad}");
-    }
 }
 
 #[test]
@@ -570,7 +408,6 @@ fn a_handoff_to_the_same_build_needs_no_signature() {
     assert_eq!(f.disk.writes(), writes + 1);
     assert_eq!(f.disk.state().grants, 1);
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    assert_eq!(f.asked(), 0, "no release file, no verifier");
 
     let record = Record::from_canonical_json(&granted.record).unwrap();
     assert_eq!(record.entry, "");
@@ -622,95 +459,19 @@ fn a_new_leaf_shows_the_grant_count() {
 }
 
 #[test]
-fn an_upgrade_needs_the_entry_and_both_signatures() {
+fn an_upgrade_needs_the_approved_entry() {
     let f = fixture(Setup::default());
     let next = f.next();
     let peer = f.upgrade(&next);
     let granted = f.grant(&peer.request).unwrap();
-    assert_eq!(f.asked(), 1);
-    assert_eq!(*f.verifier.tag.lock().unwrap(), NEXT);
     let record = Record::from_canonical_json(&granted.record).unwrap();
-    assert_eq!(record.entry, hex::encode(next.entry.hash().unwrap()));
+    assert_eq!(record.entry, hex::encode(next.hash().unwrap()));
     assert_eq!(record.to.release, NEXT);
     assert_eq!(record.to.measurement, hex::encode(NEXT_MEASUREMENT));
     assert_eq!(record.from.release, RELEASE);
     let state = f.accept(&peer, &granted).unwrap();
     assert_eq!(*state.tmk, f.tmk);
     assert_eq!((state.generation, state.grants), (1, 1));
-}
-
-/// The published release kbs-v0.2.2, signed with ECDSA P-384 and a SHA-384 Rekor entry.
-const PUBLISHED: &str = "kbs-v0.2.2";
-const PUBLISHED_SUMS: &[u8] =
-    include_bytes!("../../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS");
-const PUBLISHED_BUNDLE: &[u8] = include_bytes!(
-    "../../../../crates/triton-release/testdata/kbs-v0.2.2/SHA256SUMS.sigstore.json"
-);
-const PUBLISHED_MEASUREMENTS: &[u8] =
-    include_bytes!("../../../../crates/triton-release/testdata/kbs-v0.2.2/measurements.json");
-/// The bundle of another file of that release.
-const PUBLISHED_OTHER_BUNDLE: &[u8] = include_bytes!(
-    "../../../../crates/triton-release/testdata/kbs-v0.2.2/triton-kbs-checksums.txt.sigstore.json"
-);
-
-/// An upgrade to kbs-v0.2.2 with its published files, checked by the built release verifier.
-/// It runs when `TRITON_KBS_RELVERIFY_BIN` names the binary: CI builds it first.
-#[test]
-fn the_spawned_verifier_passes_an_upgrade_to_the_published_p384_release() {
-    if std::env::var_os("TRITON_KBS_RELVERIFY_BIN").is_none() {
-        return;
-    }
-    let f = fixture(Setup {
-        release: Some("kbs-v0.2.1"),
-        ..Setup::default()
-    });
-    *f.verifier.mode.lock().unwrap() = Verifier::Binary;
-    let published =
-        triton_attest::release::listed_measurements(PUBLISHED_SUMS, PUBLISHED_MEASUREMENTS)
-            .unwrap();
-    let milan = published
-        .products
-        .iter()
-        .find(|p| p.0 == Product::Milan)
-        .unwrap();
-    let mut next = successor(&f, PUBLISHED, milan.1);
-    let template = next.entry.products[0].clone();
-    next.entry.products = published
-        .products
-        .iter()
-        .map(|&(product, measurement)| ProductEntry {
-            product,
-            measurement,
-            min_tcb: Some(if product == Product::Turin {
-                TURIN_ZERO_TCB
-            } else {
-                ZERO_TCB
-            }),
-            ..template.clone()
-        })
-        .collect();
-    next.entry
-        .products
-        .sort_by_key(|p| triton_attest::handoff::product_key(p.product));
-    next.entry.policy = published.policy;
-    next.entry.sums_sha256 = Sha256::digest(PUBLISHED_SUMS).into();
-    next.sums = PUBLISHED_SUMS.to_vec();
-    next.measurements = PUBLISHED_MEASUREMENTS.to_vec();
-    let upgrade = |bundle: &[u8]| {
-        let mut peer = f.upgrade(&next);
-        peer.request.bundle = bundle.to_vec();
-        peer
-    };
-    f.denied(
-        &upgrade(PUBLISHED_OTHER_BUNDLE).request,
-        "the release workflow did not sign SHA256SUMS for this tag",
-    );
-    let peer = upgrade(PUBLISHED_BUNDLE);
-    let granted = f.grant(&peer.request).unwrap();
-    assert_eq!(f.asked(), 2);
-    let record = Record::from_canonical_json(&granted.record).unwrap();
-    assert_eq!(record.to.release, PUBLISHED);
-    assert_eq!((f.accept(&peer, &granted).unwrap().generation), 1);
 }
 
 #[test]
@@ -723,13 +484,10 @@ fn a_build_without_an_approval_key_refuses_every_upgrade() {
         f.sender.build.descriptor.require,
         [Authority::SigstoreGithubRelease(authority::pipeline())]
     );
-    // An entry that an approval key signed and that the pipeline signed is still refused.
+    // An entry that an approval key signed is still refused.
     let next = f.next();
     f.denied(&f.upgrade(&next).request, "no approval key");
-    let own = successor(&f, RELEASE, ReportFields::default().measurement);
-    f.denied(&f.upgrade(&own).request, "no approval key");
-    assert_eq!(f.asked(), 0, "the verifier never starts");
-    // The same build on the same chip still moves.
+    // The same build still moves.
     let peer = f.same_build();
     let granted = f.grant(&peer.request).unwrap();
     f.accept(&peer, &granted).unwrap();
@@ -741,74 +499,29 @@ fn a_missing_or_wrong_approval_signature_is_refused() {
     let next = f.next();
     let other_key = SigningKey::from_slice(&[0x18; 48]).unwrap();
     let mut other_entry = f.next();
-    other_entry.entry.sums_sha256 = [1; 32];
-    let bare: Signature = f.approval.sign(&next.entry.canonical_json().unwrap());
-    let good = sign(&f.approval, &next.entry);
+    other_entry.measurement = [0x23; 48];
+    let bare: Signature = f.approval.sign(&next.canonical_json().unwrap());
+    let good = sign(&f.approval, &next);
     let mut flipped = good.clone();
     flipped[7] ^= 1;
-    for (name, approval) in [
-        ("none", Vec::new()),
-        ("another key", sign(&other_key, &next.entry)),
-        ("another entry", sign(&f.approval, &other_entry.entry)),
-        ("no prefix", bare.to_bytes().to_vec()),
-        ("short", good[..95].to_vec()),
-        ("flipped", flipped),
-        ("zeros", vec![0; 96]),
+    for approval in [
+        Vec::new(),
+        sign(&other_key, &next),
+        sign(&f.approval, &other_entry),
+        bare.to_bytes().to_vec(),
+        good[..95].to_vec(),
+        flipped,
+        vec![0; 96],
     ] {
         let mut peer = f.upgrade(&next);
         peer.request.approval = approval;
         f.denied(&peer.request, "approval signature");
-        assert_eq!(
-            f.asked(),
-            0,
-            "{name}: an unapproved entry starts no verifier"
-        );
     }
-}
-
-#[test]
-fn a_missing_pipeline_signature_is_refused() {
-    let f = fixture(Setup::default());
-    let next = f.next();
-    *f.verifier.mode.lock().unwrap() = Verifier::Unsigned;
-    f.denied(&f.upgrade(&next).request, "did not sign SHA256SUMS");
-    let mut peer = f.upgrade(&next);
-    peer.request.bundle.clear();
-    f.denied(&peer.request, "did not sign SHA256SUMS");
-    assert_eq!(f.asked(), 2);
-}
-
-#[test]
-fn a_malformed_verifier_answer_is_no_signature() {
-    let f = fixture(Setup::default());
-    let next = f.next();
-    for mode in [
-        Verifier::Truncated,
-        Verifier::Trailing,
-        Verifier::OtherQuestion,
-        Verifier::OtherFile,
-        Verifier::OtherRoot,
-        Verifier::OtherId,
-        Verifier::RefusalWithHashes,
-        Verifier::Garbage,
-        Verifier::Dead,
-    ] {
-        *f.verifier.mode.lock().unwrap() = mode;
-        let writes = f.disk.writes();
-        match f.grant(&f.upgrade(&next).request) {
-            Err(Refused::Failed(_)) => {}
-            other => panic!("{mode:?}: {other:?}"),
-        }
-        assert_eq!(f.disk.writes(), writes, "{mode:?}");
-        assert_eq!(f.disk.state().grants, 0, "{mode:?}");
-    }
-    *f.verifier.mode.lock().unwrap() = Verifier::Signed;
-    f.grant(&f.upgrade(&next).request).unwrap();
 }
 
 /// An entry as JSON with one text change, signed as it is.
-fn edited(f: &Fixture, next: &Successor, from: &str, to: &str) -> (Vec<u8>, Vec<u8>) {
-    let json = String::from_utf8(next.entry.canonical_json().unwrap()).unwrap();
+fn edited(f: &Fixture, next: &SuccessorEntry, from: &str, to: &str) -> (Vec<u8>, Vec<u8>) {
+    let json = String::from_utf8(next.canonical_json().unwrap()).unwrap();
     assert!(json.contains(from), "{json}");
     let json = json.replace(from, to).into_bytes();
     let message = [triton_attest::handoff::APPROVAL_DOMAIN, &json].concat();
@@ -854,7 +567,6 @@ fn a_tag_outside_the_pattern_is_refused() {
         ..peer.request
     };
     f.denied(&request, "release tag");
-    assert_eq!(f.asked(), 0);
 }
 
 #[test]
@@ -865,8 +577,8 @@ fn a_successor_that_is_not_newer_is_refused() {
         ("kbs-v1.2.2", "below the lowest release"),
         ("kbs-v1.0.0", "below the lowest release"),
         ("kbs-v0.9.9", "below the lowest release"),
-        // The same seq under another MEASUREMENT.
-        ("kbs-v1.2.3", "another MEASUREMENT"),
+        // Another build under the sender's own tag.
+        ("kbs-v1.2.3", "is not newer"),
         // A pre-release never succeeds a stable release, whatever its version.
         ("kbs-v1.2.3-rc.1", "below the lowest release"),
         ("kbs-v1.2.4-rc.1", "never succeeds the stable"),
@@ -875,10 +587,6 @@ fn a_successor_that_is_not_newer_is_refused() {
         let lower = successor(&f, tag, NEXT_MEASUREMENT);
         f.denied(&f.upgrade(&lower).request, why);
     }
-    // The sender's own MEASUREMENT under a newer tag.
-    let renamed = successor(&f, NEXT, ReportFields::default().measurement);
-    f.denied(&f.upgrade(&renamed).request, "under the tag");
-    assert_eq!(f.asked(), 0);
     f.grant(
         &f.upgrade(&successor(&f, "kbs-v1.2.4", NEXT_MEASUREMENT))
             .request,
@@ -909,115 +617,60 @@ fn a_pre_release_sender_accepts_higher_precedence_only() {
     f.grant(&f.upgrade(&later).request).unwrap();
 }
 
-#[test]
-fn a_signed_move_of_the_own_build_to_a_listed_chip_passes() {
-    // The sender believes it runs elsewhere, so the receiver's chip is foreign and unlisted.
-    let f = fixture(Setup {
-        own_chip: Some([0x77; 64]),
-        ..Setup::default()
-    });
-    f.denied(&f.same_build().request, "not in the chip list");
-    // An entry that leaves out the sender's chip moves no count: the receiver would refuse it.
-    let receiver_only = successor(&f, RELEASE, ReportFields::default().measurement);
-    f.denied(
-        &f.upgrade(&receiver_only).request,
-        "the entry does not name this chip, the sender",
-    );
-    let mut near = successor(&f, RELEASE, ReportFields::default().measurement);
-    let mut almost = [0x77; 64];
-    almost[63] = 0x76;
-    near.entry.products[0].chips = vec![almost, testing::chip_id()];
-    near.entry.products[0].chips.sort();
-    f.denied(
-        &f.upgrade(&near).request,
-        "the entry does not name this chip, the sender",
-    );
-    let mut own = successor(&f, RELEASE, ReportFields::default().measurement);
-    own.entry.products[0].chips = vec![[0x77; 64], testing::chip_id()];
-    own.entry.products[0].chips.sort();
-    let peer = f.upgrade(&own);
-    let granted = f.grant(&peer.request).unwrap();
-    let record = Record::from_canonical_json(&granted.record).unwrap();
-    assert_eq!(record.entry, hex::encode(own.entry.hash().unwrap()));
-    assert_eq!(record.from.chip_id, hex::encode([0x77; 64]));
-    assert_eq!(f.asked(), 1);
-}
-
-const TURIN_ZERO_TCB: Tcb = Tcb {
-    fmc: Some(0),
-    ..ZERO_TCB
-};
-
-/// A successor release with a Milan and a Turin MEASUREMENT, and the chips of `turin`.
-fn turin_successor(f: &Fixture, turin: Vec<[u8; 64]>) -> Successor {
-    let measurements = format!(
-        r#"{{"artifacts":{{}},"launch":{{"policy":"0x30000","vcpus":4}},"measurements":{{"EPYC-Milan":"{}","EPYC-Turin":"{}"}}}}"#,
-        hex::encode([0x33; 48]),
-        hex::encode(NEXT_MEASUREMENT)
-    )
-    .into_bytes();
-    let sums = format!(
-        "{}  measurements.json\n",
-        hex::encode(Sha256::digest(&measurements))
-    )
-    .into_bytes();
-    let product = |product, measurement, chips| ProductEntry {
-        product,
+/// The request of `peer` from a VM on the Turin test chip with `measurement`.
+fn on_turin(peer: Peer, measurement: [u8; 48]) -> Grant {
+    let fields = ReportFields {
         measurement,
-        chips,
-        min_tcb: Some(match product {
-            Product::Turin => TURIN_ZERO_TCB,
-            _ => ZERO_TCB,
-        }),
+        report_data: peer.receiver.offer().report_data().unwrap(),
+        ..testing::turin::fields()
     };
-    let entry = SuccessorEntry {
-        genesis_id: f.genesis.doc.genesis_id.clone(),
-        release: ReleaseTag::parse(NEXT).unwrap(),
-        products: vec![
-            product(Product::Milan, [0x33; 48], vec![testing::chip_id()]),
-            product(Product::Turin, NEXT_MEASUREMENT, turin),
-        ],
-        policy: GuestPolicy(0x30000),
-        sums_sha256: Sha256::digest(&sums).into(),
-    };
-    Successor {
-        entry,
-        sums,
-        measurements,
+    Grant {
+        report: testing::turin::signed_report(&fields),
+        vcek: testing::turin::VCEK_DER.to_vec(),
+        ..peer.request
     }
 }
 
 #[test]
-fn a_turin_receiver_takes_the_identity_under_its_whole_chip_id() {
+fn a_receiver_of_this_build_on_another_cpu_generation_needs_no_entry() {
     let f = fixture(Setup::default());
-    // The request of a receiver on the Turin test chip under `successor`.
-    let request = |successor: &Successor| {
-        let mut peer = f.upgrade(successor);
-        let fields = ReportFields {
-            measurement: NEXT_MEASUREMENT,
-            report_data: peer.receiver.offer().report_data().unwrap(),
-            ..testing::turin::fields()
-        };
-        peer.request.report = testing::turin::signed_report(&fields);
-        peer.request.vcek = testing::turin::VCEK_DER.to_vec();
-        peer.request
-    };
-    // An entry names a Turin chip by its 64-byte CHIP_ID. The bare 8-byte hwID is in no entry.
-    let mut padded = [0xff; 64];
-    padded[..8].copy_from_slice(&testing::turin::chip_id()[..8]);
-    for other in [vec![padded], vec![testing::chip_id()], Vec::new()] {
-        let mut next = turin_successor(&f, other);
-        if next.entry.products[1].chips.is_empty() {
-            next.entry.products[1].min_tcb = None;
-        }
-        f.denied(&request(&next), "the chip is not in the entry");
-    }
-    let next = turin_successor(&f, vec![testing::turin::chip_id()]);
-    let granted = f.grant(&request(&next)).unwrap();
+    let own = ReportFields::default().measurement;
+    // Another build on that chip is no receiver.
+    f.denied(
+        &on_turin(f.same_build(), NEXT_MEASUREMENT),
+        "not in the allowlist",
+    );
+    let granted = f.grant(&on_turin(f.same_build(), own)).unwrap();
     let record = Record::from_canonical_json(&granted.record).unwrap();
-    assert_eq!(record.to.chip_id, hex::encode(testing::turin::chip_id()));
-    assert_eq!(record.to.chip_id.len(), 128);
+    assert_eq!(record.entry, "");
     assert_eq!(record.from.chip_id, hex::encode(testing::chip_id()));
+    assert_eq!(record.to.chip_id, hex::encode(testing::turin::chip_id()));
+    assert_eq!(record.to.measurement, record.from.measurement);
+}
+
+/// The floor is the one of the chip that the report comes from, with or without an entry.
+#[test]
+fn each_receiver_meets_the_floor_of_its_own_chip() {
+    let turin_floor = |microcode| {
+        let mut f = fixture(Setup::default());
+        let floors = &mut Arc::get_mut(&mut f.sender).unwrap().build.floors;
+        floors[1].1.microcode = microcode;
+        f
+    };
+    let own = ReportFields::default().measurement;
+    let f = turin_floor(testing::turin::TCB.microcode + 1);
+    f.denied(&on_turin(f.same_build(), own), "below the minimum");
+    let next = f.next();
+    f.denied(
+        &on_turin(f.upgrade(&next), NEXT_MEASUREMENT),
+        "below the minimum",
+    );
+    // The same floor does not touch a receiver on a Milan chip.
+    f.grant(&f.same_build().request).unwrap();
+    let f = turin_floor(testing::turin::TCB.microcode);
+    let next = f.next();
+    f.grant(&on_turin(f.upgrade(&next), NEXT_MEASUREMENT))
+        .unwrap();
 }
 
 #[test]
@@ -1043,53 +696,11 @@ fn another_identity_is_refused() {
     f.denied(&request, "the offer names another identity");
     // An entry for another identity, with a valid approval.
     let mut next = f.next();
-    next.entry.genesis_id = other.into();
+    next.genesis_id = other.into();
     f.denied(
         &f.upgrade(&next).request,
         "the entry names another identity",
     );
-    assert_eq!(f.asked(), 0);
-}
-
-#[test]
-fn a_chip_outside_the_list_is_refused() {
-    // Same build: the chip is neither the sender's own nor compiled.
-    let f = fixture(Setup {
-        own_chip: Some([0x77; 64]),
-        chips: vec![
-            (Product::Milan, [0x78; 64]),
-            (Product::Genoa, testing::chip_id()),
-        ],
-        ..Setup::default()
-    });
-    f.denied(&f.same_build().request, "not in the chip list");
-    // Upgrade: the entry names other chips.
-    let mut next = f.next();
-    next.entry.products[0].chips = vec![[0x01; 64], [0xfe; 64]];
-    f.denied(&f.upgrade(&next).request, "the chip is not in the entry");
-    // The entry has no MEASUREMENT for the chip's product.
-    let mut genoa = f.next();
-    genoa.entry.products[0].product = Product::Genoa;
-    genoa.measurements = String::from_utf8(genoa.measurements)
-        .unwrap()
-        .replace("EPYC-Milan", "EPYC-Genoa")
-        .into_bytes();
-    genoa.sums = format!(
-        "{}  measurements.json\n",
-        hex::encode(Sha256::digest(&genoa.measurements))
-    )
-    .into_bytes();
-    genoa.entry.sums_sha256 = Sha256::digest(&genoa.sums).into();
-    f.denied(&f.upgrade(&genoa).request, "no MEASUREMENT for Milan");
-    assert_eq!(f.asked(), 0);
-
-    // A compiled chip passes with no signature.
-    let listed = fixture(Setup {
-        own_chip: Some([0x77; 64]),
-        chips: vec![(Product::Milan, testing::chip_id())],
-        ..Setup::default()
-    });
-    listed.grant(&listed.same_build().request).unwrap();
 }
 
 #[test]
@@ -1184,15 +795,12 @@ fn oversize_input_is_refused() {
     let next = f.next();
     // Each field one byte over its bound never reaches the sender through the channel.
     type Field = fn(&mut Grant) -> (&mut Vec<u8>, usize);
-    let fields: [Field; 8] = [
+    let fields: [Field; 5] = [
         |g| (&mut g.offer, triton_kbs_ipc::MAX_OFFER),
         |g| (&mut g.report, triton_kbs_ipc::MAX_REPORT),
         |g| (&mut g.vcek, triton_kbs_ipc::MAX_VCEK_DER),
         |g| (&mut g.entry, triton_kbs_ipc::MAX_ENTRY),
         |g| (&mut g.approval, triton_kbs_ipc::MAX_APPROVAL),
-        |g| (&mut g.sums, triton_kbs_ipc::MAX_SUMS),
-        |g| (&mut g.bundle, triton_kbs_ipc::MAX_BUNDLE),
-        |g| (&mut g.measurements, triton_kbs_ipc::MAX_MEASUREMENTS),
     ];
     for (i, field) in fields.iter().enumerate() {
         let mut peer = f.upgrade(&next);
@@ -1209,7 +817,6 @@ fn oversize_input_is_refused() {
         assert!(f.grant(&peer.request).is_err(), "field {i}");
         assert_eq!(f.disk.writes(), writes, "field {i}");
     }
-    assert_eq!(f.asked(), 0);
     // A padded offer and a padded entry inside the bounds are not canonical.
     let mut peer = f.upgrade(&next);
     peer.request.entry.push(b' ');
@@ -1217,36 +824,6 @@ fn oversize_input_is_refused() {
     let mut peer = f.same_build();
     peer.request.offer.push(b'\n');
     f.denied(&peer.request, "offer");
-}
-
-#[test]
-fn release_files_must_match_the_entry() {
-    let f = fixture(Setup::default());
-    let next = f.next();
-    // Another SHA256SUMS than the entry names.
-    let mut peer = f.upgrade(&next);
-    peer.request.sums.extend_from_slice(b"\n");
-    f.denied(&peer.request, "SHA256SUMS does not have the hash");
-    // Another measurements.json than SHA256SUMS lists.
-    let mut peer = f.upgrade(&next);
-    peer.request.measurements = String::from_utf8(peer.request.measurements)
-        .unwrap()
-        .replace("\"vcpus\":4", "\"vcpus\":8")
-        .into_bytes();
-    f.denied(&peer.request, "does not match its hash");
-    // An entry with another MEASUREMENT or policy than the release publishes.
-    let mut other = f.next();
-    other.entry.products[0].measurement = [0x23; 48];
-    f.denied(&f.upgrade(&other).request, "MEASUREMENTs of the release");
-    let mut other = f.next();
-    other.entry.policy = GuestPolicy(0x20000);
-    f.denied(&f.upgrade(&other).request, "policy of the release");
-    // A SHA256SUMS that does not list the file.
-    let mut unlisted = f.next();
-    unlisted.sums = format!("{}  OVMF.fd\n", "ab".repeat(32)).into_bytes();
-    unlisted.entry.sums_sha256 = Sha256::digest(&unlisted.sums).into();
-    f.denied(&f.upgrade(&unlisted).request, "does not list");
-    assert_eq!(f.asked(), 0);
 }
 
 #[test]
@@ -1340,14 +917,33 @@ fn the_receiver_evidence_is_checked() {
     let mut peer = f.same_build();
     peer.request.report.truncate(100);
     f.denied(&peer.request, "report");
-    // The entry floor raises the compiled floor.
-    let mut next = f.next();
-    next.entry.products[0].min_tcb = Some(Tcb {
-        microcode: 0x74,
-        ..ZERO_TCB
+    // An approved upgrade meets the compiled floor and the policy of its entry too.
+    let mut peer = f.upgrade(&f.next());
+    let offer = peer.receiver.offer().report_data().unwrap();
+    let next_fields = |fields| ReportFields {
+        measurement: NEXT_MEASUREMENT,
+        report_data: offer,
+        ..fields
+    };
+    peer.request.report = testing::signed_report(&next_fields(ReportFields {
+        committed_tcb: low,
+        ..good.clone()
+    }));
+    f.denied(&peer.request, "committed TCB");
+    let mut other_policy = f.next();
+    other_policy.policy = GuestPolicy(0x20000);
+    f.denied(&f.upgrade(&other_policy).request, "policy");
+    // The VM runs another build than the entry names.
+    let mut other_build = f.next();
+    other_build.measurement = [0x23; 48];
+    let mut peer = f.upgrade(&other_build);
+    let offer = peer.receiver.offer().report_data().unwrap();
+    peer.request.report = testing::signed_report(&ReportFields {
+        measurement: NEXT_MEASUREMENT,
+        report_data: offer,
+        ..good.clone()
     });
-    f.denied(&f.upgrade(&next).request, "below the minimum");
-    assert_eq!(f.asked(), 0);
+    f.denied(&peer.request, "not in the allowlist");
     // The offer names another authority than this build, with no entry.
     let nonce = f.sender.nonce(f.start).unwrap();
     let receiver = Receiver::new(&f.genesis.doc.genesis_id, &nonce, RELEASE, &[0x44; 64]).unwrap();
@@ -1357,7 +953,7 @@ fn the_receiver_evidence_is_checked() {
     );
     // An offer for the successor release with no entry.
     let peer = f.peer(NEXT, &good);
-    f.denied(&peer.request, "carries no entry");
+    f.denied(&peer.request, "this handoff goes to kbs-v1.2.3");
     // An offer for another release than the entry names.
     let mut peer = f.upgrade(&f.next());
     let stray = f.peer(
@@ -1369,7 +965,7 @@ fn the_receiver_evidence_is_checked() {
     );
     peer.request.offer = stray.request.offer;
     peer.request.report = stray.request.report;
-    f.denied(&peer.request, "different releases");
+    f.denied(&peer.request, "this handoff goes to kbs-v1.3.0");
 }
 
 #[test]
@@ -1682,12 +1278,11 @@ async fn the_front_routes_carry_a_handoff() {
         sealed: granted.sealed,
     };
     assert_eq!(*f.accept(&peer, &granted).unwrap().tmk, f.tmk);
-    // The replay, and an upgrade with no signature at all, get 403 and an empty body.
+    // The replay, and an upgrade with no approval, get 403 and an empty body.
     let (status, body) = call("POST", GRANT_PATH, json).await;
     assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));
     let mut upgrade = f.upgrade(&f.next());
     upgrade.request.approval.clear();
-    upgrade.request.bundle.clear();
     let json = serde_json::to_vec(&GrantRequest::encode(&upgrade.request)).unwrap();
     let (status, body) = call("POST", GRANT_PATH, json).await;
     assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));

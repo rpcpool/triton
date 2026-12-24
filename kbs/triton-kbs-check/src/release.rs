@@ -15,7 +15,7 @@ use triton_kbs_front::evidence::EvidenceResponse;
 use triton_kbs_keyd::config::{RELEASE, lowest_seal_tcb, min_seal_tcb, server_names};
 use x509_cert::der::{DecodePem as _, Encode as _};
 
-/// A release `measurements.json`: one MEASUREMENT per vCPU type and the launch policy.
+/// A release `measurements.json`: the MEASUREMENT of its vCPU type and the launch policy.
 #[derive(Deserialize)]
 struct Measurements {
     measurements: BTreeMap<String, String>,
@@ -290,7 +290,7 @@ mod tests {
             "binding": String::from_utf8(issued.binding_json).unwrap(),
         });
         let measurements = serde_json::json!({
-            "measurements": {"EPYC-Milan": hex::encode(measurement)},
+            "measurements": {"EPYC-v4": hex::encode(measurement)},
             "launch": {"policy": "0x30000"},
         });
 

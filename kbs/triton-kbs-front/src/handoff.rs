@@ -21,7 +21,7 @@ use crate::keyd::{Granted, Keyd, NoGrant};
 pub const NONCE_PATH: &str = "/.well-known/triton-kbs/handoff/nonce";
 pub const GRANT_PATH: &str = "/.well-known/triton-kbs/handoff/grant";
 /// The largest grant request: every field at its bound, as base64 in JSON.
-pub const MAX_BODY: usize = 128 * 1024;
+pub const MAX_BODY: usize = 16 * 1024;
 /// How long the front serves after a grant. Its leaf names the grant count before the grant,
 /// so the front stops and the next front gets a leaf with the new count.
 pub const AFTER_GRANT: Duration = Duration::from_secs(1);
@@ -33,7 +33,7 @@ pub struct NonceResponse {
     pub nonce: String,
 }
 
-/// The grant request. Every field is unpadded base64url. The five upgrade fields are absent
+/// The grant request. Every field is unpadded base64url. The entry and the approval are absent
 /// or empty for a handoff to the sender's own build.
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -45,12 +45,6 @@ pub struct GrantRequest {
     pub entry: String,
     #[serde(default)]
     pub approval: String,
-    #[serde(default)]
-    pub sums: String,
-    #[serde(default)]
-    pub bundle: String,
-    #[serde(default)]
-    pub measurements: String,
 }
 
 /// The grant. Every field is unpadded base64url.
@@ -75,9 +69,6 @@ impl GrantRequest {
             vcek: b64(&grant.vcek),
             entry: b64(&grant.entry),
             approval: b64(&grant.approval),
-            sums: b64(&grant.sums),
-            bundle: b64(&grant.bundle),
-            measurements: b64(&grant.measurements),
         }
     }
 
@@ -90,9 +81,6 @@ impl GrantRequest {
             vcek: bytes(&self.vcek)?,
             entry: bytes(&self.entry)?,
             approval: bytes(&self.approval)?,
-            sums: bytes(&self.sums)?,
-            bundle: bytes(&self.bundle)?,
-            measurements: bytes(&self.measurements)?,
         };
         grant.fits().then_some(grant)
     }
@@ -407,9 +395,6 @@ mod tests {
         let upgrade = Grant {
             entry: b"{}".to_vec(),
             approval: vec![9; 96],
-            sums: b"sums".to_vec(),
-            bundle: b"bundle".to_vec(),
-            measurements: b"m".to_vec(),
             ..request()
         };
         for sent in [request(), upgrade] {
@@ -490,9 +475,6 @@ mod tests {
             vcek: vec![0; triton_kbs_ipc::MAX_VCEK_DER],
             entry: vec![0; triton_kbs_ipc::MAX_ENTRY],
             approval: vec![0; triton_kbs_ipc::MAX_APPROVAL],
-            sums: vec![0; triton_kbs_ipc::MAX_SUMS],
-            bundle: vec![0; triton_kbs_ipc::MAX_BUNDLE],
-            measurements: vec![0; triton_kbs_ipc::MAX_MEASUREMENTS],
         };
         assert!(largest.fits());
         let body = serde_json::to_vec(&GrantRequest::encode(&largest)).unwrap();
