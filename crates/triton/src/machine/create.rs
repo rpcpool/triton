@@ -380,6 +380,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_create_says_what_to_do() {
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        for (code, wanted) in [
+            (
+                "name_taken",
+                "409 Conflict: refused; use another --name, or delete the machine that has it",
+            ),
+            (
+                "id_taken",
+                "409 Conflict: refused; run the command again, it makes a new machine ID",
+            ),
+            (
+                "conflict",
+                "409 Conflict: refused; run the command again, it makes a new machine ID",
+            ),
+            ("other", "409 Conflict: refused"),
+        ] {
+            let body = serde_json::json!({"error": "refused", "code": code, "id_reusable": false});
+            let app = axum::Router::new().route(
+                "/v1/machines",
+                post(move || async move { (StatusCode::CONFLICT, axum::Json(body)) }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let token = crate::machine::config::Token::new("tok-1").unwrap();
+            let client = Client::new(&format!("http://{address}"), token).unwrap();
+            let spec = Spec {
+                image: "i".into(),
+                vcpus: 1,
+                memory_mb: 512,
+            };
+            let request = CreateRequest {
+                id: "0123456789abcdef",
+                name: Some("web"),
+                spec: &spec,
+                init_data: "",
+            };
+            let err = client.create(&request).await.unwrap_err().to_string();
+            assert!(err.ends_with(wanted), "{err}");
+        }
+    }
+
+    #[tokio::test]
     async fn create_without_a_name_takes_the_name_of_the_api() {
         for answered in [None, Some("m-0123456789abcdef")] {
             let (created, body) = create_answered(&[], answered).await;

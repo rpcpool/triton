@@ -225,7 +225,16 @@ impl Client {
             .await
             .with_context(|| format!("{method} {path}"))?;
         if !status.is_success() {
-            bail!("{method} {path}: {}", api_error(status, &bytes));
+            #[derive(Deserialize)]
+            struct Coded {
+                code: String,
+            }
+            let coded = serde_json::from_slice::<Coded>(&bytes);
+            return Err(Refused {
+                message: format!("{method} {path}: {}", api_error(status, &bytes)),
+                code: coded.ok().map(|c| c.code),
+            }
+            .into());
         }
         let v = serde_json::from_slice(&bytes)
             .with_context(|| format!("{method} {path}: decode response"))?;
@@ -244,7 +253,18 @@ impl Client {
     }
 
     pub async fn create(&self, req: &CreateRequest<'_>) -> anyhow::Result<Machine> {
-        self.must(Method::POST, "/v1/machines", Some(req)).await
+        let created = self.must(Method::POST, "/v1/machines", Some(req)).await;
+        created.map_err(|err| {
+            let code = err
+                .downcast_ref::<Refused>()
+                .and_then(|r| r.code.as_deref());
+            let advice = match code {
+                Some("name_taken") => "use another --name, or delete the machine that has it",
+                Some("id_taken" | "conflict") => "run the command again, it makes a new machine ID",
+                _ => return err,
+            };
+            anyhow::anyhow!("{err}; {advice}")
+        })
     }
 
     pub async fn pod_template(&self) -> anyhow::Result<PodTemplate> {
@@ -320,6 +340,21 @@ fn machine_path(id: &str) -> anyhow::Result<String> {
 
 /// The advice after a 401 or 403 answer of the API or its gateway.
 const CHECK: &str = "Check the token; a new token can take a few minutes to become active";
+
+/// An answer of the API other than success. Some refusals carry a `code`.
+#[derive(Debug)]
+struct Refused {
+    message: String,
+    code: Option<String>,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// Formats an error answer. The API sends `{"error": "..."}`.
 /// Other bodies, such as gateway deny pages, show the status and a short text snippet.
