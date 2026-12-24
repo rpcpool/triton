@@ -278,8 +278,8 @@ impl Client {
     }
 }
 
-/// Machine IDs are 16 lowercase hex characters, as the scheduler requires.
 /// A machine name: a DNS label that starts with a letter. The API also refuses a taken name.
+/// The hosts file of a machine holds `localhost` and several `ip6-` names.
 pub fn parse_name(name: &str) -> Result<String, String> {
     let letters = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     let label = name.len() <= 63
@@ -287,12 +287,13 @@ pub fn parse_name(name: &str) -> Result<String, String> {
         && name.bytes().all(letters)
         && !name.ends_with('-');
     let id = name.strip_prefix("m-").is_some_and(valid_id);
-    if label && !id && name != "localhost" {
+    if label && !id && name != "localhost" && !name.starts_with("ip6-") {
         return Ok(name.to_owned());
     }
-    Err("a name is a lowercase letter, then at most 62 lowercase letters, digits or hyphens, and does not end with a hyphen; localhost and m-<machine ID> are reserved".into())
+    Err("a name is a lowercase letter, then at most 62 lowercase letters, digits or hyphens, and does not end with a hyphen; localhost, ip6-* and m-<machine ID> are reserved".into())
 }
 
+/// Machine IDs are 16 lowercase hex characters, as the scheduler requires.
 pub fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -625,6 +626,7 @@ mod tests {
             "a_b",
             "é",
             "localhost",
+            "ip6-localhost",
             "m-0123456789abcdef",
             &long,
         ] {
