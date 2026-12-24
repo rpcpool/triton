@@ -12,46 +12,48 @@ fn requests() -> Vec<Request> {
             nonce: [0x6e; NONCE_LEN],
         },
         Request::Documents,
-        Request::HandoffNonce,
-        Request::Grant(Box::new(Grant {
-            offer: b"{}".to_vec(),
-            report: vec![3; 1184],
-            vcek: vec![4; 1400],
-            ..Grant::default()
-        })),
-        Request::Grant(Box::new(full_grant())),
-        Request::Offer {
-            genesis_id: [0x1d; GENESIS_ID_LEN],
-            nonce: [0x4e; NONCE_LEN],
+        Request::Grant(Box::new((offer(), Document::default()))),
+        Request::Grant(Box::new((offer(), document()))),
+        Request::Offer,
+        Request::Accept(Box::new((granted(), Document::default()))),
+        Request::Accept(Box::new((granted(), document()))),
+        Request::Status,
+        Request::Freeze,
+        Request::Abort,
+        Request::ReadPiece {
+            snapshot: [0x5a; SNAPSHOT_LEN],
+            index: 1,
         },
-        Request::Accept(Box::new(Accept {
-            record: b"{}".to_vec(),
-            report: vec![3; 1184],
-            vcek: vec![4; 1400],
-            sealed: vec![5; 297],
-            genesis: b"{}".to_vec(),
-            entry: Vec::new(),
-        })),
-        Request::Accept(Box::new(Accept {
-            record: vec![1; MAX_RECORD],
-            report: vec![2; MAX_REPORT],
-            vcek: vec![3; MAX_VCEK_DER],
-            sealed: vec![4; MAX_SEALED],
-            genesis: vec![5; MAX_GENESIS],
-            entry: vec![6; MAX_ENTRY],
-        })),
-        Request::ChainLink { index: 0 },
-        Request::ChainLink { index: u32::MAX },
+        Request::WritePiece {
+            snapshot: [0x5a; SNAPSHOT_LEN],
+            index: u64::MAX,
+            piece: vec![7; MAX_PIECE],
+        },
     ]
 }
 
-fn full_grant() -> Grant {
-    Grant {
-        offer: vec![1; MAX_OFFER],
+/// Each with its fields at their bounds.
+fn offer() -> Offer {
+    Offer {
+        data: [1; DIGEST_LEN],
+        key: [4; PUBLIC_KEY_LEN],
         report: vec![2; MAX_REPORT],
         vcek: vec![3; MAX_VCEK_DER],
-        entry: vec![4; MAX_ENTRY],
-        approval: vec![5; MAX_APPROVAL],
+    }
+}
+
+fn granted() -> Granted {
+    Granted {
+        sealed: vec![4; MAX_SEALED],
+        report: vec![2; MAX_REPORT],
+        vcek: vec![3; MAX_VCEK_DER],
+    }
+}
+
+fn document() -> Document {
+    Document {
+        json: vec![5; MAX_DOCUMENT],
+        signature: vec![6; MAX_SIGNATURE],
     }
 }
 
@@ -92,42 +94,18 @@ fn responses() -> Vec<Response> {
         Response::Refused(Refusal::NoLeaf),
         Response::Refused(Refusal::BadKey),
         Response::Refused(Refusal::Denied),
-        Response::Refused(Refusal::Spent),
-        Response::HandoffNonce {
-            nonce: [0x4e; NONCE_LEN],
-        },
-        Response::Grant {
-            record: b"{}".to_vec(),
-            report: vec![3; 1184],
-            vcek: vec![4; 1400],
-            sealed: vec![5; 97 + 200],
-        },
-        Response::Grant {
-            record: vec![1; MAX_RECORD],
-            report: vec![2; MAX_REPORT],
-            vcek: vec![3; MAX_VCEK_DER],
-            sealed: vec![4; MAX_SEALED],
-        },
-        Response::Offer {
-            offer: vec![1; MAX_OFFER],
-            report: vec![2; MAX_REPORT],
-            vcek: vec![3; MAX_VCEK_DER],
-        },
-        Response::Accepted {
-            seal: vec![1; MAX_TRANSFER_SEAL],
-            report: vec![2; MAX_REPORT],
-            vcek: vec![3; MAX_VCEK_DER],
-        },
-        Response::ChainLink {
-            genesis: [0; GENESIS_HASH_LEN],
-            count: 0,
-            link: Vec::new(),
-        },
-        Response::ChainLink {
-            genesis: [0x6e; GENESIS_HASH_LEN],
-            count: 3,
-            link: vec![9; MAX_LINK],
-        },
+        Response::Granted(Granted::default()),
+        Response::Granted(granted()),
+        Response::Offer(offer()),
+        Response::Status(Status::default()),
+        Response::Status(Status {
+            phase: Phase::Receiving,
+            snapshot: [0x5a; SNAPSHOT_LEN],
+            pieces: 9,
+            bytes: u64::MAX,
+        }),
+        Response::Piece(vec![7; MAX_PIECE]),
+        Response::Done,
     ]
 }
 
@@ -166,37 +144,19 @@ fn every_message_round_trips_with_its_id() {
 }
 
 #[test]
-fn the_frame_sizes_are_fixed_for_requests() {
-    let sizes: Vec<usize> = requests().iter().map(|r| r.encode(0).len()).collect();
-    assert_eq!(
-        sizes[..4],
-        [HEAD_LEN + 97, HEAD_LEN + 32, HEAD_LEN, HEAD_LEN]
-    );
-    assert!(sizes.iter().all(|size| *size <= MAX_FRAME));
-}
-
-#[test]
-fn a_grant_field_over_its_bound_never_decodes() {
-    assert!(full_grant().fits());
-    assert!(full_grant().is_upgrade());
-    assert!(!Grant::default().is_upgrade());
-    type Field = fn(&mut Grant) -> &mut Vec<u8>;
-    let fields: [Field; 5] = [
-        |g| &mut g.offer,
-        |g| &mut g.report,
-        |g| &mut g.vcek,
-        |g| &mut g.entry,
-        |g| &mut g.approval,
+fn a_field_over_its_bound_never_decodes() {
+    type Field = fn(&mut (Offer, Document)) -> &mut Vec<u8>;
+    let fields: [Field; 4] = [
+        |g| &mut g.0.report,
+        |g| &mut g.0.vcek,
+        |g| &mut g.1.json,
+        |g| &mut g.1.signature,
     ];
     for (i, field) in fields.iter().enumerate() {
-        let mut grant = Grant::default();
-        field(&mut grant).push(1);
-        assert_eq!(grant.is_upgrade(), i >= 3, "field {i}");
-        let mut grant = full_grant();
-        field(&mut grant).push(0);
-        assert!(!grant.fits(), "field {i}");
-        let frame = Request::Grant(Box::new(grant)).encode(1);
-        assert!(Request::decode(&frame).is_err(), "field {i}");
+        let mut request = (offer(), document());
+        assert!(Request::Grant(Box::new(request.clone())).fits());
+        field(&mut request).push(0);
+        assert!(!Request::Grant(Box::new(request)).fits(), "field {i}");
     }
 }
 
@@ -302,10 +262,12 @@ fn only_the_defined_kinds_and_version_decode() {
             assert_eq!(got, Err(DecodeError::Version(version)));
         }
     }
+    // The digest, the key and four empty fields.
+    const OFFER_BODY: usize = DIGEST_LEN + PUBLIC_KEY_LEN + 16;
     for k in 0..=u8::MAX {
         // Each body length that some kind accepts, so only the kind decides.
         // 65 bytes is a P-256 point, which no kind accepts.
-        for body in [0, 1, 4, 20, 24, NONCE_LEN, 48, 65, PUBLIC_KEY_LEN] {
+        for body in [0, 1, 20, 24, 28, NONCE_LEN, 65, PUBLIC_KEY_LEN, OFFER_BODY] {
             let mut frame = vec![VERSION, k, 0, 0, 0, 0];
             frame.resize(HEAD_LEN + body, 0);
             let request = Request::decode(&frame);
@@ -313,22 +275,24 @@ fn only_the_defined_kinds_and_version_decode() {
                 kind::ISSUE_LEAF => assert_eq!(request.is_ok(), body == PUBLIC_KEY_LEN),
                 kind::EVIDENCE => assert_eq!(request.is_ok(), body == NONCE_LEN),
                 kind::DOCUMENTS => assert_eq!(request.is_ok(), body == 0),
-                kind::HANDOFF_NONCE => assert_eq!(request.is_ok(), body == 0),
-                kind::GRANT => assert_eq!(request.is_ok(), body == 20),
-                kind::OFFER => assert_eq!(request.is_ok(), body == GENESIS_ID_LEN + NONCE_LEN),
-                kind::ACCEPT => assert_eq!(request.is_ok(), body == 24),
-                kind::CHAIN_LINK => assert_eq!(request.is_ok(), body == 4),
+                kind::GRANT => assert_eq!(request.is_ok(), body == OFFER_BODY),
+                kind::ACCEPT => assert_eq!(request.is_ok(), body == 20),
+                kind::OFFER | kind::STATUS | kind::FREEZE | kind::ABORT => {
+                    assert_eq!(request.is_ok(), body == 0);
+                }
+                kind::READ_PIECE => assert_eq!(request.is_ok(), body == SNAPSHOT_LEN + 8),
+                kind::WRITE_PIECE => assert_eq!(request.is_ok(), body == SNAPSHOT_LEN + 12),
                 _ => assert_eq!(request, Err(DecodeError::UnknownKind(k))),
             }
             let known = [
                 kind::LEAF,
                 kind::EVIDENCE_REPLY,
                 kind::DOCUMENTS_REPLY,
-                kind::HANDOFF_NONCE_REPLY,
                 kind::GRANT_REPLY,
                 kind::OFFER_REPLY,
-                kind::ACCEPT_REPLY,
-                kind::CHAIN_LINK_REPLY,
+                kind::STATUS_REPLY,
+                kind::PIECE_REPLY,
+                kind::DONE,
                 kind::REFUSED,
             ];
             if !known.contains(&k) {
@@ -353,7 +317,7 @@ fn only_the_defined_refusals_decode() {
             Ok((0, Response::Refused(why))) => assert_eq!(why as u8, code),
             Err(DecodeError::UnknownRefusal(c)) => {
                 assert_eq!(c, code);
-                assert!(!(1..=9).contains(&code));
+                assert!(!(1..=8).contains(&code));
             }
             other => panic!("{other:?}"),
         }

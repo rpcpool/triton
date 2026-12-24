@@ -1,5 +1,5 @@
-//! The KBS CA certificate and the RA-TLS leaf. The CA certificate is deterministic for a TMK and
-//! epoch, so every instance with the same TMK serves the same pinned CA. The leaf carries a CMW
+//! The KBS CA certificate and the RA-TLS leaf. The CA certificate is deterministic for a TMK,
+//! so every instance with the same TMK serves the same pinned CA. The leaf carries a CMW
 //! with the report, the VCEK chain and the binding doc. The leaf key belongs to the front: the
 //! key holder sees its public half only.
 
@@ -117,22 +117,22 @@ impl BuilderProfile for Profile {
     }
 }
 
-fn ca_name(epoch: u32) -> Result<Name> {
-    Name::from_str(&format!("CN=Triton KBS CA e{epoch},O=Triton")).map_err(cert_err)
+fn ca_name() -> Result<Name> {
+    Name::from_str("CN=Triton KBS CA e0,O=Triton").map_err(cert_err)
 }
 
-/// The self-signed KBS CA certificate, DER. Deterministic for a CA key and epoch.
+/// The self-signed KBS CA certificate, DER. Deterministic for a CA key.
 pub fn ca_certificate(keys: &DerivedKeys) -> Result<Vec<u8>> {
-    root_certificate(&keys.ca, keys.epoch)
+    root_certificate(&keys.ca)
 }
 
-fn root_certificate(ca: &SecretKey, epoch: u32) -> Result<Vec<u8>> {
+fn root_certificate(ca: &SecretKey) -> Result<Vec<u8>> {
     let signer = SigningKey::from(ca);
     let builder = CertificateBuilder::new(
         Profile::Root {
-            subject: ca_name(epoch)?,
+            subject: ca_name()?,
         },
-        SerialNumber::from(u64::from(epoch) + 1),
+        SerialNumber::from(1u64),
         validity()?,
         spki(ca)?,
     )
@@ -261,22 +261,14 @@ impl ServerNames {
     }
 }
 
-/// The key holder's leaf issuer for one boot: the CA key, the per-boot HPKE key and every
-/// binding doc field except the leaf key. Its chain position is generation 0 with no grants
-/// and the genesis hash as the chain head, unless [`Issuer::with_chain`] sets another.
+/// The key holder's leaf issuer: the CA key and every binding doc field except the leaf key.
 pub struct Issuer {
     ca: SecretKey,
-    epoch: u32,
-    /// The HPKE key (DHKEM(P-384, HKDF-SHA384), RFC 9180) a handoff peer seals TMK to. It stays in the key holder.
-    pub hpke_key: SecretKey,
-    hpke_pub: String,
     token_pub: String,
     reg_pub: String,
     ca_pub: String,
     ca_der: Vec<u8>,
     release: String,
-    state_version: u64,
-    chain: std::sync::Arc<crate::handoff::Chain>,
     names: ServerNames,
 }
 
@@ -294,50 +286,22 @@ pub struct Issued {
 }
 
 impl Issuer {
-    /// Takes the CA key of `keys` and makes the per-boot HPKE key.
-    pub fn new(
-        keys: &DerivedKeys,
-        state_version: u64,
-        genesis_hash: &[u8; 64],
-        release: &str,
-        names: &ServerNames,
-    ) -> Result<Self> {
-        let hpke_key = random_key()?;
+    /// Takes the CA key of `keys`.
+    pub fn new(keys: &DerivedKeys, release: &str, names: &ServerNames) -> Result<Self> {
         Ok(Self {
             ca: keys.ca.clone(),
-            epoch: keys.epoch,
-            hpke_pub: spki_b64(&hpke_key)?,
-            hpke_key,
             token_pub: spki_b64(&keys.token)?,
             reg_pub: spki_b64(&keys.registry)?,
             ca_pub: spki_b64(&keys.ca)?,
             ca_der: ca_certificate(keys)?,
             release: release.to_owned(),
-            state_version,
-            chain: std::sync::Arc::new(crate::handoff::Chain {
-                generation: 0,
-                grants: 0.into(),
-                head: *genesis_hash,
-            }),
             names: names.clone(),
         })
-    }
-
-    /// The same issuer at the chain position `chain`. The sender raises its grant count, and
-    /// each leaf carries the count at its issue.
-    pub fn with_chain(mut self, chain: std::sync::Arc<crate::handoff::Chain>) -> Self {
-        self.chain = chain;
-        self
     }
 
     /// The self-signed KBS CA certificate, DER.
     pub fn ca_der(&self) -> &[u8] {
         &self.ca_der
-    }
-
-    /// The grant count that a leaf issued now names.
-    pub fn grants(&self) -> u64 {
-        self.chain.grants.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Builds the binding doc for `leaf`, gets a report that binds it, and signs the RA-TLS leaf.
@@ -362,20 +326,13 @@ impl Issuer {
     ) -> Result<Issued> {
         let spki_der = leaf_spki.to_der().map_err(cert_err)?;
         let binding = BindingDoc {
-            v: 1,
+            v: 2,
             tls_spki_sha256: hex::encode(Sha256::digest(&spki_der)),
-            hpke_pub: self.hpke_pub.clone(),
             token_pub: self.token_pub.clone(),
             reg_pub: self.reg_pub.clone(),
             ca_pub: self.ca_pub.clone(),
             release: self.release.clone(),
             host_data: 0,
-            state_version: self.state_version,
-            ca_epoch: self.epoch,
-            generation: self.chain.generation,
-            chain_head: hex::encode(self.chain.head),
-            grants: self.chain.grants.load(std::sync::atomic::Ordering::SeqCst),
-            handoff_authority: hex::encode(triton_attest::authority::descriptor().hash()?),
         };
         let binding_json = binding.canonical_json()?;
         let binding_hash = binding.report_data()?;
@@ -393,7 +350,7 @@ impl Issuer {
         }
         .to_cmw_json();
 
-        let leaf_der = sign_leaf(&self.ca, self.epoch, &self.names, leaf_spki, Some(cmw))?;
+        let leaf_der = sign_leaf(&self.ca, &self.names, leaf_spki, Some(cmw))?;
 
         Ok(Issued {
             binding,
@@ -410,7 +367,6 @@ impl Issuer {
 /// Signs a leaf for `leaf_spki` and `names` with `ca`. `cmw` is the RA-TLS evidence, if any.
 fn sign_leaf(
     ca: &SecretKey,
-    epoch: u32,
     names: &ServerNames,
     leaf_spki: SubjectPublicKeyInfoOwned,
     cmw: Option<String>,
@@ -422,7 +378,7 @@ fn sign_leaf(
     let signer = SigningKey::from(ca);
     let mut builder = CertificateBuilder::new(
         Profile::Leaf {
-            issuer: ca_name(epoch)?,
+            issuer: ca_name()?,
             subject: Name::from_str("CN=Triton KBS,O=Triton").map_err(cert_err)?,
         },
         SerialNumber::new(&serial).map_err(cert_err)?,
@@ -472,7 +428,7 @@ impl Unattested {
     pub fn new(names: &ServerNames) -> Result<Self> {
         let ca = random_key()?;
         Ok(Self {
-            ca_der: root_certificate(&ca, 0)?,
+            ca_der: root_certificate(&ca)?,
             ca,
             names: names.clone(),
         })
@@ -481,7 +437,7 @@ impl Unattested {
     /// The leaf and the CA certificate for `leaf`, DER.
     pub fn issue(&self, leaf: &PublicKey) -> Result<(Vec<u8>, Vec<u8>)> {
         let spki = SubjectPublicKeyInfoOwned::from_key(leaf).map_err(cert_err)?;
-        let leaf_der = sign_leaf(&self.ca, 0, &self.names, spki, None)?;
+        let leaf_der = sign_leaf(&self.ca, &self.names, spki, None)?;
         Ok((leaf_der, self.ca_der.clone()))
     }
 }

@@ -1,456 +1,177 @@
-//! The handoff receiver. A VM in receive mode holds no identity: it makes an offer for a
-//! sender's nonce, checks the sender's grant, opens the state and seals it to its own chip and
-//! build as a transfer seal. A later boot on the data disk adopts that seal ([`super::adopt`]).
+//! The handoff receiver: a VM whose disk waits for an identity. It collects the encrypted data of
+//! a sender, makes an offer that names this data, and checks the sender's grant. It then opens
+//! the data on its own disk and seals the disk as the holder of the identity.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard};
 use triton_kbs_sandbox::console;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p384::SecretKey;
-use p384::pkcs8::EncodePublicKey as _;
-use triton_attest::handoff::chain::MAX_RECORDS;
-use triton_attest::handoff::{Offer, Record, ReleaseTag, SEAL_INFO, SuccessorEntry};
-use triton_attest::{GenesisRecord, Product, Report, Roots, Tcb, Vcek};
+use p384::elliptic_curve::sec1::ToSec1Point as _;
+use triton_attest::handoff::{SEAL_INFO, grant_report_data, offer_report_data};
+use triton_attest::trust::Release;
+use triton_kbs_ipc::{Document, Granted, Offer, Phase, Status};
+use zeroize::Zeroizing;
 
-use super::{Build, Granted, PAYLOAD_VERSION, Refused, denied, deny, failed, hpke};
-use crate::front::Bucket;
-use crate::keys::{DerivedKeys, genesis_id};
-use crate::ratls::{random_key, spki_b64};
-use crate::seal::{self, Identity, State};
-use crate::snp::{DerivedKeySource, ReportSource};
+use super::stream::{self, Inbox};
+use super::{Answer, Refused, Rules, Sealed, bad, denied, deny, failed, hpke};
+use crate::seal::{Identity, Role, Tmk};
+use crate::snp::ReportSource;
 use crate::{Error, Result};
 
-/// The slot generation of a transfer seal. A header slot never holds it.
-pub const TRANSFER_GENERATION: u64 = 0;
-
-/// What the receiver is and what it accepts as its sender.
-#[derive(Debug, Clone)]
-pub struct Expect {
-    /// The receiver's own MEASUREMENT and chip, as its report shows them.
-    pub measurement: [u8; 48],
-    pub chip_id: [u8; 64],
-    /// The MEASUREMENTs of the builds that may send: the receiver's own and its predecessors.
-    pub senders: Vec<[u8; 48]>,
-    pub min_tcb: Tcb,
-}
-
-/// A receiver that waits for one grant.
-pub struct Receiver {
-    key: SecretKey,
-    offer: Offer,
-}
-
-fn bad<T>(m: impl Into<String>) -> Result<T> {
-    Err(Error::Handoff(m.into()))
-}
-
-impl Receiver {
-    /// Makes the HPKE key and the offer for the sender's `nonce`.
-    pub fn new(
-        genesis_id: &str,
-        nonce: &[u8; 32],
-        release: &str,
-        authority: &[u8; 64],
-    ) -> Result<Self> {
-        Self::with_key(random_key()?, genesis_id, nonce, release, authority)
-    }
-
-    /// The offer of a receiver that already holds its HPKE key.
-    pub fn with_key(
-        key: SecretKey,
-        genesis_id: &str,
-        nonce: &[u8; 32],
-        release: &str,
-        authority: &[u8; 64],
-    ) -> Result<Self> {
-        let offer = Offer {
-            genesis_id: genesis_id.to_owned(),
-            handoff_authority: hex::encode(authority),
-            hpke_pub: spki_b64(&key)?,
-            nonce: hex::encode(nonce),
-            release: release.to_owned(),
-            v: triton_attest::handoff::VERSION,
-        };
-        offer.validate()?;
-        Ok(Self { key, offer })
-    }
-
-    pub fn offer(&self) -> &Offer {
-        &self.offer
-    }
-
-    /// Checks the sender's grant and opens the state. `genesis` is the record that the
-    /// receiver's operator pinned.
-    pub fn accept(
-        &self,
-        expect: &Expect,
-        granted: &Granted,
-        genesis: &GenesisRecord,
-        roots: &Roots,
-    ) -> Result<State> {
-        let record = self.check_sender(expect, granted, roots)?.0;
-        self.open(&record, granted, genesis)
-    }
-
-    /// Checks the sender's report and the record. Returns the record and the report.
-    pub fn check_sender(
-        &self,
-        expect: &Expect,
-        granted: &Granted,
-        roots: &Roots,
-    ) -> Result<(Record, Report)> {
-        let record = Record::from_canonical_json(&granted.record)?;
-        // The sender's report: a genuine chip, a known build, and this exact record.
-        let report = Report::from_bytes(&granted.report)?;
-        let vcek = Vcek::from_der(&granted.vcek)?;
-        let product = vcek.chain_to(roots)?;
-        report.verify_signature(&vcek)?;
-        report.check_matches_vcek(&vcek, product)?;
-        report.policy().check_confidential()?;
-        if report.vmpl() != 0 || report.host_data() != &[0; 32] {
-            return bad("the sender's report is not a VMPL 0 report with zero HOST_DATA");
-        }
-        if report.report_data() != &record.grant_report_data()? {
-            return bad("the sender's report does not bind the record");
-        }
-        if !expect.senders.contains(report.measurement()) {
-            return bad("the sender's MEASUREMENT is no predecessor of this build");
-        }
-        if !report.reported_tcb()?.meets(&expect.min_tcb)
-            || !report.committed_tcb()?.meets(&expect.min_tcb)
-        {
-            return bad("the sender's TCB is below the minimum");
-        }
-        if record.from.measurement != hex::encode(report.measurement())
-            || record.from.chip_id != hex::encode(report.chip_id())
-        {
-            return bad("the record names another sender than the report");
-        }
-        // The record names this receiver and its offer.
-        if record.to.hpke_pub != self.offer.hpke_pub
-            || record.to.measurement != hex::encode(expect.measurement)
-            || record.to.chip_id != hex::encode(expect.chip_id)
-            || record.to.release != self.offer.release
-            || record.to.handoff_authority != self.offer.handoff_authority
-        {
-            return bad("the record names another receiver");
-        }
-        Ok((record, report))
-    }
-
-    /// Opens the payload of a checked grant. `genesis` is the genesis record of the identity:
-    /// the received key must be its key.
-    pub fn open(
-        &self,
-        record: &Record,
-        granted: &Granted,
-        genesis: &GenesisRecord,
-    ) -> Result<State> {
-        let genesis_hash = genesis.hash()?;
-        if record.genesis != hex::encode(genesis_hash) {
-            return bad("the record names another genesis");
-        }
-        let record_hash = record.hash()?;
-        let info = [SEAL_INFO, &record_hash].concat();
-        let payload = hpke::open(&self.key, &info, &record_hash, &granted.sealed)?;
-        let Some((&PAYLOAD_VERSION, state)) = payload.split_first() else {
-            return bad("unknown payload version");
-        };
-        let state = State::decode(state)?;
-        if state.generation != record.generation
-            || state.grants != record.grants
-            || state.chain_head != record_hash
-            || state.ca_epoch != record.ca_epoch
-        {
-            return bad("the payload and the record differ");
-        }
-        // The keys of the received TMK are the keys of the pinned genesis.
-        let keys = DerivedKeys::derive(&state.tmk, 0);
-        if genesis_id(&state.tmk) != genesis.doc.genesis_id
-            || genesis.doc.genesis_id != self.offer.genesis_id
-            || spki_b64(&keys.ca)? != genesis.doc.ca_pub
-            || spki_b64(&keys.token)? != genesis.doc.token_pub
-            || spki_b64(&keys.registry)? != genesis.doc.reg_pub
-        {
-            return bad("the received key is not the key of the pinned genesis");
-        }
-        Ok(state)
-    }
-
-    /// The DER SubjectPublicKeyInfo of the HPKE key, as the offer carries it.
-    pub fn public_der(&self) -> Result<Vec<u8>> {
-        let der = self
-            .key
-            .public_key()
-            .to_public_key_der()
-            .map_err(|e| Error::Handoff(e.to_string()))?;
-        debug_assert_eq!(URL_SAFE_NO_PAD.encode(der.as_bytes()), self.offer.hpke_pub);
-        Ok(der.as_bytes().to_vec())
-    }
-}
-
-/// An offer with the report that binds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Offered {
-    /// The canonical offer doc.
-    pub offer: Vec<u8>,
-    /// The receiver's report with `REPORT_DATA` = the offer hash, and its VCEK.
-    pub report: Vec<u8>,
-    pub vcek: Vec<u8>,
-}
-
-/// An accepted grant: the state under the transfer seal, and the acceptance report.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Accepted {
-    /// The state sealed to this chip and build at [`TRANSFER_GENERATION`].
-    pub seal: Vec<u8>,
-    /// The receiver's report with `REPORT_DATA` = the accept hash of the record, and its VCEK.
-    pub report: Vec<u8>,
-    pub vcek: Vec<u8>,
-}
-
-/// The receiver of one boot in receive mode. It has one HPKE key and accepts one grant.
+/// The receiver of one disk. Its HPKE key is in the seal of the disk, so it is the same
+/// receiver after a reboot.
 pub struct Station {
-    build: Build,
-    identity: Identity,
-    product: Product,
-    chip_id: [u8; 64],
+    rules: Rules,
+    me: Release,
     key: SecretKey,
-    psp: Arc<dyn DerivedKeySource + Send + Sync>,
+    sealed: Arc<dyn Sealed>,
     reports: Arc<dyn ReportSource>,
-    roots: Roots,
-    offers: Mutex<Bucket>,
-    accepting: Mutex<()>,
+    /// Held for the length of one call.
+    inbox: Mutex<Inbox>,
     accepted: AtomicBool,
-    /// The series label that the host passed, if any. See [`Station::for_series`].
+    /// A write failed and the sealed content is unknown. This boot accepts nothing more.
+    unknown: AtomicBool,
+    /// The series label that the host passed, if any. It is a guard only.
     series: Option<String>,
 }
 
 impl Station {
-    /// Reads this VM's identity, product and chip from a fresh report and makes the HPKE key.
+    /// `key` is the HPKE key in the seal of the disk, and `series` the label that the host passed.
     pub fn start(
-        build: Build,
-        psp: Arc<dyn DerivedKeySource + Send + Sync>,
+        rules: Rules,
+        key: SecretKey,
+        sealed: Arc<dyn Sealed>,
         reports: Arc<dyn ReportSource>,
-        roots: Roots,
+        series: Option<String>,
     ) -> Result<Self> {
-        let evidence = reports.report(&[0; 64])?;
-        let report = Report::from_bytes(&evidence.report)?;
-        let vcek = Vcek::from_der(&evidence.vcek)?;
-        let product = vcek.chain_to(&roots)?;
-        report.verify_signature(&vcek)?;
-        report.check_matches_vcek(&vcek, product)?;
         Ok(Self {
-            build,
-            identity: Identity::from_report(&evidence.report)?,
-            product,
-            chip_id: *report.chip_id(),
-            key: random_key()?,
-            psp,
+            me: Identity::from_report(&reports.report(&[0; 64])?.report)?.build(),
+            rules,
+            key,
+            inbox: Mutex::new(Inbox::open(sealed.dir())?),
+            sealed,
             reports,
-            roots,
-            offers: Mutex::new(Bucket::new(4, 1, Instant::now())),
-            accepting: Mutex::new(()),
             accepted: AtomicBool::new(false),
-            series: None,
+            unknown: AtomicBool::new(false),
+            series,
         })
     }
 
-    /// Makes the host's label a guard: this station refuses the genesis record of another
-    /// series. Without a label it takes the series that the record names.
-    pub fn for_series(mut self, label: Option<String>) -> Self {
-        self.series = label;
-        self
-    }
-
-    /// Whether this boot accepted a grant. The VM then powers off.
+    /// Whether this disk holds the identity now. The VM then starts again and serves it.
     pub fn accepted(&self) -> bool {
         self.accepted.load(Ordering::SeqCst)
     }
 
-    fn receiver(&self, genesis_id: &str, nonce: &[u8; 32]) -> Result<Receiver> {
-        let authority = self.build.descriptor.hash()?;
-        Receiver::with_key(
-            self.key.clone(),
-            genesis_id,
-            nonce,
-            &self.build.release,
-            &authority,
-        )
-    }
-
-    /// The report for `report_data`, after the checks on this VM's own evidence.
-    fn report(&self, report_data: &[u8; 64]) -> Result<crate::snp::Evidence> {
-        let evidence = self.reports.report(report_data)?;
-        let report = Report::from_bytes(&evidence.report)?;
-        let vcek = Vcek::from_der(&evidence.vcek)?;
-        vcek.chain_to(&self.roots)?;
-        report.verify_signature(&vcek)?;
-        if report.report_data() != report_data {
-            return bad("the report does not bind its data");
-        }
-        Ok(evidence)
-    }
-
-    /// An offer for the identity `genesis_id` and the sender's `nonce`. The host names both.
-    /// Neither is trusted: the grant check ties the received key to the genesis record.
-    pub fn offer(
-        &self,
-        genesis_id: &[u8; 16],
-        nonce: &[u8; 32],
-        now: Instant,
-    ) -> std::result::Result<Offered, Refused> {
+    fn inbox(&self) -> Answer<MutexGuard<'_, Inbox>> {
         if self.accepted() {
-            return denied("this boot accepted a grant");
+            return denied("this disk holds the identity");
         }
-        self.check_own_tcb()?;
-        if !self.offers.lock().map_err(failed)?.take(now) {
-            return Err(Refused::Busy);
+        if self.unknown.load(Ordering::SeqCst) {
+            return Err(failed("a write failed; this VM must start again"));
         }
-        let receiver = self
-            .receiver(&hex::encode(genesis_id), nonce)
-            .map_err(failed)?;
-        let offer = receiver.offer();
+        self.inbox.try_lock().map_err(|_| Refused::Busy)
+    }
+
+    /// The data that arrived, and the free bytes of the disk.
+    pub fn status(&self) -> Answer<Status> {
+        let (snapshot, pieces) = self.inbox()?.position();
+        let dir = self.sealed.dir();
+        Ok(Status {
+            phase: Phase::Receiving,
+            snapshot,
+            pieces,
+            bytes: free_bytes(dir).map_err(failed)?,
+        })
+    }
+
+    /// Takes one piece of the sender's data. Nothing is trusted before the grant.
+    pub fn take(&self, snapshot: &[u8; 16], index: u64, piece: &[u8]) -> Answer<()> {
+        self.inbox()?.take(snapshot, index, piece).map_err(deny)
+    }
+
+    /// An offer over the data that arrived and the key of this disk.
+    pub fn offer(&self) -> Answer<Offer> {
+        let data = self.inbox()?.hold().map_err(failed)?;
+        let point = self.key.public_key().to_sec1_point(false);
+        let key: [u8; 97] = point.as_bytes().try_into().map_err(failed)?;
         let evidence = self
-            .report(&offer.report_data().map_err(failed)?)
+            .rules
+            .own(self.reports.as_ref(), &offer_report_data(&data, &key))
             .map_err(failed)?;
-        Ok(Offered {
-            offer: offer.canonical_json().map_err(failed)?,
+        Ok(Offer {
+            data,
+            key,
             report: evidence.report,
             vcek: evidence.vcek,
         })
     }
 
-    /// The next boot opens the transfer seal only at or above the seal floor of this build.
-    fn check_own_tcb(&self) -> std::result::Result<(), Refused> {
-        let floor = self.build.floor(self.product, self.identity.cpu)?;
-        let own =
-            Tcb::from_raw(self.identity.committed_tcb, self.identity.turin).map_err(failed)?;
-        if !own.meets(&floor) {
-            return denied(format!(
-                "the committed TCB {own} of this VM is below the seal floor {floor} of this build"
-            ));
-        }
-        Ok(())
-    }
+    /// Checks the sender, opens the data on this disk and seals the disk as the holder. The seal
+    /// comes last: a VM that stops earlier is the same receiver and accepts the grant again.
+    pub fn accept(&self, granted: &Granted, document: &Document) -> Answer<()> {
+        let inbox = self.inbox()?;
+        let bound = grant_report_data(&granted.sealed);
+        let from = self
+            .rules
+            .check(&granted.report, &granted.vcek, &bound)
+            .map_err(deny)?;
+        self.rules.allow(&from, &self.me, document).map_err(deny)?;
+        let (data_key, tmk) = self.open(&inbox.digest(), &granted.sealed).map_err(deny)?;
 
-    /// Checks a grant, opens it and seals the state to this chip and build.
-    pub fn accept(
-        &self,
-        request: &triton_kbs_ipc::Accept,
-    ) -> std::result::Result<Accepted, Refused> {
-        let Ok(_one) = self.accepting.try_lock() else {
-            return Err(Refused::Busy);
-        };
-        if self.accepted() {
-            return denied("this boot accepted a grant");
-        }
-        self.check_own_tcb()?;
-        let genesis = GenesisRecord::from_json(&request.genesis).map_err(deny)?;
-        crate::boot::check_series(&genesis.doc, self.series.as_deref()).map_err(deny)?;
-        let receiver = self
-            .receiver(&genesis.doc.genesis_id, &[0; 32])
-            .map_err(failed)?;
-        let sender_product = Vcek::from_der(&request.vcek)
-            .and_then(|vcek| vcek.chain_to(&self.roots))
-            .map_err(deny)?;
-        // `check_sender` verifies the signature of this report before it uses the floor.
-        let sender_cpu = Report::from_bytes(&request.report).map_err(deny)?.cpu();
-        let mut senders = vec![self.identity.measurement];
-        senders.extend(&self.build.predecessors);
-        let expect = Expect {
-            measurement: self.identity.measurement,
-            chip_id: self.chip_id,
-            senders,
-            min_tcb: self.build.floor(sender_product, sender_cpu)?,
-        };
-        let granted = Granted {
-            record: request.record.clone(),
-            report: request.report.clone(),
-            vcek: request.vcek.clone(),
-            sealed: request.sealed.clone(),
-        };
-        let (record, report) = receiver
-            .check_sender(&expect, &granted, &self.roots)
-            .map_err(deny)?;
-        if record.generation > MAX_RECORDS as u64 {
-            return denied("the record is past the last generation of a chain");
-        }
-        self.check_route(&record, &report, &request.entry, &genesis)?;
-        let state = receiver.open(&record, &granted, &genesis).map_err(deny)?;
-        let own = ReleaseTag::parse(&self.build.release).map_err(failed)?;
-        let floor = ReleaseTag::parse(&state.min_release).map_err(deny)?;
-        if own.precedence(&floor) == std::cmp::Ordering::Less {
-            return denied("this build is below the lowest release of the identity");
-        }
-        // The seal exists before the acceptance report and before any answer.
-        let seal = seal::seal(
-            self.psp.as_ref(),
-            &self.identity,
-            &state,
-            TRANSFER_GENERATION,
-        )
-        .map_err(failed)?;
-        let evidence = self
-            .report(&record.accept_report_data().map_err(failed)?)
-            .map_err(failed)?;
+        let dir = self.sealed.dir();
+        inbox.unpack(&data_key).map_err(deny)?;
+        let genesis = crate::boot::load_genesis(dir, &tmk).map_err(deny)?;
+        crate::boot::check_series(&genesis, self.series.as_deref()).map_err(deny)?;
+        super::seal_role(
+            self.sealed.as_ref(),
+            &self.unknown,
+            &mut |role| match role {
+                Role::Receiving(key) if *key == self.key => Ok(Role::Holding(tmk.clone())),
+                _ => bad("the disk does not wait for this handoff"),
+            },
+        )?;
         self.accepted.store(true, Ordering::SeqCst);
-        Ok(Accepted {
-            seal,
-            report: evidence.report,
-            vcek: evidence.vcek,
-        })
-    }
-
-    /// The entry rule. Without an entry the sender runs this build. With one, the entry names
-    /// this identity and this build.
-    fn check_route(
-        &self,
-        record: &Record,
-        sender: &Report,
-        entry: &[u8],
-        genesis: &GenesisRecord,
-    ) -> std::result::Result<(), Refused> {
-        if record.entry.is_empty() {
-            if !entry.is_empty() {
-                return denied("a record without an entry came with one");
-            }
-            if record.from.release != self.build.release
-                || *sender.measurement() != self.identity.measurement
-            {
-                return denied("a sender of another build needs a successor entry");
-            }
-            return Ok(());
-        }
-        if entry.is_empty() {
-            return denied("the record names a successor entry, and none came with it");
-        }
-        let entry = SuccessorEntry::from_canonical_json(entry).map_err(deny)?;
-        if hex::encode(entry.hash().map_err(deny)?) != record.entry {
-            return denied("the record names another entry");
-        }
-        if entry.genesis_id != genesis.doc.genesis_id {
-            return denied("the entry names another identity");
-        }
-        if entry.release.as_str() != self.build.release {
-            return denied("the entry names another release than this build");
-        }
-        if entry.measurement != self.identity.measurement {
-            return denied("the entry does not name this build");
-        }
+        // The next boot removes the stream when this fails.
+        let _ = stream::clear(dir);
         Ok(())
     }
+
+    /// Opens the payload of a grant for the data with this digest: the key of the data and TMK.
+    fn open(&self, data: &[u8; 48], sealed: &[u8]) -> Result<(Tmk, Tmk)> {
+        let info = [SEAL_INFO, data].concat();
+        let payload = hpke::open(&self.key, &info, &[], sealed)?;
+        let (Some(data_key), Some(tmk), 64) = (
+            payload.first_chunk::<32>(),
+            payload.last_chunk::<32>(),
+            payload.len(),
+        ) else {
+            return bad("the payload is not a data key and a TMK");
+        };
+        Ok((Zeroizing::new(*data_key), Zeroizing::new(*tmk)))
+    }
+}
+
+/// The free bytes of the filesystem of `dir`. Few free inodes lower the number.
+#[cfg(target_os = "linux")]
+fn free_bytes(dir: &std::path::Path) -> Result<u64> {
+    let stat =
+        rustix::fs::statvfs(dir).map_err(|e| Error::Io(dir.display().to_string(), e.into()))?;
+    let inodes = stat.f_favail.saturating_mul(super::stream::PER_INODE);
+    Ok(stat.f_bavail.saturating_mul(stat.f_frsize).min(inodes))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn free_bytes(_: &std::path::Path) -> Result<u64> {
+    Ok(0)
 }
 
 /// How long the VM stays up after an acceptance, so the answer reaches the driver.
 #[cfg(target_os = "linux")]
 const AFTER_ACCEPT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Runs a VM in receive mode: the front alone, with the offer and accept routes, until one
-/// grant is accepted. Returns the reason to power off.
+/// Runs the VM of a receiver: the front alone, with the handoff listener, until the disk holds
+/// the identity. Returns the reason to power off.
 #[cfg(target_os = "linux")]
 pub fn serve(
     runtime: &tokio::runtime::Runtime,
@@ -470,15 +191,14 @@ pub fn serve(
         let front = services.into_iter().filter(|s| s.is_front()).collect();
         let services = crate::supervise::link_front(front, link)?;
         crate::sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
-        console!(
-            "triton-kbs-keyd: receive mode: no identity and no data disk; waiting for a grant"
-        );
+        console!("triton-kbs-keyd: receive mode: no identity; waiting for a handoff");
         Ok(services)
     };
     let services = match started() {
         Ok(services) => services,
         Err(e) => return e,
     };
+    let switch = crate::supervise::Switch::new(&services, false);
     runtime.block_on(async {
         let accepted = async {
             while !station.accepted() {
@@ -487,7 +207,7 @@ pub fn serve(
             tokio::time::sleep(AFTER_ACCEPT).await;
         };
         tokio::select! {
-            failed = crate::supervise::run_all(services) => failed,
+            failed = crate::supervise::run_all(services, switch) => failed,
             () = accepted => Error::Shutdown("the accepted handoff"),
         }
     })

@@ -30,7 +30,7 @@ pub struct KbsArgs {
     trust: TrustArgs,
 }
 
-/// A verified KBS endpoint for the guest. `series` is the label in its genesis record: the
+/// A verified KBS endpoint for the guest. `series` is the label in its genesis doc: the
 /// series that holds the secrets of a machine made with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kbs {

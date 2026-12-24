@@ -1,4 +1,4 @@
-//! The attestation-token signer. Trustee's AS signs EAR tokens with `token p384 e<epoch>` and the KBS
+//! The attestation-token signer. Trustee's AS signs EAR tokens with the token key and the KBS
 //! trusts only its self-signed certificate. Both files live on tmpfs and are rewritten each boot.
 
 use std::fs;
@@ -58,11 +58,11 @@ impl BuilderProfile for SelfSigned {
 
 /// The token certificate, DER. Fixed serial and validity: the VM has no trusted clock.
 pub fn certificate(keys: &DerivedKeys) -> Result<Vec<u8>> {
-    self_signed(&keys.token, keys.epoch)
+    self_signed(&keys.token)
 }
 
-pub(crate) fn subject(epoch: u32) -> Result<SelfSigned> {
-    let name = Name::from_str(&format!("CN=triton-kbs token e{epoch}")).map_err(cert_err)?;
+pub(crate) fn subject() -> Result<SelfSigned> {
+    let name = Name::from_str("CN=triton-kbs token e0").map_err(cert_err)?;
     Ok(SelfSigned(name))
 }
 
@@ -75,10 +75,10 @@ pub(crate) fn validity() -> Result<Validity> {
     ))
 }
 
-/// A token certificate for any P-384 key and epoch, DER.
-pub fn self_signed(key: &SecretKey, epoch: u32) -> Result<Vec<u8>> {
+/// A token certificate for any P-384 key, DER.
+pub fn self_signed(key: &SecretKey) -> Result<Vec<u8>> {
     let spki = SubjectPublicKeyInfoOwned::from_key(&key.public_key()).map_err(cert_err)?;
-    CertificateBuilder::new(subject(epoch)?, SerialNumber::from(1u64), validity()?, spki)
+    CertificateBuilder::new(subject()?, SerialNumber::from(1u64), validity()?, spki)
         .map_err(cert_err)?
         .build::<_, DerSignature>(&SigningKey::from(key))
         .map_err(cert_err)?
@@ -138,16 +138,10 @@ mod tests {
 
     #[test]
     fn the_certificate_is_deterministic_and_self_signed() {
-        let keys = DerivedKeys::derive(&[7u8; 32], 0);
+        let keys = DerivedKeys::derive(&[7u8; 32]);
         let der = certificate(&keys).unwrap();
-        assert_eq!(
-            der,
-            certificate(&DerivedKeys::derive(&[7u8; 32], 0)).unwrap()
-        );
-        assert_ne!(
-            der,
-            certificate(&DerivedKeys::derive(&[7u8; 32], 1)).unwrap()
-        );
+        assert_eq!(der, certificate(&DerivedKeys::derive(&[7u8; 32])).unwrap());
+        assert_ne!(der, certificate(&DerivedKeys::derive(&[8u8; 32])).unwrap());
         // A known answer, so a changed name, serial or validity cannot slip through.
         assert_eq!(hex::encode(&Sha256::digest(&der)[..8]), "0f9a0e3a81ea825b");
         let cert = Certificate::from_der(&der).unwrap();
@@ -163,7 +157,7 @@ mod tests {
     #[test]
     fn the_key_is_the_published_token_key() {
         let tmk = [7u8; 32];
-        let keys = DerivedKeys::derive(&tmk, 0);
+        let keys = DerivedKeys::derive(&tmk);
         let doc = crate::boot::genesis_doc(&tmk, "kbs-v0.0.0-test", "a").unwrap();
         let pem = key_pem(&keys).unwrap();
         assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"));
@@ -185,7 +179,7 @@ mod tests {
     fn write_keeps_the_key_private() {
         let dir = std::env::temp_dir().join(format!("token-write-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let keys = DerivedKeys::derive(&[7u8; 32], 0);
+        let keys = DerivedKeys::derive(&[7u8; 32]);
         fs::create_dir_all(&dir).unwrap();
         let gid = std::os::unix::fs::MetadataExt::gid(&fs::metadata(&dir).unwrap());
         let [key, cert] = write(&dir, &keys, gid).unwrap();

@@ -26,14 +26,12 @@ run options:
   --series LABEL       the series label, such as a; default $TRITON_KBS_SERIES. A blank disk
                        needs it: genesis binds it for good. On a later boot it is only
                        compared with the series of the disk.
-  --adopt FILE         finish a handoff: boot the copy of the sender's data disk with the
-                       adoption file that `triton kbs handoff` wrote
-  --receive            start a handoff receiver. It has no data disk and holds no identity. It
-                       powers off after it accepted one.
+  --receive            format a blank disk for a handoff in place of genesis. The VM takes the
+                       data and the identity of another one, then starts again and serves them.
+                       It has no effect on a disk that holds an identity.
   --memory MIB         guest memory; default 2048
   --host-port PORT     the host port forwarded to the public listener; default 443
-  --bind ADDR          the IPv4 address for --host-port; default all. A receiver has no public
-                       listener and ignores both.
+  --bind ADDR          the IPv4 address for --host-port; default all
   --handoff-port PORT  the port on 127.0.0.1 forwarded to the handoff listener; default 444.
                        No option binds it to another address.
   --qemu PATH          default qemu-system-x86_64
@@ -175,10 +173,9 @@ impl Flags {
 }
 
 const COMMON: [(&str, bool); 3] = [("cache", true), ("device", true), ("product", true)];
-const RUN: [(&str, bool); 12] = [
+const RUN: [(&str, bool); 11] = [
     ("image", true),
     ("disk", true),
-    ("adopt", true),
     ("receive", false),
     ("series", true),
     ("memory", true),
@@ -206,32 +203,20 @@ fn common(f: &Flags) -> Result<Common, Usage> {
     })
 }
 
-/// The role of the VM: `--receive`, else the data disk with an optional `--adopt`. The disk is
-/// `--disk`, else `$TRITON_KBS_DISK`. A receiver ignores the environment and refuses the flags.
+/// The data disk, `--disk` or else `$TRITON_KBS_DISK`, and whether a blank one receives.
 pub fn role(f: &Flags) -> Result<Role, Usage> {
     role_from(f, std::env::var_os("TRITON_KBS_DISK").map(PathBuf::from))
 }
 
 fn role_from(f: &Flags, env: Option<PathBuf>) -> Result<Role, Usage> {
-    if f.has("receive") {
-        if let Some(flag) = ["disk", "adopt"].into_iter().find(|n| f.has(n)) {
-            return Err(Usage::Bad(format!(
-                "--receive takes no --{flag}: a receiver has no data disk"
-            )));
-        }
-        return Ok(Role::Receive);
-    }
     let disk = f
         .get("disk")
         .map(PathBuf::from)
         .or(env)
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| Usage::Bad("no data disk: pass --disk or set TRITON_KBS_DISK".into()))?;
-    let adopt = f.get("adopt").map(PathBuf::from);
-    if adopt.as_ref().is_some_and(|p| p.as_os_str().is_empty()) {
-        return Err(Usage::Bad("--adopt needs a file".into()));
-    }
-    Ok(Role::Hold { disk, adopt })
+    let receive = f.has("receive");
+    Ok(Role { disk, receive })
 }
 
 /// The series label: `--series`, else `$TRITON_KBS_SERIES`. A malformed label is a usage error.
@@ -419,7 +404,7 @@ mod tests {
             panic!()
         };
         assert_eq!(r.image, PathBuf::from("/i"));
-        assert_eq!(r.role, hold("/d", None));
+        assert_eq!(r.role, hold("/d"));
         assert_eq!((r.memory, r.host_port, r.bind), (2048, 443, None));
         assert_eq!(r.handoff_port, 444);
         assert_eq!(r.tcb_interval, Duration::from_secs(300));
@@ -438,28 +423,25 @@ mod tests {
         assert!(r.dry_run);
     }
 
-    fn hold(disk: &str, adopt: Option<&str>) -> Role {
-        Role::Hold {
+    fn hold(disk: &str) -> Role {
+        Role {
             disk: disk.into(),
-            adopt: adopt.map(PathBuf::from),
+            receive: false,
         }
     }
 
     #[test]
     fn the_role_comes_from_the_flags_then_the_environment() {
         let role = |s: &str, env: Option<&str>| {
-            let spec = [("disk", true), ("adopt", true), ("receive", false)];
+            let spec = [("disk", true), ("receive", false)];
             role_from(&flags(&args(s), &spec).unwrap(), env.map(PathBuf::from))
         };
-        assert_eq!(role("", Some("/e")).unwrap(), hold("/e", None));
-        assert_eq!(role("--disk /d", Some("/e")).unwrap(), hold("/d", None));
-        assert_eq!(
-            role("--adopt /a", Some("/e")).unwrap(),
-            hold("/e", Some("/a"))
-        );
-        // A receiver on a host whose environment names the disk of a holder leaves it alone.
-        assert_eq!(role("--receive", Some("/e")).unwrap(), Role::Receive);
-        for bad in ["", "--adopt /a", "--receive --disk /d"] {
+        assert_eq!(role("", Some("/e")).unwrap(), hold("/e"));
+        assert_eq!(role("--disk /d", Some("/e")).unwrap(), hold("/d"));
+        let receiver = role("--receive --disk /d", None).unwrap();
+        assert!(receiver.receive && receiver.disk == hold("/d").disk);
+        // A receiver needs a disk as every VM does.
+        for bad in ["", "--receive"] {
             assert!(role(bad, None).is_err(), "{bad}");
         }
         assert!(role("", Some("")).is_err());
@@ -501,10 +483,8 @@ mod tests {
             "run --image /i --disk /d --series=",
             "run --disk /d",
             "run --image /i --disk=",
-            "run --image /i --receive --disk /d",
-            "run --image /i --receive --adopt /a",
-            "run --image /i --receive=yes",
-            "run --image /i --disk /d --adopt=",
+            "run --image /i --receive --disk=",
+            "run --image /i --disk /d --receive=yes",
             "run --image /i --disk /d --image /j",
             "run --image /i --disk /d --memory lots",
             "run --image /i --disk /d --bind ::1",

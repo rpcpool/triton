@@ -1,129 +1,49 @@
 //! The handoff between real test VMs: the test launcher boots them under QEMU TCG and the driver
-//! moves the identity.
+//! moves the identity and the data. `TRITON_KBS_TEST_MIB` sets the size of the data.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
 
-use p384::ecdsa::signature::Signer as _;
 use sha2::Digest as _;
-use triton_attest::authority::descriptor_with;
 use triton_attest::release::Measurements;
-use triton_attest::{GuestPolicy, Product, testing};
+use triton_attest::{GenesisDoc, Product, testing};
 
 use super::*;
-use crate::kbs::establish::tests::series_a;
+use crate::kbs::establish::tests::{V1, published, series_a};
 use crate::kbs::trust;
 use crate::kbs::verify::Session;
 
-const V1: &str = "kbs-v0.1.0";
-const V2: &str = "kbs-v0.2.0";
-const POLICY: GuestPolicy = GuestPolicy(0x30000);
+const KBS_A: &str = "https://kbs-a.ontriton.io";
+/// A release: its tag, and the byte of its MEASUREMENT.
+type Release = (&'static str, u8);
+const FIRST: Release = (V1, 0x11);
+const SECOND: Release = ("kbs-v0.2.0", 0x22);
 /// A boot of Trustee under TCG takes minutes.
 const BOOT: Duration = Duration::from_secs(600);
-
-/// A published release: its MEASUREMENT, and the releases before it.
-struct Release {
-    tag: &'static str,
-    measurement: [u8; 48],
-    /// The `predecessors` value of `measurements.json`.
-    predecessors: serde_json::Value,
-}
-
-impl Release {
-    fn first() -> Self {
-        Self {
-            tag: V1,
-            measurement: [0x11; 48],
-            predecessors: serde_json::json!({}),
-        }
-    }
-
-    /// The release after [`Release::first`], which its build lists.
-    fn second() -> Self {
-        let listed = [hex::encode(Self::first().measurement)];
-        Self {
-            tag: V2,
-            measurement: [0x22; 48],
-            predecessors: serde_json::json!({ V1: listed }),
-        }
-    }
-
-    /// Its verified files.
-    fn loaded(&self) -> Loaded {
-        let json = serde_json::json!({ "predecessors": self.predecessors });
-        Loaded {
-            measurements: Measurements {
-                measurements: vec![self.measurement],
-                policy: POLICY,
-            },
-            sums_sha256: [0; 32],
-            json: json.to_string().into_bytes(),
-        }
-    }
-
-    /// The test item that makes a test VM this release on a chip of `product`.
-    fn build(&self, product: Product) -> Vec<u8> {
-        serde_json::json!({
-            "release": self.tag,
-            "product": product.to_string().to_lowercase(),
-            "measurement": hex::encode(self.measurement),
-            "predecessors": self.predecessors,
-        })
-        .to_string()
-        .into_bytes()
-    }
-
-    /// The entry for a move to this release.
-    fn entry(&self, genesis_id: &str) -> SuccessorEntry {
-        SuccessorEntry {
-            genesis_id: genesis_id.to_owned(),
-            release: ReleaseTag::parse(self.tag).unwrap(),
-            measurement: self.measurement,
-            policy: POLICY,
-        }
-    }
-}
-
-/// The canonical entry and its approval by the test approval key.
-fn approve(entry: &SuccessorEntry) -> (Vec<u8>, Vec<u8>) {
-    let message = entry.approval_message().unwrap();
-    let signature: p384::ecdsa::Signature = testing::approval_key().sign(&message);
-    let approval = signature.normalize_s().to_bytes().to_vec();
-    (entry.canonical_json().unwrap(), approval)
-}
 
 /// The live KBS, with the test releases and the test trust document in place of the published.
 struct LiveNet {
     live: establish::Live,
-    releases: BTreeMap<&'static str, Loaded>,
     document: RefCell<Vec<u8>>,
 }
 
 impl LiveNet {
     fn new(dir: &Path, at: SocketAddr) -> Self {
-        let releases = [Release::first(), Release::second()];
         Self {
             live: establish::Live::new(dir.join("releases"), Some(at)).unwrap(),
-            releases: releases.map(|r| (r.tag, r.loaded())).into(),
             document: RefCell::default(),
         }
     }
 
-    /// Pins the genesis of the KBS that answers now.
-    async fn pin(&self) {
-        let session = self
-            .live
-            .session("https://kbs-a.ontriton.io")
-            .await
-            .unwrap();
-        let record = GenesisRecord::from_json(&session.genesis).unwrap();
-        let hash = hex::encode(record.hash().unwrap());
-        let mut signed = trust::tests::signed(1, "a", &hash);
-        signed.a().genesis_release_sums = "00".repeat(32);
+    /// Approves `releases` and pins the genesis of the KBS that answers now.
+    async fn publish(&self, releases: &[Release]) {
+        let session = self.live.session(KBS_A).await.unwrap();
+        let doc = GenesisDoc::from_canonical_json(&session.genesis).unwrap();
+        let genesis = hex::encode(doc.hash().unwrap());
+        let signed = trust::tests::signed(releases, "a", &genesis);
         self.document.replace(trust::tests::body(&signed));
     }
 }
@@ -137,17 +57,20 @@ impl Net for LiveNet {
         self.live.session(url).await
     }
 
-    async fn release(&self, tag: &str) -> anyhow::Result<Loaded> {
-        self.releases.get(tag).cloned().context("no such release")
-    }
-
-    async fn kds_vcek(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
-        bail!("the host passes every VCEK")
+    async fn release(&self, tag: &str) -> anyhow::Result<Measurements> {
+        let release = [FIRST, SECOND].into_iter().find(|r| r.0 == tag);
+        Ok(published(release.context("no such release")?.1))
     }
 }
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+}
+
+/// The MiB of data that the sender stores beside the secret.
+fn data_mib() -> u64 {
+    let set = std::env::var("TRITON_KBS_TEST_MIB");
+    set.map_or(16, |n| n.parse().unwrap())
 }
 
 fn free_port() -> SocketAddr {
@@ -192,25 +115,31 @@ impl Lab {
         self.dir.join(name)
     }
 
-    /// A data disk of zeros.
-    fn blank_disk(&self, name: &str) -> PathBuf {
+    /// A data disk of zeros with room for the data twice.
+    fn blank_disk(&self, name: &str) -> String {
         let path = self.path(name);
         let disk = std::fs::File::create(&path).unwrap();
-        disk.set_len(128 << 20).unwrap();
-        path
+        disk.set_len((128 + 3 * data_mib()) << 20).unwrap();
+        path.to_str().unwrap().to_owned()
     }
 
-    /// Starts `release` on a chip of `product` with the launcher arguments `args`.
-    fn boot(&self, name: &str, release: &Release, product: Product, args: &[&str]) -> Vm {
+    /// Starts `release` on a chip of `product` with the launcher arguments `args`, which name the
+    /// series.
+    fn boot(&self, name: &str, release: Release, product: Product, args: &[&str]) -> Vm {
         let build = self.path(&format!("{name}.build"));
-        std::fs::write(&build, release.build(product)).unwrap();
+        let item = serde_json::json!({
+            "release": release.0,
+            "product": product.to_string().to_lowercase(),
+            "measurement": hex::encode([release.1; 48]),
+        });
+        std::fs::write(&build, item.to_string()).unwrap();
         let certs = self.path(&format!("{}.certs", product.to_string().to_lowercase()));
         let (at, handoff) = (free_port(), free_port());
         let log = self.path(&format!("{name}.log"));
         let out = std::fs::File::create(&log).unwrap();
         let mut command = Command::new(env("TRITON_KBS_TEST_LAUNCH"));
         command
-            .args(["run", "--bind", "127.0.0.1", "--series", "a"])
+            .args(["run", "--bind", "127.0.0.1"])
             .args(["--host-port", &at.port().to_string()])
             .args(["--handoff-port", &handoff.port().to_string()])
             .arg("--image")
@@ -234,10 +163,27 @@ impl Lab {
         }
     }
 
+    /// Starts a receiver on `receiver.img`. After the handoff the same command serves the identity
+    /// and reads all of the data back.
+    fn receiver(&self, name: &str, release: Release) -> Vm {
+        let (disk, read) = (self.path("receiver.img"), self.mode("read"));
+        let disk = disk.to_str().unwrap();
+        let args = [
+            "--series",
+            "a",
+            "--disk",
+            disk,
+            "--receive",
+            "--test-item",
+            &read,
+        ];
+        self.boot(name, release, Product::Turin, &args)
+    }
+
     /// The argument that sets the test mode of a VM that serves.
     fn mode(&self, mode: &str) -> String {
         let path = self.path(&format!("{mode}.mode"));
-        std::fs::write(&path, mode).unwrap();
+        std::fs::write(&path, format!("{mode} {}", data_mib())).unwrap();
         format!("mode={}", path.display())
     }
 }
@@ -302,26 +248,21 @@ impl Drop for Vm {
     }
 }
 
-/// The generation and the grant count that the KBS shows in fresh evidence.
-async fn counts(net: &LiveNet, ground: &Ground) -> (u64, u64) {
-    let checked = establish::run(&series_a(), net, ground, &mut |_| {})
-        .await
-        .unwrap();
-    let live = checked.live.last().unwrap();
-    (checked.generation, live.grants)
+/// The sender on Milan with data in its store, the receiver on Turin, and what the driver needs.
+struct Scene {
+    args: Args,
+    ground: Ground,
+    net: LiveNet,
+    sender: Vm,
+    receiver: Vm,
+    lab: Lab,
+    _dir: tempfile::TempDir,
 }
 
-/// Moves the identity of a [`Release::first`] VM on Milan to `next` on Turin. Only an upgrade
-/// takes an entry.
-async fn moves_to(next: Release) {
-    let upgrade = next.tag != V1;
+/// Starts a [`FIRST`] sender of series a and a receiver of `next`.
+async fn scene(next: Release) -> Scene {
     let dir = tempfile::tempdir().unwrap();
     let lab = Lab::new(dir.path());
-    let json: serde_json::Value = serde_json::from_str(testing::APPROVAL_KEY_JSON).unwrap();
-    let key = (
-        json["kid"].as_str().unwrap(),
-        json["spki"].as_str().unwrap(),
-    );
     let ground = Ground {
         roots: testing::roots().and(testing::turin::roots()),
         floor: |product| match product {
@@ -329,182 +270,150 @@ async fn moves_to(next: Release) {
             _ => testing::TCB,
         },
         trust_url: "https://trust.test".into(),
-        trust_key: Some(trust::tests::key()),
-        authorities: vec![descriptor_with(Some(key))],
+        trust_key: trust::tests::key(),
         now: trust::tests::NOW,
         config: dir.path().join("config.toml"),
     };
-
-    // Genesis on the first host, and a secret in the store.
-    let disk = lab.blank_disk("sender.img");
+    let from = lab.blank_disk("sender.img");
+    lab.blank_disk("receiver.img");
     let store = lab.mode("store");
-    let serve = ["--disk", disk.to_str().unwrap(), "--test-item", &store];
-    let mut sender = lab.boot("sender", &Release::first(), Product::Milan, &serve);
-    // The second host starts a receiver of the next build.
-    let mut receiver = lab.boot("receiver", &next, Product::Turin, &["--receive"]);
+    let stores = ["--series", "a", "--disk", &from, "--test-item", &store];
+    let mut sender = lab.boot("sender", FIRST, Product::Milan, &stores);
+    let mut receiver = lab.receiver("receiver", next);
     sender.wait_for("test: stored the probe secret").await;
     receiver.wait_for("triton-kbs-front: serving").await;
     let net = LiveNet::new(dir.path(), sender.at);
-    net.pin().await;
-    assert_eq!(counts(&net, &ground).await, (0, 0));
-
-    // The sender itself refuses each request with a wrong part, and counts no grant.
-    let genesis = net.live.session("https://kbs-a.ontriton.io").await.unwrap();
-    let genesis_id = GenesisRecord::from_json(&genesis.genesis)
-        .unwrap()
-        .doc
-        .genesis_id;
-    let good = next.entry(&genesis_id);
-    let (entry, approval) = approve(&good);
-    let mut other_series = good.clone();
-    other_series.genesis_id = "ab".repeat(16);
-    let peers = Https::new(
-        "https://kbs-a.ontriton.io",
-        sender.handoff,
-        receiver.handoff,
-    )
-    .unwrap();
-    // The public listener has no handoff route, and a receiver has no public listener.
-    let public = Https::new("https://kbs-a.ontriton.io", sender.at, receiver.at).unwrap();
-    assert!(public.nonce().await.is_err());
-    let offer = public.offer(&genesis_id, &[0; 32]).await;
-    assert!(matches!(offer, Err(Failure::Unreachable(_))), "{offer:?}");
-    let flip = |bytes: &[u8]| {
-        let mut bytes = bytes.to_vec();
-        *bytes.last_mut().unwrap() ^= 1;
-        bytes
-    };
-    let refusals = if upgrade {
-        vec![
-            (
-                "the offer names kbs-v0.2.0, and this handoff goes to kbs-v0.1.0",
-                Default::default(),
-            ),
-            (
-                "the approval signature is not 96 bytes",
-                (entry.clone(), Vec::new()),
-            ),
-            (
-                "the approval signature does not verify",
-                (entry.clone(), flip(&approval)),
-            ),
-            ("the entry names another identity", approve(&other_series)),
-        ]
-    } else {
-        vec![(
-            "kbs-v0.1.0 is not newer than kbs-v0.1.0",
-            (entry.clone(), approval.clone()),
-        )]
-    };
-    for (why, (entry, approval)) in refusals {
-        let offered = loop {
-            let nonce = peers.nonce().await.unwrap();
-            match peers.offer(&genesis_id, &nonce).await {
-                Ok(offered) => break offered,
-                Err(Failure::Refused(429)) => tokio::time::sleep(Duration::from_secs(2)).await,
-                Err(e) => panic!("{e:?}: {}", receiver.log()),
-            }
-        };
-        let request = GrantRequest {
-            offered,
-            entry,
-            approval,
-        };
-        let before = sender.log().len();
-        let answer = peers.grant(&request).await;
-        let log = sender.log().split_off(before);
-        let refused = matches!(answer, Err(Failure::Refused(403)));
-        assert!(refused && log.contains(why), "{why}: {log}");
-    }
-    assert_eq!(counts(&net, &ground).await, (0, 0));
-
-    // The receiver refills its offer budget by one each second, and the driver needs two.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    // The driver changes nothing without --grant. With it, the receiver takes the identity.
-    std::fs::write(lab.path("entry.json"), &entry).unwrap();
-    std::fs::write(lab.path("entry.sig"), &approval).unwrap();
-    let mut args = Args {
+    net.publish(&[FIRST, SECOND]).await;
+    let args = Args {
         trust: series_a(),
         sender: sender.handoff,
-        receiver: receiver.handoff,
+        receiver: Some(receiver.handoff),
+        receiver_public: Some(receiver.at),
         public: Some(sender.at),
-        entry: upgrade.then(|| lab.path("entry.json")),
-        approval: upgrade.then(|| lab.path("entry.sig")),
-        out: lab.path("handoff"),
-        grant: false,
+        grant: true,
+        abort: false,
     };
-    let https = |url: &str| Https::new(url, args.sender, args.receiver);
-    let plan = drive(&args, &net, &ground, https).await.unwrap();
-    assert!(plan.contains("nothing changed"), "{plan}");
-    assert_eq!(counts(&net, &ground).await, (0, 0));
-    args.grant = true;
-    let https = |url: &str| Https::new(url, args.sender, args.receiver);
-    let steps = match drive(&args, &net, &ground, https).await {
-        Ok(steps) => steps,
-        Err(e) => panic!("{e:#}\n{}\n{}", sender.log(), receiver.log()),
-    };
-    println!("{steps}");
-    // The receiver ends by itself, and its launcher reports success.
-    assert_eq!(receiver.exit().await, Some(0), "{}", receiver.log());
-    let started = Instant::now();
-    loop {
-        // The front restarts after a grant with a leaf that names the new count.
-        let run = establish::run(&series_a(), &net, &ground, &mut |_| {}).await;
-        if let Ok(checked) = run
-            && checked.live.last().unwrap().grants == 1
-        {
-            assert_eq!(checked.generation, 0);
-            break;
-        }
-        assert!(started.elapsed() < Duration::from_secs(120), "no new leaf");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+    Scene {
+        args,
+        ground,
+        net,
+        sender,
+        receiver,
+        lab,
+        _dir: dir,
+    }
+}
+
+impl Scene {
+    fn from(&self) -> Listener {
+        Listener::new(self.sender.handoff).unwrap()
     }
 
-    // The operator stops the sender and copies its disk. A blank disk starts no VM.
-    sender.stop().await;
-    let adopt = lab.path("handoff").join(ADOPT_FILE);
-    let adopt = adopt.to_str().unwrap();
-    let read = lab.mode("read");
-    let blank = lab.blank_disk("blank.img");
-    let on_blank = ["--disk", blank.to_str().unwrap(), "--adopt", adopt];
-    let mut refused = lab.boot("blank", &next, Product::Turin, &on_blank);
-    assert_eq!(refused.exit().await, Some(1), "{}", refused.log());
-    assert!(refused.log().contains("is blank"), "{}", refused.log());
-    let copy = lab.path("copy.img");
-    std::fs::copy(&disk, &copy).unwrap();
-    let copy = copy.to_str().unwrap();
-    let on_copy = ["--disk", copy, "--adopt", adopt, "--test-item", &read];
-    let mut standby = lab.boot("standby", &next, Product::Turin, &on_copy);
-    // Its owner gets the secret that the first host stored.
-    let secret = "test: the probe secret of an earlier boot reached its owner";
-    standby.wait_for(secret).await;
-    let net = LiveNet {
-        live: establish::Live::new(dir.path().join("releases"), Some(standby.at)).unwrap(),
-        ..net
-    };
-    let checked = establish::run(&series_a(), &net, &ground, &mut |_| {})
-        .await
-        .unwrap();
-    assert_eq!(checked.generation, 1);
-    assert_eq!(checked.evidence_release, next.tag);
-    assert_eq!(checked.pin, "matched");
-    assert_eq!(checked.handoffs.len(), 1);
+    fn to(&self) -> Listener {
+        Listener::new(self.receiver.handoff).unwrap()
+    }
 
-    // The identity is off the first disk only by the operator's rule, so the steps say so.
-    let https = |url: &str| Https::new(url, args.sender, args.receiver);
-    let again = drive(&args, &net, &ground, https).await.unwrap();
-    assert!(steps.ends_with(&again));
-    standby.stop().await;
+    /// The KBS at the public address of the receiver, as a client verifies it.
+    async fn served(&self) -> anyhow::Result<Checked> {
+        let mut new = LiveNet::new(&self.lab.dir, self.receiver.at);
+        new.document = self.net.document.clone();
+        establish::run(&series_a(), &new, &self.ground, &mut |_| {}).await
+    }
+
+    async fn drive(&self, to: &impl Receives) -> anyhow::Result<String> {
+        let served = async || self.served().await;
+        let (args, net) = (&self.args, &self.net);
+        drive(args, net, &self.ground, &self.from(), to, &served, PACE).await
+    }
+
+    async fn phase(&self) -> Phase {
+        Sends::status(&self.from()).await.unwrap().phase
+    }
+
+    /// Runs the move to its end, and waits until the receiver serves the secret and all of the
+    /// data that the sender stored.
+    async fn moves(&mut self) {
+        if let Err(e) = self.drive(&self.to()).await {
+            panic!("{e:#}\n{}\n{}", self.sender.log(), self.receiver.log());
+        }
+        self.receiver
+            .wait_for("test: the probe secret of an earlier boot reached its owner")
+            .await;
+        let read = format!("test: read back {} MiB", data_mib());
+        let log = self.receiver.log();
+        assert!(log.contains(&read), "{log}");
+        assert_eq!(self.phase().await, Phase::Granted);
+        let aborted = self.from().abort().await;
+        assert!(matches!(aborted, Err(Failure::Refused(403))), "{aborted:?}");
+    }
+}
+
+/// A receiver whose VM is lost before it gets the grant.
+struct NoAccept(Listener);
+
+impl Receives for NoAccept {
+    async fn status(&self) -> Result<Status, Failure> {
+        Receives::status(&self.0).await
+    }
+
+    async fn take(&self, snapshot: &str, from: u64, pieces: Vec<u8>) -> Result<(), Failure> {
+        self.0.take(snapshot, from, pieces).await
+    }
+
+    async fn offer(&self) -> Result<Offer, Failure> {
+        self.0.offer().await
+    }
+
+    async fn accept(&self, _: &peers::Granted, _: &Document) -> Result<(), Failure> {
+        Err(Failure::Refused(403))
+    }
 }
 
 #[tokio::test]
 #[ignore = "boots test VMs; needs TRITON_KBS_TEST_IMAGE and TRITON_KBS_TEST_LAUNCH"]
 async fn an_upgrade_moves_to_another_cpu_generation() {
-    moves_to(Release::second()).await;
+    let mut s = scene(SECOND).await;
+    // The public listener of the sender has no handoff route, and that of a receiver is closed.
+    for at in [s.sender.at, s.receiver.at] {
+        let public = Listener::new(at).unwrap();
+        assert!(Sends::status(&public).await.is_err());
+    }
+    // The sender itself refuses a build that no signed document approves.
+    let offer = s.to().offer().await.unwrap();
+    let refused = s.from().grant(&offer, &Document::default()).await;
+    assert!(matches!(refused, Err(Failure::Refused(403))), "{refused:?}");
+    assert_eq!(s.phase().await, Phase::Serving);
+    s.moves().await;
+    let new = s.served().await.unwrap();
+    assert_eq!(new.evidence.release, SECOND.0);
+    s.sender.stop().await;
+    s.receiver.stop().await;
 }
 
+/// A move to the same build, whose first receiver is lost after the grant. The sender keeps its
+/// writes stopped over a restart, and it grants again to a new receiver.
 #[tokio::test]
 #[ignore = "boots test VMs; needs TRITON_KBS_TEST_IMAGE and TRITON_KBS_TEST_LAUNCH"]
-async fn the_same_build_moves_to_another_cpu_generation_without_an_entry() {
-    moves_to(Release::first()).await;
+async fn a_new_receiver_takes_the_place_of_a_lost_one() {
+    let mut s = scene(FIRST).await;
+    let e = s.drive(&NoAccept(s.to())).await.unwrap_err();
+    assert!(format!("{e:#}").contains("accept the grant"), "{e:#}");
+    s.receiver.stop().await;
+    s.sender.stop().await;
+
+    let (disk, serve) = (s.lab.path("sender.img"), s.lab.mode("serve"));
+    let disk = disk.to_str().unwrap();
+    let args = ["--series", "a", "--disk", disk, "--test-item", &serve];
+    s.sender = s.lab.boot("again", FIRST, Product::Milan, &args);
+    s.lab.blank_disk("receiver.img");
+    s.receiver = s.lab.receiver("second", FIRST);
+    s.sender.wait_for("triton-kbs-front: serving").await;
+    s.receiver.wait_for("triton-kbs-front: serving").await;
+    s.net.live = establish::Live::new(s.lab.path("releases"), Some(s.sender.at)).unwrap();
+    assert_eq!(s.phase().await, Phase::Granted);
+    s.args.sender = s.sender.handoff;
+    s.args.receiver = Some(s.receiver.handoff);
+    s.moves().await;
+    s.sender.stop().await;
+    s.receiver.stop().await;
 }

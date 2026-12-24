@@ -22,8 +22,8 @@ pub const USAGE: &str = "\
 usage: triton-kbs-launch-test run --image DIR --certs FILE [--disk FILE] [--memory MIB]
                               [--host-port PORT] [--bind ADDR] [--handoff-port PORT]
                               [--qemu PATH]
-                              [--guest-vceks FILE] [--series LABEL] [--adopt FILE]
-                              [--receive] [--test-item NAME=FILE]...
+                              [--guest-vceks FILE] [--series LABEL] [--receive]
+                              [--test-item NAME=FILE]...
 --test-item passes FILE as the fw_cfg item opt/one.triton/test-NAME.
 INSECURE TEST LAUNCHER: QEMU TCG with no SEV-SNP. Never for production.";
 
@@ -61,7 +61,6 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
         &[
             ("image", true),
             ("disk", true),
-            ("adopt", true),
             ("receive", false),
             ("certs", true),
             ("memory", true),
@@ -124,7 +123,6 @@ pub async fn run(t: TestRun) -> Result<u8> {
         "{MARKER}: TCG, no SEV-SNP, certificate table {}",
         t.certs.display()
     ));
-    app::check_role(&t.role)?;
     let launch = app::image(&t.image)?;
     let raw = std::fs::read(&t.certs).map_err(|e| err!("read {}: {e}", t.certs.display()))?;
     CertTable::parse(&raw).map_err(|e| err!("{}: {e}", t.certs.display()))?;
@@ -205,14 +203,14 @@ mod tests {
         assert_eq!(t.opts.memory, 512);
         assert!(t.items.is_empty());
         let t = parse(&a(
-            "run --image /i --receive --certs /c --test-item mode=/m --test-item=build=/b",
+            "run --image /i --disk /d --receive --certs /c --test-item mode=/m --test-item=build=/b",
         ))
         .unwrap();
-        assert_eq!(t.role, Role::Receive);
+        assert!(t.role.receive);
         let items = [("mode", "/m"), ("build", "/b")].map(|(n, f)| (n.to_owned(), f.into()));
         assert_eq!(t.items, items);
         assert!(matches!(
-            parse(&a("run --image /i --receive --certs /c --test-item A=/m")),
+            parse(&a("run --image /i --disk /d --certs /c --test-item A=/m")),
             Err(Usage::Bad(_))
         ));
         assert!(matches!(

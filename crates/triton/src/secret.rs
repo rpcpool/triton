@@ -89,7 +89,7 @@ pub struct RmArgs {
 pub struct Session {
     pub owner: String,
     pub url: String,
-    /// The series label in the verified genesis record.
+    /// The series label in the pinned genesis doc.
     pub series: String,
     /// The genesis hash of the KBS identity.
     pub genesis: String,
