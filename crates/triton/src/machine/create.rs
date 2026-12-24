@@ -68,8 +68,10 @@ async fn local_pull(
     Ok(Some(kbs::mint_local_pull_at(client, origin).await?))
 }
 
-/// The registries for a machine.
+/// The registries for a machine, and where this computer keeps its files.
 struct Site {
+    /// The directory with one directory per machine.
+    machines: PathBuf,
     /// The machine registry, where an image must be under the owner's prefix.
     registry: String,
     /// The origin of the registry that the API issues pull tokens for.
@@ -83,6 +85,7 @@ impl Site {
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
         Ok(Self {
+            machines: store::root()?,
             registry,
             tokens: kbs::default_registry_origin()?,
         })
@@ -215,7 +218,7 @@ async fn run_in(
     // The Pod that genpolicy pins is the string that the customer accepted.
     let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
     let render::Rendered { init, pod_yaml } = rendered;
-    let dir = store::save(&store::root()?, &id, &init, &pod_yaml)?;
+    let dir = store::save(&site.machines, &id, &init, &pod_yaml)?;
 
     let machine = client
         .create(&CreateRequest {
@@ -276,29 +279,106 @@ mod tests {
     use crate::machine::accept::tests::Script;
     use crate::machine::api::mock;
 
-    #[test]
-    fn the_answer_must_carry_the_requested_name() {
-        let answer = |name: Option<&str>| -> Machine {
-            let mut m = serde_json::json!({
-                "id": "0123456789abcdef", "owner": "a", "status": "pending",
-                "init_data_sha256": "ab", "spec": {"image": "i", "vcpus": 1, "memory_mb": 512},
+    /// A stand-in for genpolicy that returns small init-data.
+    struct Fixed;
+
+    impl render::Render for Fixed {
+        async fn init_data(
+            &self,
+            pod: &str,
+            base: &str,
+            _: Option<&crate::machine::registry::GenpolicyAuth<'_>>,
+        ) -> anyhow::Result<render::Rendered> {
+            let encoded = crate::machine::initdata::encode(base);
+            Ok(render::Rendered {
+                init: crate::machine::initdata::check(&encoded)?,
+                pod_yaml: pod.to_owned(),
+            })
+        }
+    }
+
+    /// Runs a whole create against an API that answers with `name`, or without one.
+    /// Returns the result and the body that the API got.
+    async fn create_answered(
+        flags: &[&str],
+        name: Option<&'static str>,
+    ) -> (anyhow::Result<Created>, serde_json::Value) {
+        use axum::Json;
+        use axum::routing::{get, post};
+        use clap::Parser as _;
+        use serde_json::{Value, json};
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let (send, mut bodies) = tokio::sync::mpsc::unbounded_channel();
+        let create = move |Json(body): Json<Value>| async move {
+            let init = body["init_data"].as_str().unwrap();
+            let init = crate::machine::initdata::check(init).unwrap();
+            let mut machine = json!({
+                "id": body["id"], "owner": mock::OWNER, "status": "pending",
+                "init_data_sha256": init.host_data_hex(),
+                "spec": {"image": body["image"], "vcpus": 1, "memory_mb": 1024},
             });
             if let Some(name) = name {
-                m["name"] = name.into();
+                machine["name"] = name.into();
             }
-            serde_json::from_value(m).unwrap()
+            send.send(body).unwrap();
+            Json(machine)
         };
-        let check = |answered, wanted| {
-            check_answer(&answer(answered), "0123456789abcdef", wanted, "ab", "a")
+        let template = || async {
+            let served = template::tests::served();
+            Json(json!({"template": served.template, "placeholders": served.placeholders}))
         };
-        check(Some("web"), Some("web")).unwrap();
-        check(Some("m-0123456789abcdef"), None).unwrap();
-        check(None, None).unwrap();
-        // An API without machine names answers none.
+        let app = axum::Router::new()
+            .route("/v1/machines", post(create))
+            .route("/v1/pod-template", get(template))
+            .route(
+                "/v1/account",
+                get(|| async { Json(json!({"owner": mock::OWNER})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = crate::machine::config::Token::new("tok-1").unwrap();
+        let client = Client::new(&format!("http://{address}"), token).unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let site = Site {
+            machines: files.path().to_owned(),
+            registry: push::DEFAULT_REGISTRY.to_owned(),
+            tokens: kbs::default_registry_origin().unwrap(),
+        };
+        let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
+        let hash = served_hash();
+        let args = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
+        let cli = Cli::try_parse_from([&args, flags].concat()).unwrap();
+        let mut term = Script::default();
+        let created = run_in(&client, cli.args, &mut term, &Fixed, &site).await;
+        (created, bodies.try_recv().unwrap())
+    }
+
+    #[tokio::test]
+    async fn create_sends_the_name_and_checks_the_answer() {
+        let (created, body) = create_answered(&["--name", "web"], Some("web")).await;
+        assert_eq!(created.unwrap().machine.name, "web");
+        assert_eq!(body["name"], "web");
+
         for answered in [None, Some("db")] {
-            let err = check(answered, Some("web")).unwrap_err().to_string();
-            assert!(err.contains("machine 0123456789abcdef"), "{err}");
+            let (created, body) = create_answered(&["--name", "web"], answered).await;
+            let id = body["id"].as_str().unwrap();
+            let err = created.err().expect("another name").to_string();
+            assert!(err.contains(&format!("machine {id} ")), "{err}");
             assert!(err.ends_with("want \"web\"; delete it"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_without_a_name_takes_the_name_of_the_api() {
+        for answered in [None, Some("m-0123456789abcdef")] {
+            let (created, body) = create_answered(&[], answered).await;
+            assert_eq!(created.unwrap().machine.name, answered.unwrap_or_default());
+            assert_eq!(body.get("name"), None);
         }
     }
 
@@ -404,6 +484,7 @@ mod tests {
     #[tokio::test]
     async fn plan_of_a_pinned_owned_image_only_reads_the_machine_api() {
         let site = Site {
+            machines: PathBuf::new(),
             registry: push::DEFAULT_REGISTRY.to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
         };
@@ -472,6 +553,7 @@ mod tests {
                 memory_mb: 1024,
             },
             &Site {
+                machines: PathBuf::new(),
                 registry: push::DEFAULT_REGISTRY.to_owned(),
                 tokens: kbs::default_registry_origin().unwrap(),
             },
@@ -560,6 +642,7 @@ mod tests {
         let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
         let cli = Cli::try_parse_from(flags).unwrap();
         let site = Site {
+            machines: PathBuf::new(),
             registry: host.clone(),
             tokens: reqwest::Url::parse(&format!("http://{host}")).unwrap(),
         };
@@ -653,6 +736,7 @@ mod tests {
         let genpolicy = Recorder::default();
         let mut term = Script::default();
         let site = Site {
+            machines: PathBuf::new(),
             registry: "registry.example".to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
         };
