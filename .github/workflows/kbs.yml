@@ -216,6 +216,8 @@ jobs:
           grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_refuses_a_change_before_it_changes_anything ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_usage_follows_each_change ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_a_stuck_usage_count_blocks_no_change ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_usage_beside_changes_keeps_the_other_totals ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_usage_opens_no_value_and_gives_no_partial_total ... ok' local-fs-tests.log
 
       - name: Run the SNP claims test

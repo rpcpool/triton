@@ -129,8 +129,8 @@ impl Trustee {
         filter.finish()
     }
 
-    /// One page of at most `limit` owners after `after`. Trustee adds up the stored files in one
-    /// step, so this process sees no name and no value.
+    /// One page of at most `limit` owners after `after`. Trustee adds up the stored files, so this
+    /// process sees no name and no value.
     pub async fn usage(&self, after: &str, limit: usize, now: i64) -> Result<Usage, StoreError> {
         // One entry more than the page tells if another page follows.
         let path = format!("/kbs/v0/resource?usage={}&after={after}", limit + 1);
