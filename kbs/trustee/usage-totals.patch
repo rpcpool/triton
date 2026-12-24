@@ -50,7 +50,7 @@ index cc94926..20842d4 100644
  
  #[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq)]
 diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
-index 8d36d62..3fce7ae 100644
+index 8b5377a..62689f9 100644
 --- a/deps/key-value-storage/src/local_fs/mod.rs
 +++ b/deps/key-value-storage/src/local_fs/mod.rs
 @@ -7,23 +7,24 @@
@@ -103,11 +103,11 @@ index 8d36d62..3fce7ae 100644
          })
      }
  
-@@ -152,6 +156,56 @@ impl LocalFs {
+@@ -156,6 +160,55 @@ impl LocalFs {
      }
  }
  
-+/// The time that one usage count may take.
++/// The time that one usage count may take, with its wait for a change that runs.
 +const USAGE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 +
 +/// Adds up the directory entries and the file lengths. It opens no value file.
@@ -116,13 +116,13 @@ index 8d36d62..3fce7ae 100644
 +    expiries: &HashMap<String, u64>,
 +    after: &str,
 +    limit: usize,
-+    time: std::time::Duration,
++    deadline: std::time::Instant,
 +) -> anyhow::Result<Vec<Usage>> {
-+    let start = std::time::Instant::now();
 +    let now = now_millis();
 +    let mut sums: BTreeMap<String, (u64, u64)> = BTreeMap::new();
 +    let in_time = || {
-+        anyhow::ensure!(start.elapsed() < time, "the usage count takes too long");
++        let now = std::time::Instant::now();
++        anyhow::ensure!(now < deadline, "the usage count takes too long");
 +        Ok(())
 +    };
 +    for entry in fs::read_dir(dir)? {
@@ -138,18 +138,17 @@ index 8d36d62..3fce7ae 100644
 +        if name <= after || expiries.get(&key).is_some_and(|at| *at <= now) {
 +            continue;
 +        }
-+        let meta = entry.metadata()?;
-+        anyhow::ensure!(meta.is_file(), "an entry is not a file");
++        anyhow::ensure!(entry.file_type()?.is_file(), "an entry is not a file");
 +        if !sums.contains_key(name) {
 +            sums.insert(name.to_owned(), (0, 0));
 +            if sums.len() > limit {
 +                sums.pop_last();
 +            }
 +        }
-+        // A name past the last one of the answer has no entry.
++        // A name past the last one of the answer has no entry, and its length does not matter.
 +        if let Some((keys, bytes)) = sums.get_mut(name) {
 +            *keys += 1;
-+            *bytes += meta.len();
++            *bytes += entry.metadata()?.len();
 +        }
 +    }
 +    in_time()?;
@@ -160,7 +159,7 @@ index 8d36d62..3fce7ae 100644
  async fn remove_if_exists(path: &Path) -> anyhow::Result<()> {
      match tokio::fs::remove_file(path).await {
          Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-@@ -308,6 +362,28 @@ impl KeyValueStorage for LocalFs {
+@@ -312,6 +365,31 @@ impl KeyValueStorage for LocalFs {
          Ok(keys)
      }
  
@@ -172,13 +171,16 @@ index 8d36d62..3fce7ae 100644
 +            KeyValueStorageError::Unavailable { reason }
 +        })?;
 +        // No value changes during the count.
-+        let guard = self.lock.clone().read_owned().await;
++        let deadline = std::time::Instant::now() + USAGE_TIME;
++        let guard = tokio::time::timeout_at(deadline.into(), self.lock.clone().read_owned())
++            .await
++            .map_err(|e| failed(e.into()))?;
 +        let expiries = self.load_expiries().await.map_err(failed)?;
 +        let (dir, after) = (self.dir_path.clone(), after.to_owned());
 +        let count = move || {
 +            // The job keeps both locks to its end, also when its caller goes away.
 +            let _locks = (counting, guard);
-+            count_usage(&dir, &expiries, &after, limit, USAGE_TIME)
++            count_usage(&dir, &expiries, &after, limit, deadline)
 +        };
 +        tokio::task::spawn_blocking(count)
 +            .await
@@ -189,7 +191,7 @@ index 8d36d62..3fce7ae 100644
      #[instrument(skip_all, name = "LocalFs::delete", fields(key = key))]
      async fn delete(&self, key: &str) -> Result<Option<Vec<u8>>> {
          if !is_valid_file_key(key) {
-@@ -663,6 +739,82 @@ mod tests {
+@@ -672,6 +750,88 @@ mod tests {
          assert_eq!(local_fs.get("key").await.unwrap(), Some(b"value".to_vec()));
      }
  
@@ -260,9 +262,15 @@ index 8d36d62..3fce7ae 100644
 +            Err(KeyValueStorageError::Unavailable { .. })
 +        ));
 +        drop(running);
++        // The wait for a change that runs is part of the time of the count.
++        let change = local_fs.lock.write().await;
++        tokio::time::pause();
++        assert!(local_fs.usage("", 9).await.is_err());
++        tokio::time::resume();
++        drop(change);
 +        // An entry that is no value file, and a count past its time, fail the count.
 +        let (dir, none) = (&local_fs.dir_path, HashMap::new());
-+        assert!(count_usage(dir, &none, "", 9, std::time::Duration::ZERO).is_err());
++        assert!(count_usage(dir, &none, "", 9, std::time::Instant::now()).is_err());
 +        fs::create_dir(local_fs.file_path("b/secret/x")).unwrap();
 +        assert!(local_fs.usage("", 9).await.is_err());
 +        fs::remove_dir_all(dir).unwrap();

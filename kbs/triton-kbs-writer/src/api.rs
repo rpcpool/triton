@@ -161,6 +161,8 @@ pub struct App {
     pub clock: fn() -> i64,
     /// One permit for each put or delete that runs.
     changes: Arc<Semaphore>,
+    /// The one usage count that runs holds its permit.
+    counts: Arc<Semaphore>,
 }
 
 impl App {
@@ -171,6 +173,7 @@ impl App {
             trustee,
             clock,
             changes: Arc::new(Semaphore::new(MAX_CHANGES)),
+            counts: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -385,7 +388,7 @@ async fn list(
     }
 }
 
-/// The usage of every account, as Trustee counts it. Trustee runs one count at a time.
+/// The usage of every account, as Trustee counts it. One count runs at a time.
 async fn usage(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
@@ -404,8 +407,14 @@ async fn usage(
             return s.into_response();
         }
     };
+    let Ok(permit) = app.counts.clone().try_acquire_owned() else {
+        let s = StatusCode::SERVICE_UNAVAILABLE;
+        let why: &dyn std::fmt::Display = &"a usage count runs";
+        audit("usage", "-", None, 0, &ticket.jti, Some(why), s);
+        return s.into_response();
+    };
     let after = after.to_owned();
-    to_the_end(None, async move {
+    to_the_end(permit, async move {
         match app.trustee.usage(&after, MAX_USAGE, (app.clock)()).await {
             Ok(page) => {
                 let (n, s) = (page.accounts.len(), StatusCode::OK);
@@ -476,7 +485,7 @@ async fn store(
         return status.into_response();
     }
     let size = value.len();
-    to_the_end(Some(permit), async move {
+    to_the_end(permit, async move {
         // Trustee stores or replaces the value and answers after it is on the disk.
         let (status, error): (_, Option<Failure>) =
             match app.trustee.put(&resource, value, (app.clock)()).await {
@@ -514,7 +523,7 @@ async fn remove(
     let Some(permit) = admit(&app) else {
         return busy(op, &resource, &ticket.jti);
     };
-    to_the_end(Some(permit), async move {
+    to_the_end(permit, async move {
         // Trustee answers a delete of a missing name as it answers one of a stored name.
         let (status, error): (_, Option<Failure>) =
             match app.trustee.delete(&resource, (app.clock)()).await {
@@ -554,7 +563,7 @@ fn failed(e: &StoreError) -> StatusCode {
 /// Runs the Trustee call of a request in its own task, so it ends and logs its line even when its
 /// client goes away. The task holds `permit` until it ends.
 async fn to_the_end(
-    permit: Option<OwnedSemaphorePermit>,
+    permit: OwnedSemaphorePermit,
     call: impl Future<Output = Response> + Send + 'static,
 ) -> Response {
     let rid = REQUEST_ID

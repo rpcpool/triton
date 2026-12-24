@@ -1556,6 +1556,26 @@ async fn a_second_count_gets_503() {
     assert_eq!((a.status, a.body.as_str()), (503, ""));
 }
 
+/// The writer has one count open at Trustee, also when the client of that count went away.
+#[tokio::test]
+async fn a_count_beside_another_one_never_reaches_trustee() {
+    let h = harness().await;
+    h.fake().usage_holds = true;
+    let writer = h.writer;
+    let first = tokio::spawn(async move { usage_at(writer, "").await });
+    let wait = || tokio::time::sleep(std::time::Duration::from_millis(200));
+    wait().await;
+    first.abort();
+    wait().await;
+    let limit = std::time::Duration::from_secs(5);
+    let second = tokio::time::timeout(limit, usage_at(writer, "")).await;
+    assert_eq!(second.expect("the second count waits").status, 503);
+    h.fake().usage_holds = false;
+    wait().await;
+    assert_eq!(h.fake().calls.len(), 1, "the second count reached Trustee");
+    assert_eq!(usage_at(writer, "").await.status, 200);
+}
+
 /// A count runs to its end and its audit line when the client goes away.
 #[tokio::test]
 async fn a_dropped_count_still_ends() {

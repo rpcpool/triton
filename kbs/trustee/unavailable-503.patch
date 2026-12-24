@@ -25,7 +25,7 @@ index 8d1459e..f95d408 100644
      InitializeBackendFailed {
          #[source]
 diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
-index 66f29ae..8d36d62 100644
+index 66f29ae..8b5377a 100644
 --- a/deps/key-value-storage/src/local_fs/mod.rs
 +++ b/deps/key-value-storage/src/local_fs/mod.rs
 @@ -15,7 +15,10 @@ use std::{
@@ -50,7 +50,7 @@ index 66f29ae..8d36d62 100644
  /// Default directory path for the local file system.
  const DEFAULT_DIR_PATH: &str = "/opt/confidential-containers/storage/local_fs";
  
-@@ -76,6 +82,26 @@ impl LocalFs {
+@@ -76,6 +82,30 @@ impl LocalFs {
          self.dir_path.join(key.replace('/', "\\x2F"))
      }
  
@@ -63,21 +63,25 @@ index 66f29ae..8d36d62 100644
 +    /// Proves the write access before a change touches anything.
 +    async fn prove_write(&self) -> Result<()> {
 +        let tmp = self.dir_path.join(VALUE_TMP);
-+        if let Err(e) = tokio::fs::File::create(&tmp).await
-+            && e.kind() == ErrorKind::PermissionDenied
-+        {
-+            let reason = "no write access";
-+            return Err(KeyValueStorageError::Unavailable { reason });
++        // The removal matters: the file can be there and open for writing in a closed directory.
++        let probe = async {
++            tokio::fs::File::create(&tmp).await?;
++            tokio::fs::remove_file(&tmp).await
++        };
++        match probe.await {
++            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
++                let reason = "no write access";
++                Err(KeyValueStorageError::Unavailable { reason })
++            }
++            // Any other error comes back from the change itself.
++            _ => Ok(()),
 +        }
-+        // Any other error comes back from the change itself.
-+        let _ = remove_if_exists(&tmp).await;
-+        Ok(())
 +    }
 +
      async fn load_expiries(&self) -> anyhow::Result<HashMap<String, u64>> {
          match tokio::fs::read(self.dir_path.join(EXPIRY_INDEX)).await {
              Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-@@ -166,7 +192,7 @@ impl KeyValueStorage for LocalFs {
+@@ -166,7 +196,7 @@ impl KeyValueStorage for LocalFs {
              key: key.to_string(),
          };
  
@@ -86,7 +90,7 @@ index 66f29ae..8d36d62 100644
          let mut expiries = self.load_expiries().await.map_err(set_failed)?;
          let now = now_millis();
          let expired: Vec<String> = expiries
-@@ -174,6 +200,11 @@ impl KeyValueStorage for LocalFs {
+@@ -174,6 +204,11 @@ impl KeyValueStorage for LocalFs {
              .filter(|(_, at)| **at <= now)
              .map(|(expired_key, _)| expired_key.clone())
              .collect();
@@ -98,7 +102,7 @@ index 66f29ae..8d36d62 100644
          for expired_key in &expired {
              remove_if_exists(&self.file_path(expired_key))
                  .await
-@@ -287,7 +318,8 @@ impl KeyValueStorage for LocalFs {
+@@ -287,7 +322,8 @@ impl KeyValueStorage for LocalFs {
              key: key.to_string(),
          };
  
@@ -108,7 +112,7 @@ index 66f29ae..8d36d62 100644
          let file_path = self.file_path(key);
          let mut expiries = self.load_expiries().await.map_err(delete_failed)?;
          let expires_at = expiries.remove(key);
-@@ -555,6 +587,53 @@ mod tests {
+@@ -555,6 +591,58 @@ mod tests {
          assert_eq!(local_fs.list().await.unwrap(), Vec::<String>::new());
      }
  
@@ -147,6 +151,11 @@ index 66f29ae..8d36d62 100644
 +        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
 +        // A privileged user writes anyway.
 +        if fs::write(dir.join("#probe"), b"").is_err() {
++            refused("no write access").await;
++            // A crash left a file that can still be opened for writing.
++            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
++            fs::write(dir.join(VALUE_TMP), b"half").unwrap();
++            fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
 +            refused("no write access").await;
 +            // A start sets each default policy that is not there yet.
 +            let keep = SetParameters::default();
