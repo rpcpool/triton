@@ -131,7 +131,7 @@ fn approval_key(path: &Option<PathBuf>) -> anyhow::Result<VerifyingKey> {
 
 /// The approval key of `descriptor`.
 fn key_of(descriptor: &triton_attest::authority::Descriptor) -> anyhow::Result<VerifyingKey> {
-    let Some(key) = descriptor.approval_key()? else {
+    let Some(key) = &descriptor.approval_key else {
         bail!("this triton build names no approval key; pass --public-key");
     };
     Ok(key.key()?)

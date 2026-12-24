@@ -1,6 +1,6 @@
 //! The approval key of this build's handoff authority. `approval-key.json` beside this file is
 //! the one place that sets it, and the build reads no other source. A file with an empty key
-//! makes a pipeline-only build: its sender refuses every upgrade handoff.
+//! makes a build without one: its sender refuses every upgrade handoff.
 
 #[cfg(not(feature = "insecure-test-authority"))]
 const FILE: &str = include_str!("approval-key.json");
@@ -116,7 +116,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_key_is_a_pipeline_only_build() {
+    fn an_empty_key_is_a_build_without_a_key() {
         assert_eq!(parse(r#"{"kid":"","spki":""}"#), Ok(None));
         assert_eq!(parse("{\"kid\":\"\",\"spki\":\"\"}\n"), Ok(None));
     }
@@ -131,7 +131,7 @@ mod tests {
         assert!(parse(file("A.z_0-9:v2", SPKI)).is_ok());
     }
 
-    /// Nothing malformed reads as a pipeline-only build: each of these stops the build.
+    /// Nothing malformed reads as a build without a key: each of these stops the build.
     #[test]
     fn a_malformed_file_is_an_error() {
         let long = "a".repeat(65);
@@ -172,7 +172,8 @@ mod tests {
         }
     }
 
-    /// The committed file holds a P-384 key, and it is the key of this build.
+    /// The committed file must hold a P-384 key. The release build runs this test, so no release
+    /// goes out without a key.
     #[test]
     fn the_committed_file_is_the_key_of_this_build() {
         // The header constant is the DER header of a P-384 key with an uncompressed point.
@@ -183,13 +184,9 @@ mod tests {
             "3076301006072a8648ce3d020106052b8104002203620004"
         );
         assert_eq!(parse(FILE), Ok(APPROVAL_KEY));
-        assert!(parse(include_str!("approval-key.json")).is_ok());
-        let Some((kid, spki)) = APPROVAL_KEY else {
-            return;
-        };
-        let descriptor = crate::authority::descriptor_with(Some((kid, spki)));
-        let key = descriptor.approval_key().unwrap().unwrap();
-        key.key().unwrap();
-        assert_eq!(key.key_id, kid);
+        let committed = parse(include_str!("approval-key.json")).unwrap();
+        assert!(committed.is_some(), "approval-key.json holds no key");
+        let descriptor = crate::authority::descriptor_with(committed);
+        descriptor.approval_key.unwrap().key().unwrap();
     }
 }

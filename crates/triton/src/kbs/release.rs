@@ -15,9 +15,9 @@ use triton_attest::{Allowlist, AllowlistEntry};
 use triton_release::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer, TrustedRoot};
 
 /// The repository whose `kbs-release.yml` workflow signs KBS releases.
-pub const REPOSITORY: &str = triton_attest::authority::REPOSITORY;
+pub const REPOSITORY: &str = "rpcpool/triton";
 /// GitHub's numeric ID of [`REPOSITORY`].
-pub const REPOSITORY_ID: &str = triton_attest::authority::REPOSITORY_ID;
+pub const REPOSITORY_ID: &str = "1482033464";
 /// The release assets that `fetch-release` saves and every check reads.
 pub const ASSETS: [&str; 3] = [
     "SHA256SUMS",
@@ -297,43 +297,6 @@ mod tests {
         assert_eq!(
             signer(TAG).san(),
             "https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/kbs-v0.1.0"
-        );
-    }
-
-    #[test]
-    fn the_handoff_authority_descriptor_names_this_release_policy() {
-        use triton_attest::authority::{self, Authority};
-        // The descriptor is recomputed here from the files and constants that the checks use.
-        let workflow = include_str!("../../../../.github/workflows/kbs-release.yml");
-        let pipeline = authority::pipeline();
-        assert_eq!(
-            pipeline.trusted_root_sha256,
-            hex::encode(sigstore::trusted_root_sha256())
-        );
-        assert!(workflow.contains(&format!("re='{}'\n", pipeline.tag_pattern)));
-        assert_eq!(pipeline.issuer, GITHUB_ACTIONS_ISSUER);
-        assert_eq!(pipeline.identity(TAG), signer(TAG).san());
-        assert_eq!(pipeline.repository_id, signer(TAG).repository_id);
-        assert_eq!(
-            pipeline.workflow,
-            format!(".github/workflows/{}", signer(TAG).workflow)
-        );
-        let descriptor = authority::descriptor();
-        assert_eq!(
-            descriptor.require[0],
-            Authority::SigstoreGithubRelease(pipeline)
-        );
-        // An approval key adds one entry. Without it the sender refuses every upgrade.
-        assert_eq!(
-            descriptor.require.len(),
-            1 + usize::from(authority::APPROVAL_KEY.is_some())
-        );
-        // The test genesis record carries the hash of this descriptor.
-        let record =
-            triton_attest::GenesisRecord::from_json(super::super::verify::tests::GENESIS).unwrap();
-        assert_eq!(
-            record.doc.handoff_authority,
-            hex::encode(descriptor.hash().unwrap())
         );
     }
 

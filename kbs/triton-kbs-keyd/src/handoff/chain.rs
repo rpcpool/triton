@@ -19,10 +19,10 @@ fn bad<T>(m: impl Into<String>) -> Result<T> {
 }
 
 /// Who approves the upgrades in a chain: the handoff authority of the genesis build, as the
-/// genesis doc names it, and the descriptors that this build knows.
+/// genesis doc names it. This build knows its `own` descriptor and no other.
 pub struct Approvers {
     pub genesis: String,
-    pub known: Vec<Descriptor>,
+    pub own: Descriptor,
 }
 
 impl Approvers {
@@ -30,28 +30,15 @@ impl Approvers {
     pub fn of(doc: &triton_attest::GenesisDoc, build: &super::Build) -> Self {
         Self {
             genesis: doc.handoff_authority.clone(),
-            known: build.known.clone(),
+            own: build.descriptor.clone(),
         }
     }
 
     /// Checks the approval of the entry in `link` under the authority `authority`.
     fn check(&self, i: usize, link: &Link, authority: &str) -> Result<()> {
-        let fail = |m: &str| bad(format!("record {i}: {m}"));
-        let mut known = None;
-        for d in &self.known {
-            if hex::encode(d.hash()?) == authority {
-                known = Some(d);
-            }
-        }
-        let Some(descriptor) = known else {
-            return fail("the sender's handoff authority is unknown to this build");
-        };
-        let Some(key) = descriptor.approval_key()? else {
-            return fail("the sender's handoff authority has no approval key");
-        };
         let entry = SuccessorEntry::from_canonical_json(&link.entry)?;
-        entry
-            .verify_approval(&key.key()?, &link.approval)
+        let key = self.own.successor_key(authority, "build");
+        key.and_then(|key| entry.verify_approval(&key, &link.approval))
             .map_err(|e| Error::Handoff(format!("record {i}: {e}")))
     }
 }

@@ -446,7 +446,7 @@ pub struct Checked {
     /// The hash of the handoff authority descriptor in the genesis doc: the authority at
     /// generation 0. Each live leaf names the authority of the build that serves now.
     pub handoff_authority: String,
-    /// Whether that hash is the descriptor of this CLI build: the release workflow alone.
+    /// Whether that hash is the descriptor of this CLI build, which names its approval key.
     pub handoff_authority_known: bool,
     pub product: String,
     pub chip_id: String,
@@ -517,7 +517,7 @@ pub(super) fn check(
     kds_vcek: Option<&[u8]>,
     policy: &Policy<'_>,
     roots: &Roots,
-    known: &[Descriptor],
+    own: &Descriptor,
     advance: &mut impl FnMut(Stage),
 ) -> anyhow::Result<Checked> {
     advance(Stage::Genesis);
@@ -551,9 +551,8 @@ pub(super) fn check(
             .context("verify the genesis record")?,
     }
     advance(Stage::HandoffChain);
-    let own = triton_attest::authority::descriptor();
     let own_authority = hex::encode(own.hash()?);
-    let (end, covered) = walk(session, &record.doc, &genesis, known, policy, roots)
+    let (end, covered) = walk(session, &record.doc, &genesis, own, policy, roots)
         .context("verify the handoff chain from genesis")?;
     history.extend(covered);
     let marks = Marks::of(&session.handoffs)?;
@@ -767,14 +766,14 @@ fn check_live(end: &End, marks: &Marks, v: &Verified, binding: &BindingDoc) -> a
     marks.open_grants(binding)
 }
 
-/// Walks the chain from the verified genesis. `authorities` are the descriptors that this
-/// build knows: an upgrade that another one approved fails. The chain must hold the checkpoint
+/// Walks the chain from the verified genesis. `authority` is the descriptor of this build:
+/// an upgrade that another one approved fails. The chain must hold the checkpoint
 /// of `policy`. Also returns the reports that it covers.
 pub(super) fn walk(
     session: &Session,
     doc: &GenesisDoc,
     genesis: &Verified,
-    authorities: &[Descriptor],
+    authority: &Descriptor,
     policy: &Policy<'_>,
     roots: &Roots,
 ) -> anyhow::Result<(End, Vec<Past>)> {
@@ -806,7 +805,7 @@ pub(super) fn walk(
         genesis_chip,
         genesis_policy: genesis.policy,
         roots,
-        authorities,
+        authority,
         release: &release,
         holder: &holder,
     }
@@ -938,11 +937,12 @@ fn live_leaf(
     }
 }
 
-fn authority_label(known: bool) -> &'static str {
-    if known {
-        "the release workflow"
-    } else {
-        "unknown to this triton build"
+/// Who approves the successors of a build. `known` tells that it has the authority of this one.
+fn authority_label(known: bool) -> String {
+    match triton_attest::authority::APPROVAL_KEY {
+        _ if !known => "unknown to this triton build".into(),
+        Some((key_id, _)) => format!("the approval key {key_id}"),
+        None => "no approval key".into(),
     }
 }
 
@@ -1214,7 +1214,7 @@ pub(crate) mod tests {
     const RELEASE: &str = "kbs-v0.1.0";
     pub(crate) const NONCE: [u8; 32] = [0x5a; 32];
 
-    /// [`super::check`] with the authorities of this build.
+    /// [`super::check`] with the authority of this build.
     fn check(
         session: &Session,
         kds_vcek: Option<&[u8]>,
@@ -1222,8 +1222,8 @@ pub(crate) mod tests {
         roots: &Roots,
         advance: &mut impl FnMut(Stage),
     ) -> anyhow::Result<Checked> {
-        let known = triton_attest::authority::known()?;
-        super::check(session, kds_vcek, policy, roots, &known, advance)
+        let own = triton_attest::authority::descriptor();
+        super::check(session, kds_vcek, policy, roots, &own, advance)
     }
 
     /// Set in the child process of the proxy test to the address for `at`, or to `none`.
@@ -1407,6 +1407,13 @@ pub(crate) mod tests {
         serde_json::to_vec(&v).unwrap()
     }
 
+    /// What the output calls the authority of this build, which can lack a key in a local build.
+    fn own_label() -> String {
+        triton_attest::authority::APPROVAL_KEY.map_or("no approval key".into(), |(key_id, _)| {
+            format!("the approval key {key_id}")
+        })
+    }
+
     #[test]
     fn a_good_record_leaf_and_evidence_verify() {
         let c = run_check(GENESIS, &[LEAF], &good_releases()).unwrap();
@@ -1425,10 +1432,11 @@ pub(crate) mod tests {
         assert_eq!(c.evidence_release, RELEASE);
         assert_eq!(c.nonce, hex::encode(NONCE));
         let text = render(&c);
+        let key = own_label();
         assert!(text.contains(&format!("genesis      {}\n", c.genesis)));
         assert!(text.contains("fresh for nonce"));
         assert!(text.contains(&format!(
-            "authority    {} at genesis (the release workflow)\n",
+            "authority    {} at genesis ({key})\n",
             c.handoff_authority
         )));
         // At generation 0 the live authority is the genesis authority.
@@ -1436,7 +1444,7 @@ pub(crate) mod tests {
         assert!(c.live[0].handoff_authority_known);
         assert!(!c.live[0].handoff_authority_rotated);
         assert!(text.contains(&format!(
-            "authority    {} live (the release workflow): the genesis authority, verified through the handoff chain\n",
+            "authority    {} live ({key}): the genesis authority, verified through the handoff chain\n",
             c.handoff_authority
         )));
         assert!(text.contains(&format!(
@@ -1488,9 +1496,8 @@ pub(crate) mod tests {
         assert!(!live.handoff_authority_known);
         c.live = vec![live];
         let text = render(&c);
-        assert!(text.contains(&format!(
-            "authority    {own} at genesis (the release workflow)\n"
-        )));
+        let key = own_label();
+        assert!(text.contains(&format!("authority    {own} at genesis ({key})\n")));
         assert!(text.contains(&format!(
             "authority    {other} live (unknown to this triton build): rotated since genesis, verified through the handoff chain\n"
         )));

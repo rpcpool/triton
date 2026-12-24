@@ -51,8 +51,6 @@ const PREDECESSORS_JSON: &str = include_str!("../../handoff/predecessors.json");
 pub struct Build {
     pub release: String,
     pub descriptor: Descriptor,
-    /// The authorities whose approvals this build checks in a chain.
-    pub known: Vec<Descriptor>,
     pub floors: Vec<(Product, Tcb)>,
     pub predecessors: Vec<[u8; 48]>,
 }
@@ -65,7 +63,6 @@ impl Build {
         Ok(Self {
             release: release.to_owned(),
             descriptor,
-            known: triton_attest::authority::known()?,
             floors: triton_attest::tcb::FLOORS.to_vec(),
             predecessors: Predecessors::parse(PREDECESSORS_JSON)?.measurements(),
         })
@@ -734,7 +731,7 @@ impl Sender {
         if *accepted {
             return denied("the receiver holds the identity");
         }
-        let Some(key) = self.build.descriptor.approval_key().map_err(deny)? else {
+        let Some(key) = &self.build.descriptor.approval_key else {
             return denied("this build has no approval key");
         };
         let void = Void::from_canonical_json(statement).map_err(deny)?;
@@ -766,7 +763,7 @@ impl Sender {
         min_tcb: Tcb,
     ) -> std::result::Result<Accept, Refused> {
         // A build without an approval key authorises no successor at all.
-        let Some(approval_key) = self.build.descriptor.approval_key().map_err(deny)? else {
+        let Some(approval_key) = &self.build.descriptor.approval_key else {
             return denied("this build has no approval key and grants only to its own build");
         };
         let entry = SuccessorEntry::from_canonical_json(&request.entry).map_err(deny)?;

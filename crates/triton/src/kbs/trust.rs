@@ -273,7 +273,7 @@ impl Key {
     /// The key of a key ID and an unpadded base64url SubjectPublicKeyInfo. None gives none.
     pub fn of(approval_key: Option<(&str, &str)>) -> anyhow::Result<Option<Self>> {
         let descriptor = triton_attest::authority::descriptor_with(approval_key);
-        match descriptor.approval_key()? {
+        match descriptor.approval_key {
             Some(k) => Ok(Some(Self {
                 id: k.key_id.clone(),
                 key: k.key()?,
