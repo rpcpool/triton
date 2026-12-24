@@ -179,22 +179,18 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
     };
     let evidence = Request::Evidence { nonce: [0x5c; 32] }.encode(1);
     expect("evidence before a leaf", &evidence, Refusal::NoLeaf)?;
-    // The key holder of this channel has no sender: both handoff requests get a refusal.
-    expect(
-        "handoff nonce",
-        &Request::HandoffNonce.encode(2),
-        Refusal::Unsupported,
-    )?;
-    let grant = Request::Grant(Box::new(triton_kbs_ipc::Grant {
-        offer: vec![0x41; 512],
+    // The key holder of this channel has no sender: a handoff request gets a refusal.
+    let offer = triton_kbs_ipc::Offer {
+        data: [0x41; triton_kbs_ipc::DIGEST_LEN],
+        key: [0x41; triton_kbs_ipc::PUBLIC_KEY_LEN],
         report: vec![0; triton_kbs_ipc::MAX_REPORT],
         vcek: vec![0x30; 64],
-        ..Default::default()
-    }));
+    };
+    let grant = Request::Grant(Box::new((offer, Default::default())));
     expect("grant", &grant.encode(3), Refusal::Unsupported)?;
     match ask(&channel, &Request::Documents.encode(4))? {
         Response::Documents { genesis } => {
-            triton_attest::GenesisRecord::from_json(&genesis).map_err(|e| e.to_string())?;
+            triton_attest::GenesisDoc::from_canonical_json(&genesis).map_err(|e| e.to_string())?;
         }
         other => return Err(format!("documents: {other:?}")),
     }

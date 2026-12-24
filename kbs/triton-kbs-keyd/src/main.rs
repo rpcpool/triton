@@ -101,7 +101,7 @@ fn serve(
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     use std::sync::Arc;
 
-    use triton_kbs_keyd::boot::{self, Blank, BootMode, Header, Origin};
+    use triton_kbs_keyd::boot::{self, Blank, BootMode, Header};
     use triton_kbs_keyd::disk::Storage as _;
     use triton_kbs_keyd::endorse::{self, Endorsed};
     use triton_kbs_keyd::seal::Role;
@@ -142,7 +142,7 @@ fn serve(
     }
     let me = boot::identity(reports.as_ref())?;
     // The product comes from the VCEK that chains to a pinned ASK.
-    let min_tcb = config::min_seal_tcb(reports.product(), me.cpu);
+    let min_tcb = triton_attest::tcb::floor(reports.product());
     if matches!(header, Header::Blank) && mode != BootMode::Receive {
         boot::check_genesis_tag(config::RELEASE, mode == BootMode::GenesisPrerelease)?;
     }
@@ -165,8 +165,8 @@ fn serve(
         "triton-kbs-keyd: {} {contents:?}: {origin:?}",
         config::RELEASE
     );
-    let build = handoff::Build::compiled(config::RELEASE)?;
-    // Each sealed change unseals the contents again. No part of the key holder keeps a copy of TMK.
+    let rules = handoff::Rules::compiled(roots.clone())?;
+    // Each change of the role unseals the contents again. No part of the key holder keeps a copy of TMK.
     let sealed = Arc::new(handoff::OnDisk {
         disk: disk.clone(),
         psp: guest.clone(),
@@ -175,83 +175,36 @@ fn serve(
         on_unknown: |e| fatal::power_off(e),
     });
     let role = contents.role;
-    let state = match &role {
+    let tmk = match &role {
         Role::Receiving(key) => {
-            let station = handoff::receive::Station::start(
-                build,
-                key.clone(),
-                sealed,
-                reports,
-                roots,
-                series,
-            )?;
+            let station =
+                handoff::receive::Station::start(rules, key.clone(), sealed, reports, series)?;
             confine::lock_dev(mounts::data_device(config::DATA_DEVICE)?)?;
             let names = config::receive_names()?;
             return Err(handoff::receive::serve(runtime, services, station, &names));
         }
-        Role::Holding(state) | Role::Granted { state, .. } => state,
+        Role::Holding(tmk) | Role::Granted(tmk) => tmk,
     };
 
     let dir = disk.state_dir();
-    if origin == Origin::Genesis {
-        let label = boot::pending_series(dir)?;
-        let path = boot::write_genesis_record(
-            dir,
-            &state.tmk,
-            config::RELEASE,
-            &label,
-            reports.as_ref(),
-            &roots,
-        )?;
-        console!("triton-kbs-keyd: wrote {}", path.display());
-    }
-    let record = boot::load_genesis_record(dir, &state.tmk)?;
-    boot::check_authority(&record.doc, state.generation)?;
-    boot::check_series(&record.doc, series.as_deref())?;
-    // The leaf names and the ticket audience come from the record, never from the host.
-    let names = config::server_names(&record.doc.series)?;
+    let genesis = boot::load_genesis(dir, tmk)?;
+    boot::check_series(&genesis, series.as_deref())?;
+    // The leaf names and the ticket audience come from the genesis doc, never from the host.
+    let names = config::server_names(&genesis.series)?;
     let services = supervise::name_audience(services, names.audience()?);
-    console!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
-    console!("triton-kbs-keyd: series {}", record.doc.series);
-    let chain_doc = handoff::chain::load_chain(
-        dir,
-        &record.hash()?,
-        state,
-        &roots,
-        &handoff::chain::Approvers::of(&record.doc, &build),
-    )?;
+    console!("triton-kbs-keyd: genesis {}", hex::encode(genesis.hash()?));
+    console!("triton-kbs-keyd: series {}", genesis.series);
     if matches!(role, Role::Holding(_)) {
         // What an accepted handoff left behind.
         handoff::stream::clear(dir)?;
     }
-    console!(
-        "triton-kbs-keyd: generation {} with {} grants",
-        state.generation,
-        state.grants
-    );
-    let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
+    let keys = keys::DerivedKeys::derive(tmk);
     // A disk that gave the identity away serves reads and takes no write.
-    let switch = supervise::Switch::new(&services, matches!(role, Role::Granted { .. }));
-    let (sender, chain) = handoff::Sender::start(
-        build,
-        &role,
-        &record,
-        sealed,
-        reports.clone(),
-        switch.clone(),
-        roots.clone(),
-    )?;
-    let state_version = state.state_version;
+    let switch = supervise::Switch::new(&services, matches!(role, Role::Granted(_)));
+    let sender = handoff::Sender::start(rules, &role, sealed, reports.clone(), switch.clone())?;
     // Nothing below needs TMK. Dropping the Zeroizing copy wipes it.
     drop(role);
-    let issuer = ratls::Issuer::new(
-        &keys,
-        state_version,
-        &record.hash()?,
-        config::RELEASE,
-        &names,
-    )?
-    .with_chain(chain);
+    let issuer = ratls::Issuer::new(&keys, config::RELEASE, &names)?;
     // Each service reads only its own files: the AS the token key and the VCEK store, the KBS
     // its storage, the writer the admin key.
     token::write(
@@ -274,11 +227,10 @@ fn serve(
         issuer,
         reports,
         roots,
-        record.to_json()?,
+        genesis.canonical_json()?,
         front::Limits::default(),
     )
-    .with_handoff(sender)
-    .with_chain(&chain_doc)?;
+    .with_handoff(sender);
     // The key holder binds both ports and never accepts on them. Each front gets the sockets.
     let (public, handoff) = (config::LISTEN, config::HANDOFF_LISTEN);
     let link = Arc::new(front::Link::bind(public, handoff, Arc::new(context))?);

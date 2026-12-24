@@ -143,19 +143,21 @@ jobs:
           git -C trustee checkout -q FETCH_HEAD
           # The patches are the pinned files, there is no other, and they apply to the pinned commit.
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch guest-write.patch)"
+          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch guest-write.patch unavailable-503.patch)"
           echo "$pinned" | sha256sum -c -
           test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}' | sort)"
           grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
           grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
           test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
-          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 4
+          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 5
           touched=
           for patch in $(echo "$pinned" | awk '{print $2}'); do
             git -C trustee apply --check "../$patch"
             touched="$touched$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')"
+            # A patch can need the ones before it.
+            git -C trustee apply "../$patch"
           done
-          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs kbs/src/plugins/implementations/resource/mod.rs "
+          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs kbs/src/plugins/implementations/resource/mod.rs deps/key-value-storage/src/error.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/error.rs "
           ls trustee/attestation-service/src/ear_token/*.rego
           if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
@@ -179,7 +181,7 @@ jobs:
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 4
+          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 5
           echo "$pinned" | sha256sum -c -
           git init -q trustee
           for attempt in 1 2 3; do
@@ -212,6 +214,7 @@ jobs:
           grep -Fx 'test local_fs::tests::test_local_fs_ignores_a_leftover_value_tmp ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_delete_retries_a_failed_sync ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_refuses_a_change_before_it_changes_anything ... ok' local-fs-tests.log
 
       - name: Run the SNP claims test
         # The feature set is the one the image builds the AS with. The claims hold the launch TCB and the CPU.
@@ -798,18 +801,17 @@ jobs:
           cp $d/test-guest-vceks.bin guests.bin
           head -c -1 guests.bin > guests-truncated.bin
           guests() { echo "-fw_cfg name=opt/one.triton/guest-vceks,file=$1"; }
-          # The series label of a genesis boot. A later boot takes the series from its genesis record.
+          # The series label of a genesis boot. A later boot takes the series from its genesis doc.
           series() { echo "-fw_cfg name=opt/one.triton/series,string=$1"; }
           # The DNS names of a saved leaf must be the host name of series a and no other name.
           names_series_a() { test "$(grep -oE 'DNS:[^, ]+' "$1")" = 'DNS:kbs-a.ontriton.io'; }
           # Polls the forwarded port while QEMU runs. When the guest answers, it saves the genesis
-          # record and the leaf, then requests evidence for the nonce that ends the probe's wait.
+          # doc and the leaf, then requests evidence for the nonce that ends the probe's wait.
           forwarded_nonce=f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0
           client() {
             local url="https://kbs-a.ontriton.io:$fwd/.well-known/triton-kbs"
             for _ in $(seq 900); do
               if curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$fwd:127.0.0.1" -o fwd-genesis.json "$url/genesis"; then
-                curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$fwd:127.0.0.1" -o fwd-chain.json "$url/chain" || true
                 openssl s_client -connect "127.0.0.1:$fwd" -servername kbs-a.ontriton.io < /dev/null 2> /dev/null |
                   openssl x509 -noout -ext subjectAltName > fwd-san.txt
                 # The test key holder waits for this nonce. The front that serves it is the released one.
@@ -827,7 +829,7 @@ jobs:
           boot() {
             local initrd=$1 status=0 cpid
             shift
-            rm -f fwd-genesis.json fwd-san.txt fwd-evidence.json fwd-chain.json
+            rm -f fwd-genesis.json fwd-san.txt fwd-evidence.json
             client & cpid=$!
             local net=("${nic[@]}")
             if [ "${NONIC:-0}" = 1 ]; then net=(); fi
@@ -851,14 +853,14 @@ jobs:
           }
           fatal() { grep -Fx "triton-kbs-keyd: fatal: $1; powering off" console.log; }
           network() { grep -Fx 'triton-kbs-keyd: network eth0 10.0.2.15/24 via 10.0.2.2' console.log; }
-          # The genesis record and leaf that the runner fetched through the forwarded port.
+          # The genesis doc and leaf that the runner fetched through the forwarded port.
           forwarded() {
             grep -Fx 'triton-kbs-keyd: test: request over the forwarded port' console.log
             grep -Fx 'triton-kbs-keyd: test: outbound connection to the host blocked' console.log
-            jq -e '(.report | length) > 1000 and (.vcek_pem | startswith("-----BEGIN CERTIFICATE-----")) and (.binding | fromjson | .v == 1) and (keys == ["binding", "report", "vcek_pem"])' fwd-evidence.json
+            jq -e '(.report | length) > 1000 and (.vcek_pem | startswith("-----BEGIN CERTIFICATE-----")) and (.binding | fromjson | .v == 2) and (keys == ["binding", "report", "vcek_pem"])' fwd-evidence.json
             names_series_a fwd-san.txt
             if grep -F 'IP Address' fwd-san.txt; then exit 1; fi
-            hash=$(python3 -c 'import hashlib, json, sys; print(hashlib.sha512(b"triton-kbs/v1 genesis" + json.load(open(sys.argv[1]))["doc"].encode()).hexdigest())' fwd-genesis.json)
+            hash=$( (printf 'triton-kbs/v1 genesis'; cat fwd-genesis.json) | sha512sum | cut -d' ' -f1)
             grep -Fx "triton-kbs-keyd: genesis $hash" console.log
           }
           uuid() { grep -oE 'EXT4-fs \(dm-[0-9]+\): mounted filesystem [0-9a-f-]{36}' console.log | awk '{print $NF}'; }
@@ -874,7 +876,7 @@ jobs:
             grep -Fx 'triton-kbs-keyd: test: kbs attest without evidence 401' console.log
             grep -Fx 'triton-kbs-keyd: test: kbs resource without a token 401' console.log
             grep -Fx 'triton-kbs-keyd: test: evidence 200, verified for the live leaf' console.log
-            grep -Fx 'triton-kbs-keyd: test: genesis 200, record and live leaf verified' console.log
+            grep -Fx 'triton-kbs-keyd: test: genesis 200, doc and live leaf verified' console.log
             # Every admin path is blocked at the proxy, and Trustee refuses it without the admin token.
             test "$(grep -cE '^triton-kbs-keyd: test: admin [A-Z]+ /kbs/v0/[a-z0-9/_-]+: proxy 404, trustee 401$' console.log)" -eq 8
             if grep -E '^triton-kbs-keyd: test: admin [A-Z]+ ' console.log | grep -vE 'proxy 404, trustee 401$'; then exit 1; fi
@@ -974,11 +976,11 @@ jobs:
             for svc in front writer; do
               grep -Fx "triton-kbs-keyd: test: sandboxed $svc: killed by SIGSYS at a call outside its list" console.log
             done
-            # A sender through the handoff listener: no write while the data is frozen, no upgrade without an approval, and writes again after the abort.
+            # A sender through the handoff listener: no write while the data is frozen, no upgrade without the trust document, and writes again after the abort.
             grep -Fx 'triton-kbs-keyd: test: handoff: the public listener answers 404 on every path' console.log
-            grep -xE 'triton-kbs-keyd: test: handoff: frozen in .*: a guest read its secret after .*, the writer lists it and a put got 502' console.log
-            grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without an approval refused 403' console.log
-            grep -xE 'triton-kbs-keyd: handoff: no grant: .*the approval signature is not 96 bytes.*' console.log
+            grep -xE 'triton-kbs-keyd: test: handoff: frozen in .*: a guest read its secret after .*, the writer lists it and a put and a delete got 503' console.log
+            grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without the trust document refused 403' console.log
+            grep -xE 'triton-kbs-keyd: handoff: no grant: .*needs the signed trust document' console.log
             grep -xE 'triton-kbs-keyd: test: handoff: a put works .* after the abort' console.log
             grep -Fx 'triton-kbs-keyd: test: sandboxed probes passed' console.log
             grep -Fx 'triton-kbs-keyd: test: stored resource policy matches the image' console.log
@@ -989,7 +991,7 @@ jobs:
             forwarded
           }
           no_trustee() { if grep -F "$trustee" console.log; then exit 1; fi; }
-          # The genesis hash line that every test boot prints after it loads the record.
+          # The genesis hash line that every test boot prints after it loads the doc.
           genesis() { grep -xE 'triton-kbs-keyd: genesis [0-9a-f]{128}' console.log; }
           release=image/initrd.cpio test=image/test-initrd.cpio
 
@@ -1073,7 +1075,6 @@ jobs:
           grep -xE 'triton-kbs-keyd: test: VCEK from fw_cfg: Milan chip [0-9a-f]{128} tcb bl=3 tee=0 snp=8 ucode=115' console.log
           grep -Fx 'triton-kbs-keyd: data disk header is blank: genesis' console.log
           grep -Fx 'triton-kbs-keyd: test: formatted the data disk' console.log
-          grep -Fx 'triton-kbs-keyd: test: wrote the genesis record' console.log
           first_genesis=$(genesis)
           grep -Fx 'triton-kbs-keyd: series a' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 1' console.log
@@ -1094,7 +1095,7 @@ jobs:
           grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 2' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 2' console.log
           grep -Fx 'triton-kbs-keyd: test: staged 0 guest VCEKs for Trustee' console.log
-          # A sealed disk keeps its genesis record and hash, and takes its series from the record.
+          # A sealed disk keeps its genesis doc, and takes its series from the doc.
           test "$(genesis)" = "$first_genesis"
           grep -Fx 'triton-kbs-keyd: series a' console.log
           # The genesis boot tampered with the stored policy. The init restores it before Trustee starts.
@@ -1105,17 +1106,17 @@ jobs:
           for tag in probe full; do
             grep -Fx "triton-kbs-keyd: test: writer secret/$tag of an earlier boot: put 204, delete 204" console.log
           done
-          if grep -E 'test: formatted|header is blank|wrote the genesis record|ignored|unusable' console.log; then exit 1; fi
+          if grep -E 'test: formatted|header is blank|ignored|unusable' console.log; then exit 1; fi
           test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
           test "$(uuid)" = "$first"
           echo '::endgroup::'
 
           echo '::group::Test initrd, a host label for another series'
-          # The series of a sealed disk is in its genesis record. Another label from the host stops the boot.
+          # The series of a sealed disk is in its genesis doc. Another label from the host stops the boot.
           cp data.img relabelled.img
           # shellcheck disable=SC2046
           boot $test $(disk relabelled.img) $(series b)
-          fatal 'series: the host passed series b, and the genesis record of this disk names series a'
+          fatal 'series: the host passed series b, and the genesis doc of this disk names series a'
           if grep -E 'triton-kbs-keyd: series |test: boot count' console.log; then bad "a disk of series a booted as series b"; fi
           no_trustee
           echo '::endgroup::'
@@ -1150,27 +1151,18 @@ jobs:
           # Keeps a test VM serving until the runner sends the forwarded nonce. It runs no probe.
           printf serve > test-mode.txt
           testmode() { echo "-fw_cfg name=opt/one.triton/test-mode,file=test-mode.txt"; }
-          binding() { jq -r ".binding | fromjson | .$1" fwd-evidence.json; }
 
-          echo '::group::Test initrd, older slot at the same count'
+          echo '::group::Test initrd, a damaged newest slot'
           cp data.img same.img
+          corrupt same.img 0
           # shellcheck disable=SC2046
           boot $test $(disk same.img) $(testmode)
-          grep -Fx 'triton-kbs-keyd: data disk slot A generation 3' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 4' console.log
-          grep -Fx 'triton-kbs-keyd: generation 0 with 0 grants' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot A ignored: the seal does not open on this chip and firmware' console.log
+          grep -Fx 'triton-kbs-keyd: data disk slot B generation 2' console.log
+          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
+          test "$(genesis)" = "$first_genesis"
           grep -Fx 'triton-kbs-keyd: test: the runner stopped this boot' console.log
           if grep -F 'kbs probes passed' console.log; then bad "a serve-only boot ran the probes"; fi
-          # Slot B is newer and holds the same count, so the boot falls back to slot A.
-          corrupt same.img 4096
-          # shellcheck disable=SC2046
-          boot $test $(disk same.img) $(testmode)
-          grep -Fx 'triton-kbs-keyd: data disk slot B ignored: the seal does not open on this chip and firmware' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot A generation 3' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 4' console.log
-          grep -Fx 'triton-kbs-keyd: generation 0 with 0 grants' console.log
-          test "$(binding generation)" = 0
-          test "$(binding grants)" = 0
           echo '::endgroup::'
 
           echo '::group::Test initrd, a malformed guest VCEK list'

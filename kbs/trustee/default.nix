@@ -1,7 +1,7 @@
 # Trustee v0.23.0 as static musl binaries: `kbs` without a built-in AS, and `grpc-as` with the
-# SNP verifier only. Cargo features select both. One source patch lets the AS sign tokens with
-# a P-384 key (ES384) and lets the KBS verify them. One makes LocalFs replace a value atomically.
-# One adds the launch TCB and the CPU family and model to the SNP claims.
+# SNP verifier only. Cargo features select both. The pinned source changes: ES384 token signing and
+# verification, atomic value replacement, the launch TCB and the CPU in the SNP claims, and 503 for
+# a change that the store refused.
 { pkgs }:
 let
   static = pkgs.pkgsStatic;
@@ -20,6 +20,7 @@ let
     { name = "local-fs-atomic-set.patch"; sha256 = "2adab17164cdb138c00625b4c3ef314f83fffed77814e58ea57e6d675488a344"; }
     { name = "launch-tcb-claims.patch"; sha256 = "6b7bbfa0826e534b763dd525a7e9513ac835971afbb94c193961b34190d3ea9d"; }
     { name = "guest-write.patch"; sha256 = "5e602acc1c26ebb05ecc47c01b24b035204eabc645642d6c16fa7b97efc806d0"; }
+    { name = "unavailable-503.patch"; sha256 = "bcb1669ddd5fb19951736410a187540d30563529c53682b095430874f49a73a1"; }
   ];
   file = patch: ./. + "/${patch.name}";
 

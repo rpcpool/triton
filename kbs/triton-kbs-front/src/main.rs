@@ -61,29 +61,11 @@ mod linux {
         unsafe { libc::_exit(1) }
     }
 
-    /// The leaf names an old state version. The key holder starts a new front.
-    fn after_step() {
-        console!("triton-kbs-front: a handoff step ends this leaf");
-        // SAFETY: _exit takes a status and does not return.
-        unsafe { libc::_exit(0) }
-    }
-
     /// The disk holds the identity. The key holder powers the VM off.
     fn after_accept() {
         console!("triton-kbs-front: the accepted handoff ends this front");
         // SAFETY: _exit takes a status and does not return.
         unsafe { libc::_exit(0) }
-    }
-
-    /// Another front channel ended this leaf. An answer in flight leaves first.
-    fn spent() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            std::thread::spawn(|| {
-                std::thread::sleep(triton_kbs_front::handoff::AFTER_LAST);
-                after_step();
-            });
-        });
     }
 
     pub fn run() -> Result<std::convert::Infallible> {
@@ -105,7 +87,7 @@ mod linux {
         // This is the one thread so far, and each later thread inherits the rules.
         sandbox::fence().map_err(Error::Sandbox)?;
 
-        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?.on_spent(spent));
+        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?);
         let upstreams = proxy::Upstreams {
             trustee: config::TRUSTEE,
             writer: config::WRITER,
@@ -113,7 +95,7 @@ mod linux {
         let front = if receive {
             triton_kbs_front::prepare_receive(keyd, after_accept)?
         } else {
-            triton_kbs_front::prepare(keyd, upstreams, after_step)?
+            triton_kbs_front::prepare(keyd, upstreams)?
         };
         let io = |e| Error::Io("listener".into(), e);
         let runtime = tokio::runtime::Runtime::new().map_err(|e| Error::Io("runtime".into(), e))?;

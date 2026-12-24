@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use triton_attest::{
-    Allowlist, Expectations, GenesisRecord, Vcek, testing, verify_evidence, verify_leaf_for_genesis,
+    Allowlist, Expectations, GenesisDoc, Vcek, testing, verify_evidence, verify_leaf_for_genesis,
 };
 use triton_kbs_front::config::TRUSTEE;
 use triton_kbs_front::evidence::{self, EvidenceResponse};
@@ -32,7 +32,7 @@ use crate::endorse::Endorsed;
 use crate::front::{Context, Limits, Link};
 use crate::keys::DerivedKeys;
 use crate::ratls::Issuer;
-use crate::seal::State;
+use crate::seal::Tmk;
 use crate::snp::ReportSource;
 use crate::{Error, Result, config, confine, supervise, token, trustee};
 
@@ -70,10 +70,8 @@ const ADMIN: [(&str, &str); 8] = [
 /// What the boot found on the data disk.
 pub struct Instance<'a> {
     pub state_dir: &'a Path,
-    pub state: &'a State,
-    pub record: &'a GenesisRecord,
-    /// The handoff chain of the instance.
-    pub chain: &'a triton_attest::handoff::chain::Chain,
+    pub tmk: &'a Tmk,
+    pub genesis: &'a GenesisDoc,
     /// Serve without probes until the runner asks for evidence over the forwarded nonce.
     pub serve: Option<Serve>,
 }
@@ -95,10 +93,9 @@ pub enum Serve {
 /// The longest that an instance only serves.
 const SERVE_TIMEOUT: Duration = Duration::from_secs(1500);
 
-/// The handoff sender of the boot, and its chain position.
+/// The handoff sender of the boot.
 pub struct Handoff {
     pub sender: Arc<crate::handoff::Sender>,
-    pub chain: Arc<crate::handoff::Chain>,
     pub switch: Arc<supervise::Switch>,
 }
 
@@ -112,16 +109,11 @@ pub fn serve_and_probe(
 ) -> Result<()> {
     let Instance {
         state_dir,
-        state,
-        record,
-        chain: chain_doc,
+        tmk,
+        genesis: doc,
         serve,
     } = instance;
-    let Handoff {
-        sender,
-        chain,
-        switch,
-    } = handoff;
+    let Handoff { sender, switch } = handoff;
     if let Some(serve) = serve {
         fill(state_dir, serve)?;
     }
@@ -150,32 +142,24 @@ pub fn serve_and_probe(
         "triton-kbs-keyd: test: staged {} guest VCEKs for Trustee",
         guests.len()
     );
-    let keys = DerivedKeys::derive(&state.tmk, state.ca_epoch);
+    let keys = DerivedKeys::derive(tmk);
     token::write(Path::new(config::TOKEN_DIR), &keys, confine::AS.id)?;
     confine::share_tree(store, confine::AS.id, 0o750, 0o440)?;
     // TCG has no guest device. The stand-in starts open to all, and the lock must close it.
     super::confined::guest_device_stand_in()?;
     confine::lock_dev(crate::mounts::data_device(config::DATA_DEVICE)?)?;
-    // As in the release boot, the record names the series of the leaf and of the tickets.
-    let names = config::server_names(&record.doc.series)?;
+    // As in the release boot, the genesis doc names the series of the leaf and of the tickets.
+    let names = config::server_names(&doc.series)?;
     let audience = names.audience()?.to_owned();
     let services = supervise::name_audience(services, &audience);
-    let issuer = |keys: &DerivedKeys| {
-        Issuer::new(
-            keys,
-            state.state_version,
-            &record.hash()?,
-            &super::build().release,
-            &names,
-        )
-    };
-    let live = issuer(&keys)?.with_chain(chain);
+    let issuer = |keys: &DerivedKeys| Issuer::new(keys, &super::build().release, &names);
+    let live = issuer(&keys)?;
     let ca = live.ca_der().to_vec();
     // The boot smoke runner fetches through the forwarded port, then asks for this nonce.
     let external = Arc::new(Notify::new());
     let called = external.clone();
     let reports: Arc<dyn ReportSource> = reports;
-    let genesis_json = record.to_json()?;
+    let genesis_json = doc.canonical_json()?;
     let mut context = Context::new(
         live,
         reports.clone(),
@@ -183,8 +167,7 @@ pub fn serve_and_probe(
         genesis_json.clone(),
         Limits::default(),
     )
-    .with_handoff(sender)
-    .with_chain(chain_doc)?;
+    .with_handoff(sender);
     context.on_evidence = Some(Box::new(move |nonce| {
         if *nonce == EXTERNAL_NONCE {
             called.notify_one();
@@ -207,7 +190,7 @@ pub fn serve_and_probe(
     // thread that starts before this one enters the key holder filter.
     let (done, probed) = tokio::sync::oneshot::channel();
     let state_dir = state_dir.to_owned();
-    let record = record.clone();
+    let doc = doc.clone();
     let probes = move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -217,7 +200,7 @@ pub fn serve_and_probe(
             runtime.block_on(async {
                 if let Some(serve) = serve {
                     if serve != Serve::Only {
-                        secret(serve, port, &ca, &record, &keys).await?;
+                        secret(serve, port, &ca, &doc, &keys).await?;
                     }
                     console!("triton-kbs-keyd: test: serving until the runner stops this boot");
                     return match timeout(SERVE_TIMEOUT, external.notified()).await {
@@ -230,7 +213,7 @@ pub fn serve_and_probe(
                         Err(_) => Err(Error::Supervise("test: no stop request".into())),
                     };
                 }
-                probe(port, &ca, &state_dir, &keys, probe_link, &record).await?;
+                probe(port, &ca, &state_dir, &keys, probe_link, &doc).await?;
                 match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
                     Ok(()) => console!("triton-kbs-keyd: test: request over the forwarded port"),
                     Err(_) => {
@@ -317,10 +300,10 @@ async fn secret(
     serve: Serve,
     port: u16,
     ca: &[u8],
-    record: &GenesisRecord,
+    doc: &GenesisDoc,
     keys: &DerivedKeys,
 ) -> Result<()> {
-    let names = config::server_names(&record.doc.series)?;
+    let names = config::server_names(&doc.series)?;
     let client = Client::new(port, ca, names.audience()?)?;
     let started = Instant::now();
     loop {
@@ -343,6 +326,8 @@ async fn secret(
         if r.status != 204 {
             return Err(failed("store the probe secret", &r));
         }
+        // The runner may stop this VM at once.
+        rustix::fs::sync();
         console!("triton-kbs-keyd: test: stored the probe secret");
         return Ok(());
     }
@@ -388,10 +373,10 @@ async fn probe(
     state_dir: &Path,
     keys: &DerivedKeys,
     probe_link: Arc<Link>,
-    record: &GenesisRecord,
+    doc: &GenesisDoc,
 ) -> Result<()> {
-    // The client checks the leaf against the host name of the series in the record.
-    let host = config::server_names(&record.doc.series)?;
+    // The client checks the leaf against the host name of the series in the genesis doc.
+    let host = config::server_names(&doc.series)?;
     let host = host.audience()?;
     let client = Client::new(port, ca, host)?;
     let internal = Client::new(port_of(config::HANDOFF_LISTEN)?, ca, host)?;
@@ -476,7 +461,7 @@ async fn probe(
     }
     check_genesis(answer.body.as_bytes(), &answer.leaf)?;
     console!(
-        "triton-kbs-keyd: test: genesis {}, record and live leaf verified",
+        "triton-kbs-keyd: test: genesis {}, doc and live leaf verified",
         answer.status
     );
 
@@ -501,7 +486,7 @@ async fn probe(
     released(&client, keys).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
-    super::handoff::probe(&client, &internal, record, keys).await?;
+    super::handoff::probe(&client, &internal, keys).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -588,7 +573,7 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let path = format!("/kbs/v0/resource/{owner}/secret/probe");
     let trusted = token::certificate(keys)?;
     let forged_key = crate::ratls::random_key()?;
-    let forged = token::self_signed(&forged_key, keys.epoch)?;
+    let forged = token::self_signed(&forged_key)?;
     let other = "00000000-0000-4000-8000-000000000001";
     let ours = |alg, claim_owner| mint(&keys.token, &trusted, &ear(claim_owner)?, alg);
     // The owner's claims with a firmware at launch below the floor, and with no launch TCB.
@@ -746,7 +731,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let missing = format!("/kbs/v0/resource/{owner}/secret/absent");
     let trusted = token::certificate(keys)?;
     let forged_key = crate::ratls::random_key()?;
-    let forged = token::self_signed(&forged_key, keys.epoch)?;
+    let forged = token::self_signed(&forged_key)?;
     let guest = Guest::new();
     let runtime_data = guest.runtime_data()?;
     for (what, key, cert, claim_owner, path, want) in [
@@ -873,7 +858,7 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
         .and_then(|ids| ids.first())
         .zip(launches.values().next())
         .ok_or_else(|| Error::Config("no chip or measurement".into()))?;
-    let f = triton_attest::tcb::guest_floor(triton_attest::Product::Genoa);
+    let f = triton_attest::tcb::floor(triton_attest::Product::Genoa);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1296,13 +1281,13 @@ pub(super) async fn lists_secret(client: &Client) -> Result<bool> {
     Ok(answer.status == 200 && answer.body.contains(r#""tag":"probe""#))
 }
 
-/// The status of a put of the probe secret with its own value.
-pub(super) async fn put_secret(client: &Client) -> Result<u16> {
+/// The status of a put of the probe secret with its own value, or of its delete.
+pub(super) async fn change_secret(client: &Client, method: &str) -> Result<u16> {
     let owner = writer_testing::TEST_OWNER;
     let ticket = bearer(&claims(client, owner, now()));
     let path = format!("/triton/v1/resource/{owner}/secret/probe");
     let headers = [("authorization", ticket.as_str())];
-    let answer = client.tls("PUT", &path, &headers, PROBE_VALUE).await?;
+    let answer = client.tls(method, &path, &headers, PROBE_VALUE).await?;
     Ok(answer.status)
 }
 
@@ -1335,13 +1320,12 @@ fn expectations<'a>(allowlist: &'a Allowlist) -> Expectations<'a> {
     }
 }
 
-/// Verifies a served genesis record and the live leaf as the CLI does, with the test chain.
+/// Verifies the live leaf against a served genesis doc as the CLI does, with the test chain.
 fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
     let allow = allowlist()?;
     let expect = expectations(&allow);
-    let record = GenesisRecord::from_json(body)?;
-    record.verify(&expect, &testing::roots())?;
-    verify_leaf_for_genesis(leaf, &record.doc, &expect, &testing::roots())?;
+    let doc = GenesisDoc::from_canonical_json(body)?;
+    verify_leaf_for_genesis(leaf, &doc, &expect, &testing::roots())?;
     Ok(())
 }
 
@@ -1373,7 +1357,7 @@ pub(super) fn check_evidence(answer: &Response) -> Result<()> {
 }
 
 /// Kills the front. The supervisor starts a new one, which serves a new leaf from the same CA,
-/// and the genesis record and fresh evidence verify against it.
+/// and the genesis doc and fresh evidence verify against it.
 async fn restart(client: &Client) -> Result<()> {
     let before = client.tls("GET", genesis::PATH, &[], "").await?;
     let pid = super::confined::pid_of(confine::FRONT_BINARY)
@@ -1399,7 +1383,7 @@ async fn restart(client: &Client) -> Result<()> {
     };
     if after.body != before.body {
         return Err(Error::Supervise(
-            "test probe: the genesis record changed with the front".into(),
+            "test probe: the genesis doc changed with the front".into(),
         ));
     }
     check_genesis(after.body.as_bytes(), &after.leaf)?;

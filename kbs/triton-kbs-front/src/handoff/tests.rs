@@ -1,7 +1,7 @@
 //! The routes over a scripted key holder.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
 use tower::ServiceExt as _;
@@ -50,19 +50,60 @@ async fn call(routes: Router, method: &str, uri: &str, body: Vec<u8>) -> (u16, V
 }
 
 fn stray() {
-    panic!("this step does not end the leaf");
+    panic!("only an acceptance ends the front");
 }
 
 fn json(value: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
-fn b64(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
+fn an_offer() -> Offer {
+    Offer {
+        data: [1; ipc::DIGEST_LEN],
+        key: [4; ipc::PUBLIC_KEY_LEN],
+        report: vec![2; 1184],
+        vcek: vec![3],
+    }
+}
+
+fn a_grant() -> Granted {
+    Granted {
+        sealed: vec![4; 300],
+        report: vec![2; 1184],
+        vcek: vec![3],
+    }
+}
+
+fn a_document() -> Document {
+    Document {
+        json: b"{}".to_vec(),
+        signature: vec![5; ipc::MAX_SIGNATURE],
+    }
+}
+
+fn grant_body(offer: &Offer, document: &Document) -> Vec<u8> {
+    json(&GrantRequest::encode(
+        &offer.data,
+        &offer.key,
+        &offer.report,
+        &offer.vcek,
+        &document.json,
+        &document.signature,
+    ))
+}
+
+fn accept_body(granted: &Granted, document: &Document) -> Vec<u8> {
+    json(&AcceptRequest::encode(
+        &granted.sealed,
+        &granted.report,
+        &granted.vcek,
+        &document.json,
+        &document.signature,
+    ))
 }
 
 #[tokio::test]
-async fn the_status_nonce_and_offer_routes_answer_in_json() {
+async fn the_status_and_offer_routes_answer_in_json() {
     let keyd = fake(|request| {
         Ok(match request {
             Request::Status => ipc::Response::Status(Status {
@@ -70,59 +111,35 @@ async fn the_status_nonce_and_offer_routes_answer_in_json() {
                 snapshot: [0x5a; 16],
                 pieces: 3,
                 bytes: 70_000,
-                record: b"{}".to_vec(),
-                series: "a".into(),
             }),
-            Request::HandoffNonce => ipc::Response::HandoffNonce { nonce: [0xab; 32] },
-            _ => ipc::Response::Offer {
-                offer: vec![1],
-                report: vec![2; 1184],
-                vcek: vec![3],
-            },
+            _ => ipc::Response::Offer(an_offer()),
         })
     });
-    let (code, body) = call(sender(keyd.clone(), stray), "GET", STATUS_PATH, vec![]).await;
+    let (code, body) = call(sender(keyd.clone()), "GET", STATUS_PATH, vec![]).await;
     assert_eq!(code, 200);
     let want = StatusResponse {
         phase: "frozen".into(),
         snapshot: "5a".repeat(16),
         pieces: 3,
         bytes: 70_000,
-        record: b64(b"{}"),
-        series: "a".into(),
     };
     assert_eq!(
         serde_json::from_slice::<StatusResponse>(&body).unwrap(),
         want
     );
-    let (code, body) = call(sender(keyd.clone(), stray), "GET", NONCE_PATH, vec![]).await;
-    assert_eq!(code, 200);
-    let nonce: NonceResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(nonce.nonce, "ab".repeat(32));
-
-    keyd.seen.lock().unwrap().clear();
-    let (id, nonce) = ("1d".repeat(16), "4e".repeat(32));
-    let uri = format!("{OFFER_PATH}?genesis_id={id}&nonce={nonce}");
-    let (code, body) = call(receiver(keyd.clone(), stray), "GET", &uri, vec![]).await;
+    let (code, body) = call(receiver(keyd, stray), "GET", OFFER_PATH, vec![]).await;
     assert_eq!(code, 200);
     let offer: OfferResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(offer.decode().unwrap(), [vec![1], vec![2; 1184], vec![3]]);
-    let want = Request::Offer {
-        genesis_id: [0x1d; 16],
-        nonce: [0x4e; 32],
-    };
-    assert_eq!(*keyd.seen.lock().unwrap(), [want]);
-    for bad in [
-        OFFER_PATH.to_owned(),
-        format!("{OFFER_PATH}?nonce={nonce}"),
-        format!("{OFFER_PATH}?genesis_id={id}&nonce={}", "4e".repeat(31)),
-        format!("{OFFER_PATH}?genesis_id={}&nonce={nonce}", "1D".repeat(16)),
-        format!("{uri}&x=1"),
-    ] {
-        let (code, _) = call(receiver(keyd.clone(), stray), "GET", &bad, vec![]).await;
-        assert_eq!(code, 400, "{bad}");
-    }
-    assert_eq!(keyd.seen.lock().unwrap().len(), 1);
+    let want = an_offer();
+    assert_eq!(
+        offer.decode().unwrap(),
+        [
+            want.data.to_vec(),
+            want.key.to_vec(),
+            want.report,
+            want.vcek
+        ]
+    );
 }
 
 /// Each role has its own routes, and another method gets the 404 of an unknown path.
@@ -131,12 +148,9 @@ async fn each_role_serves_its_own_steps_alone() {
     let paths = [
         STATUS_PATH,
         DATA_PATH,
-        NONCE_PATH,
         FREEZE_PATH,
         ABORT_PATH,
         GRANT_PATH,
-        SETTLE_PATH,
-        VOID_PATH,
         OFFER_PATH,
         ACCEPT_PATH,
     ];
@@ -153,16 +167,13 @@ async fn each_role_serves_its_own_steps_alone() {
     };
     let keyd = || fake(|_| Err(NoGrant::Denied));
     assert_eq!(
-        served(&|| sender(keyd(), stray)).await,
+        served(&|| sender(keyd())).await,
         [
             ("GET", STATUS_PATH),
             ("GET", DATA_PATH),
-            ("GET", NONCE_PATH),
             ("POST", FREEZE_PATH),
             ("POST", ABORT_PATH),
             ("POST", GRANT_PATH),
-            ("POST", SETTLE_PATH),
-            ("POST", VOID_PATH),
         ]
     );
     assert_eq!(
@@ -204,7 +215,7 @@ async fn the_data_routes_move_whole_pieces_in_bounded_calls() {
         (most + 5, 40, most, 5 * MAX_PIECE + 40),
     ] {
         let read = fake(stream(full, tail));
-        let (code, body) = call(sender(read, stray), "GET", &uri(from), vec![]).await;
+        let (code, body) = call(sender(read), "GET", &uri(from), vec![]).await;
         assert_eq!((code, body.len()), (200, want), "{full} {tail} {from}");
         let write = fake(stream(full, tail));
         let routes = receiver(write.clone(), stray);
@@ -225,7 +236,7 @@ async fn the_data_routes_move_whole_pieces_in_bounded_calls() {
         assert_eq!(again, body);
     }
     // Past the end, a call over the limit, and a call the key holder stops in the middle.
-    let past = sender(fake(stream(2, 40)), stray);
+    let past = sender(fake(stream(2, 40)));
     assert_eq!(call(past, "GET", &uri(3), vec![]).await.0, 403);
     let over = vec![0; MAX_PIECES * MAX_PIECE + 1];
     let routes = receiver(fake(stream(0, 0)), stray);
@@ -246,130 +257,60 @@ async fn the_data_routes_move_whole_pieces_in_bounded_calls() {
         "?snapshot=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a&from=+1",
         "?snapshot=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a&from=99999999999999999999",
     ] {
-        let routes = sender(fake(stream(2, 40)), stray);
+        let routes = sender(fake(stream(2, 40)));
         let uri = format!("{DATA_PATH}{bad}");
         assert_eq!(call(routes, "GET", &uri, vec![]).await.0, 400, "{bad}");
     }
 }
 
-/// The steps that end the leaf stop the front after the answer. A refusal has its status and an
-/// empty body, and stops nothing.
+/// The grant and the acceptance pass their fields. Only an acceptance stops the front, after its
+/// answer. A refusal has its status and an empty body, and stops nothing.
 #[tokio::test]
-async fn the_last_steps_pass_their_fields_and_stop_the_front() {
+async fn the_last_steps_pass_their_fields() {
     static STOPPED: AtomicUsize = AtomicUsize::new(0);
     let stopped: fn() = || {
         STOPPED.fetch_add(1, Ordering::SeqCst);
     };
-    let grant = Grant {
-        offer: vec![1],
-        report: vec![2; 1184],
-        vcek: vec![3],
-        entry: vec![4],
-        approval: vec![5; 96],
-    };
-    let accept = Accept {
-        record: vec![1],
-        report: vec![2; 1184],
-        vcek: vec![3],
-        sealed: vec![4; 300],
-        entry: vec![5],
-        approval: vec![6; 96],
+    let answers = |request: &Request| {
+        Ok(match request {
+            Request::Grant(_) => ipc::Response::Granted(a_grant()),
+            _ => ipc::Response::Done,
+        })
     };
     let steps = [
         (
             GRANT_PATH,
-            json(&GrantRequest::encode(
-                &grant.offer,
-                &grant.report,
-                &grant.vcek,
-                &grant.entry,
-                &grant.approval,
-            )),
-            Request::Grant(Box::new(grant)),
+            grant_body(&an_offer(), &a_document()),
+            Request::Grant(Box::new((an_offer(), a_document()))),
         ),
         (
             ACCEPT_PATH,
-            json(&AcceptRequest::encode(
-                &accept.record,
-                &accept.report,
-                &accept.vcek,
-                &accept.sealed,
-                &accept.entry,
-                &accept.approval,
-            )),
-            Request::Accept(Box::new(accept)),
-        ),
-        (
-            SETTLE_PATH,
-            json(&SettleRequest::encode(&[1; 1184], &[2])),
-            Request::Settle {
-                report: vec![1; 1184],
-                vcek: vec![2],
-            },
-        ),
-        (
-            VOID_PATH,
-            json(&VoidRequest::encode(b"{}", &[2; 96])),
-            Request::Void {
-                statement: b"{}".to_vec(),
-                signature: vec![2; 96],
-            },
+            accept_body(&a_grant(), &a_document()),
+            Request::Accept(Box::new((a_grant(), a_document()))),
         ),
     ];
-    // A key holder that is frozen until a step, and then in `phase`.
-    let ends_at = |phase: Phase| {
-        let stepped = AtomicBool::new(false);
-        move |request: &Request| {
-            Ok(match request {
-                Request::Status => ipc::Response::Status(Status {
-                    phase: match stepped.load(Ordering::SeqCst) {
-                        true => phase,
-                        false => Phase::Frozen,
-                    },
-                    ..Status::default()
-                }),
-                Request::Grant(_) => {
-                    stepped.store(true, Ordering::SeqCst);
-                    ipc::Response::Grant {
-                        record: vec![7],
-                        report: vec![8],
-                        vcek: vec![9],
-                        sealed: vec![10],
-                    }
-                }
-                _ => {
-                    stepped.store(true, Ordering::SeqCst);
-                    ipc::Response::Done
-                }
-            })
-        }
-    };
-    for (count, (path, body, want)) in steps.into_iter().enumerate() {
+    for (path, body, want) in steps {
         let routes = |keyd: Arc<dyn Keyd>, after| match path {
             ACCEPT_PATH => receiver(keyd, after),
-            _ => sender(keyd, after),
+            _ => sender(keyd),
         };
-        let keyd = fake(ends_at(Phase::Granted));
+        let keyd = fake(answers);
         let (code, reply) = call(routes(keyd.clone(), stopped), "POST", path, body.clone()).await;
         if path == GRANT_PATH {
-            let grant: GrantResponse = serde_json::from_slice(&reply).unwrap();
-            assert_eq!(grant.decode().unwrap(), [[7], [8], [9], [10]]);
+            let granted: GrantResponse = serde_json::from_slice(&reply).unwrap();
+            let want = a_grant();
+            assert_eq!(
+                granted.decode().unwrap(),
+                [want.sealed, want.report, want.vcek]
+            );
             assert_eq!(code, 200);
         } else {
-            assert_eq!((code, reply.len()), (204, 0), "{path}");
+            assert_eq!((code, reply.len()), (204, 0));
         }
-        assert_eq!(
-            *keyd.seen.lock().unwrap(),
-            [Request::Status, want, Request::Status]
-        );
-        tokio::time::sleep(AFTER_LAST + Duration::from_millis(300)).await;
-        assert_eq!(STOPPED.load(Ordering::SeqCst), count + 1, "{path}");
-        // A repeated step changes nothing, so the front serves on.
-        let keyd = fake(ends_at(Phase::Frozen));
-        let (code, _) = call(routes(keyd, stopped), "POST", path, body.clone()).await;
-        assert!(code == 200 || code == 204);
-        tokio::time::sleep(AFTER_LAST + Duration::from_millis(300)).await;
-        assert_eq!(STOPPED.load(Ordering::SeqCst), count + 1, "{path}");
+        assert_eq!(*keyd.seen.lock().unwrap(), [want]);
+        tokio::time::sleep(AFTER_ACCEPT + Duration::from_millis(300)).await;
+        let count = usize::from(path == ACCEPT_PATH);
+        assert_eq!(STOPPED.load(Ordering::SeqCst), count, "{path}");
 
         for (why, want) in [
             (NoGrant::Denied, 403),
@@ -385,98 +326,65 @@ async fn the_last_steps_pass_their_fields_and_stop_the_front() {
         let text = String::from_utf8(body).unwrap();
         let more = text.replacen('{', r#"{"x":"","#, 1);
         let padded = text.replacen(r#"":""#, r#"":"="#, 1);
-        for bad in [more, padded, String::new()] {
-            let keyd = fake(ends_at(Phase::Granted));
+        let long = " ".repeat(MAX_BODY + 1);
+        for (bad, want) in [
+            (more, 400),
+            (padded, 400),
+            (String::new(), 400),
+            (long, 413),
+        ] {
+            let keyd = fake(answers);
             let routes = routes(keyd.clone(), stray);
-            assert_eq!(
-                call(routes, "POST", path, bad.clone().into()).await.0,
-                400,
-                "{bad}"
-            );
+            assert_eq!(call(routes, "POST", path, bad.into()).await.0, want);
             assert!(keyd.seen.lock().unwrap().is_empty());
         }
-        let long = vec![b' '; MAX_BODY + 1];
-        assert_eq!(
-            call(
-                routes(fake(ends_at(Phase::Granted)), stray),
-                "POST",
-                path,
-                long
-            )
-            .await
-            .0,
-            413
-        );
     }
 }
 
 #[tokio::test]
 async fn a_field_over_its_bound_never_reaches_the_key_holder() {
-    let over = |max: usize| vec![0; max + 1];
-    for (path, body) in [
-        (
-            GRANT_PATH,
-            json(&GrantRequest::encode(
-                &over(ipc::MAX_OFFER),
-                b"",
-                b"",
-                b"",
-                b"",
-            )),
-        ),
-        (
-            SETTLE_PATH,
-            json(&SettleRequest::encode(&over(ipc::MAX_REPORT), b"")),
-        ),
-        (
-            VOID_PATH,
-            json(&VoidRequest::encode(b"{}", &over(ipc::MAX_APPROVAL))),
-        ),
-    ] {
-        let keyd = fake(|_| Ok(ipc::Response::Done));
-        let routes = sender(keyd.clone(), stray);
-        assert_eq!(call(routes, "POST", path, body).await.0, 400, "{path}");
-        assert!(keyd.seen.lock().unwrap().is_empty());
-    }
-    let sealed = over(ipc::MAX_SEALED);
-    let body = json(&AcceptRequest::encode(b"{}", b"", b"", &sealed, b"", b""));
+    let offer = Offer {
+        vcek: vec![0; ipc::MAX_VCEK_DER + 1],
+        ..an_offer()
+    };
+    let granted = Granted {
+        sealed: vec![0; ipc::MAX_SEALED + 1],
+        ..a_grant()
+    };
     let keyd = fake(|_| Ok(ipc::Response::Done));
-    assert_eq!(
-        call(receiver(keyd, stray), "POST", ACCEPT_PATH, body)
-            .await
-            .0,
-        400
-    );
+    let grant = grant_body(&offer, &a_document());
+    let accept = accept_body(&granted, &a_document());
+    let sender = sender(keyd.clone());
+    assert_eq!(call(sender, "POST", GRANT_PATH, grant).await.0, 400);
+    let receiver = receiver(keyd.clone(), stray);
+    assert_eq!(call(receiver, "POST", ACCEPT_PATH, accept).await.0, 400);
+    assert!(keyd.seen.lock().unwrap().is_empty());
 }
 
-/// The key holder finishes a step whose client went away, and the front still stops. A second
-/// step gets 429 in the meantime.
+/// The key holder finishes an acceptance whose client went away, and the front still stops. A
+/// second step gets 429 in the meantime.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_step_ends_the_front_when_the_client_goes_away() {
+async fn an_acceptance_ends_the_front_when_the_client_goes_away() {
     static DROPPED: AtomicUsize = AtomicUsize::new(0);
     let (entered, has_entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (entered, released) = (Mutex::new(entered), Mutex::new(released));
-    let keyd = fake(move |request| {
-        // A phase that the front cannot learn counts as a new one.
-        if *request == Request::Status {
-            return Err(NoGrant::Failed);
-        }
+    let keyd = fake(move |_| {
         entered.lock().unwrap().send(()).unwrap();
         released.lock().unwrap().recv().unwrap();
         Ok(ipc::Response::Done)
     });
-    let routes = sender(keyd, || {
+    let routes = receiver(keyd, || {
         DROPPED.fetch_add(1, Ordering::SeqCst);
     });
-    let body = json(&SettleRequest::encode(&[1], &[2]));
-    let first = tokio::spawn(call(routes.clone(), "POST", SETTLE_PATH, body));
+    let body = accept_body(&a_grant(), &a_document());
+    let first = tokio::spawn(call(routes.clone(), "POST", ACCEPT_PATH, body));
     let wait = tokio::task::spawn_blocking(move || has_entered.recv().unwrap());
     wait.await.unwrap();
-    assert_eq!(call(routes, "POST", ABORT_PATH, vec![]).await.0, 429);
+    assert_eq!(call(routes, "GET", STATUS_PATH, vec![]).await.0, 429);
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     release.send(()).unwrap();
-    tokio::time::sleep(AFTER_LAST * 3).await;
+    tokio::time::sleep(AFTER_ACCEPT * 3).await;
     assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
 }

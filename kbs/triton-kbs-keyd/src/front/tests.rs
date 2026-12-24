@@ -22,9 +22,9 @@ use crate::snp::{Evidence, ReportSource};
 const RELEASE: &str = "kbs-v0.1.0";
 
 fn context_with(reports: Arc<dyn ReportSource>, limits: Limits) -> Arc<Context> {
-    let keys = DerivedKeys::derive(&[5; 32], 0);
+    let keys = DerivedKeys::derive(&[5; 32]);
     let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
-    let issuer = Issuer::new(&keys, 0, &[0x11; 64], RELEASE, &names).unwrap();
+    let issuer = Issuer::new(&keys, RELEASE, &names).unwrap();
     Arc::new(Context::new(
         issuer,
         reports,
@@ -256,7 +256,7 @@ fn only_a_point_on_the_curve_gets_a_leaf() {
 }
 
 #[test]
-fn the_documents_are_the_stored_genesis_record() {
+fn the_documents_are_the_stored_genesis_doc() {
     let mut session = Session::new(context());
     assert_eq!(
         ask(&mut session, &Request::Documents, Instant::now()),
@@ -269,13 +269,7 @@ fn the_documents_are_the_stored_genesis_record() {
 #[test]
 fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_channel() {
     let mut session = Session::new(context());
-    let grant = Request::Grant(Box::new(triton_kbs_ipc::Grant {
-        offer: vec![0x41; 32],
-        report: vec![0; triton_kbs_ipc::MAX_REPORT],
-        vcek: vec![0x30; 16],
-        ..Default::default()
-    }));
-    for request in [Request::HandoffNonce, grant] {
+    for request in [Request::Offer, Request::Freeze, Request::Status] {
         assert_eq!(
             ask(&mut session, &request, Instant::now()),
             Response::Refused(Refusal::Unsupported)
@@ -283,7 +277,7 @@ fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_chan
     }
     // A handoff frame outside its format closes the channel like any other.
     for body in [1usize, 32, 4096] {
-        let mut frame = vec![VERSION, kind::HANDOFF_NONCE, 7, 0, 0, 0];
+        let mut frame = vec![VERSION, kind::FREEZE, 7, 0, 0, 0];
         frame.resize(6 + body, 0x41);
         let step = Session::new(context()).handle(&frame, Instant::now());
         assert_eq!(step.close, Some(DecodeError::Trailing));
@@ -297,14 +291,14 @@ fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_chan
     let mut answer_kind = evidence.clone();
     answer_kind[1] = kind::LEAF;
     let mut version = evidence.clone();
-    version[0] = 2;
+    version[0] = VERSION + 1;
     for (frame, why) in [
         (vec![], DecodeError::Truncated),
         (vec![VERSION], DecodeError::Truncated),
         (evidence[..20].to_vec(), DecodeError::Truncated),
         (long, DecodeError::Trailing),
         (answer_kind, DecodeError::UnknownKind(kind::LEAF)),
-        (version, DecodeError::Version(2)),
+        (version, DecodeError::Version(VERSION + 1)),
         (vec![VERSION, 0, 3, 0, 0, 0], DecodeError::UnknownKind(0)),
         (vec![VERSION; MAX_FRAME + 1], DecodeError::Oversized),
     ] {
@@ -432,7 +426,7 @@ fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
         (1, Response::Documents { .. })
     ));
     assert_eq!(
-        call(&Request::HandoffNonce.encode(2)),
+        call(&Request::Freeze.encode(2)),
         (2, Response::Refused(Refusal::Unsupported))
     );
     assert_eq!(

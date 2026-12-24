@@ -10,7 +10,7 @@ mod channel;
 pub use channel::Channel;
 
 /// The protocol version in every frame.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// The largest frame in either direction.
 pub const MAX_FRAME: usize = 40 * 1024;
 /// The frame head: version, kind and id.
@@ -28,45 +28,36 @@ pub const MAX_REPORT: usize = 4 * 1024;
 pub const MAX_VCEK_PEM: usize = 8 * 1024;
 pub const MAX_GENESIS: usize = 16 * 1024;
 
-/// Bounds on the byte strings of a grant request and its answer.
-pub const MAX_OFFER: usize = 1024;
+/// Bounds on the byte strings of a handoff.
 pub const MAX_VCEK_DER: usize = 4 * 1024;
-pub const MAX_ENTRY: usize = 1024;
-pub const MAX_APPROVAL: usize = 96;
-pub const MAX_RECORD: usize = 4 * 1024;
 pub const MAX_SEALED: usize = 1024;
-/// The longest series label.
-pub const MAX_SERIES: usize = 8;
+pub const MAX_DOCUMENT: usize = 16 * 1024;
+pub const MAX_SIGNATURE: usize = 96;
+/// The digest of the encrypted data: SHA-384.
+pub const DIGEST_LEN: usize = 48;
 
 /// The third argument of a front in receive mode, after its two descriptors.
 pub const RECEIVE_ARG: &str = "receive";
-/// A genesis hash: SHA-512.
-pub const GENESIS_HASH_LEN: usize = 64;
-/// A genesis ID: 16 bytes, 32 hex characters in the docs.
-pub const GENESIS_ID_LEN: usize = 16;
 /// The ID of one snapshot of the data that a handoff moves.
 pub const SNAPSHOT_LEN: usize = 16;
 /// The longest encrypted piece of a snapshot: 32 KiB and the tag.
 pub const MAX_PIECE: usize = 32 * 1024 + 16;
-/// The bound on a void statement.
-pub const MAX_VOID: usize = 1024;
-/// The bound on one chain record.
-pub const MAX_LINK: usize = 32 * 1024;
-
 const _: () = assert!(
-    HEAD_LEN + 5 * 4 + MAX_OFFER + MAX_REPORT + MAX_VCEK_DER + MAX_ENTRY + MAX_APPROVAL
+    HEAD_LEN
+        + 16
+        + DIGEST_LEN
+        + PUBLIC_KEY_LEN
+        + MAX_REPORT
+        + MAX_VCEK_DER
+        + MAX_DOCUMENT
+        + MAX_SIGNATURE
         <= MAX_FRAME
 );
-const _: () =
-    assert!(HEAD_LEN + 16 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED <= MAX_FRAME);
-
 const _: () = assert!(
-    HEAD_LEN + 24 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED + MAX_ENTRY + MAX_APPROVAL
+    HEAD_LEN + 20 + MAX_SEALED + MAX_REPORT + MAX_VCEK_DER + MAX_DOCUMENT + MAX_SIGNATURE
         <= MAX_FRAME
 );
-const _: () = assert!(HEAD_LEN + 12 + MAX_OFFER + MAX_REPORT + MAX_VCEK_DER <= MAX_FRAME);
 const _: () = assert!(HEAD_LEN + SNAPSHOT_LEN + 8 + 4 + MAX_PIECE <= MAX_FRAME);
-const _: () = assert!(HEAD_LEN + GENESIS_HASH_LEN + 8 + MAX_LINK <= MAX_FRAME);
 
 // The largest answer of each kind fits one frame.
 const _: () = assert!(HEAD_LEN + 12 + MAX_LEAF + MAX_CA + MAX_BINDING <= MAX_FRAME);
@@ -78,26 +69,20 @@ pub mod kind {
     pub const ISSUE_LEAF: u8 = 0x01;
     pub const EVIDENCE: u8 = 0x02;
     pub const DOCUMENTS: u8 = 0x03;
-    pub const HANDOFF_NONCE: u8 = 0x04;
     pub const GRANT: u8 = 0x05;
     pub const OFFER: u8 = 0x06;
     pub const ACCEPT: u8 = 0x07;
-    pub const CHAIN_LINK: u8 = 0x08;
     pub const STATUS: u8 = 0x09;
     pub const FREEZE: u8 = 0x0a;
     pub const ABORT: u8 = 0x0b;
     pub const READ_PIECE: u8 = 0x0c;
     pub const WRITE_PIECE: u8 = 0x0d;
-    pub const SETTLE: u8 = 0x0e;
-    pub const VOID: u8 = 0x0f;
 
     pub const LEAF: u8 = 0x81;
     pub const EVIDENCE_REPLY: u8 = 0x82;
     pub const DOCUMENTS_REPLY: u8 = 0x83;
-    pub const HANDOFF_NONCE_REPLY: u8 = 0x84;
     pub const GRANT_REPLY: u8 = 0x85;
     pub const OFFER_REPLY: u8 = 0x86;
-    pub const CHAIN_LINK_REPLY: u8 = 0x88;
     pub const STATUS_REPLY: u8 = 0x89;
     pub const PIECE_REPLY: u8 = 0x8c;
     pub const DONE: u8 = 0x90;
@@ -149,21 +134,14 @@ pub enum Request {
     IssueLeaf { public_key: [u8; PUBLIC_KEY_LEN] },
     /// A fresh report over this nonce and the binding doc of the issued leaf.
     Evidence { nonce: [u8; NONCE_LEN] },
-    /// The static documents: the genesis record.
+    /// The static documents: the genesis doc.
     Documents,
-    /// A new single-use nonce for a handoff offer.
-    HandoffNonce,
-    /// A receiver's offer and evidence, and for an upgrade the successor entry with its approval.
-    Grant(Box<Grant>),
-    /// A receiver's offer for this identity and this sender nonce, with a report over it.
-    Offer {
-        genesis_id: [u8; GENESIS_ID_LEN],
-        nonce: [u8; NONCE_LEN],
-    },
-    /// A sender's grant for the receiver to check and open.
-    Accept(Box<Accept>),
-    /// Record `index` of the handoff chain of this instance, counted from 0.
-    ChainLink { index: u32 },
+    /// A receiver's offer, for the sender to check and answer.
+    Grant(Box<(Offer, Document)>),
+    /// This receiver's offer for the data that it holds.
+    Offer,
+    /// A sender's grant, for the receiver to check and open.
+    Accept(Box<(Granted, Document)>),
     /// Where this VM is in a handoff.
     Status,
     /// Stop the writes and make a snapshot of the data.
@@ -181,13 +159,6 @@ pub enum Request {
         index: u64,
         piece: Vec<u8>,
     },
-    /// The receiver's raw acceptance report and its DER VCEK, for the sender.
-    Settle { report: Vec<u8>, vcek: Vec<u8> },
-    /// The canonical void statement and its approval signature, for the sender.
-    Void {
-        statement: Vec<u8>,
-        signature: Vec<u8>,
-    },
 }
 
 /// Where a VM is in a handoff.
@@ -198,12 +169,10 @@ pub enum Phase {
     Serving = 1,
     /// It holds the identity, the writes are stopped and a snapshot is ready.
     Frozen = 2,
-    /// It gave the identity away.
+    /// It gave the identity away and takes no write again. It may grant once more.
     Granted = 3,
-    /// It gave the identity away, and the receiver proved that it holds it.
-    Accepted = 4,
     /// Its disk waits for an identity.
-    Receiving = 5,
+    Receiving = 4,
 }
 
 impl Phase {
@@ -212,8 +181,7 @@ impl Phase {
             1 => Self::Serving,
             2 => Self::Frozen,
             3 => Self::Granted,
-            4 => Self::Accepted,
-            5 => Self::Receiving,
+            4 => Self::Receiving,
             _ => return Err(DecodeError::BadField),
         })
     }
@@ -223,7 +191,6 @@ impl Phase {
             Self::Serving => "serving",
             Self::Frozen => "frozen",
             Self::Granted => "granted",
-            Self::Accepted => "accepted",
             Self::Receiving => "receiving",
         }
     }
@@ -233,87 +200,88 @@ impl Phase {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Status {
     pub phase: Phase,
-    /// The snapshot of a frozen sender, or the one whose pieces a receiver holds.
+    /// The snapshot of a sender whose data is frozen, or the one whose pieces a receiver holds.
     pub snapshot: [u8; SNAPSHOT_LEN],
     /// The pieces of the snapshot, or the pieces that a receiver holds.
     pub pieces: u64,
     /// The free bytes that a receiver needs for the data. For a receiver, those that it has.
     pub bytes: u64,
-    /// The canonical record of the grant that this VM gave.
-    pub record: Vec<u8>,
-    /// The series label that the host passed to a receiver. Empty without one.
-    pub series: String,
 }
 
-/// A grant as the driver posts it to the receiver. The key holder checks every field.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Accept {
-    /// The canonical record doc, the sender's raw report over it and the DER VCEK.
-    pub record: Vec<u8>,
+/// What a receiver offers. Its report binds the digest and the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    /// The SHA-384 of the encrypted data that it holds.
+    pub data: [u8; DIGEST_LEN],
+    /// Its HPKE key.
+    pub key: [u8; PUBLIC_KEY_LEN],
+    /// The raw report and the DER VCEK that signs it.
     pub report: Vec<u8>,
     pub vcek: Vec<u8>,
+}
+
+/// What a sender grants. Its report binds the sealed bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Granted {
     /// The HPKE encapsulated key, then the ciphertext.
     pub sealed: Vec<u8>,
-    /// The canonical successor entry with its approval signature. Both are empty for a handoff
-    /// from the receiver's own build.
-    pub entry: Vec<u8>,
-    pub approval: Vec<u8>,
-}
-
-impl Accept {
-    fn fields(&self) -> [(&Vec<u8>, usize); 6] {
-        [
-            (&self.record, MAX_RECORD),
-            (&self.report, MAX_REPORT),
-            (&self.vcek, MAX_VCEK_DER),
-            (&self.sealed, MAX_SEALED),
-            (&self.entry, MAX_ENTRY),
-            (&self.approval, MAX_APPROVAL),
-        ]
-    }
-
-    /// Whether every field is within its bound. The decoder refuses a frame with one that is not.
-    pub fn fits(&self) -> bool {
-        self.fields().iter().all(|(field, max)| field.len() <= *max)
-    }
-}
-
-/// A handoff request as the driver posts it. The key holder checks every field. The entry
-/// and the approval are both empty for a handoff to the sender's own build.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Grant {
-    /// The receiver's canonical offer doc.
-    pub offer: Vec<u8>,
-    /// The receiver's raw report over the offer, and the DER VCEK that signs it.
     pub report: Vec<u8>,
     pub vcek: Vec<u8>,
-    /// The canonical successor entry.
-    pub entry: Vec<u8>,
-    /// The approval signature over the entry: raw `R || S`.
-    pub approval: Vec<u8>,
 }
 
-impl Grant {
-    fn fields(&self) -> [(&Vec<u8>, usize); 5] {
-        [
-            (&self.offer, MAX_OFFER),
-            (&self.report, MAX_REPORT),
-            (&self.vcek, MAX_VCEK_DER),
-            (&self.entry, MAX_ENTRY),
-            (&self.approval, MAX_APPROVAL),
-        ]
+/// The signed part of the trust document and its raw signature. Both are empty for a handoff
+/// between two VMs of one build.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Document {
+    pub json: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+impl Offer {
+    fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.data);
+        out.extend_from_slice(&self.key);
+        put(out, &self.report);
+        put(out, &self.vcek);
     }
 
-    /// Whether every field is within its bound. The decoder refuses a frame with one that is not.
-    pub fn fits(&self) -> bool {
-        self.fields().iter().all(|(field, max)| field.len() <= *max)
+    fn take(fields: &mut Fields<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            data: fields.array()?,
+            key: fields.array()?,
+            report: fields.bytes(MAX_REPORT)?,
+            vcek: fields.bytes(MAX_VCEK_DER)?,
+        })
+    }
+}
+
+impl Granted {
+    fn put(&self, out: &mut Vec<u8>) {
+        put(out, &self.sealed);
+        put(out, &self.report);
+        put(out, &self.vcek);
     }
 
-    /// Whether the request carries an upgrade field.
-    pub fn is_upgrade(&self) -> bool {
-        self.fields()[3..]
-            .iter()
-            .any(|(field, _)| !field.is_empty())
+    fn take(fields: &mut Fields<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            sealed: fields.bytes(MAX_SEALED)?,
+            report: fields.bytes(MAX_REPORT)?,
+            vcek: fields.bytes(MAX_VCEK_DER)?,
+        })
+    }
+}
+
+impl Document {
+    fn put(&self, out: &mut Vec<u8>) {
+        put(out, &self.json);
+        put(out, &self.signature);
+    }
+
+    fn take(fields: &mut Fields<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            json: fields.bytes(MAX_DOCUMENT)?,
+            signature: fields.bytes(MAX_SIGNATURE)?,
+        })
     }
 }
 
@@ -334,10 +302,8 @@ pub enum Refusal {
     NoLeaf = 6,
     /// The public key is not a P-384 point.
     BadKey = 7,
-    /// The handoff checks refuse the receiver, the entry or a signature.
+    /// The handoff checks refuse the other VM or the trust document.
     Denied = 8,
-    /// The leaf of this channel names an old state version. It is spent, and a new front gets the next one.
-    Spent = 9,
 }
 
 impl Refusal {
@@ -351,7 +317,6 @@ impl Refusal {
             6 => Self::NoLeaf,
             7 => Self::BadKey,
             8 => Self::Denied,
-            9 => Self::Spent,
             other => return Err(DecodeError::UnknownRefusal(other)),
         })
     }
@@ -371,39 +336,17 @@ pub enum Response {
         report: Vec<u8>,
         vcek_pem: Vec<u8>,
     },
-    /// The genesis record as stored.
+    /// The genesis doc as stored.
     Documents {
         genesis: Vec<u8>,
     },
-    HandoffNonce {
-        nonce: [u8; NONCE_LEN],
-    },
-    /// The canonical record doc, the sender's report over it with the DER VCEK, and the HPKE
-    /// encapsulated key followed by the ciphertext.
-    Grant {
-        record: Vec<u8>,
-        report: Vec<u8>,
-        vcek: Vec<u8>,
-        sealed: Vec<u8>,
-    },
-    /// The canonical offer doc, the receiver's raw report over it and the DER VCEK.
-    Offer {
-        offer: Vec<u8>,
-        report: Vec<u8>,
-        vcek: Vec<u8>,
-    },
+    Granted(Granted),
+    Offer(Offer),
     Status(Status),
     /// One encrypted piece of the snapshot.
     Piece(Vec<u8>),
     /// The request was carried out.
     Done,
-    /// The genesis hash, the number of records in the chain, and record `index` as JSON, or
-    /// empty past the end.
-    ChainLink {
-        genesis: [u8; GENESIS_HASH_LEN],
-        count: u32,
-        link: Vec<u8>,
-    },
     Refused(Refusal),
 }
 
@@ -511,30 +454,17 @@ impl Request {
                 out
             }
             Self::Documents => head(kind::DOCUMENTS, id, 0),
-            Self::HandoffNonce => head(kind::HANDOFF_NONCE, id, 0),
-            Self::Grant(grant) => {
+            Self::Grant(request) => {
                 let mut out = head(kind::GRANT, id, 0);
-                for (field, _) in grant.fields() {
-                    put(&mut out, field);
-                }
+                request.0.put(&mut out);
+                request.1.put(&mut out);
                 out
             }
-            Self::Offer { genesis_id, nonce } => {
-                let mut out = head(kind::OFFER, id, GENESIS_ID_LEN + NONCE_LEN);
-                out.extend_from_slice(genesis_id);
-                out.extend_from_slice(nonce);
-                out
-            }
-            Self::Accept(accept) => {
+            Self::Offer => head(kind::OFFER, id, 0),
+            Self::Accept(request) => {
                 let mut out = head(kind::ACCEPT, id, 0);
-                for (field, _) in accept.fields() {
-                    put(&mut out, field);
-                }
-                out
-            }
-            Self::ChainLink { index } => {
-                let mut out = head(kind::CHAIN_LINK, id, 4);
-                out.extend_from_slice(&index.to_le_bytes());
+                request.0.put(&mut out);
+                request.1.put(&mut out);
                 out
             }
             Self::Status => head(kind::STATUS, id, 0),
@@ -555,22 +485,12 @@ impl Request {
                 put(&mut out, piece);
                 out
             }
-            Self::Settle { report, vcek } => {
-                let mut out = head(kind::SETTLE, id, 8 + report.len() + vcek.len());
-                put(&mut out, report);
-                put(&mut out, vcek);
-                out
-            }
-            Self::Void {
-                statement,
-                signature,
-            } => {
-                let mut out = head(kind::VOID, id, 8 + statement.len() + signature.len());
-                put(&mut out, statement);
-                put(&mut out, signature);
-                out
-            }
         }
+    }
+
+    /// Whether every field is within its bound. The decoder refuses a frame with one that is not.
+    pub fn fits(&self) -> bool {
+        Self::decode(&self.encode(0)).is_ok()
     }
 
     /// Decodes one request frame into its id and message. Any other byte string is an error.
@@ -587,51 +507,24 @@ impl Request {
                 exact::<0>(body)?;
                 Self::Documents
             }
-            kind::HANDOFF_NONCE => {
-                exact::<0>(body)?;
-                Self::HandoffNonce
-            }
             kind::GRANT => {
                 let mut fields = Fields(body);
-                let grant = Grant {
-                    offer: fields.bytes(MAX_OFFER)?,
-                    report: fields.bytes(MAX_REPORT)?,
-                    vcek: fields.bytes(MAX_VCEK_DER)?,
-                    entry: fields.bytes(MAX_ENTRY)?,
-                    approval: fields.bytes(MAX_APPROVAL)?,
-                };
+                let request = (Offer::take(&mut fields)?, Document::take(&mut fields)?);
                 fields.end()?;
-                Self::Grant(Box::new(grant))
-            }
-            kind::OFFER => {
-                let both: [u8; GENESIS_ID_LEN + NONCE_LEN] = exact(body)?;
-                let (genesis_id, nonce) = both.split_at(GENESIS_ID_LEN);
-                Self::Offer {
-                    genesis_id: genesis_id.try_into().map_err(|_| DecodeError::Truncated)?,
-                    nonce: nonce.try_into().map_err(|_| DecodeError::Truncated)?,
-                }
+                Self::Grant(Box::new(request))
             }
             kind::ACCEPT => {
                 let mut fields = Fields(body);
-                let accept = Accept {
-                    record: fields.bytes(MAX_RECORD)?,
-                    report: fields.bytes(MAX_REPORT)?,
-                    vcek: fields.bytes(MAX_VCEK_DER)?,
-                    sealed: fields.bytes(MAX_SEALED)?,
-                    entry: fields.bytes(MAX_ENTRY)?,
-                    approval: fields.bytes(MAX_APPROVAL)?,
-                };
+                let request = (Granted::take(&mut fields)?, Document::take(&mut fields)?);
                 fields.end()?;
-                Self::Accept(Box::new(accept))
+                Self::Accept(Box::new(request))
             }
-            kind::CHAIN_LINK => Self::ChainLink {
-                index: u32::from_le_bytes(exact(body)?),
-            },
-            kind::STATUS | kind::FREEZE | kind::ABORT => {
+            kind::STATUS | kind::FREEZE | kind::ABORT | kind::OFFER => {
                 exact::<0>(body)?;
                 match kind {
                     kind::STATUS => Self::Status,
                     kind::FREEZE => Self::Freeze,
+                    kind::OFFER => Self::Offer,
                     _ => Self::Abort,
                 }
             }
@@ -650,21 +543,6 @@ impl Request {
                     snapshot,
                     index,
                     piece,
-                }
-            }
-            kind::SETTLE => {
-                let mut fields = Fields(body);
-                let (report, vcek) = (fields.bytes(MAX_REPORT)?, fields.bytes(MAX_VCEK_DER)?);
-                fields.end()?;
-                Self::Settle { report, vcek }
-            }
-            kind::VOID => {
-                let mut fields = Fields(body);
-                let (statement, signature) = (fields.bytes(MAX_VOID)?, fields.bytes(MAX_APPROVAL)?);
-                fields.end()?;
-                Self::Void {
-                    statement,
-                    signature,
                 }
             }
             other => return Err(DecodeError::UnknownKind(other)),
@@ -702,51 +580,26 @@ impl Response {
                 put(&mut out, genesis);
                 out
             }
-            Self::HandoffNonce { nonce } => {
-                let mut out = head(kind::HANDOFF_NONCE_REPLY, id, NONCE_LEN);
-                out.extend_from_slice(nonce);
+            Self::Granted(granted) => {
+                fits(&granted.sealed, MAX_SEALED)?;
+                fits(&granted.report, MAX_REPORT)?;
+                fits(&granted.vcek, MAX_VCEK_DER)?;
+                let mut out = head(kind::GRANT_REPLY, id, 0);
+                granted.put(&mut out);
                 out
             }
-            Self::Grant {
-                record,
-                report,
-                vcek,
-                sealed,
-            } => {
-                fits(record, MAX_RECORD)?;
-                fits(report, MAX_REPORT)?;
-                fits(vcek, MAX_VCEK_DER)?;
-                fits(sealed, MAX_SEALED)?;
-                let mut out = head(kind::GRANT_REPLY, id, 16);
-                for field in [record, report, vcek, sealed] {
-                    put(&mut out, field);
-                }
-                out
-            }
-            Self::Offer {
-                offer,
-                report,
-                vcek,
-            } => {
-                fits(offer, MAX_OFFER)?;
-                fits(report, MAX_REPORT)?;
-                fits(vcek, MAX_VCEK_DER)?;
-                let mut out = head(kind::OFFER_REPLY, id, 12);
-                for field in [offer, report, vcek] {
-                    put(&mut out, field);
-                }
+            Self::Offer(offer) => {
+                fits(&offer.report, MAX_REPORT)?;
+                fits(&offer.vcek, MAX_VCEK_DER)?;
+                let mut out = head(kind::OFFER_REPLY, id, 0);
+                offer.put(&mut out);
                 out
             }
             Self::Status(status) => {
-                fits(&status.record, MAX_RECORD)?;
-                fits(status.series.as_bytes(), MAX_SERIES)?;
-                let len = 41 + status.record.len() + status.series.len();
-                let mut out = head(kind::STATUS_REPLY, id, len);
+                let mut out = head(kind::STATUS_REPLY, id, 33);
                 out.push(status.phase as u8);
                 put_piece(&mut out, &status.snapshot, status.pieces);
                 out.extend_from_slice(&status.bytes.to_le_bytes());
-                put(&mut out, &status.record);
-                put(&mut out, status.series.as_bytes());
                 out
             }
             Self::Piece(piece) => {
@@ -756,18 +609,6 @@ impl Response {
                 out
             }
             Self::Done => head(kind::DONE, id, 0),
-            Self::ChainLink {
-                genesis,
-                count,
-                link,
-            } => {
-                fits(link, MAX_LINK)?;
-                let mut out = head(kind::CHAIN_LINK_REPLY, id, 72 + link.len());
-                out.extend_from_slice(genesis);
-                out.extend_from_slice(&count.to_le_bytes());
-                put(&mut out, link);
-                out
-            }
             Self::Refused(why) => {
                 let mut out = head(kind::REFUSED, id, 1);
                 out.push(*why as u8);
@@ -799,32 +640,15 @@ impl Response {
                 fields.end()?;
                 Self::Documents { genesis }
             }
-            kind::HANDOFF_NONCE_REPLY => Self::HandoffNonce {
-                nonce: exact(body)?,
-            },
             kind::GRANT_REPLY => {
-                let record = fields.bytes(MAX_RECORD)?;
-                let report = fields.bytes(MAX_REPORT)?;
-                let vcek = fields.bytes(MAX_VCEK_DER)?;
-                let sealed = fields.bytes(MAX_SEALED)?;
+                let granted = Granted::take(&mut fields)?;
                 fields.end()?;
-                Self::Grant {
-                    record,
-                    report,
-                    vcek,
-                    sealed,
-                }
+                Self::Granted(granted)
             }
             kind::OFFER_REPLY => {
-                let offer = fields.bytes(MAX_OFFER)?;
-                let report = fields.bytes(MAX_REPORT)?;
-                let vcek = fields.bytes(MAX_VCEK_DER)?;
+                let offer = Offer::take(&mut fields)?;
                 fields.end()?;
-                Self::Offer {
-                    offer,
-                    report,
-                    vcek,
-                }
+                Self::Offer(offer)
             }
             kind::STATUS_REPLY => {
                 let [phase] = fields.array()?;
@@ -833,9 +657,6 @@ impl Response {
                     snapshot: fields.array()?,
                     pieces: u64::from_le_bytes(fields.array()?),
                     bytes: u64::from_le_bytes(fields.array()?),
-                    record: fields.bytes(MAX_RECORD)?,
-                    series: String::from_utf8(fields.bytes(MAX_SERIES)?)
-                        .map_err(|_| DecodeError::BadField)?,
                 };
                 fields.end()?;
                 Self::Status(status)
@@ -848,22 +669,6 @@ impl Response {
             kind::DONE => {
                 exact::<0>(body)?;
                 Self::Done
-            }
-            kind::CHAIN_LINK_REPLY => {
-                let Some((genesis, rest)) = body.split_first_chunk::<GENESIS_HASH_LEN>() else {
-                    return Err(DecodeError::Truncated);
-                };
-                let Some((count, rest)) = rest.split_first_chunk::<4>() else {
-                    return Err(DecodeError::Truncated);
-                };
-                let mut fields = Fields(rest);
-                let link = fields.bytes(MAX_LINK)?;
-                fields.end()?;
-                Self::ChainLink {
-                    genesis: *genesis,
-                    count: u32::from_le_bytes(*count),
-                    link,
-                }
             }
             kind::REFUSED => Self::Refused(Refusal::from_code(exact::<1>(body)?[0])?),
             other => return Err(DecodeError::UnknownKind(other)),

@@ -1,0 +1,151 @@
+kbs, key-value-storage: answer 503 for a change that the store refused
+
+Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b), after
+local-fs-atomic-set.patch.
+
+A set and a delete of `LocalFs` prove the write access before they touch
+anything. Without it the error is `Unavailable`: nothing changed. The KBS
+answers that error with 503. A later failure can follow a change, so it keeps
+its 401, as every other error does. A set that keeps the stored value needs no
+write access.
+
+diff --git a/deps/key-value-storage/src/error.rs b/deps/key-value-storage/src/error.rs
+index 8d1459e..872208d 100644
+--- a/deps/key-value-storage/src/error.rs
++++ b/deps/key-value-storage/src/error.rs
+@@ -35,6 +35,10 @@ pub enum KeyValueStorageError {
+         key: String,
+     },
+ 
++    /// The store has no write access now, and the call did nothing.
++    #[error("the store is unavailable: no write access")]
++    Unavailable,
++
+     #[error("failed to initialize backend: {source}")]
+     InitializeBackendFailed {
+         #[source]
+diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
+index 66f29ae..f1c9108 100644
+--- a/deps/key-value-storage/src/local_fs/mod.rs
++++ b/deps/key-value-storage/src/local_fs/mod.rs
+@@ -76,6 +76,23 @@ impl LocalFs {
+         self.dir_path.join(key.replace('/', "\\x2F"))
+     }
+ 
++    /// Proves the write access before a change touches anything.
++    async fn prove_write(&self) -> Result<()> {
++        let tmp = self.dir_path.join(VALUE_TMP);
++        // The removal matters: the file can be there and open for writing in a closed directory.
++        let probe = async {
++            tokio::fs::File::create(&tmp).await?;
++            tokio::fs::remove_file(&tmp).await
++        };
++        match probe.await {
++            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
++                Err(KeyValueStorageError::Unavailable)
++            }
++            // Any other error comes back from the change itself.
++            _ => Ok(()),
++        }
++    }
++
+     async fn load_expiries(&self) -> anyhow::Result<HashMap<String, u64>> {
+         match tokio::fs::read(self.dir_path.join(EXPIRY_INDEX)).await {
+             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+@@ -188,6 +205,7 @@ impl KeyValueStorage for LocalFs {
+             }
+             return Ok(SetResult::AlreadyExists);
+         }
++        self.prove_write().await?;
+ 
+         if file_path.exists() {
+             debug!(file_path =? file_path, "file already exists, overwriting");
+@@ -288,6 +306,7 @@ impl KeyValueStorage for LocalFs {
+         };
+ 
+         let _guard = self.lock.write().await;
++        self.prove_write().await?;
+         let file_path = self.file_path(key);
+         let mut expiries = self.load_expiries().await.map_err(delete_failed)?;
+         let expires_at = expiries.remove(key);
+@@ -555,6 +574,51 @@ mod tests {
+         assert_eq!(local_fs.list().await.unwrap(), Vec::<String>::new());
+     }
+ 
++    #[tokio::test]
++    async fn test_local_fs_refuses_a_change_before_it_changes_anything() {
++        use std::os::unix::fs::PermissionsExt;
++
++        let work_dir = tempfile::tempdir().unwrap();
++        let local_fs = new_local_fs(&work_dir);
++        let no_ttl = || SetParameters {
++            overwrite: true,
++            ttl: None,
++        };
++        local_fs.set("key", b"value", no_ttl()).await.unwrap();
++        let refused = async || {
++            for result in [
++                local_fs.set("key", b"new", no_ttl()).await.map(drop),
++                local_fs.delete("key").await.map(drop),
++                local_fs.delete("missing").await.map(drop),
++            ] {
++                match result {
++                    Err(KeyValueStorageError::Unavailable) => {}
++                    other => panic!("{other:?}"),
++                }
++            }
++        };
++
++        let dir = &local_fs.dir_path;
++        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
++        // A privileged user writes anyway.
++        if fs::write(dir.join("#probe"), b"").is_err() {
++            refused().await;
++            // A crash left a file that can still be opened for writing.
++            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
++            fs::write(dir.join(VALUE_TMP), b"half").unwrap();
++            fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
++            refused().await;
++            // A start sets each default policy that is not there yet.
++            let keep = SetParameters::default();
++            let kept = local_fs.set("key", b"new", keep).await.unwrap();
++            assert_eq!(kept, SetResult::AlreadyExists);
++        }
++        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
++        assert_eq!(local_fs.get("key").await.unwrap(), Some(b"value".to_vec()));
++        local_fs.delete("key").await.unwrap();
++        assert!(!dir.join(VALUE_TMP).exists());
++    }
++
+     #[tokio::test]
+     async fn test_local_fs_ignores_a_leftover_value_tmp() {
+         let work_dir = tempfile::tempdir().unwrap();
+diff --git a/kbs/src/error.rs b/kbs/src/error.rs
+index 6f64054..b23bde3 100644
+--- a/kbs/src/error.rs
++++ b/kbs/src/error.rs
+@@ -117,6 +117,13 @@ impl From<crate::plugins::PluginError> for Error {
+     }
+ }
+ 
++fn store_unavailable(source: &anyhow::Error) -> bool {
++    use key_value_storage::KeyValueStorageError::Unavailable;
++    source
++        .chain()
++        .any(|cause| matches!(cause.downcast_ref(), Some(Unavailable)))
++}
++
+ impl ResponseError for Error {
+     fn error_response(&self) -> HttpResponse {
+         let mut detail = String::new();
+@@ -139,6 +146,10 @@ impl ResponseError for Error {
+             | Error::PluginNotFound { .. }
+             | Error::ResourceNotFound { .. } => HttpResponse::NotFound(),
+             Error::PolicyDeny => HttpResponse::Forbidden(),
++            // The store did nothing, and the caller can try again.
++            Error::PluginInternalError { source } if store_unavailable(source) => {
++                HttpResponse::ServiceUnavailable()
++            }
+             _ => HttpResponse::Unauthorized(),
+         };
+ 

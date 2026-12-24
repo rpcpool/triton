@@ -7,4 +7,4 @@ gh api repos/sigstore/root-signing/contents/targets/trusted_root.json \
   -H 'Accept: application/vnd.github.raw' > crates/triton-release/src/sigstore/trusted_root.json
 ```
 
-Review the diff: a new key widens what the CLI trusts. Then set `TRUSTED_ROOT_SHA256` in `crates/triton-attest/src/authority.rs` and run `cargo test -p triton-release -p triton`.
+Review the diff: a new key widens what the CLI trusts. Then run `cargo test -p triton-release -p triton`.

@@ -1,4 +1,4 @@
-//! The release run's served genesis record, live RA-TLS leaf and evidence answer, verified
+//! The release run's served genesis doc, live RA-TLS leaf and evidence answer, verified
 //! against the release `measurements.json` with the pinned AMD roots, as `triton kbs verify` does.
 
 use std::collections::BTreeMap;
@@ -8,11 +8,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use triton_attest::{
-    Allowlist, AllowlistEntry, Cpu, Expectations, GenesisRecord, GuestPolicy, Product, Roots, Tcb,
+    Allowlist, AllowlistEntry, Expectations, GenesisDoc, GuestPolicy, Product, Roots, Tcb,
     Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
 use triton_kbs_front::evidence::EvidenceResponse;
-use triton_kbs_keyd::config::{RELEASE, lowest_seal_tcb, min_seal_tcb, server_names};
+use triton_kbs_keyd::config::{RELEASE, server_names};
 use x509_cert::der::{DecodePem as _, Encode as _};
 
 /// A release `measurements.json`: the MEASUREMENT of its vCPU type and the launch policy.
@@ -40,7 +40,7 @@ pub struct Inputs<'a> {
 /// What the verification established. Each step needs the one before it.
 #[derive(Debug, Default)]
 pub struct Outcome {
-    /// The record hash, once the record verified.
+    /// The genesis hash, once the doc parsed. The leaf then proves that this KBS has its keys.
     pub genesis: Option<String>,
     /// The leaf names the host and carries the genesis identity.
     pub leaf: bool,
@@ -85,7 +85,7 @@ fn allowlist(raw: &[u8]) -> Result<Allowlist, String> {
 
 pub fn verify(inputs: &Inputs<'_>) -> Outcome {
     match Roots::pinned() {
-        Ok(roots) => verify_with(inputs, &roots, min_seal_tcb),
+        Ok(roots) => verify_with(inputs, &roots, triton_attest::tcb::floor),
         Err(e) => Outcome {
             error: Some(e.to_string()),
             ..Outcome::default()
@@ -93,8 +93,8 @@ pub fn verify(inputs: &Inputs<'_>) -> Outcome {
     }
 }
 
-/// The seal floor for a product and CPU: [`min_seal_tcb`] outside tests.
-type Floor = fn(Product, Option<Cpu>) -> Tcb;
+/// The minimum TCB of a product: [`triton_attest::tcb::floor`] outside tests.
+type Floor = fn(Product) -> Tcb;
 
 fn verify_with(inputs: &Inputs<'_>, roots: &Roots, floor: Floor) -> Outcome {
     let mut out = Outcome::default();
@@ -104,15 +104,15 @@ fn verify_with(inputs: &Inputs<'_>, roots: &Roots, floor: Floor) -> Outcome {
     out
 }
 
-/// Requires the reported and launch TCB of the verified report `name` to meet its floor.
-/// [`Expectations`] holds the lowest floor of all products, because it precedes the product.
+/// Requires the reported and launch TCB of the verified report `name` to meet the minimum of its
+/// product. [`Expectations`] precedes the product, so it holds no minimum.
 fn check_floor(name: &str, v: &Verified, floor: Floor) -> Result<(), String> {
-    let floor = floor(v.product, v.cpu);
+    let floor = floor(v.product);
     if v.tcb.meets(&floor) {
         return Ok(());
     }
     Err(format!(
-        "{name}: TCB {} is below the {} seal floor {floor}",
+        "{name}: TCB {} is below the {} minimum {floor}",
         v.tcb, v.product
     ))
 }
@@ -120,34 +120,27 @@ fn check_floor(name: &str, v: &Verified, floor: Floor) -> Result<(), String> {
 fn steps(i: &Inputs<'_>, roots: &Roots, floor: Floor, out: &mut Outcome) -> Result<(), String> {
     let allow = allowlist(&read(i.measurements)?)?;
     let expect = Expectations {
-        min_tcb: lowest_seal_tcb(),
+        min_tcb: Tcb::ZERO,
         allowlist: &allow,
         report_data: [0; 64],
         host_data: [0; 32],
         vmpl: 0,
     };
-    let record =
-        GenesisRecord::from_json(&read(i.genesis)?).map_err(|e| format!("genesis record: {e}"))?;
-    let genesis = record
-        .verify(&expect, roots)
-        .map_err(|e| format!("genesis record: {e}"))?;
-    check_floor("genesis record", &genesis, floor)?;
-    let hash = hex::encode(record.hash().map_err(|e| e.to_string())?);
+    let doc =
+        GenesisDoc::from_canonical_json(&read(i.genesis)?).map_err(|e| format!("genesis: {e}"))?;
+    let hash = hex::encode(doc.hash().map_err(|e| e.to_string())?);
     out.lines.push(format!(
-        "genesis {hash} verified: release {} {} measurement {} tcb {}",
-        genesis.release,
-        genesis.product,
-        hex::encode(genesis.measurement),
-        genesis.tcb
+        "genesis {hash}: release {} series {}",
+        doc.release, doc.series
     ));
     out.genesis = Some(hash);
 
     let leaf = read(i.leaf)?;
     check_server_name(&leaf, i.host).map_err(|e| format!("leaf: {e}"))?;
-    // The host is the one that this build names for the series in the verified record.
-    check_series_host(&record.doc.series, i.host)?;
-    let (served, _) = verify_leaf_for_genesis(&leaf, &record.doc, &expect, roots)
-        .map_err(|e| format!("leaf: {e}"))?;
+    // The host is the one that this build names for the series in the genesis doc.
+    check_series_host(&doc.series, i.host)?;
+    let (served, _) =
+        verify_leaf_for_genesis(&leaf, &doc, &expect, roots).map_err(|e| format!("leaf: {e}"))?;
     check_floor("leaf", &served, floor)?;
     out.lines.push(format!(
         "leaf names {} and carries the genesis identity",
@@ -176,8 +169,8 @@ fn steps(i: &Inputs<'_>, roots: &Roots, floor: Floor, out: &mut Outcome) -> Resu
     )
     .map_err(|e| format!("evidence: {e}"))?;
     check_floor("evidence", &live, floor)?;
-    if live.chip_id != genesis.chip_id || live.measurement != genesis.measurement {
-        return Err("evidence: another chip or MEASUREMENT than the genesis record".into());
+    if live.chip_id != served.chip_id || live.measurement != served.measurement {
+        return Err("evidence: another chip or MEASUREMENT than the leaf".into());
     }
     out.lines.push(format!(
         "evidence verified for the nonce: measurement {} tcb {}",
@@ -200,16 +193,17 @@ fn check_series_host(label: &str, host: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use triton_attest::{GenesisDoc, evidence_report_data, testing};
-    use triton_kbs_keyd::keys::{DerivedKeys, genesis_id};
-    use triton_kbs_keyd::ratls::{Issuer, random_key, spki_b64};
+    use triton_attest::{evidence_report_data, testing};
+    use triton_kbs_keyd::boot::genesis_doc;
+    use triton_kbs_keyd::keys::DerivedKeys;
+    use triton_kbs_keyd::ratls::{Issuer, random_key};
     use triton_kbs_keyd::snp::{Evidence, ReportSource};
     use x509_cert::der::{Decode as _, EncodePem as _, pem::LineEnding};
 
     use super::*;
 
     #[test]
-    fn the_host_must_be_the_host_of_the_series_in_the_record() {
+    fn the_host_must_be_the_host_of_the_series_in_the_genesis_doc() {
         if option_env!("TRITON_KBS_SERVER_NAME_TEMPLATES").is_some() {
             return;
         }
@@ -245,35 +239,18 @@ mod tests {
         }
     }
 
-    /// Verifies a release run whose genesis, leaf and evidence reports have these launch SVNs.
-    fn run(name: &str, genesis: u8, leaf: u8, evidence: u8) -> Outcome {
+    /// Verifies a release run whose leaf and evidence reports have these launch SVNs.
+    fn run(name: &str, leaf: u8, evidence: u8) -> Outcome {
         let measurement = [0x11; 48];
         let reports = |launch| Reports {
             measurement,
             launch,
         };
-        let keys = DerivedKeys::derive(&[7; 32], 0);
-        let doc = GenesisDoc {
-            v: 2,
-            genesis_id: genesis_id(&[7; 32]),
-            release: RELEASE.into(),
-            series: "a".into(),
-            ca_epoch: 0,
-            ca_pub: spki_b64(&keys.ca).unwrap(),
-            token_pub: spki_b64(&keys.token).unwrap(),
-            reg_pub: spki_b64(&keys.registry).unwrap(),
-            handoff_authority: hex::encode(triton_attest::authority::descriptor().hash().unwrap()),
-        };
-        let hash = doc.hash().unwrap();
-        let signed = reports(genesis).report(&hash).unwrap();
-        let record = GenesisRecord {
-            doc,
-            report: signed.report,
-            vcek: Some(signed.vcek),
-        };
+        let keys = DerivedKeys::derive(&[7; 32]);
+        let doc = genesis_doc(&[7; 32], RELEASE, "a").unwrap();
         let names = server_names("a").unwrap();
         let roots = testing::roots();
-        let issued = Issuer::new(&keys, 1, &record.hash().unwrap(), RELEASE, &names)
+        let issued = Issuer::new(&keys, RELEASE, &names)
             .unwrap()
             .issue(&random_key().unwrap().public_key(), &reports(leaf), &roots)
             .unwrap();
@@ -304,14 +281,14 @@ mod tests {
         let out = verify_with(
             &Inputs {
                 measurements: &file("measurements.json", measurements.to_string().as_bytes()),
-                genesis: &file("genesis.json", &record.to_json().unwrap()),
+                genesis: &file("genesis.json", &doc.canonical_json().unwrap()),
                 leaf: &file("leaf.der", &issued.leaf_der),
                 evidence: &file("evidence.json", answer.to_string().as_bytes()),
                 nonce: &hex::encode(nonce),
                 host: &names.dns[0],
             },
             &roots,
-            |_, _| testing::TCB,
+            |_| testing::TCB,
         );
         std::fs::remove_dir_all(&dir).unwrap();
         out
@@ -320,27 +297,22 @@ mod tests {
     #[test]
     fn every_report_meets_the_floor_of_its_cpu() {
         let ok = testing::TCB.microcode;
-        // The SVN is above the lowest floor of all products and below the floor of this one.
         let low = ok - 1;
-        assert!(low >= lowest_seal_tcb().microcode);
-        let out = run("ok", ok, ok, ok);
+        let out = run("ok", ok, ok);
         assert_eq!(out.error, None);
         assert!(out.genesis.is_some() && out.leaf && out.evidence);
 
         let below = |out: &Outcome, name: &str| {
             let err = out.error.as_deref().unwrap_or("verified");
             assert!(
-                err.starts_with(name) && err.contains("seal floor"),
+                err.starts_with(name) && err.contains("minimum"),
                 "{name}: {err}"
             );
         };
-        let out = run("genesis", low, ok, ok);
-        below(&out, "genesis record");
-        assert!(out.genesis.is_none());
-        let out = run("leaf", ok, low, ok);
+        let out = run("leaf", low, ok);
         below(&out, "leaf");
         assert!(!out.leaf);
-        let out = run("evidence", ok, ok, low);
+        let out = run("evidence", ok, low);
         below(&out, "evidence");
         assert!(out.leaf && !out.evidence);
     }

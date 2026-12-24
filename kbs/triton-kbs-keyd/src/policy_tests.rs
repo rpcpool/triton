@@ -20,7 +20,7 @@ fn measurement() -> String {
 
 /// Claims for a guest on `generation` at exactly its floor, as Trustee v0.23.0's AS issues them.
 fn claims(generation: &str, product: Product) -> Value {
-    let f = tcb::guest_floor(product);
+    let f = tcb::floor(product);
     json!({
         "eat_profile": "tag:github.com,2023:veraison/ear",
         "iat": 1_700_000_000,
@@ -333,7 +333,7 @@ fn a_tcb_below_the_generation_floor_is_denied() {
         }
     }
     // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
-    let turin = tcb::guest_floor(Product::Turin);
+    let turin = tcb::floor(Product::Turin);
     let mut c = genoa();
     snp(&mut c)["reported_tcb_bootloader"] = json!(turin.bootloader);
     assert!(!allow(&c, &[OWNER, "registry", "auth"]));
@@ -388,7 +388,7 @@ fn a_launch_tcb_below_the_generation_floor_is_denied() {
         .retain(|k, _| !k.starts_with("launch_tcb_"));
     assert!(!allow(&c, &path));
     // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
-    let turin = tcb::guest_floor(Product::Turin);
+    let turin = tcb::floor(Product::Turin);
     let mut c = genoa();
     snp(&mut c)["launch_tcb_bootloader"] = json!(turin.bootloader);
     assert!(!allow(&c, &path));

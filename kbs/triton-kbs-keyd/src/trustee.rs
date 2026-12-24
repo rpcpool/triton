@@ -40,7 +40,7 @@ pub fn resource_policy() -> Result<String> {
             .into_iter()
             .find(|p| p.to_string().to_lowercase() == *generation)
             .ok_or_else(|| bad(format!("unknown generation {generation:?}")))?;
-        let f = tcb::guest_floor(product);
+        let f = tcb::floor(product);
         floors.insert(
             generation,
             serde_json::json!({"bootloader": f.bootloader, "tee": f.tee, "snp": f.snp, "microcode": f.microcode}),
@@ -379,7 +379,7 @@ mod tests {
         };
         let floors: serde_json::Value = serde_json::from_str(&line("min_tcb")).unwrap();
         for (name, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
-            let f = tcb::guest_floor(product);
+            let f = tcb::floor(product);
             assert_eq!(
                 floors[name],
                 serde_json::json!({"bootloader": f.bootloader, "tee": f.tee, "snp": f.snp, "microcode": f.microcode})

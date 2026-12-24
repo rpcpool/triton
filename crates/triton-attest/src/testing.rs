@@ -67,7 +67,7 @@ impl Default for ReportFields {
     }
 }
 
-/// The key of `test-approval-key.json`, for successor entries. Anyone can derive it.
+/// The key of `test-approval-key.json`, for trust documents. Anyone can derive it.
 pub fn approval_key() -> p384::ecdsa::SigningKey {
     let scalar = Sha384::digest(b"triton-attest test approval");
     p384::ecdsa::SigningKey::from_slice(&scalar).expect("scalar below the group order")
