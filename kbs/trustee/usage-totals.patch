@@ -1,0 +1,348 @@
+kbs, key-value-storage: count the stored keys and bytes of each repository
+
+Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b), after
+local-fs-atomic-set.patch, guest-write.patch and unavailable-503.patch.
+
+`GET /kbs/v0/resource?usage=<limit>&after=<repository>` answers
+`[{"name":"<repository>","keys":2,"bytes":34}]`, sorted by name. It is the
+list route, so it needs the same admin token, and it gives no resource name.
+
+`LocalFs::usage` adds up the directory entries and the file lengths. A value
+file holds the value and nothing else, so its length is the length of the
+value. The count opens no value file and takes no lock, so changes go on. A
+value that changes during the count counts as it was before or after the change.
+An error, or a count over 20 seconds, fails the whole answer.
+
+diff --git a/deps/key-value-storage/src/lib.rs b/deps/key-value-storage/src/lib.rs
+index cc94926..b7f55c7 100644
+--- a/deps/key-value-storage/src/lib.rs
++++ b/deps/key-value-storage/src/lib.rs
+@@ -60,6 +60,16 @@ pub trait KeyValueStorage: Send + Sync {
+     /// List all keys.
+     async fn list(&self) -> Result<Vec<String>>;
+ 
++    /// Count the keys and the bytes of their values for each first key
++    /// segment, `a` of `a/b/c`, without reading a value. The answer is sorted
++    /// and holds at most `limit` segments after `after`. Changes go on during
++    /// the count. Any error fails the whole count.
++    async fn usage(&self, _after: &str, _limit: usize) -> Result<Vec<Usage>> {
++        Err(KeyValueStorageError::ListKeysFailed {
++            source: anyhow::anyhow!("this backend does not count its usage"),
++        })
++    }
++
+     /// Get a value for a key.
+     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>>;
+ 
+@@ -74,6 +84,14 @@ pub trait KeyValueStorage: Send + Sync {
+     }
+ }
+ 
++/// What the keys with one first segment use.
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
++pub struct Usage {
++    pub name: String,
++    pub keys: u64,
++    pub bytes: u64,
++}
++
+ pub type KeyValueStorageInstance = Arc<dyn KeyValueStorage>;
+ 
+ #[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq)]
+diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
+index f1c9108..1e77a09 100644
+--- a/deps/key-value-storage/src/local_fs/mod.rs
++++ b/deps/key-value-storage/src/local_fs/mod.rs
+@@ -7,7 +7,7 @@
+ //! Each key-value pair is stored in a separate file in the file system.
+ 
+ use std::{
+-    collections::HashMap,
++    collections::{BTreeMap, HashMap},
+     fs,
+     io::ErrorKind,
+     path::{Path, PathBuf},
+@@ -19,8 +19,8 @@ use tokio::{io::AsyncWriteExt, sync::RwLock};
+ use tracing::{debug, instrument};
+ 
+ use crate::{
+-    KeyValueStorage, KeyValueStorageError, Result, SetParameters, SetResult, expires_at_millis,
+-    is_valid_key, now_millis,
++    KeyValueStorage, KeyValueStorageError, Result, SetParameters, SetResult, Usage,
++    expires_at_millis, is_valid_key, now_millis,
+ };
+ 
+ /// File holding each expiring key's Unix expiry time in milliseconds. `#` is
+@@ -143,6 +143,58 @@ impl LocalFs {
+     }
+ }
+ 
++/// The time that one usage count may take.
++const USAGE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
++
++/// Adds up the directory entries and the file lengths. It opens no value file and takes no lock,
++/// so changes go on. A value that changes meanwhile counts as it was before or after the change.
++fn count_usage(
++    dir: &Path,
++    after: &str,
++    limit: usize,
++    deadline: std::time::Instant,
++) -> anyhow::Result<Vec<Usage>> {
++    let mut sums: BTreeMap<String, (u64, u64)> = BTreeMap::new();
++    let in_time = || {
++        let now = std::time::Instant::now();
++        anyhow::ensure!(now < deadline, "the usage count takes too long");
++        Ok(())
++    };
++    for entry in fs::read_dir(dir)? {
++        in_time()?;
++        let entry = entry?;
++        let file_name = entry.file_name();
++        let file_name = file_name.to_string_lossy();
++        if file_name.starts_with('#') {
++            continue;
++        }
++        let key = file_name.replace("\\x2F", "/");
++        let name = key.split('/').next().unwrap_or_default();
++        if name <= after {
++            continue;
++        }
++        let file = match entry.metadata() {
++            Err(e) if e.kind() == ErrorKind::NotFound => continue,
++            file => file?,
++        };
++        anyhow::ensure!(file.is_file(), "an entry is not a file");
++        if !sums.contains_key(name) {
++            sums.insert(name.to_owned(), (0, 0));
++            if sums.len() > limit {
++                sums.pop_last();
++            }
++        }
++        // A name past the last one of the answer has no entry, and its length does not matter.
++        if let Some((keys, bytes)) = sums.get_mut(name) {
++            *keys += 1;
++            *bytes += file.len();
++        }
++    }
++    in_time()?;
++    let usage = |(name, (keys, bytes))| Usage { name, keys, bytes };
++    Ok(sums.into_iter().map(usage).collect())
++}
++
+ async fn remove_if_exists(path: &Path) -> anyhow::Result<()> {
+     match tokio::fs::remove_file(path).await {
+         Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+@@ -295,6 +347,18 @@ impl KeyValueStorage for LocalFs {
+         Ok(keys)
+     }
+ 
++    #[instrument(skip_all, name = "LocalFs::usage")]
++    async fn usage(&self, after: &str, limit: usize) -> Result<Vec<Usage>> {
++        let failed = |source| KeyValueStorageError::ListKeysFailed { source };
++        let deadline = std::time::Instant::now() + USAGE_TIME;
++        let (dir, after) = (self.dir_path.clone(), after.to_owned());
++        let count = move || count_usage(&dir, &after, limit, deadline);
++        tokio::task::spawn_blocking(count)
++            .await
++            .map_err(|e| failed(e.into()))?
++            .map_err(failed)
++    }
++
+     #[instrument(skip_all, name = "LocalFs::delete", fields(key = key))]
+     async fn delete(&self, key: &str) -> Result<Option<Vec<u8>>> {
+         if !is_valid_file_key(key) {
+@@ -648,6 +712,122 @@ mod tests {
+         assert_eq!(local_fs.get("key").await.unwrap(), Some(b"value".to_vec()));
+     }
+ 
++    #[tokio::test]
++    async fn test_local_fs_usage_follows_each_change() {
++        let work_dir = tempfile::tempdir().unwrap();
++        let local_fs = new_local_fs(&work_dir);
++        let set = async |key: &str, len: usize| {
++            let no_ttl = SetParameters {
++                overwrite: true,
++                ttl: None,
++            };
++            local_fs.set(key, &vec![7u8; len], no_ttl).await.unwrap();
++        };
++        let usage = async |after: &str, limit: usize| -> Vec<(String, u64, u64)> {
++            let usage = local_fs.usage(after, limit).await.unwrap();
++            let row = |u: Usage| (u.name, u.keys, u.bytes);
++            usage.into_iter().map(row).collect()
++        };
++        let row = |name: &str, keys, bytes| (name.to_owned(), keys, bytes);
++        assert_eq!(usage("", 9).await, []);
++        set("a/secret/one", 3).await;
++        assert_eq!(usage("", 9).await, [row("a", 1, 3)]);
++        // The bytes are the length of the value, also for an empty and a large one.
++        set("a/secret/empty", 0).await;
++        set("b/secret/large", 256 * 1024).await;
++        set("ab/secret/one", 5).await;
++        let all = [row("a", 2, 3), row("ab", 1, 5), row("b", 1, 256 * 1024)];
++        assert_eq!(usage("", 9).await, all);
++        // A replaced value counts once, with its new length.
++        set("a/secret/one", 10).await;
++        assert_eq!(usage("", 1).await, [row("a", 2, 10)]);
++        local_fs.delete("a/secret/one").await.unwrap();
++        assert_eq!(usage("", 1).await, [row("a", 1, 0)]);
++        local_fs.delete("a/secret/empty").await.unwrap();
++        // The pages are sorted, and each starts after its cursor.
++        assert_eq!(usage("", 1).await, [row("ab", 1, 5)]);
++        assert_eq!(usage("ab", 1).await, [row("b", 1, 256 * 1024)]);
++        assert_eq!(usage("b", 1).await, []);
++        // What a crash left does not count.
++        fs::write(local_fs.dir_path.join(VALUE_TMP), b"half").unwrap();
++        assert_eq!(usage("b", 9).await, []);
++    }
++
++    #[tokio::test]
++    async fn test_local_fs_usage_opens_no_value_and_gives_no_partial_total() {
++        use std::os::unix::fs::PermissionsExt;
++
++        let work_dir = tempfile::tempdir().unwrap();
++        let local_fs = new_local_fs(&work_dir);
++        let no_ttl = SetParameters {
++            overwrite: true,
++            ttl: None,
++        };
++        local_fs.set("a/secret/x", b"value", no_ttl).await.unwrap();
++        // No one but a privileged user can open this file, and the count needs no open.
++        let path = local_fs.file_path("a/secret/x");
++        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
++        assert_eq!(local_fs.usage("", 9).await.unwrap()[0].bytes, 5);
++        // An entry that is no value file, and a count past its time, fail the count.
++        let dir = &local_fs.dir_path;
++        assert!(count_usage(dir, "", 9, std::time::Instant::now()).is_err());
++        fs::create_dir(local_fs.file_path("b/secret/x")).unwrap();
++        assert!(local_fs.usage("", 9).await.is_err());
++        fs::remove_dir_all(dir).unwrap();
++        assert!(local_fs.usage("", 9).await.is_err());
++    }
++
++    #[test]
++    fn test_local_fs_a_stuck_usage_count_blocks_no_change() {
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .max_blocking_threads(1)
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let work_dir = tempfile::tempdir().unwrap();
++            let local_fs = new_local_fs(&work_dir);
++            // The count waits for the one thread, which is busy.
++            let (free, busy) = std::sync::mpsc::channel::<()>();
++            let other = tokio::task::spawn_blocking(move || busy.recv());
++            let wait = std::time::Duration::from_millis(100);
++            let mut count = std::pin::pin!(local_fs.usage("", 9));
++            assert!(tokio::time::timeout(wait, &mut count).await.is_err());
++            assert!(local_fs.lock.try_write().is_ok(), "changes wait");
++            drop(free);
++            let _ = other.await.unwrap();
++            assert_eq!(count.await.unwrap(), []);
++        });
++    }
++
++    #[tokio::test]
++    async fn test_local_fs_usage_beside_changes_keeps_the_other_totals() {
++        let work_dir = tempfile::tempdir().unwrap();
++        let local_fs = new_local_fs(&work_dir);
++        for n in 0..300 {
++            fs::write(local_fs.file_path(&format!("a/secret/{n}")), b"123").unwrap();
++        }
++        let done = std::sync::atomic::AtomicBool::new(false);
++        let path = |n: u32| local_fs.file_path(&format!("b/secret/{n}"));
++        std::thread::scope(|scope| {
++            scope.spawn(|| {
++                while !done.load(std::sync::atomic::Ordering::Relaxed) {
++                    (0..50).for_each(|n| fs::write(path(n), b"x").unwrap());
++                    (0..50).for_each(|n| fs::remove_file(path(n)).unwrap());
++                }
++            });
++            let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
++            let counts: Vec<_> = (0..500)
++                .map(|_| count_usage(&local_fs.dir_path, "", 1, later))
++                .collect();
++            done.store(true, std::sync::atomic::Ordering::Relaxed);
++            for count in counts {
++                let a = &count.unwrap()[0];
++                assert_eq!((a.name.as_str(), a.keys, a.bytes), ("a", 300, 900));
++            }
++        });
++    }
++
+     #[tokio::test]
+     async fn test_local_fs_rejects_unsafe_keys() {
+         let work_dir = tempfile::tempdir().unwrap();
+diff --git a/kbs/src/plugins/implementations/resource/backend.rs b/kbs/src/plugins/implementations/resource/backend.rs
+index 6fd29ad..7e687cf 100644
+--- a/kbs/src/plugins/implementations/resource/backend.rs
++++ b/kbs/src/plugins/implementations/resource/backend.rs
+@@ -44,6 +44,11 @@ pub trait StorageBackend: Send + Sync {
+     async fn list_secret_resources(&self) -> Result<Vec<String>> {
+         bail!("list_secret_resources is not supported for this backend")
+     }
++
++    /// Count the resources and their bytes for each repository after `after`, `limit` at most.
++    async fn usage(&self, _after: &str, _limit: usize) -> Result<Vec<key_value_storage::Usage>> {
++        bail!("usage is not supported for this backend")
++    }
+ }
+ 
+ #[derive(Debug, Clone, PartialEq)]
+@@ -198,6 +203,14 @@ impl ResourceStorage {
+     pub(crate) async fn list_secret_resources(&self) -> Result<Vec<String>> {
+         self.backend.list_secret_resources().await
+     }
++
++    pub(crate) async fn usage(
++        &self,
++        after: &str,
++        limit: usize,
++    ) -> Result<Vec<key_value_storage::Usage>> {
++        self.backend.usage(after, limit).await
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/kbs/src/plugins/implementations/resource/kv_storage.rs b/kbs/src/plugins/implementations/resource/kv_storage.rs
+index d86629d..c28e16b 100644
+--- a/kbs/src/plugins/implementations/resource/kv_storage.rs
++++ b/kbs/src/plugins/implementations/resource/kv_storage.rs
+@@ -72,6 +72,9 @@ impl StorageBackend for KvStorage {
+     async fn list_secret_resources(&self) -> Result<Vec<String>> {
+         Ok(self.storage.list().await?)
+     }
++    async fn usage(&self, after: &str, limit: usize) -> Result<Vec<key_value_storage::Usage>> {
++        Ok(self.storage.usage(after, limit).await?)
++    }
+ }
+ 
+ impl KvStorage {
+diff --git a/kbs/src/plugins/implementations/resource/mod.rs b/kbs/src/plugins/implementations/resource/mod.rs
+index 9f2dbd6..fd9c089 100644
+--- a/kbs/src/plugins/implementations/resource/mod.rs
++++ b/kbs/src/plugins/implementations/resource/mod.rs
+@@ -31,7 +31,7 @@ impl ClientPlugin for ResourceStorage {
+     async fn handle(
+         &self,
+         body: &[u8],
+-        _query: &HashMap<String, String>,
++        query: &HashMap<String, String>,
+         path: &[&str],
+         method: &Method,
+         _init_data: Option<&serde_json::Value>,
+@@ -44,6 +44,13 @@ impl ClientPlugin for ResourceStorage {
+                 self.set_secret_resource(resource_description, body).await?;
+                 Ok(vec![])
+             }
++            // The list route with `usage=<limit>`: totals for each repository, and no names.
++            "GET" if path.is_empty() && query.contains_key("usage") => {
++                let limit = query["usage"].parse().context("bad usage limit")?;
++                let after = query.get("after").map_or("", String::as_str);
++                let usage = self.usage(after, limit).await?;
++                Ok(serde_json::to_vec(&usage).context("failed to serialize the usage")?)
++            }
+             "GET" if path.is_empty() => {
+                 let resources = self.list_secret_resources().await?;
+                 Ok(serde_json::to_vec(&resources).context("failed to serialize resource list")?)

@@ -697,7 +697,12 @@ mod tests {
             assert_eq!((size("one"), size("two")), before);
         }
         running.iter().for_each(|task| task.abort());
-        std::fs::remove_dir_all(&dir).unwrap();
+        // A shell can still add a file until its kill arrives.
+        let started = std::time::Instant::now();
+        while let Err(e) = std::fs::remove_dir_all(&dir) {
+            assert!(started.elapsed() < Duration::from_secs(5), "{e}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[test]

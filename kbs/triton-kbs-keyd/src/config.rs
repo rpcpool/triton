@@ -275,7 +275,7 @@ mod tests {
             "insecure_http = true".into(),
             "authorization_mode = \"AuthenticatedAuthorization\"".into(),
             format!("  {{ issuer = \"triton-kbs-writer\", audience = \"triton-kbs-admin\", public_key_uri = \"{ADMIN_DIR}/admin.pub\" }},"),
-            r#"acls = [{ role = "resource-writer", allowed_endpoints = "^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+)?$" }]"#.into(),
+            r#"acls = [{ role = "resource-writer", allowed_endpoints = "^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+|[?]usage=[0-9]+&after=[0-9a-f-]*)?$" }]"#.into(),
             format!("dir_path = \"{STATE_DIR}/trustee\""),
         ] {
             assert!(toml.lines().any(|l| l == want), "{want}");

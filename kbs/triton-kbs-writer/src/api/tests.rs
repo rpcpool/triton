@@ -59,8 +59,34 @@ struct Fake {
     /// Sends the name list in pieces of this size, with a short wait before each, as a large
     /// list arrives from Trustee.
     list_pieces: Option<usize>,
+    /// Answers the usage with this status and body.
+    usage: Option<(StatusCode, String)>,
     /// Refuses each change, as Trustee does without write access to its storage.
     frozen: bool,
+    /// Keeps every usage count waiting while it is set.
+    usage_holds: bool,
+}
+
+/// The usage as the patched Trustee counts it: the totals of each first segment, sorted.
+fn count(store: &BTreeMap<String, Vec<u8>>, query: &str) -> Bytes {
+    let (limit, after) = query
+        .strip_prefix("usage=")
+        .and_then(|q| q.split_once("&after="))
+        .unwrap();
+    let mut totals: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for (name, value) in store {
+        let total = totals.entry(name.split('/').next().unwrap()).or_default();
+        *total = (total.0 + 1, total.1 + value.len() as u64);
+    }
+    let totals: Vec<_> = totals
+        .into_iter()
+        .filter(|(name, _)| *name > after)
+        .take(limit.parse().unwrap())
+        .map(
+            |(name, (keys, bytes))| serde_json::json!({"name": name, "keys": keys, "bytes": bytes}),
+        )
+        .collect();
+    serde_json::to_vec(&totals).unwrap().into()
 }
 
 type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
@@ -91,16 +117,17 @@ fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
     }
     let claims: serde_json::Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(c).unwrap()).unwrap();
-    let path = request.uri().path();
-    let acl = path == "/kbs/v0/resource"
-        || path
-            .strip_prefix("/kbs/v0/resource/")
-            .is_some_and(|r| r.split('/').count() == 3 && !r.split('/').any(str::is_empty));
+    // Trustee matches the ACL against the path with its query.
+    static ACL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        let toml = include_str!("../../../trustee/kbs.toml");
+        let (_, acl) = toml.split_once("allowed_endpoints = \"").unwrap();
+        regex::Regex::new(acl.split_once('"').unwrap().0).unwrap()
+    });
+    let acl = ACL.is_match(request.uri().path_and_query().unwrap().as_str());
     claims["iss"] == admin::ISSUER
         && claims["aud"] == admin::AUDIENCE
         && claims["role"] == admin::ROLE
         && claims["exp"].as_i64().is_some_and(|e| e > clock())
-        && request.uri().query().is_none()
         && acl
 }
 
@@ -149,6 +176,11 @@ async fn fake_trustee(State(shared): State<Shared>, request: Request) -> axum::r
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
+        if request.uri().query().is_some() {
+            while shared.0.lock().unwrap().usage_holds {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
         fake_answer(shared, request).await
     };
     // A write or a delete ends in its own task, also when the writer has gone away.
@@ -171,6 +203,7 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
     let admin = admin_ok(key, &request);
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
+    let query = request.uri().query().map(str::to_owned);
     let body = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
         .unwrap();
@@ -184,6 +217,10 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
         (Method::POST | Method::DELETE, Some(_)) if fake.frozen => {
             (StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
         }
+        (Method::GET, None) if query.is_some() => match fake.usage.clone() {
+            Some((status, body)) => (status, body.into()),
+            None => (StatusCode::OK, count(&fake.store, &query.unwrap())),
+        },
         (Method::GET, None) if rest == Some("") && fake.list_fails => failed,
         (Method::GET, None) if rest == Some("") => {
             let mut names: Vec<&String> = fake.store.keys().collect();
@@ -486,13 +523,13 @@ async fn a_put_that_lands_and_fails_is_stored() {
 /// It then replaces a value that was stored meanwhile. A put after it stores its own value.
 #[tokio::test]
 async fn a_late_put_lands_after_its_502() {
-    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(100)).await;
-    h.fake().delay = std::time::Duration::from_millis(400);
+    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(300)).await;
+    h.fake().delay = std::time::Duration::from_secs(2);
     assert_eq!(h.put("x", b"slow").await, 502);
     h.fake().delay = std::time::Duration::ZERO;
     assert_eq!(h.put("x", b"quick").await, 204);
     assert_eq!(h.stored()[&name("x")], b"quick");
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
     assert_eq!(h.stored()[&name("x")], b"slow");
     assert_eq!(h.put("x", b"quick").await, 204);
     assert_eq!(h.stored()[&name("x")], b"quick");
@@ -1007,9 +1044,10 @@ async fn bad_tickets_get_401() {
 /// With Trustee down a put, a delete and the list fail with 502.
 #[tokio::test]
 async fn trustee_down_is_502() {
-    let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // A bound socket that never listens refuses each connection and keeps its port.
+    let down = tokio::net::TcpSocket::new_v4().unwrap();
+    down.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = down.local_addr().unwrap();
-    drop(down);
     let admin = SigningKey::from_slice(&[0x33; 48]).unwrap();
     let app = App::new(
         Keys::from_json(testing::TEST_TICKET_KEYS)
@@ -1302,14 +1340,264 @@ async fn account_ticket_can_list_names_but_cannot_fetch_values_or_guest_keys() {
     }
 }
 
-/// While the data is frozen each change gets 503, and the list goes on.
+fn usage_ticket() -> String {
+    format!("Bearer {}", testing::ticket(&Claims::usage(NOW - 10)))
+}
+
+async fn usage_at(writer: SocketAddr, query: &str) -> Answer {
+    let path = format!("/triton/v1/usage{query}");
+    call(writer, "GET", &path, Some(&usage_ticket()), b"").await
+}
+
+impl Harness {
+    /// The accounts of the first page as `(owner, keys, bytes)`.
+    async fn usage(&self) -> Vec<(String, u64, u64)> {
+        let a = usage_at(self.writer, "").await;
+        assert_eq!(a.status, 200);
+        let page: serde_json::Value = serde_json::from_str(&a.body).unwrap();
+        assert!(page.get("next").is_none());
+        let row = |a: &serde_json::Value| {
+            (
+                a["owner"].as_str().unwrap().to_owned(),
+                a["keys"].as_u64().unwrap(),
+                a["bytes"].as_u64().unwrap(),
+            )
+        };
+        page["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(row)
+            .collect()
+    }
+}
+
+/// Each change moves the two numbers of its own account, and nothing else counts.
 #[tokio::test]
-async fn frozen_data_gives_503_for_a_change_and_answers_the_list() {
+async fn the_usage_follows_each_change_of_its_account() {
+    let h = harness().await;
+    let one = |keys, bytes| (TEST_OWNER.to_owned(), keys, bytes);
+    let two = |keys, bytes| (OTHER_OWNER.to_owned(), keys, bytes);
+    assert_eq!(usage_at(h.writer, "").await.body, r#"{"accounts":[]}"#);
+    assert_eq!(h.put("a", b"12345").await, 204);
+    assert_eq!(h.usage().await, [one(1, 5)]);
+    assert_eq!(h.put("a", b"123").await, 204);
+    assert_eq!(h.usage().await, [one(1, 3)], "a replaced value counts once");
+    assert_eq!(h.put("empty", b"").await, 204);
+    assert_eq!(h.put("full", &vec![7; MAX_VALUE]).await, 204);
+    assert_eq!(h.usage().await, [one(3, 3 + 256 * 1024)]);
+    assert_eq!(h.put_as(OTHER_OWNER, "registry", "auth", b"x").await, 204);
+    assert_eq!(h.usage().await, [one(3, 3 + 256 * 1024), two(1, 1)]);
+    // The credential that the operator stores for an account counts for no one.
+    let auth = operator(TEST_OWNER, &[]);
+    let p = operator_path(TEST_OWNER, "registry-auth");
+    let put = call(h.writer, "PUT", &p, Some(&auth), b"credential").await;
+    assert_eq!(put.status, 204);
+    assert_eq!(h.stored().len(), 5);
+    assert_eq!(h.usage().await, [one(3, 3 + 256 * 1024), two(1, 1)]);
+    for (tag, left) in [("full", one(2, 3)), ("a", one(1, 0))] {
+        assert_eq!(h.delete(tag).await, 204);
+        assert_eq!(h.usage().await, [left, two(1, 1)]);
+    }
+    assert_eq!(h.delete("empty").await, 204);
+    assert_eq!(h.usage().await, [two(1, 1)], "an account without a value");
+    let a = usage_at(h.writer, "").await;
+    let want = format!(r#"{{"accounts":[{{"owner":"{OTHER_OWNER}","keys":1,"bytes":1}}]}}"#);
+    assert_eq!(a.body, want);
+    h.check_calls();
+}
+
+/// A guest stores under the name of its owner, so its values count for that account.
+#[tokio::test]
+async fn a_guest_write_counts_for_its_owner() {
+    use hmac::Mac as _;
+    let h = harness().await;
+    let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
+    let key = call(h.internal, "POST", "/internal/guest", None, &body).await;
+    assert_eq!(key.status, 200);
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.body.as_bytes()).unwrap();
+    mac.update(b"from the guest");
+    let tag = hex::encode(mac.finalize().into_bytes());
+    let proof = format!("Triton-Guest {}.{tag}", &key.body[..16]);
+    let p = path(TEST_OWNER, "secret", "db");
+    let put = call(h.writer, "PUT", &p, Some(&proof), b"from the guest").await;
+    assert_eq!(put.status, 204);
+    assert_eq!(h.usage().await, [(TEST_OWNER.to_owned(), 1, 14)]);
+    // Nothing is ever stored under the name that a guest asks its key with.
+    let p = path("triton-guest", TEST_OWNER, "db");
+    let auth = bearer(TEST_OWNER);
+    assert_eq!(
+        call(h.writer, "PUT", &p, Some(&auth), b"x").await.status,
+        404
+    );
+    assert_eq!(h.stored().len(), 1);
+}
+
+/// The pages are sorted and full, and together they hold each account once.
+#[tokio::test]
+async fn the_usage_comes_in_pages() {
+    let owner = |n: usize| format!("{n:08x}-0000-4000-8000-000000000001");
+    let accounts = 2 * MAX_USAGE;
+    let mut store: BTreeMap<String, Vec<u8>> = (0..accounts)
+        .map(|n| (format!("{}/secret/a", owner(n)), vec![0; n % 7]))
+        .collect();
+    store.insert(format!("triton-op/{}/registry-auth", owner(0)), vec![1]);
+    let h = harness_with(store, std::time::Duration::from_secs(10)).await;
+    let (mut query, mut seen) = (String::new(), Vec::new());
+    // The operator's names sort after the last account, so an empty page ends this read.
+    for (rows, more) in [(MAX_USAGE, true), (MAX_USAGE, true), (0, false)] {
+        let a = usage_at(h.writer, &query).await;
+        assert_eq!(a.status, 200);
+        assert!(a.body.len() < 1024 * 1024, "the proxy passes 1 MiB");
+        let body: serde_json::Value = serde_json::from_str(&a.body).unwrap();
+        let page = body["accounts"].as_array().unwrap();
+        assert_eq!(page.len(), rows);
+        seen.extend(page.iter().map(|r| r["owner"].as_str().unwrap().to_owned()));
+        let next = body.get("next").map(|n| n.as_str().unwrap());
+        assert_eq!(next, seen.last().map(String::as_str).filter(|_| more));
+        query = format!("?after={}", next.unwrap_or_default());
+    }
+    assert_eq!(seen, (0..accounts).map(owner).collect::<Vec<_>>());
+    for bad in [
+        "?after=",
+        "?after=x",
+        "?x=1",
+        "?",
+        &format!("?after={}&x=1", owner(1)),
+        &format!("?after={}", owner(0xabcdef).to_uppercase()),
+    ] {
+        assert_eq!(usage_at(h.writer, bad).await.status, 400, "{bad}");
+    }
+}
+
+/// Each ticket works on the routes of its role alone, and no refused one reaches Trustee.
+#[tokio::test]
+async fn a_usage_ticket_reads_the_usage_and_nothing_else() {
+    let h = harness().await;
+    for ticket in [bearer(TEST_OWNER), operator(TEST_OWNER, &[])] {
+        let a = call(h.writer, "GET", "/triton/v1/usage", Some(&ticket), b"").await;
+        assert_eq!((a.status, a.body.as_str()), (403, ""));
+    }
+    let a = call(h.writer, "GET", "/triton/v1/usage", None, b"").await;
+    assert_eq!(a.status, 401);
+    assert!(
+        a.head
+            .to_ascii_lowercase()
+            .contains("www-authenticate: bearer")
+    );
+    let usage = usage_ticket();
+    for (method, p) in [
+        ("GET", format!("/triton/v1/resource/{TEST_OWNER}")),
+        ("PUT", path(TEST_OWNER, "secret", "x")),
+        ("DELETE", path(TEST_OWNER, "secret", "x")),
+        ("PUT", operator_path(TEST_OWNER, "registry-auth")),
+        ("DELETE", operator_path(TEST_OWNER, "registry-auth")),
+    ] {
+        let a = call(h.writer, method, &p, Some(&usage), b"x").await;
+        assert_eq!(a.status, 403, "{method} {p}");
+    }
+    let named = format!("/triton/v1/resource/{}", crate::ticket::USAGE_SUBJECT);
+    assert_eq!(
+        call(h.writer, "GET", &named, Some(&usage), b"")
+            .await
+            .status,
+        404
+    );
+    for method in ["PUT", "POST", "DELETE"] {
+        let a = call(h.writer, method, "/triton/v1/usage", Some(&usage), b"").await;
+        assert_eq!(a.status, 405, "{method}");
+    }
+    assert!(h.calls().is_empty(), "a refused ticket reached Trustee");
+}
+
+/// Whatever goes wrong in the count, the answer is a 5xx without a total.
+#[tokio::test]
+async fn a_failed_count_gives_no_total() {
+    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(300)).await;
+    let row = |name: &str| format!(r#"{{"name":"{name}","keys":1,"bytes":1}}"#);
+    let (one, two) = (row(TEST_OWNER), row(OTHER_OWNER));
+    for (status, body) in [
+        (500, String::new()),
+        (500, format!("[{one}]")),
+        (200, String::new()),
+        (200, "[".into()),
+        (200, format!("[{one}")),
+        (200, format!("[{one}] x")),
+        (200, format!("[{two},{one}]")),
+        (200, format!("[{one},{one}]")),
+        (200, format!(r#"["{TEST_OWNER}/secret/a"]"#)),
+        (
+            200,
+            format!("[{one}]").replace(r#""bytes":1"#, r#""bytes":-1"#),
+        ),
+        (200, format!("[{one}]").replace(r#","bytes":1"#, "")),
+        (200, format!("[{}]", vec![one.as_str(); 20_000].join(","))),
+    ] {
+        let status = StatusCode::from_u16(status).unwrap();
+        h.fake().usage = Some((status, body.clone()));
+        let a = usage_at(h.writer, "").await;
+        let what: String = body.chars().take(200).collect();
+        assert_eq!((a.status, a.body.as_str()), (502, ""), "{status} {what}");
+    }
+    // An answer that does not go on after the cursor.
+    h.fake().usage = Some((StatusCode::OK, format!("[{one}]")));
+    let after = format!("?after={TEST_OWNER}");
+    assert_eq!(usage_at(h.writer, &after).await.status, 502);
+    // A Trustee that never answers.
+    h.fake().usage_holds = true;
+    assert_eq!(usage_at(h.writer, "").await.status, 502);
+}
+
+/// The writer has one count open at Trustee, also when the client of that count went away.
+#[tokio::test]
+async fn a_count_beside_another_one_never_reaches_trustee() {
+    let h = harness().await;
+    h.fake().usage_holds = true;
+    let writer = h.writer;
+    let first = tokio::spawn(async move { usage_at(writer, "").await });
+    let wait = || tokio::time::sleep(std::time::Duration::from_millis(200));
+    wait().await;
+    first.abort();
+    wait().await;
+    let limit = std::time::Duration::from_secs(5);
+    let second = tokio::time::timeout(limit, usage_at(writer, "")).await;
+    assert_eq!(second.expect("the second count waits").status, 503);
+    h.fake().usage_holds = false;
+    wait().await;
+    assert_eq!(h.fake().calls.len(), 1, "the second count reached Trustee");
+    assert_eq!(usage_at(writer, "").await.status, 200);
+}
+
+/// A count runs to its end and its audit line when the client goes away.
+#[tokio::test]
+async fn a_dropped_count_still_ends() {
+    let h = harness().await;
+    h.fake().usage_holds = true;
+    h.fake().drops_with_its_caller = true;
+    let writer = h.writer;
+    let client = tokio::spawn(async move { usage_at(writer, "").await });
+    let wait = || tokio::time::sleep(std::time::Duration::from_millis(200));
+    wait().await;
+    client.abort();
+    wait().await;
+    assert!(h.fake().calls.is_empty());
+    h.fake().usage_holds = false;
+    wait().await;
+    let count = (Method::GET, "/kbs/v0/resource".to_owned(), true);
+    assert_eq!(h.fake().calls, [count]);
+}
+
+/// While the data is frozen each change gets 503, and the reads go on.
+#[tokio::test]
+async fn frozen_data_gives_503_for_a_change_and_answers_reads() {
     let h = harness().await;
     assert_eq!(h.put("a", b"123").await, 204);
+    let before = usage_at(h.writer, "").await.body;
     h.fake().frozen = true;
     assert_eq!(h.put("a", b"new").await, 503);
     assert_eq!(h.delete("a").await, 503);
+    let usage = usage_at(h.writer, "").await;
+    assert_eq!((usage.status, usage.body), (200, before));
     let p = format!("/triton/v1/resource/{TEST_OWNER}");
     let list = call(h.writer, "GET", &p, Some(&bearer(TEST_OWNER)), b"").await;
     assert_eq!(list.body, listed(&[("secret", "a")]));

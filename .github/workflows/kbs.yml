@@ -143,13 +143,13 @@ jobs:
           git -C trustee checkout -q FETCH_HEAD
           # The patches are the pinned files, there is no other, and they apply to the pinned commit.
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch guest-write.patch unavailable-503.patch)"
+          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch guest-write.patch unavailable-503.patch usage-totals.patch)"
           echo "$pinned" | sha256sum -c -
           test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}' | sort)"
           grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
           grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
           test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
-          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 5
+          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 6
           touched=
           for patch in $(echo "$pinned" | awk '{print $2}'); do
             git -C trustee apply --check "../$patch"
@@ -157,7 +157,7 @@ jobs:
             # A patch can need the ones before it.
             git -C trustee apply "../$patch"
           done
-          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs kbs/src/plugins/implementations/resource/mod.rs deps/key-value-storage/src/error.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/error.rs "
+          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs kbs/src/plugins/implementations/resource/mod.rs deps/key-value-storage/src/error.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/error.rs deps/key-value-storage/src/lib.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/plugins/implementations/resource/backend.rs kbs/src/plugins/implementations/resource/kv_storage.rs kbs/src/plugins/implementations/resource/mod.rs "
           ls trustee/attestation-service/src/ear_token/*.rego
           if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
             echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
@@ -181,7 +181,7 @@ jobs:
           set -euo pipefail
           rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
           pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 5
+          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 6
           echo "$pinned" | sha256sum -c -
           git init -q trustee
           for attempt in 1 2 3; do
@@ -215,6 +215,10 @@ jobs:
           grep -Fx 'test local_fs::tests::test_local_fs_delete_retries_a_failed_sync ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
           grep -Fx 'test local_fs::tests::test_local_fs_refuses_a_change_before_it_changes_anything ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_usage_follows_each_change ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_a_stuck_usage_count_blocks_no_change ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_usage_beside_changes_keeps_the_other_totals ... ok' local-fs-tests.log
+          grep -Fx 'test local_fs::tests::test_local_fs_usage_opens_no_value_and_gives_no_partial_total ... ok' local-fs-tests.log
 
       - name: Run the SNP claims test
         # The feature set is the one the image builds the AS with. The claims hold the launch TCB and the CPU.
@@ -892,6 +896,8 @@ jobs:
               'operator put of the registry credential 204' 'put of the registry credential with a customer ticket 403' \
               'delete of the registry credential with a customer ticket 403' 'put of a secret with an operator ticket 403' \
               'list with an operator ticket 403' 'operator put of another operator name 404' \
+              'usage without a ticket 401' 'usage with a customer ticket 403' \
+              'usage {"accounts":[{"owner":"00000000-0000-4000-8000-000000000001","keys":2,"bytes":262155}]}' \
               'delete registry/auth 204' 'delete of a missing resource 204'; do
               grep -Fx "triton-kbs-keyd: test: writer $line" console.log
             done
@@ -904,7 +910,7 @@ jobs:
             # The proxy answers the oversized put itself and logs the writer's audit line for it.
             grep -Ex 'triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- rid=[0-9a-f]+ status=413' console.log
             # Every writer request is exactly one audit line that ends in its status.
-            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|op-put|op-delete|list|-) owner=[0-9a-f-]+ type=[a-z0-9._-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+ rid=[0-9a-f]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
+            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|op-put|op-delete|list|usage|-) owner=[0-9a-f-]+ type=[a-z0-9._-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=[0-9a-f-]+ rid=[0-9a-f]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
             # Each request of one front process has its own ID, and no request failed after the proxy sent it on.
             awk '/^triton-kbs-front: serving with a new leaf/ { split("", seen) }
               /^triton-kbs-writer: op=/ && match($0, / rid=[0-9a-f]+/) { if (seen[substr($0, RSTART, RLENGTH)]++) exit 1 }' console.log
@@ -979,6 +985,7 @@ jobs:
             # A sender through the handoff listener: no write while the data is frozen, no upgrade without the trust document, and writes again after the abort.
             grep -Fx 'triton-kbs-keyd: test: handoff: the public listener answers 404 on every path' console.log
             grep -xE 'triton-kbs-keyd: test: handoff: frozen in .*: a guest read its secret after .*, the writer lists it and a put and a delete got 503' console.log
+            grep -Fx 'triton-kbs-keyd: test: handoff: the frozen sender answers the usage' console.log
             grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without the trust document refused 403' console.log
             grep -xE 'triton-kbs-keyd: handoff: no grant: .*needs the signed trust document' console.log
             grep -xE 'triton-kbs-keyd: test: handoff: a put works .* after the abort' console.log

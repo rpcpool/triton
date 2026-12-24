@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use serde::Serialize;
 
-use crate::ticket::{Keys, Role, Ticket, TicketError, owner_ok};
+use crate::ticket::{Keys, Role, Ticket, TicketError, USAGE_SUBJECT, owner_ok};
 use crate::trustee::{StoreError, Trustee};
 
 /// The largest request body, which is one resource value. It bounds the transport and no more.
@@ -24,6 +24,9 @@ pub const MAX_VALUE: usize = 256 * 1024;
 pub const MAX_CHANGES: usize = 64;
 /// The largest list answer in bytes, which is the largest answer that the proxy passes.
 pub const MAX_LIST: usize = 1024 * 1024;
+
+/// The most accounts in one usage answer.
+pub const MAX_USAGE: usize = 4096;
 
 /// The first path segment of the names that the operator stores for owners.
 pub const OPERATOR_NAMESPACE: &str = "triton-op";
@@ -135,6 +138,22 @@ pub struct List {
     pub next: Option<String>,
 }
 
+/// What one account stores: its names, and the bytes of their values.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Account {
+    pub owner: String,
+    pub keys: u64,
+    pub bytes: u64,
+}
+
+/// One page of the usage. `next` is the cursor of the page after it.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Usage {
+    pub accounts: Vec<Account>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 pub struct App {
     pub keys: Keys,
     pub(crate) grants: crate::guest::Grants,
@@ -142,6 +161,8 @@ pub struct App {
     pub clock: fn() -> i64,
     /// One permit for each put or delete that runs.
     changes: Arc<Semaphore>,
+    /// The one usage count that runs holds its permit.
+    counts: Arc<Semaphore>,
 }
 
 impl App {
@@ -152,6 +173,7 @@ impl App {
             trustee,
             clock,
             changes: Arc::new(Semaphore::new(MAX_CHANGES)),
+            counts: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -172,6 +194,7 @@ pub fn grant_router(app: Arc<App>) -> Router {
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/triton/v1/usage", get(usage))
         .route("/triton/v1/resource/{owner}", get(list))
         .route(
             "/triton/v1/resource/{owner}/{kind}/{tag}",
@@ -365,6 +388,49 @@ async fn list(
     }
 }
 
+/// The usage of every account, as Trustee counts it. One count runs at a time.
+async fn usage(
+    State(app): State<Arc<App>>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let ticket = match authorize(&app, &headers, USAGE_SUBJECT, Role::Usage) {
+        Ok(t) => t,
+        Err(denied) => return denied.respond("usage", "-", None),
+    };
+    let after = match query.as_deref().map(|q| q.strip_prefix("after=")) {
+        None => "",
+        Some(Some(after)) if owner_ok(after) => after,
+        Some(_) => {
+            let s = StatusCode::BAD_REQUEST;
+            audit("usage", "-", None, 0, &ticket.jti, None, s);
+            return s.into_response();
+        }
+    };
+    let Ok(permit) = app.counts.clone().try_acquire_owned() else {
+        let s = StatusCode::SERVICE_UNAVAILABLE;
+        let why: &dyn std::fmt::Display = &"a usage count runs";
+        audit("usage", "-", None, 0, &ticket.jti, Some(why), s);
+        return s.into_response();
+    };
+    let after = after.to_owned();
+    to_the_end(permit, async move {
+        match app.trustee.usage(&after, MAX_USAGE, (app.clock)()).await {
+            Ok(page) => {
+                let (n, s) = (page.accounts.len(), StatusCode::OK);
+                audit("usage", "-", None, n, &ticket.jti, None, s);
+                axum::Json(page).into_response()
+            }
+            Err(e) => {
+                let s = failed(&e);
+                audit("usage", "-", None, 0, &ticket.jti, Some(&e), s);
+                s.into_response()
+            }
+        }
+    })
+    .await
+}
+
 async fn store(
     State(app): State<Arc<App>>,
     names: Result<Path<(String, String, String)>, PathRejection>,
@@ -485,8 +551,8 @@ fn busy(op: &str, resource: &Resource, jti: &str) -> Response {
     s.into_response()
 }
 
-/// The answer to a change that failed. After a 503 the store did nothing: its data is frozen.
-/// After a 502 the change may still take effect.
+/// The answer to a call that failed. After a 503 the store did nothing: its data is frozen.
+/// After a 502 a change may still take effect.
 fn failed(e: &StoreError) -> StatusCode {
     match e {
         StoreError::Status(StatusCode::SERVICE_UNAVAILABLE) => StatusCode::SERVICE_UNAVAILABLE,
@@ -494,20 +560,20 @@ fn failed(e: &StoreError) -> StatusCode {
     }
 }
 
-/// Runs the Trustee call of a put or a delete in its own task, so it ends and logs its line
-/// even when its client goes away. The task holds the permit until it ends.
+/// Runs the Trustee call of a request in its own task, so it ends and logs its line even when its
+/// client goes away. The task holds `permit` until it ends.
 async fn to_the_end(
     permit: OwnedSemaphorePermit,
-    change: impl Future<Output = Response> + Send + 'static,
+    call: impl Future<Output = Response> + Send + 'static,
 ) -> Response {
     let rid = REQUEST_ID
         .try_with(Clone::clone)
         .unwrap_or_else(|_| "-".into());
-    let change = async move {
+    let call = async move {
         let _permit = permit;
-        change.await
+        call.await
     };
-    tokio::spawn(REQUEST_ID.scope(rid, change))
+    tokio::spawn(REQUEST_ID.scope(rid, call))
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

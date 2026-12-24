@@ -384,6 +384,14 @@ async fn an_upgrade_moves_to_another_cpu_generation() {
     assert!(matches!(refused, Err(Failure::Refused(403))), "{refused:?}");
     assert_eq!(s.phase().await, Phase::Serving);
     s.moves().await;
+    // The receiver counts the same usage as the sender did.
+    let usage = |vm: &Vm| {
+        let log = vm.log();
+        let mut lines = log.lines().filter_map(|l| l.split_once("test: usage "));
+        lines.next().unwrap().1.trim_end().to_owned()
+    };
+    assert!(usage(&s.sender).contains(r#""keys":1,"bytes":11}"#));
+    assert_eq!(usage(&s.receiver), usage(&s.sender));
     let new = s.served().await.unwrap();
     assert_eq!(new.evidence.release, SECOND.0);
     s.sender.stop().await;
