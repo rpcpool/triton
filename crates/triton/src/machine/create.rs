@@ -1,7 +1,7 @@
 //! `triton machine create`: pins the image, fills the Pod template of the API, has the
 //! customer accept the Pod, runs genpolicy locally and sends the init-data to the scheduler.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 
@@ -68,10 +68,8 @@ async fn local_pull(
     Ok(Some(kbs::mint_local_pull_at(client, origin).await?))
 }
 
-/// The registries for a machine, and where this computer keeps its files.
+/// The registries for a machine.
 struct Site {
-    /// The directory with one directory per machine.
-    machines: PathBuf,
     /// The machine registry, where an image must be under the owner's prefix.
     registry: String,
     /// The origin of the registry that the API issues pull tokens for.
@@ -85,7 +83,6 @@ impl Site {
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| push::DEFAULT_REGISTRY.to_owned());
         Ok(Self {
-            machines: store::root()?,
             registry,
             tokens: kbs::default_registry_origin()?,
         })
@@ -180,16 +177,26 @@ async fn run_at(
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
 ) -> anyhow::Result<Created> {
-    run_in(client, args, term, genpolicy, &Site::configured()?).await
+    let machines = store::root()?;
+    run_in(
+        client,
+        args,
+        term,
+        genpolicy,
+        &Site::configured()?,
+        &machines,
+    )
+    .await
 }
 
-/// `run_at` for the registries of `site`.
+/// `run_at` for the registries of `site`. It keeps the files of the machine under `machines`.
 async fn run_in(
     client: &Client,
     args: Args,
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
     site: &Site,
+    machines: &Path,
 ) -> anyhow::Result<Created> {
     let kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
@@ -218,7 +225,7 @@ async fn run_in(
     // The Pod that genpolicy pins is the string that the customer accepted.
     let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
     let render::Rendered { init, pod_yaml } = rendered;
-    let dir = store::save(&site.machines, &id, &init, &pod_yaml)?;
+    let dir = store::save(machines, &id, &init, &pod_yaml)?;
 
     let machine = client
         .create(&CreateRequest {
@@ -345,7 +352,6 @@ mod tests {
         let client = Client::new(&format!("http://{address}"), token).unwrap();
         let files = tempfile::tempdir().unwrap();
         let site = Site {
-            machines: files.path().to_owned(),
             registry: push::DEFAULT_REGISTRY.to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
         };
@@ -354,7 +360,7 @@ mod tests {
         let args = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
         let cli = Cli::try_parse_from([&args, flags].concat()).unwrap();
         let mut term = Script::default();
-        let created = run_in(&client, cli.args, &mut term, &Fixed, &site).await;
+        let created = run_in(&client, cli.args, &mut term, &Fixed, &site, files.path()).await;
         (created, bodies.try_recv().unwrap())
     }
 
@@ -484,7 +490,6 @@ mod tests {
     #[tokio::test]
     async fn plan_of_a_pinned_owned_image_only_reads_the_machine_api() {
         let site = Site {
-            machines: PathBuf::new(),
             registry: push::DEFAULT_REGISTRY.to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
         };
@@ -553,7 +558,6 @@ mod tests {
                 memory_mb: 1024,
             },
             &Site {
-                machines: PathBuf::new(),
                 registry: push::DEFAULT_REGISTRY.to_owned(),
                 tokens: kbs::default_registry_origin().unwrap(),
             },
@@ -642,13 +646,20 @@ mod tests {
         let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
         let cli = Cli::try_parse_from(flags).unwrap();
         let site = Site {
-            machines: PathBuf::new(),
             registry: host.clone(),
             tokens: reqwest::Url::parse(&format!("http://{host}")).unwrap(),
         };
         // The run goes past the review and stops at the stand-in for genpolicy.
         let genpolicy = Recorder::default();
-        let run = run_in(&api, cli.args, &mut Script::default(), &genpolicy, &site).await;
+        let run = run_in(
+            &api,
+            cli.args,
+            &mut Script::default(),
+            &genpolicy,
+            &site,
+            Path::new("unused"),
+        )
+        .await;
         let err = format!("{:#}", run.err().unwrap());
         assert!(err.contains("stand-in"), "{err}");
         assert_eq!(genpolicy.0.lock().unwrap().len(), 1);
@@ -736,11 +747,18 @@ mod tests {
         let genpolicy = Recorder::default();
         let mut term = Script::default();
         let site = Site {
-            machines: PathBuf::new(),
             registry: "registry.example".to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
         };
-        let run = run_in(&api, cli.args, &mut term, &genpolicy, &site).await;
+        let run = run_in(
+            &api,
+            cli.args,
+            &mut term,
+            &genpolicy,
+            &site,
+            Path::new("unused"),
+        )
+        .await;
         // Docker credentials serve: the run reaches genpolicy and asks the API for no token.
         let err = format!("{:#}", run.err().unwrap());
         assert!(err.contains("stand-in"), "{err}");
