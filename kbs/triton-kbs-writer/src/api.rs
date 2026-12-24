@@ -551,7 +551,7 @@ fn busy(op: &str, resource: &Resource, jti: &str) -> Response {
     s.into_response()
 }
 
-/// The answer to a call that failed. After a 503 the store did nothing: it is frozen or busy.
+/// The answer to a call that failed. After a 503 the store did nothing: its data is frozen.
 /// After a 502 a change may still take effect.
 fn failed(e: &StoreError) -> StatusCode {
     match e {

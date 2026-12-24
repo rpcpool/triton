@@ -1,9 +1,8 @@
 //! The TLS 1.3 front of the Triton confidential KBS VM, on the listeners that the key holder binds.
-//! The public one serves the evidence, genesis and chain, and forwards to Trustee and the writer.
+//! The public one serves the evidence and the genesis doc, and forwards to Trustee and the writer.
 //! The handoff routes are on the handoff listener alone. The front holds its own TLS leaf key and
 //! nothing else: the key holder signs the leaf and makes every report.
 
-pub mod chain;
 pub mod config;
 pub mod evidence;
 pub mod genesis;
@@ -51,23 +50,16 @@ pub struct Front {
     pub leaf_der: Vec<u8>,
 }
 
-/// Makes the leaf key, asks the key holder for the leaf and the genesis record, and builds the
-/// TLS config and the routes. It blocks on the key holder. `after_last` runs after each step of a
-/// handoff that ends the leaf: the binary stops the process there.
-pub fn prepare(
-    keyd: Arc<keyd::Client>,
-    upstreams: proxy::Upstreams,
-    after_last: fn(),
-) -> Result<Front> {
+/// Makes the leaf key, asks the key holder for the leaf and the genesis doc, and builds the
+/// TLS config and the routes. It blocks on the key holder.
+pub fn prepare(keyd: Arc<keyd::Client>, upstreams: proxy::Upstreams) -> Result<Front> {
     let key = tls::LeafKey::generate()?;
     let leaf = keyd.issue_leaf(&key.public_sec1()?)?;
     let genesis = keyd.documents()?;
-    let chain = keyd.chain()?;
     let config = tls::server_config(&key, &leaf.leaf, &leaf.ca)?;
-    let handoff = handoff::sender(keyd.clone(), after_last);
+    let handoff = handoff::sender(keyd.clone());
     let public = evidence::router(keyd, &leaf.binding, config::MAX_REPORT_JOBS)?
         .merge(genesis::router(genesis))
-        .merge(chain::router(&chain))
         .merge(proxy::router(upstreams, proxy::Limits::default()));
     Ok(Front {
         config,

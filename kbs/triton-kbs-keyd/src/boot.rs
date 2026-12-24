@@ -1,104 +1,25 @@
 //! Boot: open the newest usable header slot and the data area. Two blank slots are a new disk:
 //! boot runs genesis on it, or makes it the disk of a receiver. Any other header with no usable
-//! slot is fatal. Each later change of the sealed content writes the other slot.
+//! slot is fatal. A reseal writes the other slot, and a change of the role writes both.
 
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use triton_kbs_sandbox::console;
 
-use triton_attest::genesis::MAX_RECORD_LEN;
-use triton_attest::{GenesisDoc, GenesisRecord, Report, Roots, Tcb, Vcek};
+use triton_attest::genesis::MAX_DOC_LEN;
+use triton_attest::{GenesisDoc, Tcb};
 
 use crate::disk::Storage;
 use crate::header::{self, Slot};
-use crate::keys::{DerivedKeys, disk_key, generate_secret, genesis_id};
+use crate::keys::{DerivedKeys, disk_key, generate_secret};
 use crate::ratls::{random_key, spki_b64};
-use crate::seal::{self, Contents, Identity, Role, State};
+use crate::seal::{self, Contents, Identity, Role};
 use crate::snp::{DerivedKeySource, ReportSource};
 use crate::{Error, Result};
 
-/// The genesis record on the encrypted data area. The genesis endpoint serves it.
-pub const GENESIS_RECORD_FILE: &str = "genesis.json";
-/// Holds the series label. Written before the genesis slot and removed once `genesis.json` is durable.
-pub const GENESIS_PENDING_FILE: &str = "genesis-pending";
-/// The highest chain position that a header slot of this disk held. It lives on the data area
-/// and is written after the slot is durable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Floor {
-    pub generation: u64,
-    pub state_version: u64,
-    v: u32,
-}
-
-pub const FLOOR_FILE: &str = "seal-floor.json";
-/// The largest floor file a boot reads.
-const MAX_FLOOR_LEN: u64 = 256;
-
-/// Reads the floor. A data area without an identity has none.
-pub fn read_floor(dir: &Path) -> Result<Option<Floor>> {
-    let path = dir.join(FLOOR_FILE);
-    if !exists(&path)? {
-        return Ok(None);
-    }
-    let mut raw = Vec::new();
-    fs::File::open(&path)
-        .and_then(|f| f.take(MAX_FLOOR_LEN + 1).read_to_end(&mut raw))
-        .map_err(|e| Error::Io(path.display().to_string(), e))?;
-    let floor: Floor = serde_json::from_slice(&raw)
-        .map_err(|e| Error::Rollback(format!("the seal floor does not parse: {e}")))?;
-    if floor.v != 1 {
-        return Err(Error::Rollback(
-            "the seal floor has an unknown version".into(),
-        ));
-    }
-    Ok(Some(floor))
-}
-
-/// Refuses `contents` when it is older than the floor. It writes nothing. Returns whether the
-/// floor is at `contents`.
-fn check_floor(dir: &Path, contents: &Contents) -> Result<bool> {
-    let Some(floor) = read_floor(dir)? else {
-        return Ok(false);
-    };
-    let Some(state) = contents.state() else {
-        return Err(Error::Rollback(
-            "the sealed slot waits for a handoff, and this disk held an identity before".into(),
-        ));
-    };
-    // Both values carry over each handoff, so neither ever falls.
-    if state.generation < floor.generation || state.state_version < floor.state_version {
-        return Err(Error::Rollback(format!(
-            "the sealed state is generation {} version {}, and this disk held generation {} \
-             version {} before",
-            state.generation, state.state_version, floor.generation, floor.state_version
-        )));
-    }
-    Ok((state.generation, state.state_version) == (floor.generation, floor.state_version))
-}
-
-/// [`check_floor`], and then raises the floor to `contents`. A floor file that is there already is
-/// synced again with its directory: an earlier write may have failed after its rename.
-pub fn hold_floor(dir: &Path, contents: &Contents) -> Result<()> {
-    let path = dir.join(FLOOR_FILE);
-    if check_floor(dir, contents)? {
-        let synced = fs::File::open(&path).and_then(|f| f.sync_all());
-        return synced
-            .and_then(|()| sync_dir(dir))
-            .map_err(|e| Error::Io(path.display().to_string(), e));
-    }
-    let Some(state) = contents.state() else {
-        return Ok(());
-    };
-    let floor = Floor {
-        generation: state.generation,
-        state_version: state.state_version,
-        v: 1,
-    };
-    let json = serde_json::to_vec(&floor).map_err(|e| Error::Disk(e.to_string()))?;
-    write_atomic(&path, &json, true)
-}
+/// The genesis doc on the encrypted data area. The genesis endpoint serves it.
+pub const GENESIS_FILE: &str = "genesis.json";
 
 /// Refuses genesis under a pre-release tag unless the host asked for it by name.
 pub fn check_genesis_tag(release: &str, prerelease_ok: bool) -> Result<()> {
@@ -131,12 +52,12 @@ pub fn read_series() -> Result<Option<String>> {
     parse_series(crate::endorse::read_fw_cfg_bounded(FW_CFG_SERIES, 16)?.as_deref())
 }
 
-/// The series of this instance is the one in its genesis record. A host label is a guard
-/// only: one that differs from the record stops the boot.
+/// The series of this instance is the one in its genesis doc. A host label is a guard
+/// only: one that differs from the doc stops the boot.
 pub fn check_series(doc: &GenesisDoc, host: Option<&str>) -> Result<()> {
     match host {
         Some(label) if label != doc.series => Err(Error::Series(format!(
-            "the host passed series {label}, and the genesis record of this disk names series {}",
+            "the host passed series {label}, and the genesis doc of this disk names series {}",
             doc.series
         ))),
         _ => Ok(()),
@@ -182,7 +103,7 @@ impl BootMode {
 pub enum Origin {
     /// Unsealed; `resealed` is true when the committed TCB moved and the seal was rewritten.
     Unsealed { resealed: bool },
-    /// A TMK from genesis whose record is not written yet: this boot's or an interrupted one's.
+    /// This boot ran genesis.
     Genesis,
     /// This boot made a blank disk the disk of a receiver.
     Receiver,
@@ -283,7 +204,7 @@ pub fn start(
                 disk: generate_secret()?,
                 role: Role::Receiving(random_key()?),
             };
-            format(disk, psp, me, min_tcb, &contents, |_| Ok(()))?;
+            format(disk, psp, me, min_tcb, &contents, None)?;
             (contents, Origin::Receiver)
         }
     };
@@ -359,7 +280,7 @@ fn newest(
     Err(Error::NoUsableSlot)
 }
 
-/// Why [`change`] gives no new contents.
+/// Why [`change`] did not finish.
 #[derive(Debug)]
 pub enum NoChange {
     /// The sealed content is as it was.
@@ -369,51 +290,28 @@ pub enum NoChange {
     Unknown(Error),
 }
 
-/// Changes the sealed content of a running instance: opens the newest slot, applies `apply` to
-/// it, seals the result into the other slot and raises the floor.
+/// Changes the role of a running instance: opens the newest slot, applies `apply` to its role and
+/// seals the result into both slots. No slot with the old role stays behind.
 pub fn change(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
     me: &Identity,
     min_tcb: &Tcb,
-    apply: &mut dyn FnMut(&Contents) -> Result<Role>,
-) -> std::result::Result<Contents, NoChange> {
-    let refused = |e| NoChange::Refused(e);
+    apply: &mut dyn FnMut(&Role) -> Result<Role>,
+) -> std::result::Result<(), NoChange> {
+    let refused = NoChange::Refused;
     let Header::Sealed(slots) = read_header(disk).map_err(refused)? else {
         return Err(NoChange::Refused(Error::NoUsableSlot));
     };
     let (slot, unsealed, _) = newest(&slots, psp, me, min_tcb).map_err(refused)?;
-    let old = unsealed.contents;
-    // A slot below the floor is a fallback from a lost newer slot. It gets no successor.
-    check_floor(disk.state_dir(), &old).map_err(refused)?;
-    let new = Contents {
-        role: apply(&old).map_err(refused)?,
-        disk: old.disk.clone(),
+    let contents = Contents {
+        role: apply(&unsealed.contents.role).map_err(refused)?,
+        disk: unsealed.contents.disk.clone(),
     };
-    let version = |v: &Contents| v.state().map(|s| s.state_version);
-    if version(&new).is_none() || version(&new) <= version(&old) {
-        return Err(NoChange::Refused(Error::Seal(
-            "a change must raise the state version".into(),
-        )));
-    }
-    commit(disk, psp, me, &new, slot, unsealed.generation).map_err(NoChange::Unknown)?;
-    // The floor follows the durable slot, and the caller acts on the change after both.
-    hold_floor(disk.state_dir(), &new).map_err(NoChange::Unknown)?;
-    Ok(new)
-}
-
-/// The content of the newest header slot that opens, with no write.
-#[cfg(test)]
-pub fn sealed_contents(
-    disk: &dyn Storage,
-    psp: &dyn DerivedKeySource,
-    me: &Identity,
-    min_tcb: &Tcb,
-) -> Result<Contents> {
-    let Header::Sealed(slots) = read_header(disk)? else {
-        return Err(Error::NoUsableSlot);
-    };
-    Ok(newest(&slots, psp, me, min_tcb)?.1.contents)
+    commit(disk, psp, me, &contents, slot, unsealed.generation)
+        .and_then(|(slot, generation)| commit(disk, psp, me, &contents, slot, generation))
+        .map(drop)
+        .map_err(NoChange::Unknown)
 }
 
 /// Unseals the newest slot that opens and meets `min_tcb`, opens the data area, and reseals into
@@ -434,16 +332,11 @@ pub fn boot(
     let contents = unsealed.contents;
     let resealed = unsealed.tcb_moved;
     disk.open(&disk_key(&contents.disk), false)?;
-    hold_floor(disk.state_dir(), &contents)?;
     if resealed {
         (slot, generation) = commit(disk, psp, me, &contents, slot, generation)?;
         console!("triton-kbs-keyd: resealed into data disk slot {slot} generation {generation}");
     }
-    let origin = if exists(&disk.state_dir().join(GENESIS_PENDING_FILE))? {
-        Origin::Genesis
-    } else {
-        Origin::Unsealed { resealed }
-    };
+    let origin = Origin::Unsealed { resealed };
     Ok(Booted {
         contents,
         origin,
@@ -472,15 +365,15 @@ pub fn commit(
     Ok((target, next))
 }
 
-/// Formats a disk whose slots are both blank for `contents`. `fill` writes the first files. The
-/// slot A write comes last, so a failure before it leaves a blank header.
+/// Formats a disk whose slots are both blank for `contents`, with the genesis doc of a new
+/// identity. The slot A write comes last, so a failure before it leaves a blank header.
 fn format(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
     me: &Identity,
     min_tcb: &Tcb,
     contents: &Contents,
-    fill: impl FnOnce(&Path) -> Result<()>,
+    genesis: Option<&GenesisDoc>,
 ) -> Result<()> {
     let slots = parse_slots(disk);
     if !slots.iter().all(|s| matches!(s.parsed, Ok(None))) {
@@ -494,13 +387,15 @@ fn format(
     }
     let sector = header::encode(1, &seal::seal(psp, me, contents, 1)?)?;
     disk.open(&disk_key(&contents.disk), true)?;
-    fill(disk.state_dir())?;
-    hold_floor(disk.state_dir(), contents)?;
+    if let Some(doc) = genesis {
+        let path = disk.state_dir().join(GENESIS_FILE);
+        write_atomic(&path, &doc.canonical_json()?, true)?;
+    }
     disk.write_slot(Slot::B, &[0; header::SECTOR])?;
     disk.write_slot(Slot::A, &sector)
 }
 
-/// Creates TMK and stores the series label on a disk whose slots are both blank.
+/// Creates TMK and stores its genesis doc on a disk whose slots are both blank.
 pub fn genesis(
     disk: &dyn Storage,
     psp: &dyn DerivedKeySource,
@@ -510,13 +405,13 @@ pub fn genesis(
     series: &str,
 ) -> Result<Contents> {
     triton_attest::series::check_label(series).map_err(|e| Error::Genesis(e.to_string()))?;
+    let tmk = generate_secret()?;
+    let doc = genesis_doc(&tmk, release, series)?;
     let contents = Contents {
         disk: generate_secret()?,
-        role: Role::Holding(State::genesis(generate_secret()?, release)),
+        role: Role::Holding(tmk),
     };
-    format(disk, psp, me, min_tcb, &contents, |dir| {
-        write_atomic(&dir.join(GENESIS_PENDING_FILE), series.as_bytes(), false)
-    })?;
+    format(disk, psp, me, min_tcb, &contents, Some(&doc))?;
     Ok(contents)
 }
 
@@ -525,113 +420,33 @@ pub(crate) fn exists(path: &Path) -> Result<bool> {
         .map_err(|e| Error::Io(path.display().to_string(), e))
 }
 
-/// The series label that [`genesis`] stored for the record that is not written yet.
-pub fn pending_series(dir: &Path) -> Result<String> {
-    let path = dir.join(GENESIS_PENDING_FILE);
-    let mut raw = Vec::new();
-    fs::File::open(&path)
-        .and_then(|f| f.take(17).read_to_end(&mut raw))
-        .map_err(|e| Error::Io(path.display().to_string(), e))?;
-    let label = String::from_utf8(raw)
-        .map_err(|_| Error::Genesis("the stored series label is not UTF-8".into()))?;
-    triton_attest::series::check_label(&label).map_err(|e| Error::Genesis(e.to_string()))?;
-    Ok(label)
-}
-
-/// The genesis doc for TMK: the series label, the genesis ID, the epoch 0 CA, token and
-/// registry keys, and the hash of this build's handoff authority descriptor.
+/// The genesis doc for TMK: the series label, the release and the CA, token and registry keys.
 pub fn genesis_doc(tmk: &[u8; 32], release: &str, series: &str) -> Result<GenesisDoc> {
-    let keys = DerivedKeys::derive(tmk, 0);
+    let keys = DerivedKeys::derive(tmk);
     let doc = GenesisDoc {
         v: triton_attest::genesis::VERSION,
-        genesis_id: genesis_id(tmk),
         release: release.to_owned(),
         series: series.to_owned(),
-        ca_epoch: 0,
         ca_pub: spki_b64(&keys.ca)?,
         token_pub: spki_b64(&keys.token)?,
         reg_pub: spki_b64(&keys.registry)?,
-        handoff_authority: hex::encode(triton_attest::authority::descriptor().hash()?),
     };
     doc.validate()?;
     Ok(doc)
 }
 
-/// Writes `genesis.json` and clears the pending marker. The report binds the doc hash, which
-/// covers the series label. It keeps a record that an interrupted boot already wrote.
-pub fn write_genesis_record(
-    dir: &Path,
-    tmk: &[u8; 32],
-    release: &str,
-    series: &str,
-    reports: &dyn ReportSource,
-    roots: &Roots,
-) -> Result<PathBuf> {
-    let path = dir.join(GENESIS_RECORD_FILE);
-    if !exists(&path)? {
-        let doc = genesis_doc(tmk, release, series)?;
-        let hash = doc.hash()?;
-        let evidence = reports.report(&hash)?;
-        // Check our own evidence before it is stored: VCEK chain, signature and REPORT_DATA.
-        let report = Report::from_bytes(&evidence.report)?;
-        let vcek = Vcek::from_der(&evidence.vcek)?;
-        vcek.chain_to(roots)?;
-        report.verify_signature(&vcek)?;
-        if report.report_data() != &hash {
-            return Err(Error::Record(
-                "the report does not bind the genesis doc".into(),
-            ));
-        }
-        let record = GenesisRecord {
-            doc,
-            report: evidence.report,
-            vcek: Some(evidence.vcek),
-        };
-        write_atomic(&path, &record.to_json()?, false)?;
-    }
-    let pending = dir.join(GENESIS_PENDING_FILE);
-    let io = |e| Error::Io(pending.display().to_string(), e);
-    match fs::remove_file(&pending) {
-        Ok(()) => sync_dir(dir).map_err(io)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io(e)),
-    }
-    Ok(path)
-}
-
-/// Reads `genesis.json` and checks that it names the keys of this TMK. The record keeps the
-/// series label and the handoff authority of genesis; the genesis hash covers both.
-pub fn load_genesis_record(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisRecord> {
-    let path = dir.join(GENESIS_RECORD_FILE);
-    let io = |e| Error::Io(path.display().to_string(), e);
+/// Reads the genesis doc and checks that it names the keys of this TMK.
+pub fn load_genesis(dir: &Path, tmk: &[u8; 32]) -> Result<GenesisDoc> {
+    let path = dir.join(GENESIS_FILE);
     let mut raw = Vec::new();
     fs::File::open(&path)
-        .and_then(|f| f.take(MAX_RECORD_LEN as u64 + 1).read_to_end(&mut raw))
-        .map_err(io)?;
-    let record = GenesisRecord::from_json(&raw)?;
-    let expected = GenesisDoc {
-        handoff_authority: record.doc.handoff_authority.clone(),
-        ..genesis_doc(tmk, &record.doc.release, &record.doc.series)?
-    };
-    if record.doc != expected {
-        return Err(Error::Record("the stored record names other keys".into()));
+        .and_then(|f| f.take(MAX_DOC_LEN as u64 + 1).read_to_end(&mut raw))
+        .map_err(|e| Error::Io(path.display().to_string(), e))?;
+    let doc = GenesisDoc::from_canonical_json(&raw)?;
+    if doc != genesis_doc(tmk, &doc.release, &doc.series)? {
+        return Err(Error::Record("the stored doc names other keys".into()));
     }
-    Ok(record)
-}
-
-/// Checks the genesis record against the generation that this instance serves. Generation 0
-/// runs on a build with the authority that the genesis doc names. A later generation got the
-/// identity through a handoff that an earlier authority approved, and its build may name another.
-pub fn check_authority(doc: &GenesisDoc, generation: u64) -> Result<()> {
-    let own = hex::encode(triton_attest::authority::descriptor().hash()?);
-    if generation == 0 && doc.handoff_authority != own {
-        return Err(Error::Record(format!(
-            "the genesis record names handoff authority {} and this build has {own}; \
-             generation 0 runs only on a build with the genesis authority",
-            doc.handoff_authority
-        )));
-    }
-    Ok(())
+    Ok(doc)
 }
 
 fn tmp_name(name: &str) -> String {
@@ -640,9 +455,6 @@ fn tmp_name(name: &str) -> String {
 
 #[cfg(test)]
 thread_local! {
-    /// The directory syncs that this thread still fails, and the ones that it made.
-    pub(crate) static FAIL_DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    pub(crate) static DIR_SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// This thread stops after this many more writes, like a VM that loses power.
     pub(crate) static WRITES_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
@@ -666,15 +478,7 @@ pub(crate) fn crash_point() -> Result<()> {
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(test)]
-    if FAIL_DIR_SYNCS.get() > 0 {
-        FAIL_DIR_SYNCS.set(FAIL_DIR_SYNCS.get() - 1);
-        return Err(std::io::Error::from_raw_os_error(5));
-    }
-    fs::File::open(dir).and_then(|d| d.sync_all())?;
-    #[cfg(test)]
-    DIR_SYNCS.set(DIR_SYNCS.get() + 1);
-    Ok(())
+    fs::File::open(dir).and_then(|d| d.sync_all())
 }
 
 /// Writes through a synced temporary file and a rename. Without `replace`, an existing file

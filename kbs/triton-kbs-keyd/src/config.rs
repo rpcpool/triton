@@ -3,9 +3,6 @@
 
 use std::net::Ipv4Addr;
 
-use triton_attest::tcb::ZEN4C_MICROCODE;
-use triton_attest::{Cpu, Product, Tcb};
-
 use crate::ratls::ServerNames;
 use crate::{Error, Result};
 
@@ -60,26 +57,6 @@ pub const ADMIN_DIR: &str = "/run/triton-kbs/admin";
 
 /// The kernel settings that the init writes at boot. See [`crate::confine::SYSCTLS`].
 pub const SYSCTL_DIR: &str = "/proc/sys";
-
-/// The lowest TCB that genesis seals under and that an unseal accepts, per product.
-pub use triton_attest::tcb::FLOORS as MIN_SEAL_TCB;
-
-/// The seal floor for `product`, the product whose pinned ASK signs this chip's VCEK, on `cpu`.
-pub fn min_seal_tcb(product: Product, cpu: Option<Cpu>) -> Tcb {
-    triton_attest::tcb::floor(product).on_cpu(product, cpu)
-}
-
-/// The lowest value of each seal floor component over all products and CPUs, without `fmc`.
-pub fn lowest_seal_tcb() -> Tcb {
-    let low = |f: fn(&Tcb) -> u8| MIN_SEAL_TCB.iter().map(|(_, t)| f(t)).min().unwrap_or(0);
-    Tcb {
-        bootloader: low(|t| t.bootloader),
-        tee: low(|t| t.tee),
-        snp: low(|t| t.snp),
-        microcode: low(|t| t.microcode).min(ZEN4C_MICROCODE),
-        fmc: None,
-    }
-}
 
 /// The RA-TLS leaf name templates from `TRITON_KBS_SERVER_NAME_TEMPLATES`, separated by commas
 /// or whitespace. Each holds `{series}`. The default is the public host name of a series.
@@ -165,19 +142,6 @@ mod tests {
     use triton_kbs_front::config::TRUSTEE;
 
     use super::*;
-
-    #[test]
-    fn every_product_has_one_seal_floor_in_its_layout() {
-        for product in Product::ALL {
-            let rows: Vec<_> = MIN_SEAL_TCB.iter().filter(|(p, _)| *p == product).collect();
-            assert_eq!(rows.len(), 1, "{product}");
-            assert_eq!(
-                min_seal_tcb(product, None).fmc.is_some(),
-                product.has_fmc(),
-                "{product}"
-            );
-        }
-    }
 
     #[test]
     fn the_default_names_are_the_host_of_one_series_only() {

@@ -13,7 +13,7 @@ use p384::ecdsa::VerifyingKey;
 use p384::pkcs8::DecodePublicKey as _;
 use serde::Serialize;
 use serde_json::Value;
-use triton_attest::tcb::guest_floor;
+use triton_attest::tcb::floor;
 use triton_attest::{Cpu, Product, Tcb};
 
 use super::kbs::MACHINE_KEY;
@@ -371,7 +371,7 @@ pub fn verify(
     ] {
         checks.push(match &product {
             Ok(product) => {
-                let floor = guest_floor(*product);
+                let floor = floor(*product);
                 check(
                     name,
                     tcb.is_some_and(|tcb| tcb.meets(&floor)),
@@ -451,7 +451,7 @@ pub(crate) mod tests {
 
     /// The same claims for a CPU at the guest floor of its product.
     fn claims_on(product: Product, family: u8, model: u8) -> Value {
-        let f = guest_floor(product);
+        let f = floor(product);
         json!({
             "eat_profile": "tag:github.com,2024:confidential-containers/Trustee",
             "ear_verifier_id": {"build": "attestation-service 0.1.0", "developer": "https://confidentialcontainers.org"},

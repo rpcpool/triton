@@ -34,19 +34,12 @@ pub struct Evidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unavailable;
 
-/// The handoff chain of an instance: the genesis hash and each record as JSON.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChainParts {
-    pub genesis: [u8; 64],
-    pub links: Vec<Vec<u8>>,
-}
-
 /// Why the key holder did not carry out a handoff step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoGrant {
-    /// The request fails a rule of the sender.
+    /// The request fails a rule of the handoff.
     Denied,
-    /// Over the rate limit, or another handoff runs.
+    /// Another step runs.
     Busy,
     /// This key holder does not serve the step.
     Unsupported,
@@ -75,8 +68,6 @@ pub struct Client {
     link: Mutex<Link>,
     /// Called when the channel breaks during an evidence call. The binary stops the process.
     on_broken: fn(&Error),
-    /// Called when the key holder says that the leaf is spent. The binary retires the process.
-    on_spent: fn(),
 }
 
 impl Client {
@@ -88,14 +79,7 @@ impl Client {
                 next_id: 1,
             }),
             on_broken,
-            on_spent: || {},
         })
-    }
-
-    /// Sets what runs when an evidence answer says that the leaf of this channel is spent.
-    pub fn on_spent(mut self, on_spent: fn()) -> Self {
-        self.on_spent = on_spent;
-        self
     }
 
     /// Sends one request and returns the answer that carries its id.
@@ -140,7 +124,7 @@ impl Client {
         }
     }
 
-    /// Asks for the genesis record.
+    /// Asks for the genesis doc.
     pub fn documents(&self) -> Result<Vec<u8>> {
         match self.call(&Request::Documents)? {
             Response::Documents { genesis } => Ok(genesis),
@@ -156,11 +140,6 @@ impl Client {
                 let vcek_pem = String::from_utf8(vcek_pem)
                     .map_err(|_| Error::Keyd("evidence: the VCEK is not PEM text".into()))?;
                 Ok(Some(Evidence { report, vcek_pem }))
-            }
-            // The leaf names an old state version: this front must retire.
-            Response::Refused(Refusal::Spent) => {
-                (self.on_spent)();
-                Ok(None)
             }
             Response::Refused(Refusal::Busy | Refusal::Failed) => Ok(None),
             Response::Refused(why) => Err(Error::Keyd(format!("evidence refused: {why:?}"))),
@@ -188,38 +167,6 @@ impl Client {
                 .map(Err)
                 .ok_or_else(|| Error::Keyd(format!("handoff step refused: {why:?}"))),
             answer => Ok(Ok(answer)),
-        }
-    }
-
-    /// Reads the handoff chain of this instance, one record per call.
-    pub fn chain(&self) -> Result<ChainParts> {
-        let mut parts = ChainParts {
-            genesis: [0; 64],
-            links: Vec::new(),
-        };
-        loop {
-            let index = u32::try_from(parts.links.len())
-                .map_err(|_| Error::Keyd("chain: too many records".into()))?;
-            match self.call(&Request::ChainLink { index })? {
-                Response::ChainLink {
-                    genesis,
-                    count,
-                    link,
-                } => {
-                    parts.genesis = genesis;
-                    if index >= count {
-                        return Ok(parts);
-                    }
-                    if link.is_empty() {
-                        return Err(Error::Keyd("chain: a record is missing".into()));
-                    }
-                    parts.links.push(link);
-                }
-                Response::Refused(why) => {
-                    return Err(Error::Keyd(format!("chain refused: {why:?}")));
-                }
-                _ => return Err(Error::Keyd("chain: another answer".into())),
-            }
         }
     }
 }
@@ -292,23 +239,6 @@ mod tests {
 
     fn reply(response: Response) -> Box<dyn Fn(u32) -> Vec<u8> + Send> {
         Box::new(move |id| response.encode(id).unwrap())
-    }
-
-    static SPENT: AtomicUsize = AtomicUsize::new(0);
-
-    #[test]
-    fn a_spent_leaf_on_an_evidence_call_retires_the_front() {
-        let client = scripted(vec![
-            reply(Response::Refused(Refusal::Busy)),
-            reply(Response::Refused(Refusal::Spent)),
-        ])
-        .on_spent(|| {
-            SPENT.fetch_add(1, Ordering::SeqCst);
-        });
-        assert!(client.fresh_evidence(&[1; NONCE_LEN]).unwrap().is_none());
-        assert_eq!(SPENT.load(Ordering::SeqCst), 0);
-        assert!(client.fresh_evidence(&[1; NONCE_LEN]).unwrap().is_none());
-        assert_eq!(SPENT.load(Ordering::SeqCst), 1);
     }
 
     #[test]

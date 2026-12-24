@@ -5,7 +5,7 @@ use crate::allowlist::Allowlist;
 use crate::policy::GuestPolicy;
 use crate::report::Report;
 use crate::roots::{Product, Roots};
-use crate::tcb::{Cpu, Tcb};
+use crate::tcb::Tcb;
 use crate::vcek::Vcek;
 use crate::{Error, Result};
 
@@ -28,8 +28,6 @@ pub struct Expectations<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub product: Product,
-    /// The CPU in the report. It selects the TCB floor within a product.
-    pub cpu: Option<Cpu>,
     pub release: String,
     pub measurement: [u8; 48],
     pub policy: GuestPolicy,
@@ -102,7 +100,6 @@ pub fn verify_with_roots(
 
     Ok(Verified {
         product,
-        cpu: report.cpu(),
         release: entry.release.clone(),
         measurement: *report.measurement(),
         policy,

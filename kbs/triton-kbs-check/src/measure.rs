@@ -7,7 +7,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use triton_attest::measure::{Launch, launch_measurement_hex};
-use triton_attest::predecessors::Predecessors;
 
 /// The fields of `launch.json` that enter the MEASUREMENT.
 #[derive(Deserialize)]
@@ -32,8 +31,6 @@ pub struct Inputs<'a> {
     pub trustee_commit: &'a str,
     /// The name and version of the reference tool that reproduces the values.
     pub reference_tool: &'a str,
-    /// The predecessor list that the key holder compiles in.
-    pub predecessors: &'a Path,
     /// The regular files of the initrd, as `(path in the initrd, the file that the build put there)`.
     pub files: &'a [(String, String)],
 }
@@ -62,7 +59,6 @@ struct Document<'a> {
     initrd_files: BTreeMap<&'a str, String>,
     launch: serde_json::Value,
     measurements: BTreeMap<&'a str, String>,
-    predecessors: serde_json::Value,
     tool: &'a str,
     trustee: Trustee<'a>,
 }
@@ -232,15 +228,6 @@ pub fn read_launch(path: &Path) -> Result<(LaunchConfig, serde_json::Value), Str
     Ok((config, value))
 }
 
-/// The releases of the predecessor list with their MEASUREMENTs, as the list file holds them.
-fn predecessors(path: &Path) -> Result<serde_json::Value, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    Predecessors::parse(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut list: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    Ok(sorted(list["predecessors"].take()))
-}
-
 /// The text of `measurements.json`: two-space indent, sorted keys and a final newline.
 pub fn document(inputs: &Inputs<'_>) -> Result<String, String> {
     let (config, launch) = read_launch(inputs.launch)?;
@@ -264,7 +251,6 @@ pub fn document(inputs: &Inputs<'_>) -> Result<String, String> {
         initrd_files,
         launch: sorted(launch),
         measurements: [(config.vcpu_type.as_str(), measurement)].into(),
-        predecessors: predecessors(inputs.predecessors)?,
         tool: inputs.reference_tool,
         trustee: Trustee {
             commit: inputs.trustee_commit,
@@ -304,7 +290,6 @@ mod tests {
             .into(),
             launch: sorted(launch),
             measurements: [("EPYC-v4", "06".to_owned())].into(),
-            predecessors: serde_json::json!({"kbs-v0.0.1": ["08"]}),
             tool: "sev-snp-measure 0.0.13",
             trustee: Trustee {
                 commit: "abc",
@@ -333,11 +318,6 @@ mod tests {
   },
   "measurements": {
     "EPYC-v4": "06"
-  },
-  "predecessors": {
-    "kbs-v0.0.1": [
-      "08"
-    ]
   },
   "tool": "sev-snp-measure 0.0.13",
   "trustee": {

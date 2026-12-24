@@ -7,126 +7,20 @@ use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use p384::SecretKey;
 use rand_core::{OsRng, RngCore as _};
-use triton_attest::{Cpu, Report, Tcb};
+use triton_attest::trust::Release;
+use triton_attest::{GuestPolicy, Report, Tcb};
 use zeroize::Zeroizing;
 
 use crate::snp::{DerivedKeySource, KeyRequest, ROOT_KEY_VCEK, SEAL_FIELDS};
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"TKBSSEAL";
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
 const HEADER_LEN: usize = 8 + 2 + 4 + 8 + 4 + 8 + 8 + 48 + 8 + 12;
 const NONCE_LEN: usize = 12;
 
-/// The secret state of an identity. A handoff moves it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct State {
-    pub tmk: Zeroizing<[u8; 32]>,
-    /// It rises at every sealed change and carries over each handoff.
-    pub state_version: u64,
-    /// The lowest release that may receive TMK. It travels with TMK and only rises.
-    pub min_release: String,
-    pub ca_epoch: u32,
-    /// The count of handoffs from genesis to this instance. Genesis is 0.
-    pub generation: u64,
-    /// The count of handoffs that this identity granted on the path to this instance and here.
-    /// It rises before a grant leaves.
-    pub grants: u64,
-    /// The hash of the handoff record that made this instance. All zero at generation 0, where
-    /// the chain head is the genesis hash.
-    pub chain_head: [u8; 64],
-}
-
-impl std::fmt::Debug for State {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("State")
-            .field("tmk", &"<redacted>")
-            .field("state_version", &self.state_version)
-            .field("min_release", &self.min_release)
-            .field("ca_epoch", &self.ca_epoch)
-            .field("generation", &self.generation)
-            .field("grants", &self.grants)
-            .finish()
-    }
-}
-
-/// The state bytes after the tag: ca_epoch, generation, grants and the chain head.
-const STATE_TAIL: usize = 4 + 8 + 8 + 64;
-
-impl State {
-    /// The state of a new identity under `release`: generation 0 with no grant.
-    pub fn genesis(tmk: Zeroizing<[u8; 32]>, release: &str) -> Self {
-        Self {
-            tmk,
-            state_version: 0,
-            min_release: release.to_owned(),
-            ca_epoch: 0,
-            generation: 0,
-            grants: 0,
-            chain_head: [0; 64],
-        }
-    }
-
-    /// The bytes in a [`Contents`] and in a handoff payload.
-    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
-        triton_attest::allowlist::check_release_tag(&self.min_release)?;
-        if (self.generation == 0) != (self.chain_head == [0; 64]) {
-            return Err(Error::Seal(
-                "only generation 0 has no handoff record".into(),
-            ));
-        }
-        let tag = self.min_release.as_bytes();
-        if tag.len() > triton_attest::handoff::MAX_TAG_LEN {
-            return Err(Error::Seal("min_release too long".into()));
-        }
-        let len = tag.len() as u8;
-        let mut out = Zeroizing::new(Vec::with_capacity(32 + 8 + 1 + tag.len() + STATE_TAIL));
-        out.extend_from_slice(self.tmk.as_ref());
-        out.extend_from_slice(&self.state_version.to_le_bytes());
-        out.push(len);
-        out.extend_from_slice(tag);
-        out.extend_from_slice(&self.ca_epoch.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&self.grants.to_le_bytes());
-        out.extend_from_slice(&self.chain_head);
-        Ok(out)
-    }
-
-    /// Parses [`State::encode`]. Any other byte string is an error.
-    pub fn decode(raw: &[u8]) -> Result<Self> {
-        let bad = || Error::Seal("malformed sealed state".into());
-        if raw.len() < 32 + 8 + 1 + STATE_TAIL {
-            return Err(bad());
-        }
-        let len = raw[40] as usize;
-        if len > triton_attest::handoff::MAX_TAG_LEN || raw.len() != 32 + 8 + 1 + len + STATE_TAIL {
-            return Err(bad());
-        }
-        let mut tmk = Zeroizing::new([0u8; 32]);
-        tmk.copy_from_slice(&raw[..32]);
-        let min_release = std::str::from_utf8(&raw[41..41 + len])
-            .map_err(|_| bad())?
-            .to_owned();
-        triton_attest::allowlist::check_release_tag(&min_release)?;
-        let tail = &raw[41 + len..];
-        let u64_at = |at: usize| u64::from_le_bytes(tail[at..at + 8].try_into().expect("8 bytes"));
-        let mut chain_head = [0u8; 64];
-        chain_head.copy_from_slice(&tail[20..]);
-        let state = Self {
-            tmk,
-            state_version: u64::from_le_bytes(raw[32..40].try_into().expect("8 bytes")),
-            min_release,
-            ca_epoch: u32::from_le_bytes(tail[..4].try_into().expect("4 bytes")),
-            generation: u64_at(4),
-            grants: u64_at(12),
-            chain_head,
-        };
-        if (state.generation == 0) != (state.chain_head == [0; 64]) {
-            return Err(bad());
-        }
-        Ok(state)
-    }
-}
+/// The Triton Master Key: the secret of an identity. A handoff moves it.
+pub type Tmk = Zeroizing<[u8; 32]>;
 
 /// What the disk of a seal is.
 #[derive(Clone, PartialEq, Eq)]
@@ -134,15 +28,19 @@ pub enum Role {
     /// It waits for a handoff. The key opens the one grant for this disk.
     Receiving(SecretKey),
     /// It holds the identity and serves it.
-    Holding(State),
-    /// It gave the identity away: it takes no write again, unless a void statement ends the grant.
-    Granted {
-        state: State,
-        /// The hash of the handoff record.
-        record: [u8; 64],
-        /// The receiver proved that it holds the identity. No void statement counts after this.
-        accepted: bool,
-    },
+    Holding(Tmk),
+    /// It gave the identity away. It takes no write again and may repeat the handoff.
+    Granted(Tmk),
+}
+
+impl Role {
+    /// The TMK of the identity on this disk. A receiving disk has none.
+    pub fn tmk(&self) -> Option<&Tmk> {
+        match self {
+            Self::Receiving(_) => None,
+            Self::Holding(tmk) | Self::Granted(tmk) => Some(tmk),
+        }
+    }
 }
 
 /// The content of a seal.
@@ -156,54 +54,38 @@ pub struct Contents {
 const RECEIVING: u8 = 1;
 const HOLDING: u8 = 2;
 const GRANTED: u8 = 3;
-const ACCEPTED: u8 = 4;
 
 impl std::fmt::Debug for Contents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.role {
-            Role::Receiving(_) => f.write_str("Receiving"),
-            Role::Holding(state) => write!(f, "Holding({state:?})"),
-            Role::Granted {
-                state, accepted, ..
-            } => write!(f, "Granted({state:?}, accepted: {accepted})"),
-        }
+        f.write_str(match self.role {
+            Role::Receiving(_) => "Receiving",
+            Role::Holding(_) => "Holding",
+            Role::Granted(_) => "Granted",
+        })
     }
 }
 
 impl Contents {
-    /// The state of the identity on this disk. A receiving disk has none.
-    pub fn state(&self) -> Option<&State> {
-        match &self.role {
-            Role::Receiving(_) => None,
-            Role::Holding(state) | Role::Granted { state, .. } => Some(state),
-        }
-    }
-
-    /// `disk secret | role u8 | body`.
-    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+    /// `disk secret | role u8 | key`.
+    fn encode(&self) -> Zeroizing<Vec<u8>> {
         // The capacity covers the longest contents, so no copy of a secret stays behind.
-        let mut out = Zeroizing::new(Vec::with_capacity(512));
+        let mut out = Zeroizing::new(Vec::with_capacity(32 + 1 + 48));
         out.extend_from_slice(self.disk.as_ref());
         match &self.role {
             Role::Receiving(key) => {
                 out.push(RECEIVING);
                 out.extend_from_slice(&Zeroizing::new(key.to_bytes()));
             }
-            Role::Holding(state) => {
+            Role::Holding(tmk) => {
                 out.push(HOLDING);
-                out.extend_from_slice(&state.encode()?);
+                out.extend_from_slice(tmk.as_ref());
             }
-            Role::Granted {
-                state,
-                record,
-                accepted,
-            } => {
-                out.push(if *accepted { ACCEPTED } else { GRANTED });
-                out.extend_from_slice(record);
-                out.extend_from_slice(&state.encode()?);
+            Role::Granted(tmk) => {
+                out.push(GRANTED);
+                out.extend_from_slice(tmk.as_ref());
             }
         }
-        Ok(out)
+        out
     }
 
     fn decode(raw: &[u8]) -> Result<Self> {
@@ -212,15 +94,8 @@ impl Contents {
         let (&role, body) = rest.split_first().ok_or_else(bad)?;
         let role = match role {
             RECEIVING => Role::Receiving(SecretKey::from_slice(body).map_err(|_| bad())?),
-            HOLDING => Role::Holding(State::decode(body)?),
-            GRANTED | ACCEPTED => {
-                let (record, state) = body.split_first_chunk::<64>().ok_or_else(bad)?;
-                Role::Granted {
-                    state: State::decode(state)?,
-                    record: *record,
-                    accepted: role == ACCEPTED,
-                }
-            }
+            HOLDING => Role::Holding(Zeroizing::new(body.try_into().map_err(|_| bad())?)),
+            GRANTED => Role::Granted(Zeroizing::new(body.try_into().map_err(|_| bad())?)),
             _ => return Err(bad()),
         };
         Ok(Self {
@@ -238,8 +113,6 @@ pub struct Identity {
     pub committed_tcb: [u8; 8],
     /// Whether TCB values use the Turin layout.
     pub turin: bool,
-    /// The CPU in the report. It selects the TCB floor within a product.
-    pub cpu: Option<Cpu>,
 }
 
 impl Identity {
@@ -256,8 +129,15 @@ impl Identity {
             measurement: *report.measurement(),
             committed_tcb: report.committed_tcb_raw(),
             turin: report.turin_tcb_layout(),
-            cpu: report.cpu(),
         })
+    }
+
+    /// The build of this VM, as the trust document lists it.
+    pub fn build(&self) -> Release {
+        Release {
+            measurement: self.measurement,
+            policy: GuestPolicy(self.policy),
+        }
     }
 }
 
@@ -338,7 +218,7 @@ pub fn seal(
     };
     let key = psp.derived_key(&KeyRequest::seal(header.tcb))?;
     let aad = header.encode();
-    let plaintext = contents.encode()?;
+    let plaintext = contents.encode();
     let ciphertext = Aes256Gcm::new(key.as_ref().into())
         .encrypt(
             Nonce::from_slice(&nonce),

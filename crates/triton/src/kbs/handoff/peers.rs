@@ -48,10 +48,8 @@ pub(in crate::kbs) enum Phase {
     Serving,
     /// It holds the identity, and its writes are stopped.
     Frozen,
-    /// It gave the identity away.
+    /// It gave the identity away, and its writes are stopped for good.
     Granted,
-    /// It gave the identity away, and it saw the proof that the receiver holds it.
-    Accepted,
     /// Its disk waits for an identity.
     Receiving,
 }
@@ -65,81 +63,50 @@ pub(in crate::kbs) struct Status {
     pub pieces: u64,
     /// The bytes of the data, or the free bytes of a receiver.
     pub bytes: u64,
-    /// The record of the grant that a sender gave.
-    #[serde(with = "b64")]
-    pub record: Vec<u8>,
-    /// The label that the host passed to a receiver. Empty without one.
-    pub series: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NonceAnswer {
-    nonce: String,
-}
-
-/// The receiver's offer: the canonical doc, and the report and VCEK that bind it.
+/// The receiver's offer: the digest of the data that it holds, its key, and the report over both.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Offered {
+pub(super) struct Offer {
     #[serde(with = "b64")]
-    pub offer: Vec<u8>,
+    pub data: Vec<u8>,
+    #[serde(with = "b64")]
+    pub key: Vec<u8>,
     #[serde(with = "b64")]
     pub report: Vec<u8>,
     #[serde(with = "b64")]
     pub vcek: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct GrantRequest {
-    #[serde(flatten)]
-    pub offered: Offered,
+/// The signed part of the trust document, which a VM checks with its own approval key.
+#[derive(Debug, Clone, Default, Serialize)]
+pub(super) struct Document {
     #[serde(with = "b64")]
-    pub entry: Vec<u8>,
+    pub document: Vec<u8>,
     #[serde(with = "b64")]
-    pub approval: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
-/// The sender's grant: the record, the report and VCEK that bind it, and the sealed state.
+/// The sender's grant: the sealed payload, and the report over it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Granted {
     #[serde(with = "b64")]
-    pub record: Vec<u8>,
-    #[serde(with = "b64")]
-    pub report: Vec<u8>,
-    #[serde(with = "b64")]
-    pub vcek: Vec<u8>,
-    #[serde(with = "b64")]
     pub sealed: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct AcceptRequest {
-    #[serde(flatten)]
-    pub granted: Granted,
-    #[serde(with = "b64")]
-    pub entry: Vec<u8>,
-    #[serde(with = "b64")]
-    pub approval: Vec<u8>,
-}
-
-/// The receiver's report over the record of the grant.
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct SettleRequest {
     #[serde(with = "b64")]
     pub report: Vec<u8>,
     #[serde(with = "b64")]
     pub vcek: Vec<u8>,
 }
 
-/// A void statement and its raw approval signature.
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct VoidRequest {
-    #[serde(with = "b64")]
-    pub statement: Vec<u8>,
-    #[serde(with = "b64")]
-    pub signature: Vec<u8>,
+/// A message to a VM with the document that approves the move.
+#[derive(Serialize)]
+struct Approved<'a, T> {
+    #[serde(flatten)]
+    message: &'a T,
+    #[serde(flatten)]
+    document: &'a Document,
 }
 
 /// Why a peer gave no answer.
@@ -175,17 +142,15 @@ pub(super) trait Sends {
     async fn abort(&self) -> Answer<()>;
     /// Whole pieces of the frozen data from piece `from` on, up to one call.
     async fn data(&self, snapshot: &str, from: u64) -> Answer<Vec<u8>>;
-    async fn nonce(&self) -> Answer<[u8; 32]>;
-    async fn grant(&self, request: &GrantRequest) -> Answer<Granted>;
-    async fn settle(&self, request: &SettleRequest) -> Answer<()>;
+    async fn grant(&self, offer: &Offer, document: &Document) -> Answer<Granted>;
 }
 
 /// The steps of a VM in receive mode.
 pub(super) trait Receives {
     async fn status(&self) -> Answer<Status>;
     async fn take(&self, snapshot: &str, from: u64, pieces: Vec<u8>) -> Answer<()>;
-    async fn offer(&self, genesis_id: &str, nonce: &[u8; 32]) -> Answer<Offered>;
-    async fn accept(&self, request: &AcceptRequest) -> Answer<()>;
+    async fn offer(&self) -> Answer<Offer>;
+    async fn accept(&self, granted: &Granted, document: &Document) -> Answer<()>;
 }
 
 /// One handoff listener over HTTPS.
@@ -211,10 +176,6 @@ impl Listener {
 
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
         self.client.post(format!("{}{ROOT}/{path}", self.url))
-    }
-
-    pub async fn void(&self, request: &VoidRequest) -> Answer<()> {
-        send(self.post("void").json(request), 0).await.map(drop)
     }
 }
 
@@ -262,21 +223,9 @@ impl Sends for Listener {
         send(request, MAX_PIECES * PIECE_LEN).await
     }
 
-    async fn nonce(&self) -> Answer<[u8; 32]> {
-        let answer: NonceAnswer = json(self.get("nonce")).await?;
-        let mut nonce = [0u8; 32];
-        hex::decode_to_slice(&answer.nonce, &mut nonce)
-            .context("the nonce has another form")
-            .map_err(Failure::Unknown)?;
-        Ok(nonce)
-    }
-
-    async fn grant(&self, request: &GrantRequest) -> Answer<Granted> {
-        json(self.post("grant").json(request)).await
-    }
-
-    async fn settle(&self, request: &SettleRequest) -> Answer<()> {
-        send(self.post("settle").json(request), 0).await.map(drop)
+    async fn grant(&self, offer: &Offer, document: &Document) -> Answer<Granted> {
+        let message = offer;
+        json(self.post("grant").json(&Approved { message, document })).await
     }
 }
 
@@ -290,13 +239,13 @@ impl Receives for Listener {
         send(request.body(pieces), 0).await.map(drop)
     }
 
-    async fn offer(&self, genesis_id: &str, nonce: &[u8; 32]) -> Answer<Offered> {
-        let nonce = hex::encode(nonce);
-        json(self.get(&format!("offer?genesis_id={genesis_id}&nonce={nonce}"))).await
+    async fn offer(&self) -> Answer<Offer> {
+        json(self.get("offer")).await
     }
 
-    async fn accept(&self, request: &AcceptRequest) -> Answer<()> {
-        let request = self.post("accept").json(request).timeout(ACCEPT_TIMEOUT);
-        send(request, 0).await.map(drop)
+    async fn accept(&self, granted: &Granted, document: &Document) -> Answer<()> {
+        let message = granted;
+        let request = self.post("accept").json(&Approved { message, document });
+        send(request.timeout(ACCEPT_TIMEOUT), 0).await.map(drop)
     }
 }

@@ -20,8 +20,8 @@ let
     { name = "local-fs-atomic-set.patch"; sha256 = "2adab17164cdb138c00625b4c3ef314f83fffed77814e58ea57e6d675488a344"; }
     { name = "launch-tcb-claims.patch"; sha256 = "6b7bbfa0826e534b763dd525a7e9513ac835971afbb94c193961b34190d3ea9d"; }
     { name = "guest-write.patch"; sha256 = "5e602acc1c26ebb05ecc47c01b24b035204eabc645642d6c16fa7b97efc806d0"; }
-    { name = "unavailable-503.patch"; sha256 = "510b5cea053f6fe3c6cac153102d2429932b3d27166b6614567897cf3c513c36"; }
-    { name = "usage-totals.patch"; sha256 = "5dedc1ee8bffa142820f7602827cc306ba1edcf9c0950e03c64cf3752be3c86b"; }
+    { name = "unavailable-503.patch"; sha256 = "bcb1669ddd5fb19951736410a187540d30563529c53682b095430874f49a73a1"; }
+    { name = "usage-totals.patch"; sha256 = "e8a97979568b9d8f340bb032d712992ae13dead289e189568e669a6df91e0e1e"; }
   ];
   file = patch: ./. + "/${patch.name}";
 

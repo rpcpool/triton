@@ -14,8 +14,7 @@ use aes_gcm_siv::{Aes256GcmSiv, Nonce};
 use sha2::{Digest as _, Sha384};
 use zeroize::Zeroizing;
 
-use crate::boot::{GENESIS_RECORD_FILE, crash_point, exists, sync_dir, write_atomic};
-use crate::handoff::chain::CHAIN_FILE;
+use crate::boot::{GENESIS_FILE, crash_point, exists, sync_dir, write_atomic};
 use crate::keys::generate_secret;
 use crate::{Error, Result};
 
@@ -49,9 +48,9 @@ fn at(path: &Path) -> impl Fn(std::io::Error) -> Error {
     move |e| Error::Io(name.clone(), e)
 }
 
-/// Whether the stream may hold `path`: the two documents, or a file below Trustee's storage.
+/// Whether the stream may hold `path`: the genesis doc, or a file below Trustee's storage.
 fn allowed(path: &str) -> bool {
-    if path == GENESIS_RECORD_FILE || path == CHAIN_FILE {
+    if path == GENESIS_FILE {
         return true;
     }
     let plain =
@@ -115,10 +114,7 @@ fn encrypted(length: u64) -> u64 {
 
 /// Lists the data area under `dir`. A link or a special file is an error.
 fn list(dir: &Path) -> Result<Listing> {
-    let mut paths = vec![GENESIS_RECORD_FILE.to_owned()];
-    if exists(&dir.join(CHAIN_FILE))? {
-        paths.push(CHAIN_FILE.to_owned());
-    }
+    let mut paths = vec![GENESIS_FILE.to_owned()];
     let mut pending = VecDeque::from([TREE.to_owned()]);
     let mut unpacked = 0;
     while let Some(parent) = pending.pop_front() {
@@ -272,8 +268,8 @@ impl Snapshot {
     }
 
     /// The SHA-384 of the whole stream, once every piece was read.
-    pub fn digest(&self) -> Option<String> {
-        (self.next == self.pieces()).then(|| hex::encode(self.hash.clone().finalize()))
+    pub fn digest(&self) -> Option<[u8; 48]> {
+        (self.next == self.pieces()).then(|| self.hash.clone().finalize().into())
     }
 }
 
@@ -402,7 +398,7 @@ impl Inbox {
 
     /// The SHA-384 of the pieces here. The next boot finds the same pieces. Without a piece it
     /// is the hash of nothing, which no sender has.
-    pub fn hold(&self) -> Result<String> {
+    pub fn hold(&self) -> Result<[u8; 48]> {
         let Some(file) = &self.file else {
             return Ok(self.digest());
         };
@@ -417,16 +413,14 @@ impl Inbox {
         Ok(self.digest())
     }
 
-    pub fn digest(&self) -> String {
-        hex::encode(self.hash.clone().finalize())
+    pub fn digest(&self) -> [u8; 48] {
+        self.hash.clone().finalize().into()
     }
 
     /// Decrypts the stream with `key` into the files of the data area. It first removes what an
     /// interrupted run left there. The files are durable when it returns.
     pub fn unpack(&self, key: &[u8; 32]) -> Result<()> {
-        for name in [GENESIS_RECORD_FILE, CHAIN_FILE] {
-            remove(&self.dir.join(name))?;
-        }
+        remove(&self.dir.join(GENESIS_FILE))?;
         let tree = self.dir.join(TREE);
         match fs::remove_dir_all(&tree) {
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(at(&tree)(e)),
@@ -459,7 +453,7 @@ pub fn clear(dir: &Path) -> Result<()> {
     remove(&dir.join(INCOMING))
 }
 
-pub(crate) fn remove(path: &Path) -> Result<()> {
+fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => crash_point(),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),

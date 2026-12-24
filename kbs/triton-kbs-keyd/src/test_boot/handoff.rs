@@ -5,8 +5,8 @@ use std::time::Duration;
 use triton_kbs_sandbox::console;
 
 use tokio::time::{Instant, sleep};
-use triton_attest::handoff::{Offer, ReleaseTag, SuccessorEntry};
-use triton_attest::{GenesisRecord, GuestPolicy, Tcb, testing};
+use triton_attest::handoff::offer_report_data;
+use triton_attest::{Tcb, testing};
 use triton_kbs_front::handoff::*;
 
 use super::probe::{Client, change_secret, lists_secret, read_secret, usage};
@@ -21,8 +21,7 @@ pub const ZERO_TCB: Tcb = Tcb {
     microcode: 0,
     fmc: None,
 };
-/// A release after [`super::RELEASE`], with another MEASUREMENT.
-const NEXT: &str = "kbs-v0.0.1";
+/// The MEASUREMENT of another build.
 const NEXT_MEASUREMENT: [u8; 48] = [0x22; 48];
 /// How long the services get to run again after a change of the switch.
 const READY: Duration = Duration::from_secs(120);
@@ -47,50 +46,28 @@ async fn status(client: &Client) -> Result<StatusResponse> {
     parse(&step(client, "GET", STATUS_PATH, "", 200).await?)
 }
 
-/// An upgrade request with a well-formed entry and no approval signature.
-async fn unsigned_upgrade(client: &Client, record: &GenesisRecord) -> Result<String> {
-    let nonce: NonceResponse = parse(&step(client, "GET", NONCE_PATH, "", 200).await?)?;
-    let offer = Offer {
-        data: "00".repeat(48),
-        genesis_id: record.doc.genesis_id.clone(),
-        handoff_authority: record.doc.handoff_authority.clone(),
-        hpke_pub: crate::ratls::spki_b64(&crate::ratls::random_key()?)?,
-        nonce: nonce.nonce,
-        release: NEXT.into(),
-        v: triton_attest::handoff::VERSION,
-    };
+/// The offer of a receiver of another build, with no trust document.
+fn unsigned_upgrade() -> Result<String> {
+    use p384::elliptic_curve::sec1::ToSec1Point as _;
+    let point = crate::ratls::random_key()?
+        .public_key()
+        .to_sec1_point(false);
+    let key: [u8; 97] = point.as_bytes().try_into().map_err(|_| bad("key"))?;
+    let data = [0; 48];
     let report = testing::signed_report(&testing::ReportFields {
-        report_data: offer.report_data()?,
+        report_data: offer_report_data(&data, &key),
         measurement: NEXT_MEASUREMENT,
         ..testing::ReportFields::default()
     });
-    let entry = SuccessorEntry {
-        genesis_id: record.doc.genesis_id.clone(),
-        release: ReleaseTag::parse(NEXT)?,
-        measurement: NEXT_MEASUREMENT,
-        policy: GuestPolicy(0x30000),
-    };
-    let request = GrantRequest::encode(
-        &offer.canonical_json()?,
-        &report,
-        testing::VCEK_DER,
-        &entry.canonical_json()?,
-        &[],
-    );
+    let request = GrantRequest::encode(&data, &key, &report, testing::VCEK_DER, &[], &[]);
     serde_json::to_string(&request).map_err(|e| bad(e.to_string()))
 }
 
 /// Freezes the data and lets it go again: while it is frozen a guest reads its secret and no
-/// write goes through. An upgrade without an approval and the public listener give nothing.
-pub async fn probe(
-    client: &Client,
-    handoff: &Client,
-    record: &GenesisRecord,
-    keys: &DerivedKeys,
-) -> Result<()> {
+/// write goes through. An upgrade without the signed trust document and the public listener give nothing.
+pub async fn probe(client: &Client, handoff: &Client, keys: &DerivedKeys) -> Result<()> {
     for (method, path) in [
         ("GET", STATUS_PATH),
-        ("GET", NONCE_PATH),
         ("GET", OFFER_PATH),
         ("GET", DATA_PATH),
         ("POST", DATA_PATH),
@@ -98,8 +75,6 @@ pub async fn probe(
         ("POST", ABORT_PATH),
         ("POST", GRANT_PATH),
         ("POST", ACCEPT_PATH),
-        ("POST", SETTLE_PATH),
-        ("POST", VOID_PATH),
     ] {
         step(client, method, path, "{}", 404).await?;
     }
@@ -123,12 +98,11 @@ pub async fn probe(
     let back = started.elapsed();
     // Trustee runs again, so its storage and not its absence refuses the put.
     let listed = lists_secret(client).await?;
-    let put = change_secret(client, "PUT", "probe").await?;
-    let delete = change_secret(client, "DELETE", "probe").await?;
-    let missing = change_secret(client, "DELETE", "missing").await?;
-    if frozen.phase != "frozen" || !listed || (put, delete, missing) != (503, 503, 503) {
+    let put = change_secret(client, "PUT").await?;
+    let delete = change_secret(client, "DELETE").await?;
+    if frozen.phase != "frozen" || !listed || (put, delete) != (503, 503) {
         return Err(bad(format!(
-            "{}: a put got {put}, a delete {delete} and {missing}, listed: {listed}",
+            "{}: a put got {put}, a delete {delete}, listed: {listed}",
             frozen.phase
         )));
     }
@@ -145,14 +119,14 @@ pub async fn probe(
     if answer == 0 || frozen.pieces == 0 {
         return Err(bad("the sender gave no data"));
     }
-    let upgrade = unsigned_upgrade(handoff, record).await?;
+    let upgrade = unsigned_upgrade()?;
     step(handoff, "POST", GRANT_PATH, &upgrade, 403).await?;
-    console!("triton-kbs-keyd: test: handoff: an upgrade without an approval refused 403");
+    console!("triton-kbs-keyd: test: handoff: an upgrade without the trust document refused 403");
 
     step(handoff, "POST", ABORT_PATH, "", 204).await?;
     let started = Instant::now();
     loop {
-        match change_secret(client, "PUT", "probe").await {
+        match change_secret(client, "PUT").await {
             Ok(204) => break,
             other if started.elapsed() > READY => {
                 return Err(bad(format!("a put after the abort got {other:?}")));

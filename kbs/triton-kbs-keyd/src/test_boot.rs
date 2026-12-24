@@ -1,5 +1,5 @@
 //! INSECURE TEST BUILD only (feature `insecure-test-boot`): a fake PSP and test-signed reports
-//! replace /dev/sev-guest. CI runs genesis, writes the genesis record, reopens and reseals the
+//! replace /dev/sev-guest. CI runs genesis, reopens and reseals the
 //! disk, starts Trustee and probes the TLS listener. The release image never enables the feature.
 
 use std::fs;
@@ -10,14 +10,13 @@ use triton_kbs_sandbox::console;
 
 use hkdf::Hkdf;
 use sha2::Sha256;
-use triton_attest::predecessors::Predecessors;
-use triton_attest::{GenesisRecord, Product, testing};
+use triton_attest::{GenesisDoc, Product, testing};
 use zeroize::Zeroizing;
 
 use crate::boot::{self, Header};
 use crate::disk::Storage;
 use crate::endorse::{self, Endorsed};
-use crate::seal::{Identity, Role, State};
+use crate::seal::{Identity, Role, Tmk};
 use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
 use crate::{Error, Result, trustee};
 
@@ -44,11 +43,9 @@ pub(crate) struct TestBuild {
     pub release: String,
     pub product: Product,
     pub measurement: [u8; 48],
-    pub predecessors: Vec<[u8; 48]>,
 }
 
-/// The test build file: `{"release","product","measurement"}` and `predecessors` in the form of
-/// `measurements.json`.
+/// The test build file: `{"release","product","measurement"}`.
 const FW_CFG_TEST_BUILD: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/test-build/raw";
 
 impl TestBuild {
@@ -72,20 +69,16 @@ impl TestBuild {
             },
             release: file.release,
             measurement,
-            predecessors: Predecessors::listed(raw)?.measurements(),
         })
     }
+}
 
-    /// The handoff rules of this build. The test chains are below every release floor.
-    fn rules(&self) -> Result<crate::handoff::Build> {
-        Ok(crate::handoff::Build {
-            floors: [Product::Milan, Product::Turin]
-                .map(|p| (p, handoff::ZERO_TCB))
-                .into(),
-            predecessors: self.predecessors.clone(),
-            ..crate::handoff::Build::compiled(&self.release)?
-        })
-    }
+/// The handoff rules of a test build. The test chains are below every release floor.
+fn rules() -> Result<crate::handoff::Rules> {
+    Ok(crate::handoff::Rules {
+        floor: |_| handoff::ZERO_TCB,
+        ..crate::handoff::Rules::compiled(roots())?
+    })
 }
 
 /// The build of this boot. It is the default one until [`run`] read the test build file.
@@ -94,7 +87,6 @@ pub(crate) fn build() -> &'static TestBuild {
         release: RELEASE.into(),
         product: Product::Milan,
         measurement: testing::ReportFields::default().measurement,
-        predecessors: Vec::new(),
     })
 }
 
@@ -225,7 +217,6 @@ pub fn run(
             _ => boot::Blank::Genesis(series.as_deref()),
         };
         let role = open(disk.as_ref(), &me, blank)?;
-        let rules = build().rules()?;
         let sealed = Arc::new(crate::handoff::OnDisk {
             disk: disk.clone(),
             psp: Arc::new(FixedPsp),
@@ -233,14 +224,13 @@ pub fn run(
             min_tcb: handoff::ZERO_TCB,
             on_unknown: |e| crate::fatal::power_off(e),
         });
-        let state = match &role {
+        let tmk = match &role {
             Role::Receiving(key) => {
                 let station = crate::handoff::receive::Station::start(
-                    rules,
+                    rules()?,
                     key.clone(),
                     sealed,
                     reports,
-                    roots(),
                     series.clone(),
                 )?;
                 let locked = crate::confine::lock_devices(Path::new("/dev"))?;
@@ -253,58 +243,39 @@ pub fn run(
                     runtime, services, station, &names,
                 ));
             }
-            Role::Holding(state) | Role::Granted { state, .. } => state,
+            Role::Holding(tmk) | Role::Granted(tmk) => tmk,
         };
-        let record = record(disk.as_ref(), state, series.as_deref())?;
+        let genesis = genesis(disk.as_ref(), tmk, series.as_deref())?;
         let dir = disk.state_dir();
-        let chain_doc = crate::handoff::chain::load_chain(
-            dir,
-            &record.hash()?,
-            state,
-            &roots(),
-            &crate::handoff::chain::Approvers::of(&record.doc, &rules),
-        )?;
         if matches!(role, Role::Holding(_)) {
             crate::handoff::stream::clear(dir)?;
         }
-        console!(
-            "triton-kbs-keyd: generation {} with {} grants",
-            state.generation,
-            state.grants
-        );
         if services.is_empty() {
             return Ok(());
         }
         // The two-VM handoff test keeps an instance up until the runner ends it.
         let test_mode = endorse::read_fw_cfg_bounded(FW_CFG_TEST_MODE, 16)?;
         let serve = test_mode.as_deref().map(serve_mode).transpose()?;
-        let switch = crate::supervise::Switch::new(&services, matches!(role, Role::Granted { .. }));
-        let (sender, chain) = crate::handoff::Sender::start(
-            rules,
+        let switch = crate::supervise::Switch::new(&services, matches!(role, Role::Granted(_)));
+        let sender = crate::handoff::Sender::start(
+            rules()?,
             &role,
-            &record,
             sealed,
             reports.clone(),
             switch.clone(),
-            roots(),
         )?;
         probe::serve_and_probe(
             runtime,
             probe::Instance {
                 state_dir: dir,
-                state,
-                record: &record,
-                chain: &chain_doc,
+                tmk,
+                genesis: &genesis,
                 serve,
             },
             reports,
             &guests,
             services,
-            probe::Handoff {
-                sender,
-                chain,
-                switch,
-            },
+            probe::Handoff { sender, switch },
         )
     });
     match probed {
@@ -357,21 +328,12 @@ fn open(disk: &dyn Storage, me: &Identity, blank: boot::Blank<'_>) -> Result<Rol
     Ok(booted.contents.role)
 }
 
-/// The genesis record of `state`, written now when genesis just ran, and the boot count.
-fn record(disk: &dyn Storage, state: &State, series: Option<&str>) -> Result<GenesisRecord> {
-    let dir = disk.state_dir();
-    if boot::exists(&dir.join(boot::GENESIS_PENDING_FILE))? {
-        let label = boot::pending_series(dir)?;
-        let roots = roots();
-        let release = &build().release;
-        boot::write_genesis_record(dir, &state.tmk, release, &label, &TestReports, &roots)?;
-        console!("triton-kbs-keyd: test: wrote the genesis record");
-    }
-    let record = boot::load_genesis_record(dir, &state.tmk)?;
-    boot::check_authority(&record.doc, state.generation)?;
-    boot::check_series(&record.doc, series)?;
-    console!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
-    console!("triton-kbs-keyd: series {}", record.doc.series);
+/// The genesis doc of the disk, and the boot count.
+fn genesis(disk: &dyn Storage, tmk: &Tmk, series: Option<&str>) -> Result<GenesisDoc> {
+    let genesis = boot::load_genesis(disk.state_dir(), tmk)?;
+    boot::check_series(&genesis, series)?;
+    console!("triton-kbs-keyd: genesis {}", hex::encode(genesis.hash()?));
+    console!("triton-kbs-keyd: series {}", genesis.series);
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
     let count: u32 = match fs::read_to_string(&path) {
@@ -387,5 +349,5 @@ fn record(disk: &dyn Storage, state: &State, series: Option<&str>) -> Result<Gen
     writeln!(file, "{count}").map_err(io)?;
     file.sync_all().map_err(io)?;
     console!("triton-kbs-keyd: test: boot count {count}");
-    Ok(record)
+    Ok(genesis)
 }

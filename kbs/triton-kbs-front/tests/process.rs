@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use tokio_rustls::TlsConnector;
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Expectations, GenesisRecord};
+use triton_attest::{Allowlist, Expectations, GenesisDoc};
 use triton_kbs_front::evidence::{self, EvidenceResponse};
 use triton_kbs_front::{genesis, tls};
 use triton_kbs_keyd::front::{Context, Limits, Link};
@@ -41,37 +41,23 @@ impl ReportSource for Reports {
     }
 }
 
-fn tempdir() -> std::path::PathBuf {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("triton-kbs-front-{}-{n}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir(&dir).unwrap();
-    dir
-}
-
-/// The key holder's side: a genesis record on disk, the issuer and the bound listeners.
-fn key_holder() -> (Arc<Link>, GenesisRecord, Vec<u8>) {
-    let dir = tempdir();
+/// The key holder's side: the genesis doc, the issuer and the bound listeners.
+fn key_holder() -> (Arc<Link>, GenesisDoc, Vec<u8>) {
     let roots = testing::roots();
-    triton_kbs_keyd::boot::write_genesis_record(&dir, &TMK, RELEASE, "a", &Reports, &roots)
-        .unwrap();
-    let record = triton_kbs_keyd::boot::load_genesis_record(&dir, &TMK).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-    let keys = DerivedKeys::derive(&TMK, 0);
+    let doc = triton_kbs_keyd::boot::genesis_doc(&TMK, RELEASE, "a").unwrap();
+    let keys = DerivedKeys::derive(&TMK);
     let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
-    let issuer = Issuer::new(&keys, 0, &record.hash().unwrap(), RELEASE, &names).unwrap();
+    let issuer = Issuer::new(&keys, RELEASE, &names).unwrap();
     let ca = issuer.ca_der().to_vec();
     let context = Context::new(
         issuer,
         Arc::new(Reports),
         roots,
-        record.to_json().unwrap(),
+        doc.canonical_json().unwrap(),
         Limits::default(),
     );
     let link = Link::bind("127.0.0.1:0", "127.0.0.1:0", Arc::new(context)).unwrap();
-    (Arc::new(link), record, ca)
+    (Arc::new(link), doc, ca)
 }
 
 /// Starts the front with an empty environment, as the supervisor does.
@@ -110,8 +96,8 @@ async fn get(port: u16, ca: &[u8], path: &str) -> std::io::Result<(Vec<u8>, u16,
     Ok((leaf, status.unwrap_or(0), body.to_owned()))
 }
 
-/// Verifies the served genesis record, the leaf and fresh evidence as `triton kbs verify` does.
-async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
+/// Verifies the served genesis doc, the leaf and fresh evidence as `triton kbs verify` does.
+async fn verify(port: u16, ca: &[u8], doc: &GenesisDoc) -> Vec<u8> {
     let fields = ReportFields::default();
     let allow = Allowlist::from_json(
         format!(
@@ -137,10 +123,8 @@ async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
             .expect("the front answers")
             .unwrap();
     assert_eq!(status, 200);
-    assert_eq!(body.as_bytes(), record.to_json().unwrap());
-    let served = GenesisRecord::from_json(body.as_bytes()).unwrap();
-    served.verify(&expect, &roots).unwrap();
-    triton_attest::verify_leaf_for_genesis(&leaf, &served.doc, &expect, &roots).unwrap();
+    assert_eq!(body.as_bytes(), doc.canonical_json().unwrap());
+    triton_attest::verify_leaf_for_genesis(&leaf, doc, &expect, &roots).unwrap();
 
     let nonce = [0x4e; 32];
     let path = format!("{}?nonce={}", evidence::PATH, hex::encode(nonce));
@@ -161,37 +145,28 @@ async fn verify(port: u16, ca: &[u8], record: &GenesisRecord) -> Vec<u8> {
     // The reserved paths and Trustee's admin paths end at the front.
     for path in [
         "/.well-known/triton-kbs/handoff/grant",
-        "/.well-known/triton-kbs/handoff/nonce",
         "/.well-known/triton-kbs/handoff/offer",
         "/.well-known/triton-kbs/handoff/accept",
         "/kbs/v0/resource-policy",
     ] {
         assert_eq!(get(port, ca, path).await.unwrap().1, 404, "{path}");
     }
-    // Generation 0 serves the chain with no record.
-    let (_, status, chain) = get(port, ca, "/.well-known/triton-kbs/chain")
-        .await
-        .unwrap();
-    let chain: serde_json::Value = serde_json::from_str(&chain).unwrap();
-    assert_eq!(status, 200);
-    assert_eq!(chain["records"], serde_json::json!([]));
-    assert_eq!(chain["genesis"].as_str().unwrap().len(), 128);
     leaf
 }
 
 #[tokio::test]
 async fn the_front_process_serves_and_a_new_process_gets_a_new_leaf() {
-    let (link, record, ca) = key_holder();
+    let (link, doc, ca) = key_holder();
     let [port, handoff] = link.local_addrs().unwrap()[..] else {
         panic!("not a public and a handoff listener")
     };
     let (port, handoff) = (port.port(), handoff.port());
 
     let mut first = start(&link);
-    let old = verify(port, &ca, &record).await;
+    let old = verify(port, &ca, &doc).await;
     // The handoff listener presents the same leaf and has none of the public routes.
     let evidence = format!("{}?nonce={}", evidence::PATH, "4e".repeat(32));
-    for path in [genesis::PATH, "/.well-known/triton-kbs/chain", &evidence] {
+    for path in [genesis::PATH, &evidence] {
         let (leaf, status, _) = get(handoff, &ca, path).await.unwrap();
         assert_eq!((status, &leaf), (404, &old), "{path}");
     }
@@ -202,7 +177,7 @@ async fn the_front_process_serves_and_a_new_process_gets_a_new_leaf() {
     }
 
     let mut second = start(&link);
-    let new = verify(port, &ca, &record).await;
+    let new = verify(port, &ca, &doc).await;
     assert_ne!(old, new);
     second.kill().await.unwrap();
 }

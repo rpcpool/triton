@@ -196,7 +196,7 @@ impl Writer {
         })
     }
 
-    /// The series label in the verified genesis record. A write ticket names this series.
+    /// The series label in the pinned genesis doc. A write ticket names this series.
     pub fn series(&self) -> &str {
         &self.series
     }
@@ -792,7 +792,7 @@ pub(crate) mod double {
 mod tests {
     use super::*;
     use crate::kbs::verify::tests::{CA, GENESIS, LEAF};
-    use triton_attest::GenesisRecord;
+    use triton_attest::GenesisDoc;
     use x509_cert::der::{Decode as _, EncodePem as _, pem::LineEnding};
 
     const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
@@ -1195,15 +1195,15 @@ mod tests {
 
     #[test]
     fn tls_accepts_only_a_genesis_leaf_for_the_host() {
-        let record = GenesisRecord::from_json(GENESIS).unwrap();
+        let doc = GenesisDoc::from_canonical_json(GENESIS).unwrap();
         let pem = Certificate::from_der(CA)
             .unwrap()
             .to_pem(LineEnding::LF)
             .unwrap();
-        assert_eq!(ca_pub(&pem).unwrap(), record.doc.ca_pub);
+        assert_eq!(ca_pub(&pem).unwrap(), doc.ca_pub);
         let algorithms = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         let good = GenesisLeaf {
-            ca_pub: record.doc.ca_pub.clone(),
+            ca_pub: doc.ca_pub.clone(),
             host: "kbs-a.ontriton.io".into(),
             leaves: vec![LEAF.to_vec()],
             algorithms,
@@ -1221,7 +1221,7 @@ mod tests {
         };
         assert!(other_ca.check(LEAF).is_err());
         let mut good = GenesisLeaf {
-            ca_pub: record.doc.ca_pub,
+            ca_pub: doc.ca_pub,
             ..other_ca
         };
         let other_leaf: &[u8] = include_bytes!("testdata/other-leaf.der");

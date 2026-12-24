@@ -38,7 +38,7 @@ fn files_of_every_size_near_a_piece_arrive_whole() {
     for size in [0, 1, edge - 1, edge, edge + 1, edge + CHUNK, 3 * CHUNK] {
         let (a, b) = (dir(), dir());
         let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-        put(&a, GENESIS_RECORD_FILE, &content);
+        put(&a, GENESIS_FILE, &content);
         put(&a, "trustee/x/one", b"");
         put(&a, "trustee/x/two", &content);
         let mut from = Snapshot::new(&a.0).unwrap();
@@ -47,7 +47,7 @@ fn files_of_every_size_near_a_piece_arrive_whole() {
         let mut to = Inbox::open(&b.0).unwrap();
         send(&mut from, &mut to);
         to.unpack(from.key()).unwrap();
-        for name in [GENESIS_RECORD_FILE, "trustee/x/two"] {
+        for name in [GENESIS_FILE, "trustee/x/two"] {
             assert_eq!(fs::read(b.0.join(name)).unwrap(), content, "{name} {size}");
         }
         assert_eq!(fs::read(b.0.join("trustee/x/one")).unwrap(), b"");
@@ -60,7 +60,7 @@ fn files_of_every_size_near_a_piece_arrive_whole() {
 #[test]
 fn an_inbox_takes_the_pieces_in_order_alone() {
     let (a, b) = (dir(), dir());
-    put(&a, GENESIS_RECORD_FILE, &[7; 3 * CHUNK]);
+    put(&a, GENESIS_FILE, &[7; 3 * CHUNK]);
     let mut from = Snapshot::new(&a.0).unwrap();
     // The sender gives the first read of each piece in order too.
     assert!(from.piece(1).is_err());
@@ -90,7 +90,7 @@ fn an_inbox_takes_the_pieces_in_order_alone() {
 #[test]
 fn a_changed_or_swapped_piece_does_not_decrypt() {
     let a = dir();
-    put(&a, GENESIS_RECORD_FILE, &[7; 3 * CHUNK]);
+    put(&a, GENESIS_FILE, &[7; 3 * CHUNK]);
     let mut from = Snapshot::new(&a.0).unwrap();
     let pieces: Vec<_> = (0..from.pieces()).map(|i| from.piece(i).unwrap()).collect();
     let refused = |pieces: &[Vec<u8>], key: &[u8; 32]| {
@@ -117,7 +117,7 @@ fn a_changed_or_swapped_piece_does_not_decrypt() {
 fn the_room_covers_the_blocks_and_the_inodes_of_every_file() {
     for (files, size) in [(300, 1), (300, 5000), (3, 3 * CHUNK + 1)] {
         let (a, b) = (dir(), dir());
-        put(&a, GENESIS_RECORD_FILE, b"{}");
+        put(&a, GENESIS_FILE, b"{}");
         for n in 0..files {
             put(&a, &format!("trustee/{n}/{n}"), &vec![7; size]);
         }
@@ -143,7 +143,7 @@ fn the_room_covers_the_blocks_and_the_inodes_of_every_file() {
 #[test]
 fn an_inbox_keeps_the_stream_that_an_offer_named() {
     let (a, b) = (dir(), dir());
-    put(&a, GENESIS_RECORD_FILE, &[7; 2 * CHUNK]);
+    put(&a, GENESIS_FILE, &[7; 2 * CHUNK]);
     let mut from = Snapshot::new(&a.0).unwrap();
     let first = from.piece(0).unwrap();
     // No offer named this stream, so the next boot drops it.
@@ -179,19 +179,18 @@ fn a_stream_writes_the_files_of_an_identity_alone() {
         files.finish()?;
         fs::read(b.0.join(path)).map_err(at(&b.0))
     };
-    for good in ["genesis.json", CHAIN_FILE, "trustee/a", "trustee/a/b/c"] {
+    for good in ["genesis.json", "trustee/a", "trustee/a/b/c"] {
         assert_eq!(unpack(good).unwrap(), b"x", "{good}");
     }
     for bad in [
         "",
         "/etc/passwd",
-        "seal-floor.json",
-        "grant.json",
+        "genesis.json.tmp",
         "incoming",
         "trustee",
         "trustee/",
         "trustee//a",
-        "trustee/../seal-floor.json",
+        "trustee/../genesis.json",
         "trustee/./a",
         "trustee/a\0",
         "other/a",
@@ -207,7 +206,7 @@ fn a_stream_writes_the_files_of_an_identity_alone() {
 #[test]
 fn a_snapshot_follows_no_link() {
     let a = dir();
-    put(&a, GENESIS_RECORD_FILE, b"{}");
+    put(&a, GENESIS_FILE, b"{}");
     fs::create_dir(a.0.join(TREE)).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", a.0.join("trustee/link")).unwrap();
     assert!(Snapshot::new(&a.0).is_err());

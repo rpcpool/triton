@@ -10,8 +10,8 @@ list route, so it needs the same admin token, and it gives no resource name.
 `LocalFs::usage` adds up the directory entries and the file lengths. A value
 file holds the value and nothing else, so its length is the length of the
 value. The count opens no value file. It holds the read lock to its end, so all
-of one answer describes one moment. One count runs at a time, and a second one
-gets 503. An error, or a count over 20 seconds, fails the whole answer.
+of one answer describes one moment. An error, or a count over 20 seconds, fails
+the whole answer.
 
 diff --git a/deps/key-value-storage/src/lib.rs b/deps/key-value-storage/src/lib.rs
 index cc94926..20842d4 100644
@@ -50,10 +50,10 @@ index cc94926..20842d4 100644
  
  #[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq)]
 diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
-index 8b5377a..62689f9 100644
+index f1c9108..ffb9b12 100644
 --- a/deps/key-value-storage/src/local_fs/mod.rs
 +++ b/deps/key-value-storage/src/local_fs/mod.rs
-@@ -7,23 +7,24 @@
+@@ -7,10 +7,11 @@
  //! Each key-value pair is stored in a separate file in the file system.
  
  use std::{
@@ -66,12 +66,7 @@ index 8b5377a..62689f9 100644
  };
  
  use async_trait::async_trait;
- use serde::Deserialize;
- use tokio::{
-     io::AsyncWriteExt,
--    sync::{RwLock, RwLockWriteGuard},
-+    sync::{Mutex, RwLock, RwLockWriteGuard},
- };
+@@ -19,8 +20,8 @@ use tokio::{io::AsyncWriteExt, sync::RwLock};
  use tracing::{debug, instrument};
  
  use crate::{
@@ -82,28 +77,25 @@ index 8b5377a..62689f9 100644
  };
  
  /// File holding each expiring key's Unix expiry time in milliseconds. `#` is
-@@ -44,7 +45,9 @@ const DEFAULT_DIR_PATH: &str = "/opt/confidential-containers/storage/local_fs";
+@@ -38,7 +39,7 @@ const DEFAULT_DIR_PATH: &str = "/opt/confidential-containers/storage/local_fs";
  
  pub struct LocalFs {
      dir_path: PathBuf,
 -    lock: RwLock<i32>,
 +    lock: Arc<RwLock<i32>>,
-+    /// The one usage count that runs holds it.
-+    counting: Arc<Mutex<()>>,
  }
  
  #[derive(Deserialize, Clone, PartialEq, Debug)]
-@@ -74,7 +77,8 @@ impl LocalFs {
+@@ -68,7 +69,7 @@ impl LocalFs {
  
          Ok(Self {
              dir_path,
 -            lock: RwLock::new(0),
 +            lock: Arc::new(RwLock::new(0)),
-+            counting: Arc::default(),
          })
      }
  
-@@ -156,6 +160,55 @@ impl LocalFs {
+@@ -143,6 +144,55 @@ impl LocalFs {
      }
  }
  
@@ -159,17 +151,13 @@ index 8b5377a..62689f9 100644
  async fn remove_if_exists(path: &Path) -> anyhow::Result<()> {
      match tokio::fs::remove_file(path).await {
          Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-@@ -312,6 +365,31 @@ impl KeyValueStorage for LocalFs {
+@@ -295,6 +345,27 @@ impl KeyValueStorage for LocalFs {
          Ok(keys)
      }
  
 +    #[instrument(skip_all, name = "LocalFs::usage")]
 +    async fn usage(&self, after: &str, limit: usize) -> Result<Vec<Usage>> {
 +        let failed = |source| KeyValueStorageError::ListKeysFailed { source };
-+        let counting = self.counting.clone().try_lock_owned().map_err(|_| {
-+            let reason = "a usage count runs";
-+            KeyValueStorageError::Unavailable { reason }
-+        })?;
 +        // No value changes during the count.
 +        let deadline = std::time::Instant::now() + USAGE_TIME;
 +        let guard = tokio::time::timeout_at(deadline.into(), self.lock.clone().read_owned())
@@ -178,8 +166,8 @@ index 8b5377a..62689f9 100644
 +        let expiries = self.load_expiries().await.map_err(failed)?;
 +        let (dir, after) = (self.dir_path.clone(), after.to_owned());
 +        let count = move || {
-+            // The job keeps both locks to its end, also when its caller goes away.
-+            let _locks = (counting, guard);
++            // The job keeps the lock to its end, also when its caller goes away.
++            let _guard = guard;
 +            count_usage(&dir, &expiries, &after, limit, deadline)
 +        };
 +        tokio::task::spawn_blocking(count)
@@ -191,7 +179,7 @@ index 8b5377a..62689f9 100644
      #[instrument(skip_all, name = "LocalFs::delete", fields(key = key))]
      async fn delete(&self, key: &str) -> Result<Option<Vec<u8>>> {
          if !is_valid_file_key(key) {
-@@ -672,6 +750,88 @@ mod tests {
+@@ -648,6 +719,80 @@ mod tests {
          assert_eq!(local_fs.get("key").await.unwrap(), Some(b"value".to_vec()));
      }
  
@@ -254,14 +242,6 @@ index 8b5377a..62689f9 100644
 +        let path = local_fs.file_path("a/secret/x");
 +        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
 +        assert_eq!(local_fs.usage("", 9).await.unwrap()[0].bytes, 5);
-+        // One count runs at a time.
-+        let running = local_fs.counting.clone().lock_owned().await;
-+        let second = local_fs.usage("", 9).await;
-+        assert!(matches!(
-+            second,
-+            Err(KeyValueStorageError::Unavailable { .. })
-+        ));
-+        drop(running);
 +        // The wait for a change that runs is part of the time of the count.
 +        let change = local_fs.lock.write().await;
 +        tokio::time::pause();
