@@ -35,6 +35,8 @@ pub const MAX_ENTRY: usize = 1024;
 pub const MAX_APPROVAL: usize = 96;
 pub const MAX_RECORD: usize = 4 * 1024;
 pub const MAX_SEALED: usize = 1024;
+/// The longest series label.
+pub const MAX_SERIES: usize = 8;
 
 /// The third argument of a front in receive mode, after its two descriptors.
 pub const RECEIVE_ARG: &str = "receive";
@@ -42,8 +44,13 @@ pub const RECEIVE_ARG: &str = "receive";
 pub const GENESIS_HASH_LEN: usize = 64;
 /// A genesis ID: 16 bytes, 32 hex characters in the docs.
 pub const GENESIS_ID_LEN: usize = 16;
-/// Bounds on the byte strings of the receiver's answers and of one chain record.
-pub const MAX_TRANSFER_SEAL: usize = 512;
+/// The ID of one snapshot of the data that a handoff moves.
+pub const SNAPSHOT_LEN: usize = 16;
+/// The longest encrypted piece of a snapshot: 32 KiB and the tag.
+pub const MAX_PIECE: usize = 32 * 1024 + 16;
+/// The bound on a void statement.
+pub const MAX_VOID: usize = 1024;
+/// The bound on one chain record.
 pub const MAX_LINK: usize = 32 * 1024;
 
 const _: () = assert!(
@@ -54,11 +61,11 @@ const _: () =
     assert!(HEAD_LEN + 16 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED <= MAX_FRAME);
 
 const _: () = assert!(
-    HEAD_LEN + 24 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED + MAX_GENESIS + MAX_ENTRY
+    HEAD_LEN + 24 + MAX_RECORD + MAX_REPORT + MAX_VCEK_DER + MAX_SEALED + MAX_ENTRY + MAX_APPROVAL
         <= MAX_FRAME
 );
 const _: () = assert!(HEAD_LEN + 12 + MAX_OFFER + MAX_REPORT + MAX_VCEK_DER <= MAX_FRAME);
-const _: () = assert!(HEAD_LEN + 12 + MAX_TRANSFER_SEAL + MAX_REPORT + MAX_VCEK_DER <= MAX_FRAME);
+const _: () = assert!(HEAD_LEN + SNAPSHOT_LEN + 8 + 4 + MAX_PIECE <= MAX_FRAME);
 const _: () = assert!(HEAD_LEN + GENESIS_HASH_LEN + 8 + MAX_LINK <= MAX_FRAME);
 
 // The largest answer of each kind fits one frame.
@@ -76,6 +83,13 @@ pub mod kind {
     pub const OFFER: u8 = 0x06;
     pub const ACCEPT: u8 = 0x07;
     pub const CHAIN_LINK: u8 = 0x08;
+    pub const STATUS: u8 = 0x09;
+    pub const FREEZE: u8 = 0x0a;
+    pub const ABORT: u8 = 0x0b;
+    pub const READ_PIECE: u8 = 0x0c;
+    pub const WRITE_PIECE: u8 = 0x0d;
+    pub const SETTLE: u8 = 0x0e;
+    pub const VOID: u8 = 0x0f;
 
     pub const LEAF: u8 = 0x81;
     pub const EVIDENCE_REPLY: u8 = 0x82;
@@ -83,8 +97,10 @@ pub mod kind {
     pub const HANDOFF_NONCE_REPLY: u8 = 0x84;
     pub const GRANT_REPLY: u8 = 0x85;
     pub const OFFER_REPLY: u8 = 0x86;
-    pub const ACCEPT_REPLY: u8 = 0x87;
     pub const CHAIN_LINK_REPLY: u8 = 0x88;
+    pub const STATUS_REPLY: u8 = 0x89;
+    pub const PIECE_REPLY: u8 = 0x8c;
+    pub const DONE: u8 = 0x90;
     pub const REFUSED: u8 = 0xff;
 }
 
@@ -148,6 +164,85 @@ pub enum Request {
     Accept(Box<Accept>),
     /// Record `index` of the handoff chain of this instance, counted from 0.
     ChainLink { index: u32 },
+    /// Where this VM is in a handoff.
+    Status,
+    /// Stop the writes and make a snapshot of the data.
+    Freeze,
+    /// Drop the snapshot and let the writes go on.
+    Abort,
+    /// Piece `index` of the sender's snapshot.
+    ReadPiece {
+        snapshot: [u8; SNAPSHOT_LEN],
+        index: u64,
+    },
+    /// Piece `index` of a sender's snapshot, for the receiver to keep.
+    WritePiece {
+        snapshot: [u8; SNAPSHOT_LEN],
+        index: u64,
+        piece: Vec<u8>,
+    },
+    /// The receiver's raw acceptance report and its DER VCEK, for the sender.
+    Settle { report: Vec<u8>, vcek: Vec<u8> },
+    /// The canonical void statement and its approval signature, for the sender.
+    Void {
+        statement: Vec<u8>,
+        signature: Vec<u8>,
+    },
+}
+
+/// Where a VM is in a handoff.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    /// It holds the identity and takes writes.
+    #[default]
+    Serving = 1,
+    /// It holds the identity, the writes are stopped and a snapshot is ready.
+    Frozen = 2,
+    /// It gave the identity away.
+    Granted = 3,
+    /// It gave the identity away, and the receiver proved that it holds it.
+    Accepted = 4,
+    /// Its disk waits for an identity.
+    Receiving = 5,
+}
+
+impl Phase {
+    fn from_code(code: u8) -> Result<Self, DecodeError> {
+        Ok(match code {
+            1 => Self::Serving,
+            2 => Self::Frozen,
+            3 => Self::Granted,
+            4 => Self::Accepted,
+            5 => Self::Receiving,
+            _ => return Err(DecodeError::BadField),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::Frozen => "frozen",
+            Self::Granted => "granted",
+            Self::Accepted => "accepted",
+            Self::Receiving => "receiving",
+        }
+    }
+}
+
+/// The answer to [`Request::Status`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Status {
+    pub phase: Phase,
+    /// The snapshot of a frozen sender, or the one whose pieces a receiver holds.
+    pub snapshot: [u8; SNAPSHOT_LEN],
+    /// The pieces of the snapshot, or the pieces that a receiver holds.
+    pub pieces: u64,
+    /// The free bytes that a receiver needs for the data. For a receiver, those that it has.
+    pub bytes: u64,
+    /// The canonical record of the grant that this VM gave.
+    pub record: Vec<u8>,
+    /// The series label that the host passed to a receiver. Empty without one.
+    pub series: String,
 }
 
 /// A grant as the driver posts it to the receiver. The key holder checks every field.
@@ -159,10 +254,10 @@ pub struct Accept {
     pub vcek: Vec<u8>,
     /// The HPKE encapsulated key, then the ciphertext.
     pub sealed: Vec<u8>,
-    /// The genesis record of the identity, as the sender serves it.
-    pub genesis: Vec<u8>,
-    /// The canonical successor entry, or empty for a handoff from the receiver's own build.
+    /// The canonical successor entry with its approval signature. Both are empty for a handoff
+    /// from the receiver's own build.
     pub entry: Vec<u8>,
+    pub approval: Vec<u8>,
 }
 
 impl Accept {
@@ -172,8 +267,8 @@ impl Accept {
             (&self.report, MAX_REPORT),
             (&self.vcek, MAX_VCEK_DER),
             (&self.sealed, MAX_SEALED),
-            (&self.genesis, MAX_GENESIS),
             (&self.entry, MAX_ENTRY),
+            (&self.approval, MAX_APPROVAL),
         ]
     }
 
@@ -241,7 +336,7 @@ pub enum Refusal {
     BadKey = 7,
     /// The handoff checks refuse the receiver, the entry or a signature.
     Denied = 8,
-    /// This channel granted a handoff. Its leaf is spent, and a new front gets the next one.
+    /// The leaf of this channel names an old state version. It is spent, and a new front gets the next one.
     Spent = 9,
 }
 
@@ -297,12 +392,11 @@ pub enum Response {
         report: Vec<u8>,
         vcek: Vec<u8>,
     },
-    /// The transfer seal, and the receiver's raw acceptance report with the DER VCEK.
-    Accepted {
-        seal: Vec<u8>,
-        report: Vec<u8>,
-        vcek: Vec<u8>,
-    },
+    Status(Status),
+    /// One encrypted piece of the snapshot.
+    Piece(Vec<u8>),
+    /// The request was carried out.
+    Done,
     /// The genesis hash, the number of records in the chain, and record `index` as JSON, or
     /// empty past the end.
     ChainLink {
@@ -341,10 +435,23 @@ fn open(frame: &[u8]) -> Result<(u8, u32, &[u8]), DecodeError> {
     Ok((kind, u32::from_le_bytes([a, b, c, d]), body))
 }
 
-/// Reads byte strings off the front of a body.
+fn put_piece(out: &mut Vec<u8>, snapshot: &[u8; SNAPSHOT_LEN], index: u64) {
+    out.extend_from_slice(snapshot);
+    out.extend_from_slice(&index.to_le_bytes());
+}
+
+/// Reads fields off the front of a body.
 struct Fields<'a>(&'a [u8]);
 
 impl<'a> Fields<'a> {
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        let Some((field, rest)) = self.0.split_first_chunk::<N>() else {
+            return Err(DecodeError::Truncated);
+        };
+        self.0 = rest;
+        Ok(*field)
+    }
+
     fn bytes(&mut self, max: usize) -> Result<Vec<u8>, DecodeError> {
         let Some((len, rest)) = self.0.split_first_chunk::<4>() else {
             return Err(DecodeError::Truncated);
@@ -430,6 +537,39 @@ impl Request {
                 out.extend_from_slice(&index.to_le_bytes());
                 out
             }
+            Self::Status => head(kind::STATUS, id, 0),
+            Self::Freeze => head(kind::FREEZE, id, 0),
+            Self::Abort => head(kind::ABORT, id, 0),
+            Self::ReadPiece { snapshot, index } => {
+                let mut out = head(kind::READ_PIECE, id, SNAPSHOT_LEN + 8);
+                put_piece(&mut out, snapshot, *index);
+                out
+            }
+            Self::WritePiece {
+                snapshot,
+                index,
+                piece,
+            } => {
+                let mut out = head(kind::WRITE_PIECE, id, SNAPSHOT_LEN + 12 + piece.len());
+                put_piece(&mut out, snapshot, *index);
+                put(&mut out, piece);
+                out
+            }
+            Self::Settle { report, vcek } => {
+                let mut out = head(kind::SETTLE, id, 8 + report.len() + vcek.len());
+                put(&mut out, report);
+                put(&mut out, vcek);
+                out
+            }
+            Self::Void {
+                statement,
+                signature,
+            } => {
+                let mut out = head(kind::VOID, id, 8 + statement.len() + signature.len());
+                put(&mut out, statement);
+                put(&mut out, signature);
+                out
+            }
         }
     }
 
@@ -478,8 +618,8 @@ impl Request {
                     report: fields.bytes(MAX_REPORT)?,
                     vcek: fields.bytes(MAX_VCEK_DER)?,
                     sealed: fields.bytes(MAX_SEALED)?,
-                    genesis: fields.bytes(MAX_GENESIS)?,
                     entry: fields.bytes(MAX_ENTRY)?,
+                    approval: fields.bytes(MAX_APPROVAL)?,
                 };
                 fields.end()?;
                 Self::Accept(Box::new(accept))
@@ -487,6 +627,46 @@ impl Request {
             kind::CHAIN_LINK => Self::ChainLink {
                 index: u32::from_le_bytes(exact(body)?),
             },
+            kind::STATUS | kind::FREEZE | kind::ABORT => {
+                exact::<0>(body)?;
+                match kind {
+                    kind::STATUS => Self::Status,
+                    kind::FREEZE => Self::Freeze,
+                    _ => Self::Abort,
+                }
+            }
+            kind::READ_PIECE => {
+                let mut fields = Fields(body);
+                let (snapshot, index) = (fields.array()?, u64::from_le_bytes(fields.array()?));
+                fields.end()?;
+                Self::ReadPiece { snapshot, index }
+            }
+            kind::WRITE_PIECE => {
+                let mut fields = Fields(body);
+                let (snapshot, index) = (fields.array()?, u64::from_le_bytes(fields.array()?));
+                let piece = fields.bytes(MAX_PIECE)?;
+                fields.end()?;
+                Self::WritePiece {
+                    snapshot,
+                    index,
+                    piece,
+                }
+            }
+            kind::SETTLE => {
+                let mut fields = Fields(body);
+                let (report, vcek) = (fields.bytes(MAX_REPORT)?, fields.bytes(MAX_VCEK_DER)?);
+                fields.end()?;
+                Self::Settle { report, vcek }
+            }
+            kind::VOID => {
+                let mut fields = Fields(body);
+                let (statement, signature) = (fields.bytes(MAX_VOID)?, fields.bytes(MAX_APPROVAL)?);
+                fields.end()?;
+                Self::Void {
+                    statement,
+                    signature,
+                }
+            }
             other => return Err(DecodeError::UnknownKind(other)),
         };
         Ok((id, request))
@@ -557,16 +737,25 @@ impl Response {
                 }
                 out
             }
-            Self::Accepted { seal, report, vcek } => {
-                fits(seal, MAX_TRANSFER_SEAL)?;
-                fits(report, MAX_REPORT)?;
-                fits(vcek, MAX_VCEK_DER)?;
-                let mut out = head(kind::ACCEPT_REPLY, id, 12);
-                for field in [seal, report, vcek] {
-                    put(&mut out, field);
-                }
+            Self::Status(status) => {
+                fits(&status.record, MAX_RECORD)?;
+                fits(status.series.as_bytes(), MAX_SERIES)?;
+                let len = 41 + status.record.len() + status.series.len();
+                let mut out = head(kind::STATUS_REPLY, id, len);
+                out.push(status.phase as u8);
+                put_piece(&mut out, &status.snapshot, status.pieces);
+                out.extend_from_slice(&status.bytes.to_le_bytes());
+                put(&mut out, &status.record);
+                put(&mut out, status.series.as_bytes());
                 out
             }
+            Self::Piece(piece) => {
+                fits(piece, MAX_PIECE)?;
+                let mut out = head(kind::PIECE_REPLY, id, 4 + piece.len());
+                put(&mut out, piece);
+                out
+            }
+            Self::Done => head(kind::DONE, id, 0),
             Self::ChainLink {
                 genesis,
                 count,
@@ -637,12 +826,28 @@ impl Response {
                     vcek,
                 }
             }
-            kind::ACCEPT_REPLY => {
-                let seal = fields.bytes(MAX_TRANSFER_SEAL)?;
-                let report = fields.bytes(MAX_REPORT)?;
-                let vcek = fields.bytes(MAX_VCEK_DER)?;
+            kind::STATUS_REPLY => {
+                let [phase] = fields.array()?;
+                let status = Status {
+                    phase: Phase::from_code(phase)?,
+                    snapshot: fields.array()?,
+                    pieces: u64::from_le_bytes(fields.array()?),
+                    bytes: u64::from_le_bytes(fields.array()?),
+                    record: fields.bytes(MAX_RECORD)?,
+                    series: String::from_utf8(fields.bytes(MAX_SERIES)?)
+                        .map_err(|_| DecodeError::BadField)?,
+                };
                 fields.end()?;
-                Self::Accepted { seal, report, vcek }
+                Self::Status(status)
+            }
+            kind::PIECE_REPLY => {
+                let piece = fields.bytes(MAX_PIECE)?;
+                fields.end()?;
+                Self::Piece(piece)
+            }
+            kind::DONE => {
+                exact::<0>(body)?;
+                Self::Done
             }
             kind::CHAIN_LINK_REPLY => {
                 let Some((genesis, rest)) = body.split_first_chunk::<GENESIS_HASH_LEN>() else {

@@ -1,41 +1,90 @@
-//! The receiver of a VM in receive mode against the sender, and the adopting boot.
+//! A receiver on its own disk against the sender: the data and the identity move together.
 
-use triton_attest::Report;
 use triton_attest::handoff::chain::{Chain as Records, Link};
 use triton_attest::release::Measurements;
 use triton_kbs_ipc::Accept;
 
-use super::super::adopt::{self, Adopt};
-use super::super::receive::{Accepted, Station};
+use super::super::receive::Station;
 use super::*;
+use crate::header::Slot;
 
-const CHIP_SECRET: [u8; 32] = [0x5a; 32];
-
-/// A VM in receive mode whose reports carry `fields`, with the sender's authority.
-fn station_with(f: &Fixture, release: &str, fields: &ReportFields, build: Build) -> Station {
-    let reports = Arc::new(FakeReports::new(fields.clone()));
-    let identity = Identity::from_report(&reports.report(&[0; 64]).unwrap().report).unwrap();
-    let psp = Arc::new(FakePsp::new(CHIP_SECRET, &identity));
-    let build = Build {
-        release: release.to_owned(),
-        descriptor: f.sender.build.descriptor.clone(),
-        ..build
-    };
-    let roots = testing::roots().and(testing::turin::roots());
-    Station::start(build, psp, reports, roots).unwrap()
+/// A VM that waits for an identity. Its disk outlives its boots.
+struct Vm {
+    disk: Arc<Disk>,
+    build: Build,
+    reports: Arc<dyn ReportSource>,
+    series: Option<String>,
 }
 
+impl Vm {
+    fn new(f: &Fixture, release: &str, reports: Arc<dyn ReportSource>, build: Build) -> Self {
+        Self {
+            disk: Arc::new(Disk::blank(reports.as_ref())),
+            build: Build {
+                release: release.to_owned(),
+                descriptor: f.build.descriptor.clone(),
+                known: f.build.known.clone(),
+                ..build
+            },
+            reports,
+            series: None,
+        }
+    }
+
+    /// Boots the VM. A disk that holds no identity yet is a receiver.
+    fn boot(&self) -> Option<Station> {
+        let booted = self.disk.boot(&self.build.release, Blank::Receive).unwrap();
+        let Role::Receiving(key) = booted.contents.role else {
+            return None;
+        };
+        let station = Station::start(
+            self.build.clone(),
+            key,
+            self.disk.clone(),
+            self.reports.clone(),
+            roots(),
+            self.series.clone(),
+        );
+        Some(station.unwrap())
+    }
+
+    /// The VM after the acceptance, as it serves the identity.
+    fn serve(&self) -> Fixture {
+        serve(self.disk.clone(), self.build.clone(), self.reports.clone())
+    }
+}
+
+fn milan(fields: ReportFields) -> Arc<dyn ReportSource> {
+    Arc::new(FakeReports::new(fields))
+}
+
+/// A build with no predecessor, under the sender's authority once [`Vm::new`] took it.
 fn plain() -> Build {
     Build {
         release: String::new(),
         descriptor: authority::descriptor_with(None),
-        floors: vec![(Product::Milan, ZERO_TCB)],
+        known: Vec::new(),
+        floors: vec![(Product::Milan, ZERO_TCB), (Product::Turin, TURIN_ZERO_TCB)],
         predecessors: Vec::new(),
     }
 }
 
-fn station(f: &Fixture) -> Station {
-    station_with(f, RELEASE, &ReportFields::default(), plain())
+/// A receiver of the sender's own build.
+fn receiving(f: &Fixture) -> Vm {
+    Vm::new(f, &f.build.release, milan(ReportFields::default()), plain())
+}
+
+/// A receiver of [`NEXT`] that lists `predecessors`.
+fn next_receiver(f: &Fixture, predecessors: Vec<[u8; 48]>) -> Vm {
+    let fields = ReportFields {
+        measurement: NEXT_MEASUREMENT,
+        ..ReportFields::default()
+    };
+    let build = Build {
+        predecessors,
+        ..plain()
+    };
+    Vm::new(f, NEXT, milan(fields), build)
 }
 
 fn genesis_id(f: &Fixture) -> [u8; 16] {
@@ -44,15 +93,29 @@ fn genesis_id(f: &Fixture) -> [u8; 16] {
     id
 }
 
+/// Relays the data that the receiver does not have, as the driver does.
+fn relay(f: &Fixture, station: &Station) {
+    f.data();
+    let status = f.sender.status().unwrap();
+    if status.phase != Phase::Frozen {
+        return;
+    }
+    let held = station.status().unwrap();
+    let from = if held.snapshot == status.snapshot {
+        held.pieces
+    } else {
+        0
+    };
+    for index in from..status.pieces {
+        let piece = f.sender.piece(&status.snapshot, index).unwrap();
+        station.take(&status.snapshot, index, &piece).unwrap();
+    }
+}
+
 /// The station's offer for a new nonce of the sender, as a grant request.
-fn request(f: &Fixture, station: &Station) -> Grant {
-    f.ticks.set(f.ticks.get() + 2);
-    let nonce = f
-        .sender
-        .nonce(f.start + Duration::from_secs(f.ticks.get()))
-        .unwrap();
+fn offer(f: &Fixture, station: &Station) -> Grant {
     let offered = station
-        .offer(&genesis_id(f), &nonce, Instant::now())
+        .offer(&genesis_id(f), &f.nonce(), Instant::now())
         .unwrap();
     Grant {
         offer: offered.offer,
@@ -62,331 +125,234 @@ fn request(f: &Fixture, station: &Station) -> Grant {
     }
 }
 
-fn accept_of(f: &Fixture, granted: &Granted) -> Accept {
+/// The data, and then the offer.
+fn request(f: &Fixture, station: &Station) -> Grant {
+    relay(f, station);
+    offer(f, station)
+}
+
+/// [`request`] with the entry for [`NEXT`] and its approval.
+fn upgrade(f: &Fixture, station: &Station) -> Grant {
+    Grant {
+        entry: f.next().canonical_json().unwrap(),
+        approval: sign(&f.approval, &f.next()),
+        ..request(f, station)
+    }
+}
+
+fn accept_of(granted: &Granted, request: &Grant) -> Accept {
     Accept {
         record: granted.record.clone(),
         report: granted.report.clone(),
         vcek: granted.vcek.clone(),
         sealed: granted.sealed.clone(),
-        genesis: f.genesis.to_json().unwrap(),
-        entry: Vec::new(),
+        entry: request.entry.clone(),
+        approval: request.approval.clone(),
     }
 }
 
-fn not_accepted(station: &Station, accept: &Accept, why: &str) {
+/// The receiver refuses `accept` with `why`, and its disk still waits.
+fn not_accepted(vm: &Vm, station: &Station, accept: &Accept, why: &str) {
+    let slots = vm.disk.slots();
     match station.accept(accept) {
         Err(Refused::Denied(got)) => assert!(got.contains(why), "{got:?} lacks {why:?}"),
         other => panic!("{other:?}, want a denial with {why:?}"),
     }
     assert!(!station.accepted());
+    assert_eq!(vm.disk.slots(), slots);
 }
 
-/// The adoption file for one accepted grant on a chain that had `before`.
-fn adoption(
-    f: &Fixture,
-    before: Vec<Link>,
-    granted: &Granted,
-    accepted: &Accepted,
-    request: &Grant,
-) -> Adopt {
-    let mut records = before;
-    records.push(Link {
-        accept_report: accepted.report.clone(),
-        accept_vcek: accepted.vcek.clone(),
-        approval: request.approval.clone(),
-        entry: request.entry.clone(),
-        record: granted.record.clone(),
-        report: granted.report.clone(),
-        vcek: granted.vcek.clone(),
-    });
-    let chain = Records {
-        genesis: f.genesis.hash().unwrap(),
-        records,
-    };
-    // The file round-trips through its bytes, as the host passes it.
-    Adopt::parse(&Adopt::encode(&accepted.seal, &chain).unwrap()).unwrap()
-}
-
-/// The approvers that the adopting boot of these tests knows: the sender's descriptor.
-fn approvers(f: &Fixture) -> adopt::Approvers {
-    adopt::Approvers {
-        genesis: f.genesis.doc.handoff_authority.clone(),
-        known: vec![f.sender.build.descriptor.clone()],
-    }
-}
-
-/// One same-build handoff: the grant, the acceptance and the adoption file.
-fn moved(f: &Fixture) -> (Granted, Accepted, Adopt) {
-    let station = station(f);
+/// Moves the identity of `f` to `vm` with `request`, and boots the new holder.
+fn moved_with(f: &Fixture, vm: &Vm, request: impl Fn(&Fixture, &Station) -> Grant) -> Fixture {
+    let station = vm.boot().unwrap();
     let request = request(f, &station);
     let granted = f.grant(&request).unwrap();
-    let accepted = station.accept(&accept_of(f, &granted)).unwrap();
+    station.accept(&accept_of(&granted, &request)).unwrap();
     assert!(station.accepted());
-    let adopt = adoption(f, Vec::new(), &granted, &accepted, &request);
-    (granted, accepted, adopt)
+    vm.serve()
 }
 
-fn adopt_on(f: &Fixture, me: &Identity, release: &str, adopt: &Adopt) -> Result<boot::Booted> {
-    adopt_as(f, me, release, adopt, None)
+fn moved(f: &Fixture, vm: &Vm) -> Fixture {
+    moved_with(f, vm, request)
 }
 
-/// [`adopt_on`] with the series label that the host passes to the adopting boot.
-fn adopt_as(
-    f: &Fixture,
-    me: &Identity,
-    release: &str,
-    adopt: &Adopt,
-    series: Option<&str>,
-) -> Result<boot::Booted> {
-    let inner = f.disk.inner.lock().unwrap();
-    let psp = FakePsp::new(CHIP_SECRET, me);
-    let header = boot::read_header(&inner.0)?;
-    boot::start_adopting(
-        &inner.0,
-        &header,
-        &psp,
-        me,
-        release,
-        &ZERO_TCB,
-        adopt,
-        &testing::roots(),
-        &approvers(f).known,
-        series,
-    )
-}
-
-/// A receiver holds no series until it adopts one, and then it presents the series of the
-/// adopted genesis record. No host label gives it the name of another series.
-#[test]
-fn a_receiver_presents_the_series_that_it_adopted_alone() {
-    use triton_attest::check_server_name;
-    use triton_attest::series::HOST_TEMPLATE;
-
-    let f = fixture(Setup::default());
-    assert_eq!(f.genesis.doc.series, "a");
-    let leaf_key = crate::ratls::random_key().unwrap().public_key();
-
-    // In receive mode the leaf names no series.
-    let waiting = ServerNames::for_receive(HOST_TEMPLATE).unwrap();
-    let tls = crate::ratls::Unattested::new(&waiting).unwrap();
-    let (leaf, _) = tls.issue(&leaf_key).unwrap();
-    check_server_name(&leaf, "kbs-receive-mode.ontriton.io").unwrap();
-    for series in ["kbs-a.ontriton.io", "kbs-b.ontriton.io", "kbs.ontriton.io"] {
-        assert!(check_server_name(&leaf, series).is_err(), "{series}");
-    }
-
-    // A station that the host started for series b refuses the key of series a.
-    let other = fixture(Setup::default());
-    let guarded = station(&other).for_series(Some("b".into()));
-    let granted = other.grant(&request(&other, &guarded)).unwrap();
-    not_accepted(
-        &guarded,
-        &accept_of(&other, &granted),
-        "the host passed series b",
-    );
-
-    // A host label for series b stops the adopting boot before it writes a slot or a chain.
-    let (_, _, adopt) = moved(&f);
-    let me = f.disk.me.clone();
-    let err = adopt_as(&f, &me, RELEASE, &adopt, Some("b")).unwrap_err();
-    assert!(matches!(err, Error::Series(_)), "{err}");
-    assert_eq!(f.disk.state().generation, 0);
-    assert!(!f.dir.join(adopt::STAGED_CHAIN_FILE).exists());
-
-    // The adopting boot names its leaf from the genesis record on the disk: series a.
-    let booted = adopt_as(&f, &me, RELEASE, &adopt, Some("a")).unwrap();
-    assert_eq!(booted.origin, boot::Origin::Adopted);
-    let record = boot::load_genesis_record(&f.dir, &booted.state.tmk).unwrap();
-    assert_eq!(record.hash().unwrap(), f.genesis.hash().unwrap());
-    boot::check_series(&record.doc, Some("b")).unwrap_err();
-    let names = ServerNames::for_series(HOST_TEMPLATE, &record.doc.series).unwrap();
-    let keys = crate::keys::DerivedKeys::derive(&booted.state.tmk, 0);
-    let issuer = Issuer::new(&keys, 0, &record.hash().unwrap(), RELEASE, &names).unwrap();
-    let reports = FakeReports::new(ReportFields::default());
-    let leaf = issuer
-        .issue(&leaf_key, &reports, &testing::roots())
-        .unwrap()
-        .leaf_der;
-    check_server_name(&leaf, "kbs-a.ontriton.io").unwrap();
-    for other in [
-        "kbs-b.ontriton.io",
-        "kbs.ontriton.io",
-        "kbs-receive-mode.ontriton.io",
-    ] {
-        assert!(check_server_name(&leaf, other).is_err(), "{other}");
-    }
+/// Settles the sender with the acceptance that the new holder serves in its chain.
+fn settle(old: &Fixture, new: &Fixture) {
+    let last = new.links.records.last().unwrap();
+    old.sender
+        .settle(&last.accept_report, &last.accept_vcek)
+        .unwrap();
+    assert_eq!(old.phase(), Phase::Accepted);
 }
 
 #[test]
-fn a_receiver_takes_the_identity_and_adopts_it_on_the_disk() {
+fn an_identity_moves_with_all_of_its_data() {
     let f = fixture(Setup::default());
-    let (granted, _, adopt) = moved(&f);
-    let record = Record::from_canonical_json(&granted.record).unwrap();
-    assert_eq!((record.generation, record.grants), (1, 1));
+    let data = f.disk.data();
+    assert_eq!(data.len(), stored().len() + 1);
+    let vm = receiving(&f);
+    let new = moved(&f, &vm);
+    assert_eq!(new.disk.data(), data);
+    assert_eq!(new.tmk, f.tmk);
+    assert_eq!((new.chain.generation, new.phase()), (1, Phase::Serving));
+    assert!(!new.services.frozen());
+    assert_eq!(new.genesis, f.genesis);
+    assert_eq!(new.links.records.len(), 1);
+    assert_eq!(new.links.head().unwrap(), new.chain.head);
+    // Each disk has its own key, and nothing of the stream is left.
+    assert_ne!(*new.disk.contents().disk, *f.disk.contents().disk);
+    stream::clear(&new.disk.dir).unwrap();
+    let floor = boot::read_floor(&new.disk.dir).unwrap().unwrap();
+    assert_eq!((floor.generation, floor.state_version), (1, 1));
+    // The sender keeps its data and takes no write.
+    assert_eq!(f.disk.data(), data);
+    assert!(f.services.frozen());
+    settle(&f, &new);
 
-    let me = f.disk.me.clone();
-    let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
-    assert_eq!(booted.origin, boot::Origin::Adopted);
-    assert_eq!((booted.state.generation, booted.state.grants), (1, 1));
-    assert_eq!(booted.state.chain_head, record.hash().unwrap());
-    assert_eq!(*booted.state.tmk, f.tmk);
-    // Genesis wrote slot A, the grant slot B. The adoption goes to the slot that is not open.
-    assert_eq!((booted.slot, booted.generation), (Slot::A, 3));
+    // The identity moves on to a third disk, with what the second one stored.
+    put(&new.disk, "default/key/later", b"later");
+    let data = new.disk.data();
+    let third = moved(&new, &receiving(&new));
+    let same = |d: &BTreeMap<String, Vec<u8>>| {
+        let mut d = d.clone();
+        d.remove("handoff-chain.json");
+        d
+    };
+    assert_eq!(same(&third.disk.data()), same(&data));
+    assert_eq!((third.chain.generation, third.links.records.len()), (2, 2));
+    settle(&new, &third);
+    let end = walk_end(&third, &third.links, &[], None).unwrap();
+    assert_eq!((end.generation, end.head), (2, third.chain.head));
+}
 
-    // The next boot needs no file: the slot and the stored chain carry the generation.
-    let state = f.disk.state();
-    assert_eq!((state.generation, state.grants), (1, 1));
-    let genesis_hash = f.genesis.hash().unwrap();
-    let chain = adopt::load_chain(
-        &f.dir,
-        &genesis_hash,
-        &state,
-        None,
-        &testing::roots(),
-        &approvers(&f),
-    )
-    .unwrap();
-    assert_eq!(chain.records.len(), 1);
-    assert_eq!(chain.head().unwrap(), state.chain_head);
-    let floor = boot::read_floor(&f.dir, &me).unwrap().unwrap();
-    assert_eq!((floor.generation, floor.grants), (1, 1));
-    boot::check_authority(&f.genesis.doc, state.generation).unwrap();
-
-    // The same file again changes nothing.
-    let again = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
-    assert_eq!(again.origin, boot::Origin::Unsealed { resealed: false });
-    assert_eq!(again.state.generation, 1);
+/// A write that the sender confirmed is on the receiver, whenever the freeze came.
+#[test]
+fn no_confirmed_write_is_lost_at_the_freeze() {
+    let f = fixture(Setup::default());
+    let vm = receiving(&f);
+    let (disk, services) = (&f.disk, &f.services);
+    let started = std::sync::Barrier::new(5);
+    let (new, confirmed) = std::thread::scope(|scope| {
+        let write = |writer: usize| {
+            let mut confirmed = Vec::new();
+            for n in 0.. {
+                let open = services.frozen.read().unwrap();
+                if *open {
+                    break;
+                }
+                let name = format!("default/race/{writer}-{n}");
+                put(disk, &name, name.as_bytes());
+                confirmed.push(name);
+                drop(open);
+                if n == 0 {
+                    started.wait();
+                }
+            }
+            confirmed
+        };
+        let writers: Vec<_> = (0..4)
+            .map(|writer| scope.spawn(move || write(writer)))
+            .collect();
+        started.wait();
+        f.sender.freeze().unwrap();
+        let confirmed: Vec<_> = writers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect();
+        (moved(&f, &vm), confirmed)
+    });
+    assert!(confirmed.len() >= 4);
+    let data = new.disk.data();
+    for name in confirmed {
+        assert_eq!(data[&format!("trustee/{name}")], name.as_bytes());
+    }
+    assert_eq!(data, f.disk.data());
 }
 
 #[test]
 fn a_successor_build_takes_the_identity_with_an_entry() {
     let f = fixture(Setup::default());
-    let successor = f.next();
-    let fields = ReportFields {
-        measurement: NEXT_MEASUREMENT,
-        ..ReportFields::default()
-    };
-    let build = |predecessors| Build {
-        predecessors,
-        ..plain()
-    };
+    let data = f.disk.data();
     let old = ReportFields::default().measurement;
-    let upgrade = |station: &Station| Grant {
-        entry: successor.canonical_json().unwrap(),
-        approval: sign(&f.approval, &successor),
-        ..request(&f, station)
-    };
-
-    // A build that does not list the sender as a predecessor refuses it.
-    let stranger = station_with(&f, NEXT, &fields, build(Vec::new()));
-    let request = upgrade(&stranger);
+    let vm = next_receiver(&f, vec![old]);
+    let station = vm.boot().unwrap();
+    let request = upgrade(&f, &station);
     let granted = f.grant(&request).unwrap();
-    let accept = Accept {
-        entry: request.entry.clone(),
-        ..accept_of(&f, &granted)
+    let good = accept_of(&granted, &request);
+    // The entry is the one that the record names, with an approval of this identity's authority.
+    let bare = Accept {
+        entry: Vec::new(),
+        ..good.clone()
     };
-    not_accepted(&stranger, &accept, "no predecessor");
-
-    let station = station_with(&f, NEXT, &fields, build(vec![old]));
-    f.sender.live.lock().unwrap().last_grant = None;
-    let request = upgrade(&station);
-    let granted = f.grant(&request).unwrap();
-    let good = Accept {
-        entry: request.entry.clone(),
-        ..accept_of(&f, &granted)
-    };
-    // The entry is the one that the record names, for this build.
-    not_accepted(&station, &accept_of(&f, &granted), "successor entry");
+    not_accepted(&vm, &station, &bare, "successor entry");
     let other = super::successor(&f, NEXT, [0x33; 48]);
     let wrong = Accept {
         entry: other.canonical_json().unwrap(),
         ..good.clone()
     };
-    not_accepted(&station, &wrong, "another entry");
-    let accepted = station.accept(&good).unwrap();
-
-    let me = Identity {
-        measurement: NEXT_MEASUREMENT,
-        ..f.disk.me.clone()
-    };
-    // The adopting boot stores and serves the chain, so it checks the approval of the entry
-    // first. A chain with another approval writes no slot and no chain.
-    let writes = f.disk.writes();
+    not_accepted(&vm, &station, &wrong, "another entry");
     let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
     for (approval, why) in [
-        (sign(&stranger, &successor), "does not verify"),
+        (sign(&stranger, &f.next()), "does not verify"),
         (sign(&f.approval, &other), "does not verify"),
         (vec![0; 96], "the approval signature"),
         (Vec::new(), "96 bytes"),
     ] {
-        let forged = Grant {
+        let forged = Accept {
             approval,
-            ..request.clone()
+            ..good.clone()
         };
-        let adopt = adoption(&f, Vec::new(), &granted, &accepted, &forged);
-        let err = adopt_on(&f, &me, NEXT, &adopt).unwrap_err().to_string();
-        assert!(err.contains("record 0") && err.contains(why), "{err}");
-        assert_eq!(f.disk.writes(), writes);
-        assert!(!f.dir.join(adopt::STAGED_CHAIN_FILE).exists());
-        assert!(!f.dir.join(adopt::CHAIN_FILE).exists());
+        not_accepted(&vm, &station, &forged, why);
     }
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
-    let booted = adopt_on(&f, &me, NEXT, &adopt).unwrap();
-    assert_eq!(booted.origin, boot::Origin::Adopted);
-    assert_eq!((booted.state.generation, booted.state.grants), (1, 2));
-    // A later boot checks the stored chain the same way. A build that does not know the
-    // sender's authority has no chain to serve.
-    let genesis_hash = f.genesis.hash().unwrap();
-    let load = |known: Vec<Descriptor>| {
-        let approvers = adopt::Approvers {
-            known,
-            ..approvers(&f)
-        };
-        adopt::load_chain(
-            &f.dir,
-            &genesis_hash,
-            &booted.state,
-            None,
-            &testing::roots(),
-            &approvers,
-        )
-    };
-    assert_eq!(load(approvers(&f).known).unwrap(), adopt.chain);
+    station.accept(&good).unwrap();
+    let new = vm.serve();
+    assert_eq!(new.disk.data(), data);
+    assert_eq!((new.chain.generation, new.tmk), (1, f.tmk));
+    settle(&f, &new);
+    // A build that does not know the sender's authority has no chain to serve.
+    let hash = f.genesis.hash().unwrap();
     for known in [Vec::new(), vec![authority::descriptor_with(None)]] {
-        let err = load(known).unwrap_err().to_string();
+        let approvers = chain::Approvers {
+            genesis: f.genesis.doc.handoff_authority.clone(),
+            known,
+        };
+        let state = new.disk.state();
+        let err = chain::load_chain(&new.disk.dir, &hash, &state, &roots(), &approvers);
+        let err = err.unwrap_err().to_string();
         assert!(err.contains("unknown to this build"), "{err}");
     }
-    // The sender's slots do not open under the new build. Its older slot goes, its newer stays.
-    assert_eq!(booted.slot, Slot::B);
-    assert_eq!(f.disk.state().grants, 2);
-    assert_eq!(f.disk.state().generation, 0);
+}
+
+#[test]
+fn a_build_refuses_a_sender_that_is_no_predecessor() {
+    let f = fixture(Setup::default());
+    let vm = next_receiver(&f, Vec::new());
+    let station = vm.boot().unwrap();
+    let request = upgrade(&f, &station);
+    let granted = f.grant(&request).unwrap();
+    let accept = accept_of(&granted, &request);
+    not_accepted(&vm, &station, &accept, "no predecessor");
 }
 
 /// The test chips are of two CPU generations. The same build moves between them on its
-/// MEASUREMENT alone, and a client walks the chain.
+/// MEASUREMENT alone, there and back, and a client walks the chain.
 #[test]
-fn the_same_build_moves_to_another_cpu_generation_without_an_entry() {
+fn the_same_build_moves_to_another_cpu_generation_and_back() {
     let f = fixture(Setup::default());
     let own = ReportFields::default().measurement;
-    let reports = Arc::new(TurinReports(own));
-    let identity = Identity::from_report(&reports.report(&[0; 64]).unwrap().report).unwrap();
-    let build = Build {
-        release: RELEASE.into(),
-        descriptor: f.sender.build.descriptor.clone(),
-        floors: vec![(Product::Milan, ZERO_TCB), (Product::Turin, TURIN_ZERO_TCB)],
-        ..plain()
-    };
-    let roots = testing::roots().and(testing::turin::roots());
-    let psp = Arc::new(FakePsp::new(CHIP_SECRET, &identity));
-    let station = Station::start(build, psp, reports, roots).unwrap();
-    let request = request(&f, &station);
-    let granted = f.grant(&request).unwrap();
-    let accepted = station.accept(&accept_of(&f, &granted)).unwrap();
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
-    let end = walk_end(&f, &adopt.chain, &[], None).unwrap();
+    let new = moved(
+        &f,
+        &Vm::new(&f, RELEASE, Arc::new(TurinReports(own)), plain()),
+    );
+    settle(&f, &new);
+    let end = walk_end(&f, &new.links, &[], None).unwrap();
     assert_eq!(end.chip_id, hex::encode(testing::turin::chip_id()));
     assert_eq!(end.measurement, hex::encode(own));
     assert!(!end.steps[0].upgrade);
+    let back = moved(&new, &receiving(&new));
+    let end = walk_end(&f, &back.links, &[], None).unwrap();
+    assert_eq!(end.chip_id, hex::encode(testing::chip_id()));
+    assert_eq!(back.disk.data()["trustee/policy"], b"package policy");
 }
 
 /// Reports of a VM with this MEASUREMENT on the Turin test chip.
@@ -410,12 +376,11 @@ impl ReportSource for TurinReports {
 fn a_predecessor_without_an_entry_is_refused() {
     let f = fixture(Setup::default());
     let old = [0x44; 48];
-    let build = Build {
-        predecessors: vec![old],
-        ..plain()
-    };
-    let station = station_with(&f, RELEASE, &ReportFields::default(), build);
-    let granted = f.grant(&request(&f, &station)).unwrap();
+    let mut vm = receiving(&f);
+    vm.build.predecessors = vec![old];
+    let station = vm.boot().unwrap();
+    let request = request(&f, &station);
+    let granted = f.grant(&request).unwrap();
     let mut record = Record::from_canonical_json(&granted.record).unwrap();
     record.from.measurement = hex::encode(old);
     let from_old = Granted {
@@ -427,126 +392,288 @@ fn a_predecessor_without_an_entry_is_refused() {
         }),
         ..granted
     };
-    not_accepted(
-        &station,
-        &accept_of(&f, &from_old),
-        "a sender of another build needs a successor entry",
-    );
+    let accept = accept_of(&from_old, &request);
+    let why = "a sender of another build needs a successor entry";
+    not_accepted(&vm, &station, &accept, why);
 }
 
 #[test]
 fn the_receiver_checks_the_grant() {
     let f = fixture(Setup::default());
-    let station = station(&f);
+    let vm = receiving(&f);
+    let station = vm.boot().unwrap();
     let request = request(&f, &station);
     let granted = f.grant(&request).unwrap();
-    let good = accept_of(&f, &granted);
+    let good = accept_of(&granted, &request);
 
-    // A grant for another receiver's key.
-    let other = super::station::station(&f);
-    not_accepted(&other, &good, "another receiver");
-    // A changed record, a changed ciphertext, a report over other data.
+    // Another receiver holds the same data and gets the same grant.
+    let other = receiving(&f);
+    let another = other.boot().unwrap();
+    for (index, piece) in (0..).zip(incoming(&vm)) {
+        another.take(&[3; 16], index, &piece).unwrap();
+    }
+    not_accepted(&other, &another, &good, "another receiver");
+    // A changed record, a changed ciphertext, another VCEK.
     let mut record = Record::from_canonical_json(&good.record).unwrap();
     record.grants += 1;
     let changed = Accept {
         record: record.canonical_json().unwrap(),
         ..good.clone()
     };
-    not_accepted(&station, &changed, "does not bind the record");
+    not_accepted(&vm, &station, &changed, "does not bind");
     let mut sealed = good.clone();
     *sealed.sealed.last_mut().unwrap() ^= 1;
-    not_accepted(&station, &sealed, "");
+    not_accepted(&vm, &station, &sealed, "");
     let mut vcek = good.clone();
     vcek.vcek = vec![0x30, 0x00];
-    not_accepted(&station, &vcek, "");
-    // The genesis record of another identity.
-    let elsewhere = fixture(Setup::default());
-    let foreign = Accept {
-        genesis: elsewhere.genesis.to_json().unwrap(),
-        ..good.clone()
-    };
-    not_accepted(&station, &foreign, "another genesis");
-    let no_genesis = Accept {
-        genesis: b"{}".to_vec(),
-        ..good.clone()
-    };
-    not_accepted(&station, &no_genesis, "");
+    not_accepted(&vm, &station, &vcek, "");
     // An entry beside a record that names none.
     let with_entry = Accept {
         entry: f.next().canonical_json().unwrap(),
         ..good.clone()
     };
-    not_accepted(&station, &with_entry, "came with one");
+    not_accepted(&vm, &station, &with_entry, "came with one");
 
-    // After one acceptance this boot gives no offer and takes no grant.
+    // After one acceptance this boot gives no offer, takes no data and no grant.
     station.accept(&good).unwrap();
-    assert!(matches!(station.accept(&good), Err(Refused::Denied(_))));
-    assert!(matches!(
-        station.offer(&genesis_id(&f), &[0; 32], Instant::now()),
-        Err(Refused::Denied(_))
-    ));
+    let denied = |r: std::result::Result<(), Refused>| {
+        assert!(matches!(r, Err(Refused::Denied(_))));
+    };
+    denied(station.accept(&good));
+    denied(station.take(&[1; 16], 0, &[0; 100]));
+    denied(station.status().map(drop));
+    let now = Instant::now();
+    denied(station.offer(&genesis_id(&f), &[0; 32], now).map(drop));
+}
+
+/// The pieces that a receiver has on its disk.
+fn incoming(vm: &Vm) -> Vec<Vec<u8>> {
+    let raw = std::fs::read(vm.disk.dir.join("incoming")).unwrap();
+    raw.chunks(stream::PIECE).map(<[u8]>::to_vec).collect()
+}
+
+/// A sender gives no grant for data that is not its own, whole and in order.
+#[test]
+fn altered_or_stale_data_gets_no_grant() {
+    let f = fixture(Setup::default());
+    let (stale, old) = f.pieces();
+    f.sender.abort().unwrap();
+    put(&f.disk, "policy", b"a newer policy");
+    let (_, good) = f.pieces();
+    assert!(good.len() >= 4);
+    let edit = |change: &dyn Fn(&mut Vec<Vec<u8>>)| {
+        let mut pieces = good.clone();
+        change(&mut pieces);
+        pieces
+    };
+    for (what, pieces) in [
+        ("nothing", Vec::new()),
+        ("stale", old),
+        ("changed", edit(&|p| p[1][9] ^= 1)),
+        ("short", edit(&|p| drop(p.pop()))),
+        ("reordered", edit(&|p| p.swap(1, 2))),
+        ("repeated", edit(&|p| p.insert(1, p[0].clone()))),
+        ("missing", edit(&|p| drop(p.remove(1)))),
+    ] {
+        let vm = receiving(&f);
+        let station = vm.boot().unwrap();
+        for (index, piece) in (0..).zip(&pieces) {
+            station.take(&stale, index, piece).unwrap();
+        }
+        let (request, slots) = (offer(&f, &station), f.disk.slots());
+        assert!(
+            matches!(f.grant(&request), Err(Refused::Denied(_))),
+            "{what}"
+        );
+        assert_eq!(f.disk.slots(), slots, "{what}");
+    }
+    // The grant for the good data opens nothing else.
+    let vm = receiving(&f);
+    let station = vm.boot().unwrap();
+    let request = request(&f, &station);
+    let granted = f.grant(&request).unwrap();
+    station.take(&[9; 16], 0, &good[0]).unwrap();
+    let accept = accept_of(&granted, &request);
+    not_accepted(&vm, &station, &accept, "other data");
+}
+
+/// The relay stops and both VMs reboot at different points. The same steps finish the move.
+#[test]
+fn a_stopped_move_goes_on_from_either_side() {
+    let f = fixture(Setup::default());
+    let data = f.disk.data();
+    let vm = receiving(&f);
+    // The relay stops with a part of the data, and the same boot takes the rest.
+    let station = vm.boot().unwrap();
+    let snapshot = {
+        f.data();
+        let snapshot = f.sender.status().unwrap().snapshot;
+        let piece = f.sender.piece(&snapshot, 0).unwrap();
+        station.take(&snapshot, 0, &piece).unwrap();
+        snapshot
+    };
+    assert_eq!(station.status().unwrap().pieces, 1);
+    relay(&f, &station);
+    assert_eq!(station.status().unwrap().snapshot, snapshot);
+    offer(&f, &station);
+    // A sender that reboots before its grant takes writes again and has a new snapshot.
+    let f = f.reboot();
+    assert_eq!((f.phase(), f.services.frozen()), (Phase::Serving, false));
+    let old = offer(&f, &station);
+    f.denied(&old, "no data was sent");
+    // The receiver reboots after its offer, keeps its key and its data, and the grant fits.
+    let first = request(&f, &station);
+    let station = vm.boot().unwrap();
+    assert_ne!(station.status().unwrap().pieces, 0);
+    let granted = f.grant(&first).unwrap();
+    // The answer is lost and both reboot. A new offer gets the same grant.
+    let (f, station) = (f.reboot(), vm.boot().unwrap());
+    let again = request(&f, &station);
+    assert_eq!(f.grant(&again).unwrap(), granted);
+    station.accept(&accept_of(&granted, &again)).unwrap();
+    let new = vm.serve();
+    assert_eq!(new.disk.data(), data);
+    settle(&f, &new);
+}
+
+/// The receiver loses power after each write of an acceptance. It never serves a part.
+#[test]
+fn a_receiver_that_stops_at_any_write_finishes_the_same_move() {
+    let f = fixture(Setup::default());
+    let data = f.disk.data();
+    let vm = receiving(&f);
+    let station = vm.boot().unwrap();
+    let request = request(&f, &station);
+    let granted = f.grant(&request).unwrap();
+    let accept = accept_of(&granted, &request);
+    let waiting = Image::of(&vm);
+    let (mut again, mut held) = (0, 0);
+    for writes in 0.. {
+        waiting.put_back(&vm);
+        let station = vm.boot().unwrap();
+        let done = {
+            let _off = PowerLoss::after(writes);
+            station.accept(&accept).is_ok()
+        };
+        if let Some(station) = vm.boot() {
+            assert!(!done, "the disk still waits after write {writes}");
+            again += 1;
+            station.accept(&accept).unwrap();
+        } else {
+            held += 1;
+        }
+        let new = vm.serve();
+        assert_eq!(new.disk.data(), data, "write {writes}");
+        assert_eq!((new.tmk, new.chain.generation), (f.tmk, 1));
+        assert_eq!(new.links.records.len(), 1);
+        if done && !vm.disk.dir.join("incoming").exists() {
+            break;
+        }
+    }
+    assert!(again > 5 && held > 2, "{again} {held}");
+}
+
+/// A copy of a disk: its header and every file of its data area.
+struct Image {
+    slots: [[u8; crate::header::SECTOR]; 2],
+    files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+impl Image {
+    fn of(vm: &Vm) -> Self {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.insert(path.clone(), std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        walk(&vm.disk.dir, &mut files);
+        Self {
+            slots: vm.disk.slots(),
+            files,
+        }
+    }
+
+    fn put_back(&self, vm: &Vm) {
+        std::fs::remove_dir_all(&vm.disk.dir).unwrap();
+        for (path, content) in &self.files {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        vm.disk.put_slots(self.slots);
+    }
+}
+
+/// The host puts the header of the waiting disk back under the data of the holder.
+#[test]
+fn a_holder_never_waits_again() {
+    let f = fixture(Setup::default());
+    let vm = receiving(&f);
+    let station = vm.boot().unwrap();
+    let request = request(&f, &station);
+    let waiting = vm.disk.slots();
+    let granted = f.grant(&request).unwrap();
+    station.accept(&accept_of(&granted, &request)).unwrap();
+    let holding = vm.disk.slots();
+    // The new content went to the slot that was not open.
+    assert_eq!(waiting[Slot::A as usize], holding[Slot::A as usize]);
+    vm.disk.put_slots(waiting);
+    match vm.disk.boot(RELEASE, Blank::Receive) {
+        Err(Error::Rollback(why)) => assert!(why.contains("held an identity"), "{why}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
-fn the_receiver_checks_the_sender_build_floor_and_release() {
+fn the_receiver_checks_the_sender_floor_and_release() {
     let f = fixture(Setup::default());
-    // A floor above the sender's TCB.
-    let high = Build {
-        floors: vec![(
-            Product::Milan,
-            Tcb {
-                snp: 200,
-                ..testing::TCB
-            },
-        )],
-        ..plain()
+    let high = Tcb {
+        snp: 200,
+        ..testing::TCB
     };
-    // The receiver's own committed TCB meets that floor, and the sender's does not.
+    // The receiver's own committed TCB meets this floor, and the sender's does not.
     let above = ReportFields {
-        committed_tcb: Tcb {
-            snp: 200,
-            ..testing::TCB
-        },
+        committed_tcb: high,
         ..ReportFields::default()
     };
-    let strict = station_with(&f, RELEASE, &above, high.clone());
-    let granted = f.grant(&request(&f, &strict)).unwrap();
-    not_accepted(&strict, &accept_of(&f, &granted), "TCB");
+    let mut strict = receiving(&f);
+    strict.build.floors = vec![(Product::Milan, high)];
+    strict.reports = milan(above);
+    strict.disk = Arc::new(Disk::blank(strict.reports.as_ref()));
+    let station = strict.boot().unwrap();
+    let request = request(&f, &station);
+    let granted = f.grant(&request).unwrap();
+    let accept = accept_of(&granted, &request);
+    not_accepted(&strict, &station, &accept, "TCB");
 
     // A receiver below the seal floor of its own build gives no offer and accepts nothing.
-    let low = station_with(&f, RELEASE, &ReportFields::default(), high);
-    let nonce = f.sender.nonce(f.start + Duration::from_secs(600)).unwrap();
-    match low.offer(&genesis_id(&f), &nonce, Instant::now()) {
+    let mut low = receiving(&f);
+    low.build.floors = vec![(Product::Milan, high)];
+    let station = low.boot().unwrap();
+    station.take(&[1; 16], 0, &[0; 100]).unwrap();
+    match station.offer(&genesis_id(&f), &[0; 32], Instant::now()) {
         Err(Refused::Denied(why)) => assert!(why.contains("below the seal floor"), "{why}"),
-        other => panic!("{:?}", other.map(|_| ())),
+        other => panic!("{other:?}"),
     }
-    not_accepted(&low, &accept_of(&f, &granted), "below the seal floor");
-    assert!(!low.accepted());
-
-    // Another release than the sender's, with no entry.
-    f.sender.live.lock().unwrap().last_grant = None;
-    let later = station_with(&f, NEXT, &ReportFields::default(), plain());
-    let mut request = request(&f, &later);
-    // The sender refuses the offer itself, so the record comes from an offer under its tag.
-    f.denied_after(&request, "this handoff goes to kbs-v1.2.3");
-    let same = station(&f);
-    request = super::station::request(&f, &same);
-    let granted = f.grant(&request).unwrap();
-    not_accepted(&later, &accept_of(&f, &granted), "another receiver");
+    not_accepted(&low, &station, &accept, "below the seal floor");
 
     // No product floor at all.
-    let none = Build {
-        floors: Vec::new(),
-        ..plain()
-    };
-    let bare = station_with(&f, RELEASE, &ReportFields::default(), none);
-    not_accepted(&bare, &accept_of(&f, &granted), "no TCB floor");
+    let mut bare = receiving(&f);
+    bare.build.floors.clear();
+    let station = bare.boot().unwrap();
+    not_accepted(&bare, &station, &accept, "no TCB floor");
 }
 
 #[test]
-fn the_offer_rate_is_bounded() {
+fn the_rate_of_offers_is_bounded() {
     let f = fixture(Setup::default());
-    let station = station(&f);
+    let vm = receiving(&f);
+    let station = vm.boot().unwrap();
     let now = Instant::now();
     let id = genesis_id(&f);
     let given = (0..10)
@@ -557,252 +684,103 @@ fn the_offer_rate_is_bounded() {
         station.offer(&id, &[1; 32], now),
         Err(Refused::Busy)
     ));
-    assert!(
-        station
-            .offer(&id, &[1; 32], now + Duration::from_secs(1))
-            .is_ok()
-    );
+    let later = now + Duration::from_secs(1);
+    station.offer(&id, &[1; 32], later).unwrap();
 }
 
+/// A receiver holds no series until it accepts one, and then it presents the series of the
+/// genesis record. No host label gives it the name of another series.
 #[test]
-fn the_adopting_boot_checks_the_seal_and_the_chain() {
+fn a_receiver_presents_the_series_that_it_accepted_alone() {
+    use triton_attest::check_server_name;
+    use triton_attest::series::HOST_TEMPLATE;
+
     let f = fixture(Setup::default());
-    let (_, accepted, adopt) = moved(&f);
-    let me = f.disk.me.clone();
-    let writes = f.disk.writes();
-    let head_of = |f: &Fixture| f.disk.state().generation;
+    let leaf_key = crate::ratls::random_key().unwrap().public_key();
+    // A receiver's leaf names no series.
+    let waiting = ServerNames::for_receive(HOST_TEMPLATE).unwrap();
+    let tls = crate::ratls::Unattested::new(&waiting).unwrap();
+    let (leaf, _) = tls.issue(&leaf_key).unwrap();
+    check_server_name(&leaf, "kbs-receive-mode.ontriton.io").unwrap();
+    for series in ["kbs-a.ontriton.io", "kbs-b.ontriton.io", "kbs.ontriton.io"] {
+        assert!(check_server_name(&leaf, series).is_err(), "{series}");
+    }
 
-    // A chain that does not end at the sealed head, and a chain of another genesis.
-    let empty = Adopt {
-        chain: Records {
-            genesis: adopt.chain.genesis,
-            records: Vec::new(),
-        },
-        ..adopt.clone()
-    };
-    assert!(adopt_on(&f, &me, RELEASE, &empty).is_err());
-    let foreign = Adopt {
-        chain: Records {
-            genesis: [3; 64],
-            ..adopt.chain.clone()
-        },
-        ..adopt.clone()
-    };
-    assert!(adopt_on(&f, &me, RELEASE, &foreign).is_err());
-    // An acceptance report that is the grant report.
-    let mut forged = adopt.clone();
-    forged.chain.records[0].accept_report = forged.chain.records[0].report.clone();
-    assert!(adopt_on(&f, &me, RELEASE, &forged).is_err());
-    assert_eq!(f.disk.writes(), writes);
-    assert_eq!(head_of(&f), 0);
-
-    // A seal that does not open here is ignored: the instance boots as it was.
-    let mut broken = adopt.clone();
-    let last = broken.seal.len() - 1;
-    broken.seal[last] ^= 1;
-    let booted = adopt_on(&f, &me, RELEASE, &broken).unwrap();
-    assert_eq!(booted.origin, boot::Origin::Unsealed { resealed: false });
-    assert_eq!(booted.state.generation, 0);
-    // A header slot blob is no transfer seal.
-    let slot_blob = {
-        let inner = f.disk.inner.lock().unwrap();
-        let state = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
-        seal::seal(&inner.1, &me, &state, 9).unwrap()
-    };
-    let not_transfer = Adopt {
-        seal: slot_blob,
-        ..adopt.clone()
-    };
-    let booted = adopt_on(&f, &me, RELEASE, &not_transfer).unwrap();
-    assert_eq!(booted.state.generation, 0);
-    assert_eq!(f.disk.writes(), writes);
-
-    // The transfer seal of another identity never lands on this disk.
-    let elsewhere = fixture(Setup::default());
-    let (_, _, theirs) = moved(&elsewhere);
-    let crossed = Adopt {
-        seal: theirs.seal.clone(),
-        ..adopt.clone()
-    };
-    let err = adopt_on(&f, &me, RELEASE, &crossed).unwrap_err();
-    assert!(err.to_string().contains("another identity"), "{err}");
-    assert_eq!(f.disk.writes(), writes);
-
-    // A blank disk adopts nothing and runs no genesis.
-    let blank = FakeDisk::new(elsewhere.dir.join("blank"));
-    let header = boot::read_header(&blank).unwrap();
-    let psp = FakePsp::new(CHIP_SECRET, &me);
-    let err = boot::start_adopting(
-        &blank,
-        &header,
-        &psp,
-        &me,
-        RELEASE,
-        &ZERO_TCB,
-        &adopt,
-        &testing::roots(),
-        &approvers(&f).known,
-        None,
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("blank"), "{err}");
-    assert!(blank.writes.borrow().is_empty() && blank.opens.borrow().is_empty());
-    assert_eq!(accepted.seal, adopt.seal);
+    // A receiver that the host started for series b refuses the identity of series a.
+    let mut vm = receiving(&f);
+    vm.series = Some("b".into());
+    let station = vm.boot().unwrap();
+    assert_eq!(station.status().unwrap().series, "b");
+    let request = request(&f, &station);
+    let granted = f.grant(&request).unwrap();
+    let accept = accept_of(&granted, &request);
+    not_accepted(&vm, &station, &accept, "the host passed series b");
+    // The host starts it again without the wrong label, and the same grant fits.
+    vm.series = Some("a".into());
+    vm.boot().unwrap().accept(&accept).unwrap();
+    let new = vm.serve();
+    boot::check_series(&new.genesis.doc, Some("b")).unwrap_err();
+    let names = ServerNames::for_series(HOST_TEMPLATE, &new.genesis.doc.series).unwrap();
+    let keys = crate::keys::DerivedKeys::derive(&new.tmk, 0);
+    let hash = new.genesis.hash().unwrap();
+    let issuer = Issuer::new(&keys, 0, &hash, RELEASE, &names).unwrap();
+    let leaf = issuer.issue(&leaf_key, new.reports.as_ref(), &roots());
+    let leaf = leaf.unwrap().leaf_der;
+    check_server_name(&leaf, "kbs-a.ontriton.io").unwrap();
+    for other in [
+        "kbs-b.ontriton.io",
+        "kbs.ontriton.io",
+        "kbs-receive-mode.ontriton.io",
+    ] {
+        assert!(check_server_name(&leaf, other).is_err(), "{other}");
+    }
 }
 
 #[test]
-fn a_chain_with_an_oversized_record_is_refused_before_adoption() {
+fn a_chain_with_an_oversized_record_is_refused() {
     use triton_attest::handoff::chain::MAX_LINK_LEN;
 
     let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let good = adopt.chain.to_json().unwrap();
+    let new = moved(&f, &receiving(&f));
     // The approval bytes are outside the sealed chain head and outside both reports.
     let padding = URL_SAFE_NO_PAD.encode(vec![0u8; MAX_LINK_LEN]);
-    let json = String::from_utf8(good).unwrap().replacen(
-        r#""approval":"""#,
-        &format!(r#""approval":"{padding}""#),
-        1,
-    );
+    let json = String::from_utf8(new.links.to_json().unwrap()).unwrap();
+    let field = format!(r#""approval":"{padding}""#);
+    let json = json.replacen(r#""approval":"""#, &field, 1);
     let err = Records::from_json(json.as_bytes()).unwrap_err();
     assert!(err.to_string().contains("record 0"), "{err}");
     assert!(err.to_string().contains("too long"), "{err}");
-    // The adoption file with that chain does not parse, so no boot stores it.
-    let mut file = Adopt::encode(&adopt.seal, &adopt.chain).unwrap();
-    file.truncate(file.len() - adopt.chain.to_json().unwrap().len());
-    file.extend_from_slice(json.as_bytes());
-    assert!(Adopt::parse(&file).is_err());
-}
-
-#[test]
-fn a_transfer_seal_below_the_floor_writes_nothing() {
-    let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let me = f.disk.me.clone();
-    // This build sealed generation 1 with three grants here, and the newer slots are lost.
-    let mut later = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
-    (later.generation, later.grants) = (1, 3);
-    boot::hold_floor(&f.dir, &me, &later).unwrap();
-    let writes = f.disk.writes();
-    // The transfer seal holds generation 1 with one grant: above the slot, below the floor.
-    let err = adopt_on(&f, &me, RELEASE, &adopt).unwrap_err();
-    assert!(matches!(err, Error::Rollback(_)), "{err}");
-    assert_eq!(f.disk.writes(), writes);
-    assert!(!f.dir.join(adopt::CHAIN_FILE).exists());
-}
-
-#[test]
-fn a_transfer_seal_below_the_count_of_the_open_slot_writes_nothing() {
-    let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let me = f.disk.me.clone();
-    // A second grant reaches its slot, and the crash comes before the floor write.
-    let floor = f.dir.join(format!(
-        "seal-floor-{}.json",
-        hex::encode(&me.measurement[..16])
-    ));
-    let before = std::fs::read(&floor).unwrap();
-    f.sender.live.lock().unwrap().last_grant = None;
-    f.grant(&request(&f, &station(&f))).unwrap();
-    std::fs::write(&floor, before).unwrap();
-    let held = boot::read_floor(&f.dir, &me).unwrap().unwrap();
-    assert_eq!((held.generation, held.grants), (0, 1));
-    let writes = f.disk.writes();
-    // The first transfer seal holds one grant, and the slot that opens holds two.
-    let err = adopt_on(&f, &me, RELEASE, &adopt).unwrap_err();
-    assert!(matches!(err, Error::Rollback(_)), "{err}");
-    assert!(err.to_string().contains("holds 1 grants"), "{err}");
-    assert_eq!(f.disk.writes(), writes);
-    assert!(!f.dir.join(adopt::CHAIN_FILE).exists());
-    assert!(!f.dir.join(adopt::STAGED_CHAIN_FILE).exists());
-}
-
-#[test]
-fn the_stored_chain_stays_until_the_adopted_slot_is_durable() {
-    let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let me = f.disk.me.clone();
-    let stored = f.dir.join(adopt::CHAIN_FILE);
-    let staged = f.dir.join(adopt::STAGED_CHAIN_FILE);
-    // The slot write of the adoption tears. The chain that was stored before is untouched.
-    std::fs::write(&stored, b"the chain of the slot that survives").unwrap();
-    f.disk.inner.lock().unwrap().0.torn.set(true);
-    assert!(adopt_on(&f, &me, RELEASE, &adopt).is_err());
-    assert_eq!(
-        std::fs::read(&stored).unwrap(),
-        b"the chain of the slot that survives"
-    );
-    // The next adopting boot lands, stores the chain and leaves nothing staged.
-    adopt_on(&f, &me, RELEASE, &adopt).unwrap();
-    assert!(!staged.exists());
-    let state = f.disk.state();
-    let genesis_hash = f.genesis.hash().unwrap();
-    let roots = testing::roots();
-    let load = || adopt::load_chain(&f.dir, &genesis_hash, &state, None, &roots, &approvers(&f));
-    assert_eq!(load().unwrap().records.len(), 1);
-    // A crash after the slot write leaves the chain staged. The next boot takes it.
-    std::fs::rename(&stored, &staged).unwrap();
-    assert_eq!(load().unwrap().records.len(), 1);
-    assert!(stored.exists() && !staged.exists());
-}
-
-#[test]
-fn the_floor_holds_the_generation_and_the_grant_count_apart() {
-    let f = fixture(Setup::default());
-    let me = f.disk.me.clone();
-    let at = |generation, grants| {
-        let mut state = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
-        (state.generation, state.grants) = (generation, grants);
-        state
-    };
-    boot::hold_floor(&f.dir, &me, &at(0, 5)).unwrap();
-    // A later generation with a lower grant count is an older branch of this disk.
-    let err = boot::hold_floor(&f.dir, &me, &at(1, 1)).unwrap_err();
-    assert!(matches!(err, Error::Rollback(_)), "{err}");
-    let floor = boot::read_floor(&f.dir, &me).unwrap().unwrap();
-    assert_eq!((floor.generation, floor.grants), (0, 5));
-    boot::hold_floor(&f.dir, &me, &at(1, 5)).unwrap();
-    assert!(boot::hold_floor(&f.dir, &me, &at(0, 9)).is_err());
-    boot::hold_floor(&f.dir, &me, &at(1, 6)).unwrap();
 }
 
 #[test]
 fn a_sender_at_the_last_generation_gives_no_grant() {
     use triton_attest::handoff::chain::MAX_RECORDS;
 
-    let f = fixture(Setup::default());
     let at = |generation| {
-        let chain = Chain {
-            generation,
-            grants: 0.into(),
-            head: f.chain.head,
-        };
-        Sender::new(
-            f.sender.build.clone(),
-            f.sender.me.clone(),
-            f.disk.clone(),
-            f.sender.reports.clone(),
-            testing::roots(),
-            Arc::new(chain),
-        )
+        let f = fixture(Setup::default());
+        let genesis_hash = f.genesis.hash().unwrap();
+        // A boot never gets here without its chain, so the position is set in place.
+        f.disk
+            .change(&mut |contents| {
+                Ok(Role::Holding(State {
+                    generation,
+                    chain_head: genesis_hash,
+                    state_version: 1,
+                    ..contents.state().unwrap().clone()
+                }))
+            })
+            .unwrap();
+        let role = f.disk.contents().role;
+        let services = f.services.clone();
+        let (build, disk, reports) = (f.build.clone(), f.disk.clone(), f.reports.clone());
+        let started = Sender::start(build, &role, &f.genesis, disk, reports, services, roots());
+        let (sender, chain) = started.unwrap();
+        Fixture { sender, chain, ..f }
     };
-    let writes = f.disk.writes();
     let last = at(MAX_RECORDS as u64);
-    let nonce = last.nonce(f.start).unwrap();
-    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
-    match last.grant(&peer.request, f.start) {
-        Err(Refused::Denied(why)) => assert!(why.contains("last generation"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(f.disk.writes(), writes);
-    // One generation earlier passes that check and reaches the sealed count.
+    last.denied(&last.same_build().request, "last generation");
     let before = at(MAX_RECORDS as u64 - 1);
-    let nonce = before.nonce(f.start).unwrap();
-    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
-    assert!(matches!(
-        before.grant(&peer.request, f.start),
-        Err(Refused::Failed(_))
-    ));
+    before.grant(&before.same_build().request).unwrap();
 }
 
 #[test]
@@ -810,7 +788,7 @@ fn a_client_applies_its_policy_to_every_holder_in_the_chain() {
     use triton_attest::handoff::chain::{Holder, Walk};
 
     let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
+    let new = moved(&f, &receiving(&f));
     let genesis = Report::from_bytes(&f.genesis.report).unwrap();
     let walk = |holder: &dyn Fn(&Holder<'_>) -> triton_attest::Result<()>| {
         Walk {
@@ -823,7 +801,7 @@ fn a_client_applies_its_policy_to_every_holder_in_the_chain() {
             release: &|_| None,
             holder,
         }
-        .verify(&adopt.chain)
+        .verify(&new.links)
     };
     // The walk shows the sender and the receiver of the record, with product and TCB.
     let seen = std::cell::RefCell::new(Vec::new());
@@ -850,63 +828,23 @@ fn a_client_applies_its_policy_to_every_holder_in_the_chain() {
 #[test]
 fn a_later_generation_needs_its_chain_on_the_data_area() {
     let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let me = f.disk.me.clone();
-    adopt_on(&f, &me, RELEASE, &adopt).unwrap();
-    let state = f.disk.state();
-    let genesis_hash = f.genesis.hash().unwrap();
-    let roots = testing::roots();
-    let load = |offered| {
-        adopt::load_chain(
-            &f.dir,
-            &genesis_hash,
-            &state,
-            offered,
-            &roots,
-            &approvers(&f),
-        )
+    let new = moved(&f, &receiving(&f));
+    let hash = f.genesis.hash().unwrap();
+    let approvers = chain::Approvers {
+        genesis: f.genesis.doc.handoff_authority.clone(),
+        known: Vec::new(),
     };
-
-    std::fs::remove_file(f.dir.join(adopt::CHAIN_FILE)).unwrap();
-    let err = load(None).unwrap_err();
-    assert!(err.to_string().contains("adoption file again"), "{err}");
-    // The adoption file brings the chain back.
-    assert_eq!(load(Some(&adopt.chain)).unwrap().records.len(), 1);
-    assert_eq!(load(None).unwrap().records.len(), 1);
-    // A stored chain that does not parse, and an offered chain that does not fit.
-    std::fs::write(f.dir.join(adopt::CHAIN_FILE), b"{").unwrap();
-    assert!(load(None).is_err());
-    let empty = Records {
-        genesis: genesis_hash,
-        records: Vec::new(),
-    };
-    assert!(load(Some(&empty)).is_err());
-    // Generation 0 has the empty chain and reads no file.
+    let dir = &new.disk.dir;
+    let load = |state: &State| chain::load_chain(dir, &hash, state, &roots(), &approvers);
+    let state = new.disk.state();
+    assert_eq!(load(&state).unwrap(), new.links);
+    std::fs::write(dir.join(chain::CHAIN_FILE), b"{").unwrap();
+    assert!(load(&state).is_err());
+    std::fs::remove_file(dir.join(chain::CHAIN_FILE)).unwrap();
+    assert!(load(&state).is_err());
+    // Generation 0 has the empty chain and needs no file.
     let zero = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
-    let chain =
-        adopt::load_chain(&f.dir, &genesis_hash, &zero, None, &roots, &approvers(&f)).unwrap();
-    assert!(chain.records.is_empty());
-}
-
-#[test]
-fn the_adoption_file_is_parsed_strictly() {
-    let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let raw = Adopt::encode(&adopt.seal, &adopt.chain).unwrap();
-    assert!(Adopt::parse(&raw).is_ok());
-    assert!(Adopt::parse(&raw[..raw.len() - 1]).is_err());
-    assert!(Adopt::parse(&raw[..11]).is_err());
-    let mut magic = raw.clone();
-    magic[0] ^= 1;
-    assert!(Adopt::parse(&magic).is_err());
-    let mut long = raw.clone();
-    long[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(Adopt::parse(&long).is_err());
-    let mut zero = raw.clone();
-    zero[8..12].copy_from_slice(&0u32.to_le_bytes());
-    assert!(Adopt::parse(&zero).is_err());
-    assert!(Adopt::encode(&[], &adopt.chain).is_err());
-    assert!(Adopt::encode(&[0; 1024], &adopt.chain).is_err());
+    assert!(load(&zero).unwrap().records.is_empty());
 }
 
 /// The committed list is part of the measured build, and each MEASUREMENT of a listed release sends.
@@ -938,7 +876,7 @@ fn front(served: crate::front::Served) -> triton_kbs_front::Front {
 }
 
 /// The front of a VM in receive mode.
-fn receiver_front(station: Arc<Station>) -> triton_kbs_front::Front {
+fn reception(station: Arc<Station>) -> triton_kbs_front::Front {
     let names = ServerNames::for_receive(triton_attest::series::HOST_TEMPLATE).unwrap();
     let tls = crate::ratls::Unattested::new(&names).unwrap();
     let reception = crate::front::Reception { station, tls };
@@ -958,22 +896,22 @@ async fn call(routes: &axum::Router, method: &str, uri: &str, body: Vec<u8>) -> 
     (status, body.unwrap().to_vec())
 }
 
-fn sender_context(f: &Fixture, chain: Option<&Records>) -> crate::front::Served {
+fn sender_context(f: &Fixture) -> crate::front::Served {
     let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
     let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
-    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names).unwrap();
-    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
-    let mut context = crate::front::Context::new(
+    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
+        .unwrap()
+        .with_chain(f.chain.clone());
+    let context = crate::front::Context::new(
         issuer,
-        reports,
-        testing::roots(),
+        f.reports.clone(),
+        roots(),
         f.genesis.to_json().unwrap(),
         crate::front::Limits::default(),
     )
-    .with_handoff(f.sender.clone());
-    if let Some(chain) = chain {
-        context = context.with_chain(chain).unwrap();
-    }
+    .with_handoff(f.sender.clone())
+    .with_chain(&f.links)
+    .unwrap();
     crate::front::Served::Identity(Arc::new(context))
 }
 
@@ -981,38 +919,47 @@ fn sender_context(f: &Fixture, chain: Option<&Records>) -> crate::front::Served 
 /// state. A VM in receive mode has no public listener.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_public_listener_has_no_handoff_route() {
-    use triton_kbs_front::handoff::{GRANT_PATH, GrantRequest, NONCE_PATH};
-    use triton_kbs_front::receive::{ACCEPT_PATH, OFFER_PATH};
+    use triton_kbs_front::handoff::*;
 
     let f = fixture(Setup::default());
-    let sender = front(sender_context(&f, None));
+    let sender = front(sender_context(&f));
     let public = sender.public.unwrap();
-    // This request gets a grant on the handoff listener.
-    let nonce = f.sender.nonce(Instant::now()).unwrap();
-    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
-    let json = serde_json::to_vec(&GrantRequest::encode(&peer.request)).unwrap();
-    let offer = format!(
-        "{OFFER_PATH}?genesis_id={}&nonce={}",
-        f.genesis.doc.genesis_id,
-        "5c".repeat(32)
-    );
-    for method in ["GET", "POST", "PUT", "HEAD"] {
-        for path in [NONCE_PATH, GRANT_PATH, &offer, ACCEPT_PATH] {
-            let (status, body) = call(&public, method, path, json.clone()).await;
-            assert_eq!((status, body), (404, Vec::new()), "{method} {path}");
+    let station = Arc::new(receiving(&f).boot().unwrap());
+    let receiver = reception(station);
+    assert!(receiver.public.is_none());
+    for path in [
+        STATUS_PATH,
+        DATA_PATH,
+        NONCE_PATH,
+        FREEZE_PATH,
+        ABORT_PATH,
+        GRANT_PATH,
+        SETTLE_PATH,
+        VOID_PATH,
+        OFFER_PATH,
+        ACCEPT_PATH,
+    ] {
+        for method in ["GET", "POST", "PUT", "HEAD"] {
+            let answer = call(&public, method, path, b"{}".to_vec()).await;
+            assert_eq!(answer, (404, Vec::new()), "{method} {path}");
         }
+        // Each path is on the handoff listener of a sender or of a receiver.
+        let mut found = 0;
+        for routes in [&sender.handoff, &receiver.handoff] {
+            for method in ["GET", "POST"] {
+                found += u32::from(call(routes, method, path, vec![]).await.0 != 404);
+            }
+        }
+        assert_ne!(found, 0, "{path}");
     }
-    assert_eq!(f.sender.grants(), 0);
-    let (status, _) = call(&sender.handoff, "POST", GRANT_PATH, json).await;
-    assert_eq!((status, f.sender.grants()), (200, 1));
-    assert!(receiver_front(Arc::new(station(&f))).public.is_none());
+    assert_eq!(f.disk.state().grants, 0);
 }
 
 /// The handoff listener has the handoff routes and no other.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_handoff_listener_has_no_public_route() {
     let f = fixture(Setup::default());
-    let handoff = front(sender_context(&f, None)).handoff;
+    let handoff = front(sender_context(&f)).handoff;
     let evidence = format!(
         "{}?nonce={}",
         triton_kbs_front::evidence::PATH,
@@ -1029,97 +976,114 @@ async fn the_handoff_listener_has_no_public_route() {
     }
 }
 
-/// The driver's four messages through the routes of both fronts, then the adoption and the
-/// chain route of the receiver.
+/// The driver's messages through the routes of both fronts, then the chain route of the new VM.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_driver_relays_a_handoff_between_two_fronts() {
-    use triton_kbs_front::handoff::{GRANT_PATH, GrantRequest, GrantResponse, NONCE_PATH};
-    use triton_kbs_front::receive::{
-        ACCEPT_PATH, AcceptRequest, AcceptResponse, OFFER_PATH, OfferResponse,
-    };
+    use triton_kbs_front::handoff::*;
+
     let b64 = |text: &str| URL_SAFE_NO_PAD.decode(text).unwrap();
-
     let f = fixture(Setup::default());
-    let sender = front(sender_context(&f, None));
+    let sender = front(sender_context(&f));
     let (public, old) = (sender.public.unwrap(), sender.handoff);
-    let station = Arc::new(station(&f));
-    let new = receiver_front(station.clone()).handoff;
+    let vm = receiving(&f);
+    let station = Arc::new(vm.boot().unwrap());
+    let new = reception(station.clone()).handoff;
+    let status = async |routes| -> StatusResponse {
+        let (code, body) = call(routes, "GET", STATUS_PATH, vec![]).await;
+        assert_eq!(code, 200);
+        serde_json::from_slice(&body).unwrap()
+    };
 
-    // The old instance serves the empty chain, and a receiver has no sender routes.
-    let (status, body) = call(&public, "GET", triton_kbs_front::chain::PATH, vec![]).await;
-    assert_eq!(status, 200);
+    let (code, body) = call(&public, "GET", triton_kbs_front::chain::PATH, vec![]).await;
+    assert_eq!(code, 200);
     assert!(Records::from_json(&body).unwrap().records.is_empty());
-    assert_eq!(call(&old, "GET", OFFER_PATH, vec![]).await.0, 404);
-    assert_eq!(call(&new, "GET", NONCE_PATH, vec![]).await.0, 404);
+    assert_eq!(status(&old).await.phase, "serving");
+    assert_eq!(status(&new).await.phase, "receiving");
+    // No grant and no data before a freeze.
+    let none = format!("{DATA_PATH}?snapshot={}&from=0", "0".repeat(32));
+    assert_eq!(call(&old, "GET", &none, vec![]).await.0, 403);
+    assert_eq!(call(&old, "POST", FREEZE_PATH, vec![]).await.0, 204);
+    let frozen = status(&old).await;
+    assert_eq!(frozen.phase, "frozen");
+    let data = format!("{DATA_PATH}?snapshot={}&from=0", frozen.snapshot);
+    let (code, pieces) = call(&old, "GET", &data, vec![]).await;
+    let count = pieces.len().div_ceil(stream::PIECE) as u64;
+    assert_eq!((code, count), (200, frozen.pieces));
+    // A part of the data, and then all of it again.
+    let part = pieces[..2 * stream::PIECE].to_vec();
+    assert_eq!(call(&new, "POST", &data, part).await.0, 204);
+    assert_eq!(status(&new).await.pieces, 2);
+    assert_eq!(call(&new, "POST", &data, pieces).await.0, 204);
+    let held = status(&new).await;
+    assert_eq!(
+        (held.pieces, held.snapshot),
+        (frozen.pieces, frozen.snapshot)
+    );
+    for bad in ["", "?snapshot=00&from=0", "?from=0"] {
+        let uri = format!("{DATA_PATH}{bad}");
+        assert_eq!(call(&old, "GET", &uri, vec![]).await.0, 400, "{bad}");
+        assert_eq!(call(&new, "POST", &uri, vec![]).await.0, 400, "{bad}");
+    }
 
     let (_, body) = call(&old, "GET", NONCE_PATH, vec![]).await;
-    let nonce: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let uri = format!(
-        "{OFFER_PATH}?genesis_id={}&nonce={}",
-        f.genesis.doc.genesis_id,
-        nonce["nonce"].as_str().unwrap()
-    );
-    let (status, body) = call(&new, "GET", &uri, vec![]).await;
-    assert_eq!(status, 200);
+    let nonce: NonceResponse = serde_json::from_slice(&body).unwrap();
+    let id = &f.genesis.doc.genesis_id;
+    let uri = format!("{OFFER_PATH}?genesis_id={id}&nonce={}", nonce.nonce);
+    let (code, body) = call(&new, "GET", &uri, vec![]).await;
+    assert_eq!(code, 200);
     let offer: OfferResponse = serde_json::from_slice(&body).unwrap();
-    let request = Grant {
-        offer: b64(&offer.offer),
-        report: b64(&offer.report),
-        vcek: b64(&offer.vcek),
-        ..Grant::default()
-    };
-    let json = serde_json::to_vec(&GrantRequest::encode(&request)).unwrap();
-    let (status, body) = call(&old, "POST", GRANT_PATH, json).await;
-    assert_eq!(status, 200);
+    let json = serde_json::to_vec(&GrantRequest {
+        offer: offer.offer,
+        report: offer.report,
+        vcek: offer.vcek,
+        ..GrantRequest::default()
+    })
+    .unwrap();
+    let (code, body) = call(&old, "POST", GRANT_PATH, json.clone()).await;
+    assert_eq!(code, 200);
+    // The used nonce gets 403 and an empty body.
+    let replay = call(&old, "POST", GRANT_PATH, json).await;
+    assert_eq!(replay, (403, Vec::new()));
     let grant: GrantResponse = serde_json::from_slice(&body).unwrap();
-    let granted = Granted {
-        record: b64(&grant.record),
-        report: b64(&grant.report),
-        vcek: b64(&grant.vcek),
-        sealed: b64(&grant.sealed),
+    assert_eq!(status(&old).await.record, grant.record);
+    assert_eq!(call(&old, "POST", ABORT_PATH, vec![]).await.0, 403);
+    let accept = AcceptRequest {
+        record: grant.record,
+        report: grant.report,
+        vcek: grant.vcek,
+        sealed: grant.sealed,
+        ..AcceptRequest::default()
     };
-    let accept = accept_of(&f, &granted);
     // A changed record gets 403 and leaves the receiver open for the true grant.
-    let mut changed = accept.clone();
-    changed.record[10] ^= 1;
-    let json = serde_json::to_vec(&AcceptRequest::encode(&changed)).unwrap();
+    let mut record = b64(&accept.record);
+    record[10] ^= 1;
+    let changed = AcceptRequest {
+        record: URL_SAFE_NO_PAD.encode(record),
+        ..accept.clone()
+    };
+    let json = serde_json::to_vec(&changed).unwrap();
     assert_eq!(call(&new, "POST", ACCEPT_PATH, json).await.0, 403);
     assert!(!station.accepted());
-    let json = serde_json::to_vec(&AcceptRequest::encode(&accept)).unwrap();
-    let (status, body) = call(&new, "POST", ACCEPT_PATH, json.clone()).await;
-    assert_eq!(status, 200);
+    let json = serde_json::to_vec(&accept).unwrap();
+    assert_eq!(call(&new, "POST", ACCEPT_PATH, json).await.0, 204);
     assert!(station.accepted());
-    let answer: AcceptResponse = serde_json::from_slice(&body).unwrap();
-    assert_eq!(call(&new, "POST", ACCEPT_PATH, json).await.0, 403);
-    assert_eq!(call(&new, "GET", &uri, vec![]).await.0, 403);
 
-    let accepted = Accepted {
-        seal: b64(&answer.seal),
-        report: b64(&answer.report),
-        vcek: b64(&answer.vcek),
-    };
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
-    let me = f.disk.me.clone();
-    let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
-    assert_eq!(booted.state.generation, 1);
-
-    // The receiver's own front serves the chain with the one record, as the driver built it.
-    let chain = adopt::load_chain(
-        &f.dir,
-        &f.genesis.hash().unwrap(),
-        &booted.state,
-        None,
-        &testing::roots(),
-        &approvers(&f),
-    )
-    .unwrap();
-    let serving = front(sender_context(&f, Some(&chain))).public.unwrap();
-    let (status, body) = call(&serving, "GET", triton_kbs_front::chain::PATH, vec![]).await;
-    assert_eq!(status, 200);
+    // The new VM serves the chain, and its last record settles the sender.
+    let holder = vm.serve();
+    assert_eq!(holder.disk.data(), f.disk.data());
+    let serving = front(sender_context(&holder)).public.unwrap();
+    let (code, body) = call(&serving, "GET", triton_kbs_front::chain::PATH, vec![]).await;
+    assert_eq!(code, 200);
     let served = Records::from_json(&body).unwrap();
-    assert_eq!(served, adopt.chain);
-    assert_eq!(served.head().unwrap(), booted.state.chain_head);
-    served.records[0].verify_reports(&testing::roots()).unwrap();
+    assert_eq!(served, holder.links);
+    let last = &served.records[0];
+    last.verify_reports(&roots()).unwrap();
+    let request = SettleRequest::encode(&last.accept_report, &last.accept_vcek);
+    let json = serde_json::to_vec(&request).unwrap();
+    assert_eq!(call(&old, "POST", SETTLE_PATH, json).await.0, 204);
+    assert_eq!(status(&old).await.phase, "accepted");
+    let json = serde_json::to_vec(&VoidRequest::encode(b"{}", &[0; 96])).unwrap();
+    assert_eq!(call(&old, "POST", VOID_PATH, json).await.0, 403);
 }
 
 /// A walk over the fixture's genesis that knows `authorities` and the signed files `signed`.
@@ -1152,45 +1116,45 @@ fn walk_end(
 #[test]
 fn a_client_walks_a_same_build_chain() {
     let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let end = walk_end(&f, &adopt.chain, &[], None).unwrap();
+    let new = moved(&f, &receiving(&f));
+    let end = walk_end(&f, &new.links, &[], None).unwrap();
     assert_eq!(end.generation, 1);
-    assert_eq!(end.head, adopt.chain.head().unwrap());
+    assert_eq!(end.head, new.links.head().unwrap());
     assert_eq!(end.release, RELEASE);
     assert_eq!(end.handoff_authority, f.genesis.doc.handoff_authority);
     assert!(!end.steps[0].upgrade);
     // The empty chain ends at genesis.
     let empty = Records {
-        genesis: adopt.chain.genesis,
+        genesis: new.links.genesis,
         records: Vec::new(),
     };
     let start = walk_end(&f, &empty, &[], None).unwrap();
-    assert_eq!((start.generation, start.head), (0, adopt.chain.genesis));
+    assert_eq!((start.generation, start.head), (0, new.links.genesis));
 
     // A record whose receiver names another authority, signed for both reports.
-    let mut record = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    let mut record = Record::from_canonical_json(&new.links.records[0].record).unwrap();
     record.to.handoff_authority = "cd".repeat(64);
     let resigned = resign(&record);
     let other = Records {
         records: vec![resigned],
-        ..adopt.chain.clone()
+        ..new.links.clone()
     };
     let err = walk_end(&f, &other, &[], None).unwrap_err();
     assert!(err.to_string().contains("another build"), "{err}");
     // A sender that is not the genesis instance.
-    record = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    record = Record::from_canonical_json(&new.links.records[0].record).unwrap();
     record.from.release = "kbs-v9.0.0".into();
     record.to.release = "kbs-v9.0.0".into();
     let other = Records {
         records: vec![resign(&record)],
-        ..adopt.chain.clone()
+        ..new.links.clone()
     };
     let err = walk_end(&f, &other, &[], None).unwrap_err();
     assert!(err.to_string().contains("not the instance"), "{err}");
     // The chain of another genesis.
     let foreign = Records {
         genesis: [5; 64],
-        ..adopt.chain.clone()
+        ..new.links.clone()
     };
     assert!(walk_end(&f, &foreign, &[], None).is_err());
 }
@@ -1218,33 +1182,8 @@ fn resign(record: &Record) -> Link {
 fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
     let f = fixture(Setup::default());
     let successor = f.next();
-    let fields = ReportFields {
-        measurement: NEXT_MEASUREMENT,
-        ..ReportFields::default()
-    };
     let old = ReportFields::default().measurement;
-    let station = station_with(
-        &f,
-        NEXT,
-        &fields,
-        Build {
-            predecessors: vec![old],
-            ..plain()
-        },
-    );
-    let request = Grant {
-        entry: successor.canonical_json().unwrap(),
-        approval: sign(&f.approval, &successor),
-        ..request(&f, &station)
-    };
-    let granted = f.grant(&request).unwrap();
-    let accepted = station
-        .accept(&Accept {
-            entry: request.entry.clone(),
-            ..accept_of(&f, &granted)
-        })
-        .unwrap();
-    let adopt = adoption(&f, Vec::new(), &granted, &accepted, &request);
+    let new = moved_with(&f, &next_receiver(&f, vec![old]), upgrade);
     let descriptor = f.sender.build.descriptor.clone();
     let published = |entry: &SuccessorEntry| Measurements {
         measurements: vec![entry.measurement],
@@ -1252,7 +1191,7 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
     };
     let signed = published(&successor);
     let good = || Some((NEXT, signed.clone()));
-    let end = walk_end(&f, &adopt.chain, std::slice::from_ref(&descriptor), good()).unwrap();
+    let end = walk_end(&f, &new.links, std::slice::from_ref(&descriptor), good()).unwrap();
     assert!(end.steps[0].upgrade);
     assert_eq!(end.release, NEXT);
     assert_eq!(end.measurement, hex::encode(NEXT_MEASUREMENT));
@@ -1263,37 +1202,37 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
             .to_string()
     };
     // An authority that this client does not know, or one without an approval key.
-    assert!(err(&adopt.chain, &[], good()).contains("unknown"));
+    assert!(err(&new.links, &[], good()).contains("unknown"));
     let pipeline_only = authority::descriptor_with(None);
-    assert!(err(&adopt.chain, &[pipeline_only], good()).contains("unknown"));
+    assert!(err(&new.links, &[pipeline_only], good()).contains("unknown"));
     // The signed release: missing, or with another MEASUREMENT.
-    assert!(err(&adopt.chain, std::slice::from_ref(&descriptor), None).contains("missing"));
+    assert!(err(&new.links, std::slice::from_ref(&descriptor), None).contains("missing"));
     let other = Measurements {
         measurements: vec![[0x33; 48]],
         ..signed.clone()
     };
     assert!(
         err(
-            &adopt.chain,
+            &new.links,
             std::slice::from_ref(&descriptor),
             Some((NEXT, other))
         )
         .contains("the MEASUREMENT of the release")
     );
     // An approval by another key.
-    let mut forged = adopt.chain.clone();
+    let mut forged = new.links.clone();
     let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
     forged.records[0].approval = sign(&stranger, &successor);
     assert!(err(&forged, std::slice::from_ref(&descriptor), good()).contains("does not verify"));
     // An entry swapped out of the link.
-    let mut swapped = adopt.chain.clone();
+    let mut swapped = new.links.clone();
     swapped.records[0].entry = super::successor(&f, NEXT, [0x33; 48])
         .canonical_json()
         .unwrap();
     assert!(err(&swapped, std::slice::from_ref(&descriptor), good()).contains("another entry"));
 
     // A chain whose record names `other`, approved and signed like the real one.
-    let base = Record::from_canonical_json(&adopt.chain.records[0].record).unwrap();
+    let base = Record::from_canonical_json(&new.links.records[0].record).unwrap();
     let resigned = |other: &SuccessorEntry| {
         let mut record = base.clone();
         record.entry = hex::encode(other.hash().unwrap());
@@ -1311,11 +1250,11 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
             entry: other.canonical_json().unwrap(),
             record: record.canonical_json().unwrap(),
             report: report(record.grant_report_data().unwrap(), old),
-            ..adopt.chain.records[0].clone()
+            ..new.links.records[0].clone()
         };
         let chain = Records {
             records: vec![link],
-            ..adopt.chain.clone()
+            ..new.links.clone()
         };
         (chain, published(other))
     };
@@ -1344,8 +1283,10 @@ fn a_client_walks_an_upgrade_only_with_its_approval_and_signed_release() {
 #[test]
 fn the_receiver_refuses_a_record_past_the_last_generation() {
     let f = fixture(Setup::default());
-    let station = station(&f);
-    let granted = f.grant(&request(&f, &station)).unwrap();
+    let vm = receiving(&f);
+    let station = vm.boot().unwrap();
+    let request = request(&f, &station);
+    let granted = f.grant(&request).unwrap();
     // The sender's report binds a record one past the limit of a chain.
     let mut record = Record::from_canonical_json(&granted.record).unwrap();
     record.generation = triton_attest::handoff::chain::MAX_RECORDS as u64 + 1;
@@ -1357,62 +1298,7 @@ fn the_receiver_refuses_a_record_past_the_last_generation() {
         }),
         ..granted.clone()
     };
-    not_accepted(&station, &accept_of(&f, &past), "past the last generation");
-    assert!(!station.accepted());
-    station.accept(&accept_of(&f, &granted)).unwrap();
-}
-
-#[test]
-fn a_slot_that_does_not_open_sets_no_generation() {
-    let f = fixture(Setup::default());
-    let (_, _, adopt) = moved(&f);
-    let me = f.disk.me.clone();
-    // Slot A is the older slot. Its header now names the highest generation and does not open.
-    {
-        let inner = f.disk.inner.lock().unwrap();
-        let sector = inner.0.slots.borrow()[0];
-        let blob = crate::header::decode(&sector).unwrap().unwrap().blob;
-        inner.0.slots.borrow_mut()[0] = crate::header::encode(u64::MAX, blob).unwrap();
-    }
-    // The transfer seal lands one generation after slot B, the slot that opens.
-    let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
-    assert_eq!(booted.origin, boot::Origin::Adopted);
-    assert_eq!((booted.slot, booted.generation), (Slot::A, 3));
-}
-
-/// The host can write any generation into a slot header. With no slot that opens, a value
-/// near the top would leave no generation for the commits after the adoption.
-#[test]
-fn a_planted_slot_generation_leaves_room_for_later_commits() {
-    let top = boot::UNSEALED_GENERATION_MAX;
-    for (planted, want) in [(u64::MAX - 1, 41), (top + 1, 41), (top, top + 1), (7, 41)] {
-        let f = fixture(Setup::default());
-        let (_, _, adopt) = moved(&f);
-        let me = f.disk.me.clone();
-        // Neither slot opens: the seal binds the generation that the header names.
-        {
-            let inner = f.disk.inner.lock().unwrap();
-            for (slot, generation) in [(0, planted), (1, 40)] {
-                let sector = inner.0.slots.borrow()[slot];
-                let blob = crate::header::decode(&sector).unwrap().unwrap().blob;
-                inner.0.slots.borrow_mut()[slot] = crate::header::encode(generation, blob).unwrap();
-            }
-        }
-        let booted = adopt_on(&f, &me, RELEASE, &adopt).unwrap();
-        assert_eq!(booted.origin, boot::Origin::Adopted);
-        assert_eq!(booted.generation, want, "planted {planted}");
-        // The next commit has a generation, and it takes the place of the other slot.
-        let inner = f.disk.inner.lock().unwrap();
-        let psp = FakePsp::new(CHIP_SECRET, &me);
-        let (slot, generation) = boot::commit(
-            &inner.0,
-            &psp,
-            &me,
-            &booted.state,
-            booted.slot,
-            booted.generation,
-        )
-        .unwrap();
-        assert_eq!((slot, generation), (booted.slot.other(), want + 1));
-    }
+    let accept = accept_of(&past, &request);
+    not_accepted(&vm, &station, &accept, "past the last generation");
+    station.accept(&accept_of(&granted, &request)).unwrap();
 }

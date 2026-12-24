@@ -1,39 +1,46 @@
-//! The handoff sender: it moves the identity to another attested KBS VM. It checks the
-//! receiver's evidence and, for another release, the successor entry and its approval. It raises
-//! the sealed grant counter, and only then seals the state to the receiver's key.
+//! The handoff sender: it moves the identity and its data to another attested KBS VM. It freezes
+//! the writes, streams the encrypted data, and checks the receiver's evidence and, for another
+//! release, the successor entry and its approval. It seals the grant before the grant leaves.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use p384::pkcs8::DecodePublicKey as _;
 use triton_attest::authority::Descriptor;
 use triton_attest::handoff::{
-    Offer, Record, RecordFrom, RecordTo, ReleaseTag, SEAL_INFO, SuccessorEntry, check_succession,
+    Offer, Record, RecordFrom, RecordTo, ReleaseTag, SEAL_INFO, SuccessorEntry, Void,
+    check_succession,
 };
 use triton_attest::predecessors::Predecessors;
 use triton_attest::{
     Allowlist, AllowlistEntry, Cpu, Expectations, GuestPolicy, Product, Report, Roots, Tcb, Vcek,
     verify_with_roots,
 };
-use triton_kbs_ipc::{Grant, NONCE_LEN};
+use triton_kbs_ipc::{Grant, NONCE_LEN, Phase, Status};
+use triton_kbs_sandbox::console;
 
+use crate::boot::NoChange;
 use crate::front::Bucket;
-use crate::seal::{Identity, State};
+use crate::seal::{Contents, Identity, Role, State};
 use crate::snp::ReportSource;
 use crate::{Error, Result};
 
-pub mod adopt;
+pub mod chain;
 pub mod hpke;
 pub mod receive;
+pub mod stream;
 
-/// The format version of the sealed payload: this byte, then [`State::encode`].
+use stream::Snapshot;
+
+/// The format version of the sealed payload: this byte, the key of the data, [`State::encode`].
 pub const PAYLOAD_VERSION: u8 = 1;
+/// The grant of this disk on the data area. The sender repeats these bytes to its receiver.
+pub const GRANT_FILE: &str = "grant.json";
 /// The nonces that wait for an offer. A new nonce beyond this count drops the oldest.
 pub const MAX_NONCES: usize = 64;
-/// The shortest time between two grants.
-pub const GRANT_INTERVAL: Duration = Duration::from_secs(120);
 
 /// The releases that may send the identity to this build, as [`Predecessors`] reads them.
 const PREDECESSORS_JSON: &str = include_str!("../../handoff/predecessors.json");
@@ -44,6 +51,8 @@ const PREDECESSORS_JSON: &str = include_str!("../../handoff/predecessors.json");
 pub struct Build {
     pub release: String,
     pub descriptor: Descriptor,
+    /// The authorities whose approvals this build checks in a chain.
+    pub known: Vec<Descriptor>,
     pub floors: Vec<(Product, Tcb)>,
     pub predecessors: Vec<[u8; 48]>,
 }
@@ -56,6 +65,7 @@ impl Build {
         Ok(Self {
             release: release.to_owned(),
             descriptor,
+            known: triton_attest::authority::known()?,
             floors: triton_attest::tcb::FLOORS.to_vec(),
             predecessors: Predecessors::parse(PREDECESSORS_JSON)?.measurements(),
         })
@@ -82,6 +92,7 @@ pub struct Me {
     pub chip_id: [u8; 64],
     pub genesis_id: String,
     pub genesis_hash: [u8; 64],
+    pub series: String,
     /// The lowest release that may hold this identity, from the sealed state.
     pub min_release: String,
 }
@@ -91,8 +102,7 @@ impl Me {
     pub fn from_report(
         reports: &dyn ReportSource,
         roots: &Roots,
-        genesis_id: &str,
-        genesis_hash: [u8; 64],
+        genesis: &triton_attest::GenesisRecord,
         min_release: &str,
     ) -> Result<Self> {
         let evidence = reports.report(&[0; 64])?;
@@ -104,60 +114,34 @@ impl Me {
         Ok(Self {
             identity: Identity::from_report(&evidence.report)?,
             chip_id: *report.chip_id(),
-            genesis_id: genesis_id.to_owned(),
-            genesis_hash,
+            genesis_id: genesis.doc.genesis_id.clone(),
+            genesis_hash: genesis.hash()?,
+            series: genesis.doc.series.clone(),
             min_release: min_release.to_owned(),
         })
     }
 }
 
-/// The identity and the chain position that a running instance holds in memory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Held {
-    pub genesis_id: String,
-    pub genesis_hash: [u8; 64],
-    pub generation: u64,
-    pub grants: u64,
-    pub head: [u8; 64],
-}
-
-impl Held {
-    /// Refuses a sealed state of another identity or at another chain position.
-    pub fn check(&self, state: &State) -> Result<()> {
-        if crate::keys::genesis_id(&state.tmk) != self.genesis_id {
-            return Err(Error::Handoff(
-                "the data disk header holds another identity than this instance".into(),
-            ));
-        }
-        let head = Chain::of(state, &self.genesis_hash).head;
-        if (state.generation, state.grants) != (self.generation, self.grants) || head != self.head {
-            return Err(Error::Handoff(format!(
-                "the data disk header holds generation {} with {} grants, and this instance \
-                 holds generation {} with {} grants",
-                state.generation, state.grants, self.generation, self.grants
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// The sealed state of this instance on its data disk.
+/// The sealed content of this instance on its data disk.
 pub trait Sealed: Send + Sync {
-    /// Unseals the state, adds one grant, seals the result and waits until it is durable.
-    /// Returns the state with the new count. A disk that holds another identity or position
-    /// than `held` is refused.
-    fn count_grant(&self, held: &Held) -> Result<State>;
-    /// Checks that the sealed state is `landed`, makes it durable and raises the seal floor to
-    /// it. An error means that the floor may still be below `landed`.
-    fn hold_landed(&self, landed: &Held) -> Result<()>;
+    /// Seals the role that `apply` makes of the sealed content. It returns once the new content
+    /// is durable. See [`crate::boot::change`].
+    fn change(
+        &self,
+        apply: &mut dyn FnMut(&Contents) -> Result<Role>,
+    ) -> std::result::Result<Contents, NoChange>;
+    /// The open data area.
+    fn dir(&self) -> &Path;
 }
 
-/// The sealed state in the header slots of `disk`, under the keys of `psp`.
+/// The header slots of `disk`, under the keys of `psp`.
 pub struct OnDisk<D, P> {
     pub disk: Arc<D>,
     pub psp: Arc<P>,
     pub me: Identity,
     pub min_tcb: Tcb,
+    /// Runs when a write failed and the sealed content is unknown. The key holder powers off.
+    pub on_unknown: fn(&Error),
 }
 
 impl<D, P> Sealed for OnDisk<D, P>
@@ -165,19 +149,36 @@ where
     D: crate::disk::Storage + Send + Sync,
     P: crate::snp::DerivedKeySource + Send + Sync,
 {
-    fn count_grant(&self, held: &Held) -> Result<State> {
-        crate::boot::count_grant(&*self.disk, &*self.psp, &self.me, &self.min_tcb, held)
+    fn change(
+        &self,
+        apply: &mut dyn FnMut(&Contents) -> Result<Role>,
+    ) -> std::result::Result<Contents, NoChange> {
+        let changed = crate::boot::change(&*self.disk, &*self.psp, &self.me, &self.min_tcb, apply);
+        if let Err(NoChange::Unknown(e)) = &changed {
+            (self.on_unknown)(e);
+        }
+        changed
     }
 
-    fn hold_landed(&self, landed: &Held) -> Result<()> {
-        crate::boot::hold_landed(&*self.disk, &*self.psp, &self.me, &self.min_tcb, landed)
+    fn dir(&self) -> &Path {
+        self.disk.state_dir()
     }
 }
 
-/// The chain position that the binding doc publishes. The sender raises `grants`.
+/// The services that write the data of the identity.
+pub trait Services: Send + Sync {
+    /// Stops every write. It returns once no write can reach the data. Reads go on.
+    fn freeze(&self) -> Result<()>;
+    /// Lets the writes go on.
+    fn thaw(&self);
+}
+
+/// The chain position that the binding doc publishes. The sender raises the two counts.
 #[derive(Debug)]
 pub struct Chain {
     pub generation: u64,
+    /// It rises at every sealed change. A leaf that names an older version is spent.
+    pub version: AtomicU64,
     pub grants: AtomicU64,
     /// The genesis hash at generation 0, then the hash of the last handoff record.
     pub head: [u8; 64],
@@ -188,6 +189,7 @@ impl Chain {
     pub fn of(state: &State, genesis_hash: &[u8; 64]) -> Self {
         Self {
             generation: state.generation,
+            version: AtomicU64::new(state.state_version),
             grants: AtomicU64::new(state.grants),
             head: if state.generation == 0 {
                 *genesis_hash
@@ -205,7 +207,7 @@ pub enum Refused {
     Busy,
     /// A check refuses the request. The state is unchanged.
     Denied(String),
-    /// The sender failed after its checks passed. The grant counter may have risen.
+    /// The sender failed after its checks passed.
     Failed(String),
 }
 
@@ -243,10 +245,60 @@ pub struct Granted {
     pub sealed: Vec<u8>,
 }
 
-struct Live {
-    nonces: VecDeque<[u8; NONCE_LEN]>,
-    nonce_budget: Bucket,
-    last_grant: Option<Instant>,
+/// [`Granted`] as the data area keeps it: each field in hex.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    record: String,
+    report: String,
+    sealed: String,
+    vcek: String,
+}
+
+impl Granted {
+    fn store(&self, dir: &Path) -> Result<()> {
+        let stored = Stored {
+            record: hex::encode(&self.record),
+            report: hex::encode(&self.report),
+            sealed: hex::encode(&self.sealed),
+            vcek: hex::encode(&self.vcek),
+        };
+        let json = serde_json::to_vec(&stored).map_err(|e| Error::Handoff(e.to_string()))?;
+        crate::boot::write_atomic(&dir.join(GRANT_FILE), &json, true)
+    }
+
+    fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join(GRANT_FILE);
+        let raw = std::fs::read(&path).map_err(|e| Error::Io(path.display().to_string(), e))?;
+        let bad = |e: String| Error::Handoff(format!("the stored grant: {e}"));
+        let stored: Stored = serde_json::from_slice(&raw).map_err(|e| bad(e.to_string()))?;
+        let bytes = |text: &str| hex::decode(text).map_err(|e| bad(e.to_string()));
+        Ok(Self {
+            record: bytes(&stored.record)?,
+            report: bytes(&stored.report)?,
+            vcek: bytes(&stored.vcek)?,
+            sealed: bytes(&stored.sealed)?,
+        })
+    }
+}
+
+/// Where the sender is in a handoff.
+enum Stage {
+    /// Writes go on.
+    Serving,
+    /// Writes are frozen and the data moves. A reboot of the VM ends this stage.
+    Frozen(Box<Snapshot>),
+    /// The disk is sealed as granted. Writes stay frozen, also after a reboot.
+    Granted {
+        granted: Granted,
+        record: Box<Record>,
+        accepted: bool,
+    },
+}
+
+struct Nonces {
+    waiting: VecDeque<[u8; NONCE_LEN]>,
+    budget: Bucket,
 }
 
 /// The sender of one instance.
@@ -255,12 +307,17 @@ pub struct Sender {
     me: Me,
     sealed: Arc<dyn Sealed>,
     reports: Arc<dyn ReportSource>,
+    services: Arc<dyn Services>,
     roots: Roots,
     chain: Arc<Chain>,
-    live: Mutex<Live>,
-    /// Held for the length of one grant.
-    granting: Mutex<()>,
+    nonces: Mutex<Nonces>,
+    /// Held for the length of one call.
+    stage: Mutex<Stage>,
+    /// A write failed, so the sealed content is unknown. This boot does nothing more.
+    unknown: AtomicBool,
 }
+
+type Answer<T> = std::result::Result<T, Refused>;
 
 /// What the receiver's evidence must show.
 struct Accept {
@@ -272,88 +329,225 @@ struct Accept {
     entry: String,
 }
 
+/// Checks a report: a genuine chip, its signature, a confidential VMPL 0 guest and zero
+/// HOST_DATA, and that it binds `report_data`.
+pub(crate) fn checked_report(
+    raw: &[u8],
+    vcek: &[u8],
+    report_data: &[u8; 64],
+    roots: &Roots,
+) -> Result<Report> {
+    let bad = |m: &str| Err(Error::Handoff(m.into()));
+    let report = Report::from_bytes(raw)?;
+    let vcek = Vcek::from_der(vcek)?;
+    let product = vcek.chain_to(roots)?;
+    report.verify_signature(&vcek)?;
+    report.check_matches_vcek(&vcek, product)?;
+    report.policy().check_confidential()?;
+    if report.vmpl() != 0 || report.host_data() != &[0; 32] {
+        return bad("the report is not a VMPL 0 report with zero HOST_DATA");
+    }
+    if report.report_data() != report_data {
+        return bad("the report does not bind its document");
+    }
+    Ok(report)
+}
+
+/// This VM's own report over `report_data`, checked before it leaves.
+pub(crate) fn own_report(
+    reports: &dyn ReportSource,
+    report_data: &[u8; 64],
+    roots: &Roots,
+) -> Result<crate::snp::Evidence> {
+    let evidence = reports.report(report_data)?;
+    checked_report(&evidence.report, &evidence.vcek, report_data, roots)?;
+    Ok(evidence)
+}
+
 impl Sender {
-    /// The sender of an instance that booted with `state` and the genesis `record`, and its
-    /// chain position for the binding doc.
+    /// The sender of an instance that booted with `role` and the genesis `record`, and its
+    /// chain position for the binding doc. A granted disk takes no write: the caller starts the
+    /// services frozen.
     pub fn start(
         build: Build,
-        state: &State,
+        role: &Role,
         record: &triton_attest::GenesisRecord,
         sealed: Arc<dyn Sealed>,
         reports: Arc<dyn ReportSource>,
+        services: Arc<dyn Services>,
         roots: Roots,
     ) -> Result<(Arc<Self>, Arc<Chain>)> {
-        let genesis_hash = record.hash()?;
-        let me = Me::from_report(
-            reports.as_ref(),
-            &roots,
-            &record.doc.genesis_id,
-            genesis_hash,
-            &state.min_release,
-        )?;
-        let chain = Arc::new(Chain::of(state, &genesis_hash));
-        let sender = Self::new(build, me, sealed, reports, roots, chain.clone());
-        Ok((Arc::new(sender), chain))
-    }
-
-    pub fn new(
-        build: Build,
-        me: Me,
-        sealed: Arc<dyn Sealed>,
-        reports: Arc<dyn ReportSource>,
-        roots: Roots,
-        chain: Arc<Chain>,
-    ) -> Self {
-        Self {
+        let (state, stage) = match role {
+            Role::Receiving(_) => {
+                return Err(Error::Handoff("a receiver holds no identity".into()));
+            }
+            Role::Holding(state) => {
+                // A grant whose seal never landed, or one that a void statement ended.
+                stream::remove(&sealed.dir().join(GRANT_FILE))?;
+                (state, Stage::Serving)
+            }
+            Role::Granted {
+                state,
+                record,
+                accepted,
+            } => {
+                let granted = Granted::load(sealed.dir())?;
+                let doc = Record::from_canonical_json(&granted.record)?;
+                if doc.hash()? != *record {
+                    return Err(Error::Handoff(
+                        "the stored grant is not the sealed grant".into(),
+                    ));
+                }
+                let stage = Stage::Granted {
+                    granted,
+                    record: Box::new(doc),
+                    accepted: *accepted,
+                };
+                (state, stage)
+            }
+        };
+        let me = Me::from_report(reports.as_ref(), &roots, record, &state.min_release)?;
+        let chain = Arc::new(Chain::of(state, &me.genesis_hash));
+        let sender = Self {
             build,
             me,
             sealed,
             reports,
+            services,
             roots,
-            chain,
-            live: Mutex::new(Live {
-                nonces: VecDeque::new(),
-                nonce_budget: Bucket::new(8, 1, Instant::now()),
-                last_grant: None,
+            chain: chain.clone(),
+            nonces: Mutex::new(Nonces {
+                waiting: VecDeque::new(),
+                budget: Bucket::new(8, 1, Instant::now()),
             }),
-            granting: Mutex::new(()),
+            stage: Mutex::new(stage),
+            unknown: AtomicBool::new(false),
+        };
+        Ok((Arc::new(sender), chain))
+    }
+
+    fn stage(&self) -> Answer<std::sync::MutexGuard<'_, Stage>> {
+        let stage = self.stage.try_lock().map_err(|_| Refused::Busy)?;
+        if self.unknown.load(Ordering::SeqCst) {
+            return Err(failed("a write failed; this VM must start again"));
+        }
+        Ok(stage)
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.sealed.dir().to_owned()
+    }
+
+    /// Where this sender is. The size of the data is that of a snapshot made now.
+    pub fn status(&self) -> Answer<Status> {
+        let stage = self.stage()?;
+        let status = |phase| Status {
+            phase,
+            ..Status::default()
+        };
+        Ok(match &*stage {
+            Stage::Serving => Status {
+                bytes: stream::room(&self.dir()).map_err(failed)?,
+                ..status(Phase::Serving)
+            },
+            Stage::Frozen(snapshot) => Status {
+                snapshot: snapshot.id,
+                pieces: snapshot.pieces(),
+                bytes: snapshot.room,
+                ..status(Phase::Frozen)
+            },
+            Stage::Granted {
+                granted, accepted, ..
+            } => Status {
+                record: granted.record.clone(),
+                ..status(if *accepted {
+                    Phase::Accepted
+                } else {
+                    Phase::Granted
+                })
+            },
+        })
+    }
+
+    /// Stops the writes and makes the snapshot. A sender that is frozen keeps its snapshot.
+    pub fn freeze(&self) -> Answer<()> {
+        let mut stage = self.stage()?;
+        match *stage {
+            Stage::Frozen(_) => return Ok(()),
+            Stage::Serving => {}
+            _ => return denied("this disk gave the identity away"),
+        }
+        let frozen = self
+            .services
+            .freeze()
+            .and_then(|()| Snapshot::new(self.sealed.dir()));
+        match frozen {
+            Ok(snapshot) => {
+                *stage = Stage::Frozen(Box::new(snapshot));
+                Ok(())
+            }
+            Err(e) => {
+                self.services.thaw();
+                Err(failed(e))
+            }
+        }
+    }
+
+    /// Drops the snapshot and lets the writes go on. It needs that no grant left.
+    pub fn abort(&self) -> Answer<()> {
+        let mut stage = self.stage()?;
+        match *stage {
+            Stage::Serving => Ok(()),
+            Stage::Frozen(_) => {
+                *stage = Stage::Serving;
+                self.services.thaw();
+                Ok(())
+            }
+            _ => denied("this disk gave the identity away"),
+        }
+    }
+
+    /// Piece `index` of the frozen data `snapshot`.
+    pub fn piece(&self, snapshot: &[u8; 16], index: u64) -> Answer<Vec<u8>> {
+        match &mut *self.stage()? {
+            Stage::Frozen(data) if data.id == *snapshot => data.piece(index).map_err(deny),
+            _ => denied("this sender has no such snapshot"),
         }
     }
 
     /// A new nonce for one offer. It lives in memory and one grant request uses it up.
-    pub fn nonce(&self, now: Instant) -> std::result::Result<[u8; NONCE_LEN], Refused> {
+    pub fn nonce(&self, now: Instant) -> Answer<[u8; NONCE_LEN]> {
         use rand_core::RngCore as _;
-        let mut live = self.live.lock().map_err(failed)?;
-        if !live.nonce_budget.take(now) {
+        let mut nonces = self.nonces.lock().map_err(failed)?;
+        if !nonces.budget.take(now) {
             return Err(Refused::Busy);
         }
         let mut nonce = [0u8; NONCE_LEN];
         rand_core::OsRng
             .try_fill_bytes(&mut nonce)
             .map_err(failed)?;
-        if live.nonces.len() == MAX_NONCES {
-            live.nonces.pop_front();
+        if nonces.waiting.len() == MAX_NONCES {
+            nonces.waiting.pop_front();
         }
-        live.nonces.push_back(nonce);
+        nonces.waiting.push_back(nonce);
         Ok(nonce)
     }
 
     /// Takes `nonce` out of the waiting set. False when the sender never gave it or it is used.
     fn take_nonce(&self, nonce: &[u8; NONCE_LEN]) -> bool {
-        let Ok(mut live) = self.live.lock() else {
+        let Ok(mut nonces) = self.nonces.lock() else {
             return false;
         };
-        match live.nonces.iter().position(|n| n == nonce) {
-            Some(at) => live.nonces.remove(at).is_some(),
+        match nonces.waiting.iter().position(|n| n == nonce) {
+            Some(at) => nonces.waiting.remove(at).is_some(),
             None => false,
         }
     }
 
-    /// Checks a grant request at `now` and, if every check passes, counts and seals the grant.
-    pub fn grant(&self, request: &Grant, now: Instant) -> std::result::Result<Granted, Refused> {
-        let Ok(_one) = self.granting.try_lock() else {
-            return Err(Refused::Busy);
-        };
+    /// Checks a grant request and, if every check passes, seals this disk as granted and gives
+    /// the grant. A granted disk repeats its one grant to the same receiver.
+    pub fn grant(&self, request: &Grant) -> Answer<Granted> {
+        let mut stage = self.stage()?;
         // A chain holds one record per generation, up to its limit.
         if self.chain.generation >= triton_attest::handoff::chain::MAX_RECORDS as u64 {
             return denied("this identity is at the last generation of a chain");
@@ -386,53 +580,182 @@ impl Sender {
             ));
         }
         let to = self.check_evidence(request, &offer, &accept)?;
+        let snapshot = match &*stage {
+            Stage::Granted {
+                granted, record, ..
+            } => {
+                if record.to != to || record.data != offer.data || record.entry != accept.entry {
+                    return denied("this disk gave the identity to another receiver");
+                }
+                return Ok(granted.clone());
+            }
+            Stage::Frozen(snapshot) => snapshot,
+            _ => return denied("no data was sent"),
+        };
+        // The receiver has all of the frozen data, as this sender read it.
+        if snapshot.digest().as_ref() != Some(&offer.data) {
+            return denied("the receiver does not hold the data of this sender");
+        }
+        let mut made = None;
+        self.change(&mut |contents| {
+            let Role::Holding(state) = &contents.role else {
+                return Err(Error::Handoff("the disk does not hold the identity".into()));
+            };
+            let state = State {
+                grants: next(state.grants)?,
+                state_version: next(state.state_version)?,
+                ..state.clone()
+            };
+            let to = to.clone();
+            let (record, granted) = self.make_grant(
+                &state,
+                to,
+                &offer.data,
+                &accept,
+                &receiver_key,
+                snapshot.key(),
+            )?;
+            granted.store(self.sealed.dir())?;
+            let hash = record.hash()?;
+            made = Some((record, granted));
+            Ok(Role::Granted {
+                state,
+                record: hash,
+                accepted: false,
+            })
+        })?;
+        let Some((record, granted)) = made else {
+            return Err(failed("no grant"));
+        };
+        *stage = Stage::Granted {
+            granted: granted.clone(),
+            record: Box::new(record),
+            accepted: false,
+        };
+        Ok(granted)
+    }
 
+    /// Seals a new role over the position that this instance publishes, and publishes the new one.
+    /// The sealed content must be at that position: a header that moved gets no change.
+    fn change(&self, apply: &mut dyn FnMut(&Contents) -> Result<Role>) -> Answer<()> {
+        let changed = self.sealed.change(&mut |contents| {
+            self.check_position(contents)?;
+            apply(contents)
+        });
+        match changed {
+            Ok(contents) => {
+                if let Some(state) = contents.state() {
+                    self.chain.grants.store(state.grants, Ordering::SeqCst);
+                    self.chain
+                        .version
+                        .store(state.state_version, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            Err(NoChange::Refused(e)) => Err(failed(e)),
+            Err(NoChange::Unknown(e)) => {
+                self.unknown.store(true, Ordering::SeqCst);
+                Err(failed(e))
+            }
+        }
+    }
+
+    fn check_position(&self, contents: &Contents) -> Result<()> {
+        let bad = |m: String| Err(Error::Handoff(m));
+        let Some(state) = contents.state() else {
+            return bad("the data disk header holds no identity".into());
+        };
+        if crate::keys::genesis_id(&state.tmk) != self.me.genesis_id {
+            return bad("the data disk header holds another identity than this instance".into());
+        }
+        let version = self.version();
+        if state.generation != self.chain.generation
+            || state.state_version != version
+            || Chain::of(state, &self.me.genesis_hash).head != self.chain.head
         {
-            let mut live = self.live.lock().map_err(failed)?;
-            if live
-                .last_grant
-                .is_some_and(|last| now.saturating_duration_since(last) < GRANT_INTERVAL)
-            {
-                return Err(Refused::Busy);
-            }
-            live.last_grant = Some(now);
+            return bad(format!(
+                "the data disk header holds generation {} version {}, and this instance holds \
+                 generation {} version {version}",
+                state.generation, state.state_version, self.chain.generation
+            ));
         }
-        // Counter first: the sealed count rises before any ciphertext exists.
-        let held = Held {
-            genesis_id: self.me.genesis_id.clone(),
-            genesis_hash: self.me.genesis_hash,
-            generation: self.chain.generation,
-            grants: self.chain.grants.load(Ordering::SeqCst),
-            head: self.chain.head,
-        };
-        let state = match self.sealed.count_grant(&held) {
-            Ok(state) => state,
-            Err(e) => {
-                self.adopt_landed_count(held);
-                return Err(failed(e));
-            }
-        };
-        self.chain.grants.store(state.grants, Ordering::SeqCst);
-        self.seal_grant(state, to, &accept, &receiver_key)
-            .map_err(failed)
+        Ok(())
     }
 
-    /// A slot write may land and still report a failure. If the header now holds this identity
-    /// at one more grant and the seal floor holds that count, the sender names it.
-    fn adopt_landed_count(&self, held: Held) {
-        let Some(grants) = held.grants.checked_add(1) else {
-            return;
-        };
-        let landed = Held { grants, ..held };
-        // The floor first: no later boot of this disk may open a state below a named count.
-        if self.sealed.hold_landed(&landed).is_ok() {
-            self.chain.grants.store(grants, Ordering::SeqCst);
-        }
+    /// The state version that the binding doc of a new leaf names.
+    pub fn version(&self) -> u64 {
+        self.chain.version.load(Ordering::SeqCst)
     }
 
-    /// The grant count that the binding doc of a new leaf names.
-    pub fn grants(&self) -> u64 {
-        self.chain.grants.load(Ordering::SeqCst)
+    /// Takes the receiver's acceptance report. After it no void statement ends the grant.
+    pub fn settle(&self, report: &[u8], vcek: &[u8]) -> Answer<()> {
+        let mut stage = self.stage()?;
+        let Stage::Granted {
+            record, accepted, ..
+        } = &*stage
+        else {
+            return denied("this disk holds the identity");
+        };
+        if *accepted {
+            return Ok(());
+        }
+        let data = record.accept_report_data().map_err(failed)?;
+        let report = checked_report(report, vcek, &data, &self.roots).map_err(deny)?;
+        if hex::encode(report.measurement()) != record.to.measurement
+            || hex::encode(report.chip_id()) != record.to.chip_id
+        {
+            return denied("the report is of another VM than the receiver");
+        }
+        self.change(&mut |contents| match &contents.role {
+            Role::Granted { state, record, .. } => Ok(Role::Granted {
+                state: raised(state)?,
+                record: *record,
+                accepted: true,
+            }),
+            _ => Err(Error::Handoff("the disk is not sealed as granted".into())),
+        })?;
+        if let Stage::Granted { accepted, .. } = &mut *stage {
+            *accepted = true;
+        }
+        console!("triton-kbs-keyd: handoff: the receiver holds the identity");
+        Ok(())
+    }
+
+    /// Ends a grant whose receiver is lost for good. The approval key signs a statement that
+    /// names this grant. The grant count stays, so the statement fits no other grant.
+    pub fn void(&self, statement: &[u8], signature: &[u8]) -> Answer<()> {
+        let mut stage = self.stage()?;
+        let Stage::Granted {
+            record, accepted, ..
+        } = &*stage
+        else {
+            return denied("this disk holds the identity");
+        };
+        if *accepted {
+            return denied("the receiver holds the identity");
+        }
+        let Some(key) = self.build.descriptor.approval_key().map_err(deny)? else {
+            return denied("this build has no approval key");
+        };
+        let void = Void::from_canonical_json(statement).map_err(deny)?;
+        if void != Void::of(record, &self.me.genesis_id, &self.me.series).map_err(failed)? {
+            return denied("the statement names another grant");
+        }
+        void.verify(&key.key().map_err(deny)?, signature)
+            .map_err(deny)?;
+        self.change(&mut |contents| match &contents.role {
+            Role::Granted { state, .. } => Ok(Role::Holding(raised(state)?)),
+            _ => Err(Error::Handoff("the disk is not sealed as granted".into())),
+        })?;
+        *stage = Stage::Serving;
+        self.services.thaw();
+        console!(
+            "triton-kbs-keyd: handoff: void: {}",
+            String::from_utf8_lossy(statement)
+        );
+        // The next boot removes the file when this fails. The seal alone decides.
+        let _ = stream::remove(&self.sealed.dir().join(GRANT_FILE));
+        Ok(())
     }
 
     /// What a receiver must show under the entry of `request`: the MEASUREMENT and the policy
@@ -529,25 +852,21 @@ impl Sender {
         })
     }
 
-    /// Builds the record for the counted `state`, gets the report over it and seals the payload.
-    fn seal_grant(
+    /// Builds the record for `state`, which counts this grant, gets the report over it and seals
+    /// the payload.
+    fn make_grant(
         &self,
-        state: State,
+        state: &State,
         to: RecordTo,
+        data: &str,
         accept: &Accept,
         receiver: &p384::PublicKey,
-    ) -> Result<Granted> {
-        let generation = state
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| Error::Handoff("generation overflow".into()))?;
-        let parent = if state.generation == 0 {
-            self.me.genesis_hash
-        } else {
-            state.chain_head
-        };
+        data_key: &[u8; 32],
+    ) -> Result<(Record, Granted)> {
+        let generation = next(state.generation)?;
         let record = Record {
             ca_epoch: state.ca_epoch,
+            data: data.to_owned(),
             entry: accept.entry.clone(),
             from: RecordFrom {
                 chip_id: hex::encode(self.me.chip_id),
@@ -557,38 +876,50 @@ impl Sender {
             generation,
             genesis: hex::encode(self.me.genesis_hash),
             grants: state.grants,
-            parent: hex::encode(parent),
+            parent: hex::encode(self.chain.head),
             to,
             v: triton_attest::handoff::VERSION,
         };
-        let record_json = record.canonical_json()?;
         let record_hash = record.hash()?;
-        let report_data = record.grant_report_data()?;
-        let evidence = self.reports.report(&report_data)?;
-        // Check our own evidence before it leaves: VCEK chain, signature and REPORT_DATA.
-        let report = Report::from_bytes(&evidence.report)?;
-        let vcek = Vcek::from_der(&evidence.vcek)?;
-        vcek.chain_to(&self.roots)?;
-        report.verify_signature(&vcek)?;
-        if report.report_data() != &report_data {
-            return Err(Error::Handoff("the report does not bind the record".into()));
-        }
-        let next = State {
+        let evidence = own_report(
+            self.reports.as_ref(),
+            &record.grant_report_data()?,
+            &self.roots,
+        )?;
+        let moved = State {
             generation,
             chain_head: record_hash,
-            ..state
+            ..state.clone()
         };
-        let mut payload = zeroize::Zeroizing::new(vec![PAYLOAD_VERSION]);
-        payload.extend_from_slice(&next.encode()?);
+        // The capacity covers the payload, so no copy of a secret stays behind.
+        let mut payload = zeroize::Zeroizing::new(Vec::with_capacity(512));
+        payload.push(PAYLOAD_VERSION);
+        payload.extend_from_slice(data_key);
+        payload.extend_from_slice(&moved.encode()?);
         let info = [SEAL_INFO, &record_hash].concat();
         let sealed = hpke::seal(receiver, &info, &record_hash, &payload)?;
-        Ok(Granted {
-            record: record_json,
+        let granted = Granted {
+            record: record.canonical_json()?,
             report: evidence.report,
             vcek: evidence.vcek,
             sealed,
-        })
+        };
+        Ok((record, granted))
     }
+}
+
+fn next(count: u64) -> Result<u64> {
+    count
+        .checked_add(1)
+        .ok_or_else(|| Error::Handoff("counter overflow".into()))
+}
+
+/// `state` at the next state version.
+fn raised(state: &State) -> Result<State> {
+    Ok(State {
+        state_version: next(state.state_version)?,
+        ..state.clone()
+    })
 }
 
 #[cfg(test)]

@@ -37,12 +37,7 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     let mode = triton_kbs_keyd::boot::BootMode::read()?;
     // Host input: a label for genesis, and a guard on every other boot.
     let series = triton_kbs_keyd::boot::read_series()?;
-    let receive = mode == triton_kbs_keyd::boot::BootMode::Receive;
-    if receive {
-        console!("triton-kbs-keyd: boot mode receive: the data disk stays closed");
-    } else {
-        mounts::wait_for(device, &mounts::System)?;
-    }
+    mounts::wait_for(device, &mounts::System)?;
     let n = &config::GUEST_NET;
     net::configure(n)?;
     console!(
@@ -56,9 +51,6 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
 
     if cfg!(feature = "insecure-test-boot") {
         return test_boot(runtime, disk, services, mode, series);
-    }
-    if receive {
-        return receive_mode(runtime, services, series);
     }
     serve(runtime, disk, services, mode, series)
 }
@@ -99,48 +91,6 @@ fn diag() -> triton_kbs_keyd::Result<std::convert::Infallible> {
     ))
 }
 
-/// Receive mode: this VM holds no identity. It checks one grant, seals it and powers off.
-#[cfg(target_os = "linux")]
-fn receive_mode(
-    runtime: &tokio::runtime::Runtime,
-    services: Vec<triton_kbs_keyd::supervise::Service>,
-    series: Option<String>,
-) -> triton_kbs_keyd::Result<std::convert::Infallible> {
-    use std::sync::Arc;
-
-    use triton_kbs_keyd::endorse::{self, Endorsed};
-    use triton_kbs_keyd::handoff::{self, receive};
-    use triton_kbs_keyd::sev_guest::SevGuest;
-    use triton_kbs_keyd::{config, confine};
-
-    let names = config::receive_names()?;
-    let guest = Arc::new(SevGuest::open()?);
-    let roots = triton_attest::Roots::pinned()?;
-    let reports = Arc::new(Endorsed::new(guest.clone(), &roots, &|| {
-        endorse::read_fw_cfg(endorse::FW_CFG_CERTS)
-    })?);
-    console!(
-        "triton-kbs-keyd: VCEK from {}: {} chip {} tcb {}",
-        reports.source,
-        reports.product(),
-        hex::encode(reports.vcek().hw_id()),
-        reports.vcek().tcb()
-    );
-    let station = receive::Station::start(
-        handoff::Build::compiled(config::RELEASE)?,
-        guest,
-        reports,
-        roots,
-    )?
-    .for_series(series);
-    let locked = confine::lock_devices(std::path::Path::new("/dev"))?;
-    console!(
-        "triton-kbs-keyd: locked {} device nodes for root alone",
-        locked.len()
-    );
-    Err(receive::serve(runtime, services, station, &names))
-}
-
 #[cfg(target_os = "linux")]
 fn serve(
     runtime: &tokio::runtime::Runtime,
@@ -151,13 +101,14 @@ fn serve(
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     use std::sync::Arc;
 
-    use triton_kbs_keyd::boot::{self, Origin};
+    use triton_kbs_keyd::boot::{self, Blank, BootMode, Header, Origin};
     use triton_kbs_keyd::disk::Storage as _;
     use triton_kbs_keyd::endorse::{self, Endorsed};
+    use triton_kbs_keyd::seal::Role;
     use triton_kbs_keyd::sev_guest::SevGuest;
     use triton_kbs_keyd::{
-        Error, admin, config, confine, front, handoff, keys, mounts, ratls, sandbox, supervise,
-        token, trustee,
+        Error, admin, config, confine, fatal, front, handoff, keys, mounts, ratls, sandbox,
+        supervise, token, trustee,
     };
 
     // A header that is neither blank nor holds a parseable sealed slot powers off here,
@@ -192,45 +143,54 @@ fn serve(
     let me = boot::identity(reports.as_ref())?;
     // The product comes from the VCEK that chains to a pinned ASK.
     let min_tcb = config::min_seal_tcb(reports.product(), me.cpu);
-    // Host input: the transfer seal of a receiver and its chain. Only this chip and build open it.
-    let adopt = handoff::adopt::read()?;
-    let booted = match (&header, &adopt) {
-        (boot::Header::Blank, None) => {
-            boot::check_genesis_tag(config::RELEASE, mode == boot::BootMode::GenesisPrerelease)?;
-            boot::start(
-                disk.as_ref(),
-                &header,
-                guest.as_ref(),
-                &me,
-                config::RELEASE,
-                &min_tcb,
-                series.as_deref(),
-            )
-        }
-        (_, None) => boot::start(
-            disk.as_ref(),
-            &header,
-            guest.as_ref(),
-            &me,
-            config::RELEASE,
-            &min_tcb,
-            series.as_deref(),
-        ),
-        (_, Some(adopt)) => boot::start_adopting(
-            disk.as_ref(),
-            &header,
-            guest.as_ref(),
-            &me,
-            config::RELEASE,
-            &min_tcb,
-            adopt,
-            &roots,
-            &triton_attest::authority::known()?,
-            series.as_deref(),
-        ),
+    if matches!(header, Header::Blank) && mode != BootMode::Receive {
+        boot::check_genesis_tag(config::RELEASE, mode == BootMode::GenesisPrerelease)?;
+    }
+    let blank = match mode {
+        BootMode::Receive => Blank::Receive,
+        BootMode::Serve | BootMode::GenesisPrerelease => Blank::Genesis(series.as_deref()),
     };
-    let boot::Booted { state, origin, .. } = booted?;
-    console!("triton-kbs-keyd: {} TMK: {origin:?}", config::RELEASE);
+    let boot::Booted {
+        contents, origin, ..
+    } = boot::start(
+        disk.as_ref(),
+        &header,
+        guest.as_ref(),
+        &me,
+        config::RELEASE,
+        &min_tcb,
+        blank,
+    )?;
+    console!(
+        "triton-kbs-keyd: {} {contents:?}: {origin:?}",
+        config::RELEASE
+    );
+    let build = handoff::Build::compiled(config::RELEASE)?;
+    // Each sealed change unseals the contents again. No part of the key holder keeps a copy of TMK.
+    let sealed = Arc::new(handoff::OnDisk {
+        disk: disk.clone(),
+        psp: guest.clone(),
+        me,
+        min_tcb,
+        on_unknown: |e| fatal::power_off(e),
+    });
+    let role = contents.role;
+    let state = match &role {
+        Role::Receiving(key) => {
+            let station = handoff::receive::Station::start(
+                build,
+                key.clone(),
+                sealed,
+                reports,
+                roots,
+                series,
+            )?;
+            confine::lock_dev(mounts::data_device(config::DATA_DEVICE)?)?;
+            let names = config::receive_names()?;
+            return Err(handoff::receive::serve(runtime, services, station, &names));
+        }
+        Role::Holding(state) | Role::Granted { state, .. } => state,
+    };
 
     let dir = disk.state_dir();
     if origin == Origin::Genesis {
@@ -253,40 +213,37 @@ fn serve(
     let services = supervise::name_audience(services, names.audience()?);
     console!("triton-kbs-keyd: genesis {}", hex::encode(record.hash()?));
     console!("triton-kbs-keyd: series {}", record.doc.series);
-    let chain_doc = handoff::adopt::load_chain(
+    let chain_doc = handoff::chain::load_chain(
         dir,
         &record.hash()?,
-        &state,
-        adopt.as_ref().map(|a| &a.chain),
+        state,
         &roots,
-        &handoff::adopt::Approvers::of(&record.doc)?,
+        &handoff::chain::Approvers::of(&record.doc, &build),
     )?;
+    if matches!(role, Role::Holding(_)) {
+        // What an accepted handoff left behind.
+        handoff::stream::clear(dir)?;
+    }
     console!(
         "triton-kbs-keyd: generation {} with {} grants",
         state.generation,
         state.grants
     );
     let keys = keys::DerivedKeys::derive(&state.tmk, state.ca_epoch);
-    // The sender unseals the state again for each grant. It keeps no copy of TMK.
-    let sealed = Arc::new(handoff::OnDisk {
-        disk: disk.clone(),
-        psp: guest.clone(),
-        me,
-        min_tcb,
-    });
+    // A disk that gave the identity away serves reads and takes no write.
+    let switch = supervise::Switch::new(&services, matches!(role, Role::Granted { .. }));
     let (sender, chain) = handoff::Sender::start(
-        handoff::Build::compiled(config::RELEASE)?,
-        &state,
+        build,
+        &role,
         &record,
         sealed,
         reports.clone(),
+        switch.clone(),
         roots.clone(),
     )?;
+    let state_version = state.state_version;
     // Nothing below needs TMK. Dropping the Zeroizing copy wipes it.
-    let triton_kbs_keyd::seal::State {
-        tmk, state_version, ..
-    } = state;
-    drop(tmk);
+    drop(role);
     let issuer = ratls::Issuer::new(
         &keys,
         state_version,
@@ -329,7 +286,7 @@ fn serve(
     // The network is up and the listeners are bound. This thread needs no network call again.
     sandbox::enter_thread().map_err(|e| Error::Io("seccomp".into(), e))?;
     console!("triton-kbs-keyd: the key holder makes no network call from here on");
-    Err(runtime.block_on(supervise::run_all(services)))
+    Err(runtime.block_on(supervise::run_all(services, switch)))
 }
 
 #[cfg(target_os = "linux")]

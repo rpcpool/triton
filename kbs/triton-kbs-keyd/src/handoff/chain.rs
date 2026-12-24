@@ -1,36 +1,18 @@
-//! Adoption: the first boot of a receiver on the data disk. The host passes the adoption file
-//! with the transfer seal and the chain over fw_cfg. The seal opens on this chip under this
-//! build alone.
+//! The handoff chain of an instance on its data area, and the checks that this build makes on it.
 
 use std::io::Read as _;
 use std::path::Path;
-use triton_kbs_sandbox::console;
 
 use triton_attest::Roots;
 use triton_attest::authority::Descriptor;
 use triton_attest::handoff::SuccessorEntry;
-pub use triton_attest::handoff::adopt::Adopt;
-use triton_attest::handoff::adopt::{MAX_LEN, MAX_SEAL};
 use triton_attest::handoff::chain::{Chain, Link, MAX_CHAIN_LEN};
 
 use crate::seal::State;
 use crate::{Error, Result};
 
-/// The fw_cfg file with the transfer seal and the chain.
-pub const FW_CFG_ADOPT: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/adopt-seal/raw";
 /// The chain of this instance on the data area. The chain route serves it.
 pub const CHAIN_FILE: &str = "chain.json";
-/// The chain of an adoption whose slot write is not yet durable.
-pub const STAGED_CHAIN_FILE: &str = "chain.next.json";
-/// A header slot must hold every transfer seal.
-const _: () = assert!(MAX_SEAL == crate::header::MAX_BLOB);
-
-/// Reads the adoption file that the host passed, if any.
-pub fn read() -> Result<Option<Adopt>> {
-    crate::endorse::read_fw_cfg_bounded(FW_CFG_ADOPT, MAX_LEN)?
-        .map(|raw| Ok(Adopt::parse(&raw)?))
-        .transpose()
-}
 
 fn bad<T>(m: impl Into<String>) -> Result<T> {
     Err(Error::Handoff(m.into()))
@@ -45,11 +27,11 @@ pub struct Approvers {
 
 impl Approvers {
     /// The approvers of the series of `doc` for this build.
-    pub fn of(doc: &triton_attest::GenesisDoc) -> Result<Self> {
-        Ok(Self {
+    pub fn of(doc: &triton_attest::GenesisDoc, build: &super::Build) -> Self {
+        Self {
             genesis: doc.handoff_authority.clone(),
-            known: triton_attest::authority::known()?,
-        })
+            known: build.known.clone(),
+        }
     }
 
     /// Checks the approval of the entry in `link` under the authority `authority`.
@@ -115,20 +97,15 @@ pub fn store_chain(dir: &Path, chain: &Chain) -> Result<()> {
     crate::boot::write_atomic(&dir.join(CHAIN_FILE), &chain.to_json()?, true)
 }
 
-/// Writes the checked chain of an adoption beside the stored chain, before the slot write.
-pub fn stage_chain(dir: &Path, chain: &Chain) -> Result<()> {
-    crate::boot::write_atomic(&dir.join(STAGED_CHAIN_FILE), &chain.to_json()?, true)
-}
-
-/// Makes the staged chain the stored chain, after the slot is durable.
-pub fn promote_chain(dir: &Path, chain: &Chain) -> Result<()> {
-    store_chain(dir, chain)?;
-    let _ = std::fs::remove_file(dir.join(STAGED_CHAIN_FILE));
-    Ok(())
-}
-
-fn read_chain(dir: &Path, file: &str) -> Result<Chain> {
-    let path = dir.join(file);
+/// Reads the stored chain. Without the file it is the empty chain from `genesis_hash`.
+pub fn read_chain(dir: &Path, genesis_hash: &[u8; 64]) -> Result<Chain> {
+    let path = dir.join(CHAIN_FILE);
+    if !crate::boot::exists(&path)? {
+        return Ok(Chain {
+            genesis: *genesis_hash,
+            records: Vec::new(),
+        });
+    }
     let mut raw = Vec::new();
     std::fs::File::open(&path)
         .and_then(|f| f.take(MAX_CHAIN_LEN as u64 + 1).read_to_end(&mut raw))
@@ -136,44 +113,14 @@ fn read_chain(dir: &Path, file: &str) -> Result<Chain> {
     Ok(Chain::from_json(&raw)?)
 }
 
-/// The chain of an instance with `state`. Generation 0 has the empty chain. A later
-/// generation reads the data area, and takes the chain of `offered` when that copy is unusable.
+/// The checked chain of an instance with `state`.
 pub fn load_chain(
     dir: &Path,
     genesis_hash: &[u8; 64],
     state: &State,
-    offered: Option<&Chain>,
     roots: &Roots,
     approvers: &Approvers,
 ) -> Result<Chain> {
-    if state.generation == 0 {
-        return Ok(Chain {
-            genesis: *genesis_hash,
-            records: Vec::new(),
-        });
-    }
-    let fits = |file| {
-        read_chain(dir, file).and_then(|c| check_chain(&c, genesis_hash, state, roots, approvers))
-    };
-    let why = match fits(CHAIN_FILE) {
-        Ok(chain) => return Ok(chain),
-        Err(why) => why,
-    };
-    // An adoption that stopped after its slot write left the chain of that slot staged.
-    if let Ok(chain) = fits(STAGED_CHAIN_FILE) {
-        promote_chain(dir, &chain)?;
-        console!("triton-kbs-keyd: took the staged chain of the adoption ({why})");
-        return Ok(chain);
-    }
-    let Some(offered) = offered else {
-        return bad(format!(
-            "generation {} has no usable chain on the data area ({why}); start with the \
-             adoption file again",
-            state.generation
-        ));
-    };
-    let chain = check_chain(offered, genesis_hash, state, roots, approvers)?;
-    store_chain(dir, &chain)?;
-    console!("triton-kbs-keyd: restored the chain from the adoption file ({why})");
-    Ok(chain)
+    let chain = read_chain(dir, genesis_hash)?;
+    check_chain(&chain, genesis_hash, state, roots, approvers)
 }

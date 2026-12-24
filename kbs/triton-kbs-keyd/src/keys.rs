@@ -13,12 +13,15 @@ use crate::{Error, Result};
 /// The HKDF salt for every key derived from TMK.
 const SALT: &[u8] = b"triton-kbs/v1 tmk";
 
-/// A fresh random 256-bit TMK from the kernel RNG. It fails, and never waits, if the RNG is
-/// not seeded yet.
-pub fn generate_tmk() -> Result<Zeroizing<[u8; 32]>> {
-    let mut tmk = Zeroizing::new([0u8; 32]);
-    fill_seeded(tmk.as_mut())?;
-    Ok(tmk)
+/// The HKDF salt for the data area key of one disk.
+const DISK_SALT: &[u8] = b"triton-kbs/v1 disk";
+
+/// A fresh random 256-bit secret from the kernel RNG: a TMK or a disk secret. It fails, and
+/// never waits, if the RNG is not seeded yet.
+pub fn generate_secret() -> Result<Zeroizing<[u8; 32]>> {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    fill_seeded(secret.as_mut())?;
+    Ok(secret)
 }
 
 #[cfg(target_os = "linux")]
@@ -42,7 +45,7 @@ fn fill_seeded(buf: &mut [u8]) -> Result<()> {
 fn fill_seeded(buf: &mut [u8]) -> Result<()> {
     OsRng
         .try_fill_bytes(buf)
-        .map_err(|e| Error::Genesis(format!("random TMK: {e}")))
+        .map_err(|e| Error::Genesis(format!("random secret: {e}")))
 }
 
 /// The genesis ID: 16 bytes from HKDF over TMK, as lowercase hex. A TMK always gives the same ID.
@@ -57,11 +60,11 @@ pub fn genesis_id(tmk: &[u8; 32]) -> String {
 /// The data disk key length: 64 bytes for AES-256-XTS, then 32 bytes for HMAC-SHA256.
 pub const DISK_KEY_LEN: usize = 96;
 
-/// The data disk key. It does not depend on the CA epoch, so a CA rotation keeps the disk.
-pub fn disk_key(tmk: &[u8; 32]) -> Zeroizing<[u8; DISK_KEY_LEN]> {
+/// The data area key of the disk with the random secret `secret`. No other disk has it.
+pub fn disk_key(secret: &[u8; 32]) -> Zeroizing<[u8; DISK_KEY_LEN]> {
     let mut key = Zeroizing::new([0u8; DISK_KEY_LEN]);
-    Hkdf::<Sha256>::new(Some(SALT), tmk)
-        .expand(b"disk xts-aes-256+hmac-sha256 v1", key.as_mut())
+    Hkdf::<Sha256>::new(Some(DISK_SALT), secret)
+        .expand(b"xts-aes-256+hmac-sha256", key.as_mut())
         .expect("96 bytes is a valid HKDF length");
     key
 }
@@ -178,23 +181,20 @@ mod tests {
 
     #[test]
     fn disk_key_is_deterministic_and_separated() {
-        let tmk = [7u8; 32];
-        let disk = disk_key(&tmk);
-        assert_eq!(*disk, *disk_key(&tmk));
+        let secret = [7u8; 32];
+        let disk = disk_key(&secret);
+        assert_eq!(*disk, *disk_key(&secret));
         assert_ne!(*disk, *disk_key(&[8u8; 32]));
-        let keys = DerivedKeys::derive(&tmk, 0);
-        assert!(!disk.windows(32).any(|w| w == keys.storage.as_ref()));
-        assert!(!disk.windows(32).any(|w| w == keys.ca.to_bytes().as_slice()));
         // The XTS halves and the HMAC key differ from each other.
         assert_ne!(disk[..32], disk[32..64]);
         assert_ne!(disk[..32], disk[64..]);
         // A known answer, so a changed label cannot slip through.
-        assert_eq!(hex::encode(&disk[..8]), "8d98483dd0f2a34d");
+        assert_eq!(hex::encode(&disk[..8]), "70effa83fc74d705");
     }
 
     #[test]
-    fn fresh_tmks_differ() {
-        assert_ne!(*generate_tmk().unwrap(), *generate_tmk().unwrap());
+    fn fresh_secrets_differ() {
+        assert_ne!(*generate_secret().unwrap(), *generate_secret().unwrap());
     }
 
     #[test]

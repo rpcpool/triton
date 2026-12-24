@@ -911,6 +911,7 @@ pub(super) mod tests {
             let signature: p384::ecdsa::Signature = key.sign(&entry.approval_message().unwrap());
             let handoff = Record {
                 ca_epoch: 0,
+                data: "00".repeat(48),
                 entry: hex::encode(entry.hash().unwrap()),
                 from: RecordFrom {
                     chip_id: hex::encode(chip),

@@ -275,7 +275,6 @@ pub struct Issuer {
     ca_pub: String,
     ca_der: Vec<u8>,
     release: String,
-    state_version: u64,
     chain: std::sync::Arc<crate::handoff::Chain>,
     names: ServerNames,
 }
@@ -313,9 +312,9 @@ impl Issuer {
             ca_pub: spki_b64(&keys.ca)?,
             ca_der: ca_certificate(keys)?,
             release: release.to_owned(),
-            state_version,
             chain: std::sync::Arc::new(crate::handoff::Chain {
                 generation: 0,
+                version: state_version.into(),
                 grants: 0.into(),
                 head: *genesis_hash,
             }),
@@ -323,8 +322,8 @@ impl Issuer {
         })
     }
 
-    /// The same issuer at the chain position `chain`. The sender raises its grant count, and
-    /// each leaf carries the count at its issue.
+    /// The same issuer at the chain position `chain`. The sender raises its counts, and each
+    /// leaf carries the counts at its issue.
     pub fn with_chain(mut self, chain: std::sync::Arc<crate::handoff::Chain>) -> Self {
         self.chain = chain;
         self
@@ -335,9 +334,9 @@ impl Issuer {
         &self.ca_der
     }
 
-    /// The grant count that a leaf issued now names.
-    pub fn grants(&self) -> u64 {
-        self.chain.grants.load(std::sync::atomic::Ordering::SeqCst)
+    /// The state version that a leaf issued now names.
+    pub fn state_version(&self) -> u64 {
+        self.chain.version.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Builds the binding doc for `leaf`, gets a report that binds it, and signs the RA-TLS leaf.
@@ -370,7 +369,7 @@ impl Issuer {
             ca_pub: self.ca_pub.clone(),
             release: self.release.clone(),
             host_data: 0,
-            state_version: self.state_version,
+            state_version: self.state_version(),
             ca_epoch: self.epoch,
             generation: self.chain.generation,
             chain_head: hex::encode(self.chain.head),

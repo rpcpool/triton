@@ -155,7 +155,7 @@ impl crate::disk::Storage for FakeDisk {
         if self.unsynced.replace(false) {
             return Err(Error::Disk("flush failed".into()));
         }
-        Ok(())
+        crate::boot::crash_point()
     }
 
     fn open(&self, key: &[u8; crate::keys::DISK_KEY_LEN], format: bool) -> Result<()> {

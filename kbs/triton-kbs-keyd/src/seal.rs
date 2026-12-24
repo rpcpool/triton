@@ -1,11 +1,11 @@
-//! The sealed TMK blob: `header | AES-256-GCM(SK, state)`, with the header as AAD.
+//! The sealed blob of a header slot: `header | AES-256-GCM(SK, contents)`, with the header as AAD.
 //! Header: magic, version, root key select, field mask, VMPL, TCB used, policy, measurement,
-//! disk slot generation, nonce.
-//! State: TMK, state_version, min_release, ca_epoch, generation, grants and the chain head.
-//! SK is the SNP derived key for the TCB used.
+//! disk slot generation, nonce. SK is the SNP derived key for the TCB used.
+//! [`Contents`] is the content: the disk secret and what this disk is.
 
 use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use p384::SecretKey;
 use rand_core::{OsRng, RngCore as _};
 use triton_attest::{Cpu, Report, Tcb};
 use zeroize::Zeroizing;
@@ -14,14 +14,15 @@ use crate::snp::{DerivedKeySource, KeyRequest, ROOT_KEY_VCEK, SEAL_FIELDS};
 use crate::{Error, Result};
 
 const MAGIC: &[u8; 8] = b"TKBSSEAL";
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const HEADER_LEN: usize = 8 + 2 + 4 + 8 + 4 + 8 + 8 + 48 + 8 + 12;
 const NONCE_LEN: usize = 12;
 
-/// The secret state that the seal protects and a handoff moves.
+/// The secret state of an identity. A handoff moves it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct State {
     pub tmk: Zeroizing<[u8; 32]>,
+    /// It rises at every sealed change and carries over each handoff.
     pub state_version: u64,
     /// The lowest release that may receive TMK. It travels with TMK and only rises.
     pub min_release: String,
@@ -66,7 +67,7 @@ impl State {
         }
     }
 
-    /// The bytes that a seal encrypts and that a handoff payload carries.
+    /// The bytes in a [`Contents`] and in a handoff payload.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         triton_attest::allowlist::check_release_tag(&self.min_release)?;
         if (self.generation == 0) != (self.chain_head == [0; 64]) {
@@ -124,6 +125,108 @@ impl State {
             return Err(bad());
         }
         Ok(state)
+    }
+}
+
+/// What the disk of a seal is.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Role {
+    /// It waits for a handoff. The key opens the one grant for this disk.
+    Receiving(SecretKey),
+    /// It holds the identity and serves it.
+    Holding(State),
+    /// It gave the identity away: it takes no write again, unless a void statement ends the grant.
+    Granted {
+        state: State,
+        /// The hash of the handoff record.
+        record: [u8; 64],
+        /// The receiver proved that it holds the identity. No void statement counts after this.
+        accepted: bool,
+    },
+}
+
+/// The content of a seal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Contents {
+    /// The random secret of this disk. The data area key comes from it.
+    pub disk: Zeroizing<[u8; 32]>,
+    pub role: Role,
+}
+
+const RECEIVING: u8 = 1;
+const HOLDING: u8 = 2;
+const GRANTED: u8 = 3;
+const ACCEPTED: u8 = 4;
+
+impl std::fmt::Debug for Contents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.role {
+            Role::Receiving(_) => f.write_str("Receiving"),
+            Role::Holding(state) => write!(f, "Holding({state:?})"),
+            Role::Granted {
+                state, accepted, ..
+            } => write!(f, "Granted({state:?}, accepted: {accepted})"),
+        }
+    }
+}
+
+impl Contents {
+    /// The state of the identity on this disk. A receiving disk has none.
+    pub fn state(&self) -> Option<&State> {
+        match &self.role {
+            Role::Receiving(_) => None,
+            Role::Holding(state) | Role::Granted { state, .. } => Some(state),
+        }
+    }
+
+    /// `disk secret | role u8 | body`.
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        // The capacity covers the longest contents, so no copy of a secret stays behind.
+        let mut out = Zeroizing::new(Vec::with_capacity(512));
+        out.extend_from_slice(self.disk.as_ref());
+        match &self.role {
+            Role::Receiving(key) => {
+                out.push(RECEIVING);
+                out.extend_from_slice(&Zeroizing::new(key.to_bytes()));
+            }
+            Role::Holding(state) => {
+                out.push(HOLDING);
+                out.extend_from_slice(&state.encode()?);
+            }
+            Role::Granted {
+                state,
+                record,
+                accepted,
+            } => {
+                out.push(if *accepted { ACCEPTED } else { GRANTED });
+                out.extend_from_slice(record);
+                out.extend_from_slice(&state.encode()?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self> {
+        let bad = || Error::Seal("malformed sealed content".into());
+        let (secret, rest) = raw.split_first_chunk::<32>().ok_or_else(bad)?;
+        let (&role, body) = rest.split_first().ok_or_else(bad)?;
+        let role = match role {
+            RECEIVING => Role::Receiving(SecretKey::from_slice(body).map_err(|_| bad())?),
+            HOLDING => Role::Holding(State::decode(body)?),
+            GRANTED | ACCEPTED => {
+                let (record, state) = body.split_first_chunk::<64>().ok_or_else(bad)?;
+                Role::Granted {
+                    state: State::decode(state)?,
+                    record: *record,
+                    accepted: role == ACCEPTED,
+                }
+            }
+            _ => return Err(bad()),
+        };
+        Ok(Self {
+            disk: Zeroizing::new(*secret),
+            role,
+        })
     }
 }
 
@@ -189,7 +292,7 @@ impl Header {
 
     fn decode(raw: &[u8]) -> Result<Self> {
         if raw.len() < HEADER_LEN || &raw[..8] != MAGIC {
-            return Err(Error::Seal("not a sealed TMK blob".into()));
+            return Err(Error::Seal("not a sealed blob".into()));
         }
         let mut at = 8;
         let mut take = |n: usize| {
@@ -214,11 +317,11 @@ impl Header {
     }
 }
 
-/// Seals `state` under the committed TCB of `me`. The AAD binds the disk slot `generation`.
+/// Seals `contents` under the committed TCB of `me`. The AAD binds the disk slot `generation`.
 pub fn seal(
     psp: &dyn DerivedKeySource,
     me: &Identity,
-    state: &State,
+    contents: &Contents,
     generation: u64,
 ) -> Result<Vec<u8>> {
     let mut nonce = [0u8; NONCE_LEN];
@@ -235,7 +338,7 @@ pub fn seal(
     };
     let key = psp.derived_key(&KeyRequest::seal(header.tcb))?;
     let aad = header.encode();
-    let plaintext = state.encode()?;
+    let plaintext = contents.encode()?;
     let ciphertext = Aes256Gcm::new(key.as_ref().into())
         .encrypt(
             Nonce::from_slice(&nonce),
@@ -253,14 +356,14 @@ pub fn seal(
 /// The result of [`unseal`]. `tcb_moved` is true when the committed TCB differs from the seal's.
 #[derive(Debug)]
 pub struct Unsealed {
-    pub state: State,
+    pub contents: Contents,
     /// The disk slot generation from the authenticated header.
     pub generation: u64,
     pub tcb_moved: bool,
 }
 
 /// Opens a blob sealed by this build under a TCB that meets `min_tcb`. Older firmware fails.
-/// The caller re-seals the state under the committed TCB when `tcb_moved` is set.
+/// The caller re-seals the contents under the committed TCB when `tcb_moved` is set.
 pub fn unseal(
     psp: &dyn DerivedKeySource,
     me: &Identity,
@@ -316,7 +419,7 @@ pub fn unseal(
             .map_err(|_| Error::Unseal)?,
     );
     Ok(Unsealed {
-        state: State::decode(&plaintext)?,
+        contents: Contents::decode(&plaintext)?,
         generation: header.generation,
         tcb_moved: header.tcb != me.committed_tcb,
     })

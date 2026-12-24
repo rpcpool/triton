@@ -94,6 +94,8 @@ pub fn parse_commands(spec: Option<&str>) -> Result<Vec<Vec<String>>> {
 pub struct Service {
     argv: Vec<String>,
     user: Option<User>,
+    /// It writes the data of the identity. While that is frozen it runs with no write access.
+    writes: bool,
     /// The Landlock rules that the service enters before exec. A service has them always.
     #[cfg(target_os = "linux")]
     rules: Option<triton_kbs_sandbox::fence::Rules>,
@@ -115,6 +117,7 @@ impl Service {
     /// `argv` as the service of `user` runs: its identity, its rules and its directory.
     fn confined(argv: Vec<String>, user: User) -> Self {
         Self {
+            writes: argv.first().is_some_and(|p| p == confine::KBS_BINARY),
             #[cfg(target_os = "linux")]
             rules: argv.first().map(|program| confine::rules(user, program)),
             argv,
@@ -127,6 +130,16 @@ impl Service {
     /// True for the front, the one service that the key holder links to itself.
     pub fn is_front(&self) -> bool {
         self.path() == confine::FRONT_BINARY
+    }
+
+    /// The service as it runs while the data is frozen.
+    #[cfg(target_os = "linux")]
+    fn frozen(&self) -> Self {
+        let mut service = self.clone();
+        if let Some(rules) = &mut service.rules {
+            rules.read.append(&mut rules.write);
+        }
+        service
     }
 
     /// Gives the service a channel to the key holder and the listener at every start.
@@ -142,6 +155,7 @@ impl Service {
         Self {
             argv,
             user: Some(user),
+            writes: false,
             rules: None,
             link: None,
         }
@@ -159,6 +173,7 @@ impl Service {
         Self {
             argv: argv.iter().map(|s| (*s).to_owned()).collect(),
             user: None,
+            writes: false,
             #[cfg(target_os = "linux")]
             rules: None,
             #[cfg(target_os = "linux")]
@@ -302,16 +317,83 @@ pub fn services(spec: Option<&str>) -> Result<Vec<Service>> {
         .collect()
 }
 
+/// The state of the services that write the data of the identity: open, or frozen for a handoff.
+/// Frozen, Trustee's KBS runs with no write access to its storage, and it refuses each put.
+#[cfg(target_os = "linux")]
+pub struct Switch {
+    frozen: tokio::sync::watch::Sender<bool>,
+    /// The state that each of these services runs in.
+    settled: std::sync::Mutex<std::collections::BTreeMap<String, bool>>,
+    changed: std::sync::Condvar,
+}
+
+/// How long a freeze waits for the services to stop.
+#[cfg(target_os = "linux")]
+const SETTLE: Duration = Duration::from_secs(20);
+
+#[cfg(target_os = "linux")]
+impl Switch {
+    /// A switch for the services among `services` that write. `frozen` is their first state.
+    pub fn new(services: &[Service], frozen: bool) -> std::sync::Arc<Self> {
+        // Before the first start no service can write.
+        let settled = services
+            .iter()
+            .filter(|s| s.writes)
+            .map(|s| (s.path().to_owned(), frozen))
+            .collect();
+        std::sync::Arc::new(Self {
+            frozen: tokio::sync::watch::Sender::new(frozen),
+            settled: std::sync::Mutex::new(settled),
+            changed: std::sync::Condvar::new(),
+        })
+    }
+
+    /// Reads the state for a service that has no process now. The lock spans the read and the
+    /// note, so a freeze never misses a service that is about to start with write access.
+    fn enter(&self, path: &str, state: &mut tokio::sync::watch::Receiver<bool>) -> bool {
+        let mut settled = self.settled.lock().unwrap_or_else(|e| e.into_inner());
+        let frozen = *state.borrow_and_update();
+        settled.insert(path.to_owned(), frozen);
+        drop(settled);
+        self.changed.notify_all();
+        frozen
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl crate::handoff::Services for Switch {
+    fn freeze(&self) -> Result<()> {
+        let poisoned = || Error::Supervise("the switch lock is poisoned".into());
+        let settled = self.settled.lock().map_err(|_| poisoned())?;
+        self.frozen.send_replace(true);
+        let (settled, _) = self
+            .changed
+            .wait_timeout_while(settled, SETTLE, |s| s.values().any(|frozen| !frozen))
+            .map_err(|_| poisoned())?;
+        if settled.values().any(|frozen| !frozen) {
+            return Err(Error::Supervise(
+                "a service that writes did not stop".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn thaw(&self) {
+        self.frozen.send_replace(false);
+    }
+}
+
 /// How long a restart waits for the last lines of a service that exited.
 const DRAIN: Duration = Duration::from_secs(1);
 
 /// Runs `service` until the policy gives up, then returns the reason. Its output goes to the
-/// console, and its last lines come before the line that reports its exit.
+/// console, and its last lines come before the line that reports its exit. A service that writes
+/// follows `switch`: it stops at each change, and then runs in the new state.
 #[cfg(target_os = "linux")]
-pub async fn run(service: Service, policy: Policy) -> Error {
+pub async fn run(service: Service, policy: Policy, switch: std::sync::Arc<Switch>) -> Error {
     use tokio::time::Instant;
 
-    let path = service.path();
+    let path = service.path().to_owned();
     if let Some(user) = service.user {
         console!(
             "triton-kbs-keyd: {path} runs as {} (uid {})",
@@ -319,15 +401,41 @@ pub async fn run(service: Service, policy: Policy) -> Error {
             user.id
         );
     }
+    let follows = service.writes;
+    let mut state = switch.frozen.subscribe();
+    // Pends for a service that writes nothing, so no change stops it.
+    let changed = async |state: &mut tokio::sync::watch::Receiver<bool>| {
+        if !follows || state.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
     let mut restarts = Restarts::new(policy);
     loop {
+        // No process of the service runs here.
+        let frozen = follows && switch.enter(&path, &mut state);
+        let service = match frozen {
+            true => service.frozen(),
+            false => service.clone(),
+        };
         let started = Instant::now();
         // The run ends at the exit. The wait for the last lines is no part of it.
         let (outcome, ran_for) = match service.start_command(service.command()) {
             Ok((mut child, drained)) => {
-                let outcome = match child.wait().await {
-                    Ok(status) => format!("exited with {status}"),
-                    Err(e) => format!("wait failed: {e}"),
+                let exited = tokio::select! {
+                    exited = child.wait() => Some(exited),
+                    () = changed(&mut state) => None,
+                };
+                let outcome = match exited {
+                    Some(Ok(status)) => format!("exited with {status}"),
+                    Some(Err(e)) => format!("wait failed: {e}"),
+                    None => {
+                        // The kill returns once the process is gone.
+                        if let Err(e) = child.kill().await {
+                            return Error::Supervise(format!("{path} did not stop: {e}"));
+                        }
+                        let _ = tokio::time::timeout(DRAIN, drained).await;
+                        continue;
+                    }
                 };
                 let ran_for = started.elapsed();
                 let _ = tokio::time::timeout(DRAIN, drained).await;
@@ -338,7 +446,10 @@ pub async fn run(service: Service, policy: Policy) -> Error {
         match restarts.exited(ran_for) {
             Decision::Restart(delay) => {
                 console!("triton-kbs-keyd: {path} {outcome}; restart in {delay:?}");
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = changed(&mut state) => {}
+                }
             }
             Decision::GiveUp => {
                 return Error::Supervise(format!(
@@ -390,10 +501,10 @@ pub fn link_front(
 /// Supervises every service until one of them stops for good. Returns the reason; the caller
 /// powers off. Dropping the tasks kills the children.
 #[cfg(target_os = "linux")]
-pub async fn run_all(services: Vec<Service>) -> Error {
+pub async fn run_all(services: Vec<Service>, switch: std::sync::Arc<Switch>) -> Error {
     let mut children = tokio::task::JoinSet::new();
     for service in services {
-        children.spawn(run(service, Policy::default()));
+        children.spawn(run(service, Policy::default(), switch.clone()));
     }
     match children.join_next().await {
         Some(Ok(failed)) => failed,
@@ -480,6 +591,131 @@ mod tests {
         );
         assert!(parse_commands(Some("kbs")).is_err());
         assert!(parse_commands(Some("/bin/as; kbs")).is_err());
+    }
+
+    /// [`super::run`] with a switch that nobody turns.
+    #[cfg(target_os = "linux")]
+    async fn run(service: Service, policy: Policy) -> Error {
+        let switch = Switch::new(std::slice::from_ref(&service), false);
+        super::run(service, policy, switch).await
+    }
+
+    /// A shell service that keeps the caller's identity.
+    #[cfg(target_os = "linux")]
+    fn shell(name: &str, writes: bool, script: &str) -> Service {
+        let mut service = Service::unconfined(&["/bin/sh", "-c", script, name]);
+        service.writes = writes;
+        service
+    }
+
+    /// After a freeze returns no service that writes has write access. A service that writes
+    /// nothing never stops, and a thaw gives the access back.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_freeze_returns_once_no_service_writes() {
+        use crate::handoff::Services as _;
+
+        let dir = std::env::temp_dir().join(format!("supervise-freeze-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let system: Vec<std::path::PathBuf> =
+            ["/bin", "/usr", "/lib", "/lib64", "/etc/ld.so.cache", "/dev"]
+                .into_iter()
+                .map(Into::into)
+                .filter(|p: &std::path::PathBuf| p.exists())
+                .collect();
+        let script = |name: &str| {
+            let data = dir.join("data").display().to_string();
+            format!(
+                "while :; do (echo x >> {data}/{name}) 2>&-; \
+                 i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; done"
+            )
+        };
+        let mut services = Vec::new();
+        for (name, writes) in [("one", true), ("two", true), ("other", false)] {
+            let mut service = shell(name, writes, &script(name));
+            service.rules = Some(triton_kbs_sandbox::fence::Rules {
+                execute: system.clone(),
+                read: system.clone(),
+                write: vec![dir.join("data")],
+                ..Default::default()
+            });
+            services.push(service);
+        }
+        // The switch tells the services apart by path. Busybox is a shell under the name `sh`.
+        for (service, name) in services.iter_mut().zip(["one", "two", "other"]) {
+            let link = dir.join(name).join("sh");
+            std::fs::create_dir(dir.join(name)).unwrap();
+            std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+            service.argv[0] = link.display().to_string();
+            service.rules.as_mut().unwrap().execute.push(link);
+        }
+        let switch = Switch::new(&services, false);
+        let running: Vec<_> = services
+            .into_iter()
+            .map(|s| tokio::spawn(super::run(s, Policy::default(), switch.clone())))
+            .collect();
+        let size = |name: &str| {
+            std::fs::metadata(dir.join("data").join(name)).map_or(0, |meta| meta.len())
+        };
+        let grows = async |name: &str| {
+            let before = size(name);
+            for _ in 0..400 {
+                if size(name) > before {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        for round in 0..3 {
+            assert!(grows("one").await && grows("two").await, "{round}");
+            let frozen = switch.clone();
+            let freeze = tokio::task::spawn_blocking(move || frozen.freeze());
+            freeze.await.unwrap().unwrap();
+            let before = (size("one"), size("two"));
+            assert!(grows("other").await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!((size("one"), size("two")), before);
+            switch.thaw();
+        }
+        // A thaw and a freeze right after it leave no writer behind.
+        for _ in 0..50 {
+            switch.thaw();
+            let frozen = switch.clone();
+            let freeze = tokio::task::spawn_blocking(move || frozen.freeze());
+            freeze.await.unwrap().unwrap();
+            let before = (size("one"), size("two"));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!((size("one"), size("two")), before);
+        }
+        running.iter().for_each(|task| task.abort());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frozen_the_kbs_alone_changes_and_keeps_its_data_read_only() {
+        let service = |path: &str| Service::new(vec![path.into()]).unwrap();
+        // The writer serves its list on. It has no storage of its own to write.
+        for path in [
+            confine::WRITER_BINARY,
+            confine::FRONT_BINARY,
+            "/sbin/grpc-as",
+        ] {
+            assert!(!service(path).writes, "{path}");
+            #[cfg(target_os = "linux")]
+            assert!(service(path).rules.unwrap().write.is_empty(), "{path}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let open = service(confine::KBS_BINARY);
+            assert!(open.writes);
+            let storage = open.rules.as_ref().unwrap().write.clone();
+            assert!(!storage.is_empty());
+            let frozen = open.frozen().rules.unwrap();
+            assert!(frozen.write.is_empty());
+            assert!(storage.iter().all(|path| frozen.read.contains(path)));
+        }
     }
 
     #[cfg(target_os = "linux")]

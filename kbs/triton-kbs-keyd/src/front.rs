@@ -1,6 +1,6 @@
-//! The key holder's side of the channel to `triton-kbs-front`. It answers five typed requests
-//! and nothing else: one leaf per channel for the front's public key, reports over a nonce and
-//! the binding doc of that leaf, the genesis record, a handoff nonce, and a handoff grant.
+//! The key holder's side of the channel to `triton-kbs-front`. It answers typed requests and
+//! nothing else: one leaf per channel for the front's public key, reports over a nonce and the
+//! binding doc of that leaf, the genesis record and chain, and the steps of a handoff.
 //! It offers no call that signs or reports over bytes of the front's choice.
 
 use std::sync::{Arc, Mutex};
@@ -85,7 +85,7 @@ pub struct Context {
     /// The stored genesis record, as the front serves it.
     pub genesis_json: Vec<u8>,
     evidence: Mutex<Bucket>,
-    /// The handoff sender. Without one, the key holder refuses both handoff requests.
+    /// The handoff sender. Without one, the key holder refuses every handoff step.
     pub handoff: Option<Arc<crate::handoff::Sender>>,
     /// The handoff chain of this instance: the genesis hash and one JSON record per generation.
     pub chain_genesis: [u8; 64],
@@ -166,7 +166,7 @@ impl From<Arc<Context>> for Served {
 }
 
 impl Reception {
-    /// Answers one frame of a front in receive mode: one leaf, offers and one accept.
+    /// Answers one frame of a front in receive mode: one leaf and the receiver's steps.
     fn handle(&self, frame: &[u8], issued: &mut bool, now: Instant) -> Step {
         let (id, response, close) = match Request::decode(frame) {
             Ok((id, request)) => (id, self.answer(request, issued, now), None),
@@ -208,35 +208,28 @@ impl Reception {
                 }
             }
             Request::Offer { genesis_id, nonce } => {
-                match self.station.offer(&genesis_id, &nonce, now) {
-                    Ok(offered) => Response::Offer {
-                        offer: offered.offer,
-                        report: offered.report,
-                        vcek: offered.vcek,
-                    },
-                    Err(why) => {
-                        console!("triton-kbs-keyd: handoff: no offer: {why}");
-                        Response::Refused(refusal(&why))
-                    }
-                }
+                let offered = self.station.offer(&genesis_id, &nonce, now);
+                step("offer", offered, |offered| Response::Offer {
+                    offer: offered.offer,
+                    report: offered.report,
+                    vcek: offered.vcek,
+                })
             }
-            Request::Accept(request) => match self.station.accept(&request) {
-                Ok(accepted) => {
-                    console!(
-                        "triton-kbs-keyd: handoff: accepted {}",
-                        String::from_utf8_lossy(&request.record)
-                    );
-                    Response::Accepted {
-                        seal: accepted.seal,
-                        report: accepted.report,
-                        vcek: accepted.vcek,
-                    }
-                }
-                Err(why) => {
-                    console!("triton-kbs-keyd: handoff: not accepted: {why}");
-                    Response::Refused(refusal(&why))
-                }
-            },
+            Request::Status => step("status", self.station.status(), Response::Status),
+            Request::WritePiece {
+                snapshot,
+                index,
+                piece,
+            } => step("piece", self.station.take(&snapshot, index, &piece), |()| {
+                Response::Done
+            }),
+            Request::Accept(request) => step("accept", self.station.accept(&request), |()| {
+                console!(
+                    "triton-kbs-keyd: handoff: accepted {}",
+                    String::from_utf8_lossy(&request.record)
+                );
+                Response::Done
+            }),
             _ => Response::Refused(Refusal::Unsupported),
         }
     }
@@ -254,10 +247,8 @@ pub struct Session {
     context: Arc<Context>,
     /// The binding doc hash of the leaf issued on this channel.
     binding_hash: Option<[u8; 64]>,
-    /// Set by a grant: the leaf names the grant count before it, so it gets no more evidence.
-    spent: bool,
-    /// The grant count that the leaf of this channel names.
-    leaf_grants: Option<u64>,
+    /// The state version that the leaf of this channel names. A later version spends the leaf.
+    leaf_version: Option<u64>,
 }
 
 impl Session {
@@ -265,8 +256,7 @@ impl Session {
         Self {
             context,
             binding_hash: None,
-            spent: false,
-            leaf_grants: None,
+            leaf_version: None,
         }
     }
 
@@ -306,7 +296,7 @@ impl Session {
                 {
                     Ok(issued) => {
                         self.binding_hash = Some(issued.binding_hash);
-                        self.leaf_grants = Some(issued.binding.grants);
+                        self.leaf_version = Some(issued.binding.state_version);
                         console!(
                             "triton-kbs-keyd: binding {}",
                             String::from_utf8_lossy(&issued.binding_json)
@@ -327,11 +317,8 @@ impl Session {
                 let Some(binding_hash) = &self.binding_hash else {
                     return Response::Refused(Refusal::NoLeaf);
                 };
-                // A grant on any channel spends this leaf: it names the count before the grant.
-                if self.leaf_grants != Some(context.issuer.grants()) {
-                    self.spent = true;
-                }
-                if self.spent {
+                // A sealed change on any channel spends this leaf.
+                if self.leaf_version != Some(context.issuer.state_version()) {
                     return Response::Refused(Refusal::Spent);
                 }
                 let allowed = context.evidence.lock().is_ok_and(|mut b| b.take(now));
@@ -347,9 +334,8 @@ impl Session {
                     x509_cert::Certificate::from_der(vcek).and_then(|c| c.to_pem(LineEnding::LF))
                 };
                 let report = context.reports.report(&report_data);
-                // A grant may finish while the report is made. The count only rises.
-                if self.leaf_grants != Some(context.issuer.grants()) {
-                    self.spent = true;
+                // A change may finish while the report is made. The version only rises.
+                if self.leaf_version != Some(context.issuer.state_version()) {
                     return Response::Refused(Refusal::Spent);
                 }
                 match report {
@@ -366,50 +352,6 @@ impl Session {
             Request::Documents => Response::Documents {
                 genesis: context.genesis_json.clone(),
             },
-            Request::HandoffNonce => {
-                let Some(sender) = &context.handoff else {
-                    return Response::Refused(Refusal::Unsupported);
-                };
-                match sender.nonce(now) {
-                    Ok(nonce) => Response::HandoffNonce { nonce },
-                    Err(why) => Response::Refused(refusal(&why)),
-                }
-            }
-            Request::Grant(request) => {
-                let Some(sender) = &context.handoff else {
-                    return Response::Refused(Refusal::Unsupported);
-                };
-                let before = sender.grants();
-                let answer = sender.grant(&request, now);
-                // The leaf names the count before this request. Once the count moves, the
-                // leaf is spent, also when the grant then fails.
-                let moved = sender.grants() != before;
-                if moved {
-                    self.spent = true;
-                }
-                match answer {
-                    Ok(granted) => {
-                        self.spent = true;
-                        console!(
-                            "triton-kbs-keyd: handoff: granted {}",
-                            String::from_utf8_lossy(&granted.record)
-                        );
-                        Response::Grant {
-                            record: granted.record,
-                            report: granted.report,
-                            vcek: granted.vcek,
-                            sealed: granted.sealed,
-                        }
-                    }
-                    Err(why) => {
-                        console!("triton-kbs-keyd: handoff: no grant: {why}");
-                        if moved {
-                            return Response::Refused(Refusal::Spent);
-                        }
-                        Response::Refused(refusal(&why))
-                    }
-                }
-            }
             Request::ChainLink { index } => Response::ChainLink {
                 genesis: context.chain_genesis,
                 count: u32::try_from(context.chain.len()).unwrap_or(u32::MAX),
@@ -419,8 +361,60 @@ impl Session {
                     .cloned()
                     .unwrap_or_default(),
             },
-            // Only a VM in receive mode makes an offer or accepts a grant.
-            Request::Offer { .. } | Request::Accept(_) => Response::Refused(Refusal::Unsupported),
+            request => match &context.handoff {
+                Some(sender) => send(sender, request, now),
+                None => Response::Refused(Refusal::Unsupported),
+            },
+        }
+    }
+}
+
+/// One step of the sender.
+fn send(sender: &crate::handoff::Sender, request: Request, now: Instant) -> Response {
+    let done = |()| Response::Done;
+    match request {
+        Request::Status => step("status", sender.status(), Response::Status),
+        Request::HandoffNonce => step("nonce", sender.nonce(now), |nonce| Response::HandoffNonce {
+            nonce,
+        }),
+        Request::Freeze => step("freeze", sender.freeze(), done),
+        Request::Abort => step("abort", sender.abort(), done),
+        Request::ReadPiece { snapshot, index } => {
+            step("piece", sender.piece(&snapshot, index), Response::Piece)
+        }
+        Request::Grant(request) => step("grant", sender.grant(&request), |granted| {
+            console!(
+                "triton-kbs-keyd: handoff: granted {}",
+                String::from_utf8_lossy(&granted.record)
+            );
+            Response::Grant {
+                record: granted.record,
+                report: granted.report,
+                vcek: granted.vcek,
+                sealed: granted.sealed,
+            }
+        }),
+        Request::Settle { report, vcek } => step("settle", sender.settle(&report, &vcek), done),
+        Request::Void {
+            statement,
+            signature,
+        } => step("void", sender.void(&statement, &signature), done),
+        // The rest are steps of a receiver.
+        _ => Response::Refused(Refusal::Unsupported),
+    }
+}
+
+/// The answer to one handoff step. A refusal goes to the console with its reason.
+fn step<T>(
+    what: &str,
+    result: Result<T, crate::handoff::Refused>,
+    answer: impl FnOnce(T) -> Response,
+) -> Response {
+    match result {
+        Ok(value) => answer(value),
+        Err(why) => {
+            console!("triton-kbs-keyd: handoff: no {what}: {why}");
+            Response::Refused(refusal(&why))
         }
     }
 }

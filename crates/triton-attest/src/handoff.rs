@@ -26,6 +26,8 @@ pub const GRANT_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-grant";
 pub const RECORD_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-record";
 /// Domain separator hashed before the record hash: the REPORT_DATA of the acceptance report.
 pub const ACCEPT_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-accept";
+/// Prefix of the bytes that the approval key signs to void a grant: this, then the statement.
+pub const VOID_DOMAIN: &[u8] = b"triton-kbs/v1 handoff-void";
 /// Prefix of the HPKE `info`: this, then the record hash.
 pub const SEAL_INFO: &[u8] = b"triton-kbs/v1 handoff";
 
@@ -37,6 +39,8 @@ pub const MAX_ENTRY_LEN: usize = 1024;
 pub const MAX_OFFER_LEN: usize = 1024;
 /// The largest canonical record.
 pub const MAX_RECORD_LEN: usize = 4 * 1024;
+/// The largest canonical void statement.
+pub const MAX_VOID_LEN: usize = 1024;
 /// The length of an approval signature: raw `R || S` of ECDSA P-384.
 pub const APPROVAL_LEN: usize = 96;
 /// The longest release tag.
@@ -315,17 +319,7 @@ impl SuccessorEntry {
     /// Verifies the approval: a raw 96-byte `R || S` ECDSA P-384 signature with SHA-384 over
     /// [`SuccessorEntry::approval_message`].
     pub fn verify_approval(&self, key: &VerifyingKey, signature: &[u8]) -> Result<()> {
-        if signature.len() != APPROVAL_LEN {
-            return bad("the approval signature is not 96 bytes");
-        }
-        let signature = Signature::from_slice(signature)
-            .map_err(|_| Error::Handoff("the approval signature is malformed".into()))?;
-        // One approval has one encoding: the form with S above half the order is refused.
-        if signature.normalize_s() != signature {
-            return bad("the approval signature has a high S");
-        }
-        key.verify(&self.approval_message()?, &signature)
-            .map_err(|_| Error::Handoff("the approval signature does not verify".into()))
+        verify_signed(key, &self.approval_message()?, signature)
     }
 
     /// Checks that the entry names the one MEASUREMENT and the policy of the release's
@@ -341,12 +335,29 @@ impl SuccessorEntry {
     }
 }
 
-/// The offer of a receiver: `{genesis_id, handoff_authority, hpke_pub, nonce, release, v}`.
-/// Its report binds it. `hpke_pub` is the key that the sender seals to, and `handoff_authority`
+/// Verifies a raw 96-byte `R || S` ECDSA P-384 signature with SHA-384 by the approval key.
+fn verify_signed(key: &VerifyingKey, message: &[u8], signature: &[u8]) -> Result<()> {
+    if signature.len() != APPROVAL_LEN {
+        return bad("the approval signature is not 96 bytes");
+    }
+    let signature = Signature::from_slice(signature)
+        .map_err(|_| Error::Handoff("the approval signature is malformed".into()))?;
+    // One approval has one encoding: the form with S above half the order is refused.
+    if signature.normalize_s() != signature {
+        return bad("the approval signature has a high S");
+    }
+    key.verify(message, &signature)
+        .map_err(|_| Error::Handoff("the approval signature does not verify".into()))
+}
+
+/// The offer of a receiver: `{data, genesis_id, handoff_authority, hpke_pub, nonce, release, v}`.
+/// Its report binds it. `data` is the SHA-384 of the encrypted data that it holds. `hpke_pub` is the key that the sender seals to, and `handoff_authority`
 /// is the hash of the receiver build's authority descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Offer {
+    /// 96 lowercase hex characters.
+    pub data: String,
     pub genesis_id: String,
     pub handoff_authority: String,
     /// Unpadded base64url of the DER SubjectPublicKeyInfo of a P-384 key.
@@ -361,6 +372,9 @@ impl Offer {
     pub fn validate(&self) -> Result<()> {
         if self.v != VERSION {
             return bad(format!("unknown offer version {}", self.v));
+        }
+        if !is_lower_hex(&self.data, 96) {
+            return bad("data must be 96 lowercase hex characters");
         }
         if !is_lower_hex(&self.genesis_id, 32) {
             return bad("genesis_id must be 32 lowercase hex characters");
@@ -380,8 +394,14 @@ impl Offer {
     pub fn canonical_json(&self) -> Result<Vec<u8>> {
         self.validate()?;
         Ok(format!(
-            r#"{{"genesis_id":"{}","handoff_authority":"{}","hpke_pub":"{}","nonce":"{}","release":"{}","v":{}}}"#,
-            self.genesis_id, self.handoff_authority, self.hpke_pub, self.nonce, self.release, self.v
+            r#"{{"data":"{}","genesis_id":"{}","handoff_authority":"{}","hpke_pub":"{}","nonce":"{}","release":"{}","v":{}}}"#,
+            self.data,
+            self.genesis_id,
+            self.handoff_authority,
+            self.hpke_pub,
+            self.nonce,
+            self.release,
+            self.v
         )
         .into_bytes())
     }
@@ -441,7 +461,8 @@ pub struct RecordTo {
 }
 
 /// The public record of one handoff:
-/// `{ca_epoch, entry, from, generation, genesis, grants, parent, to, v}`. `entry` is the hash
+/// `{ca_epoch, data, entry, from, generation, genesis, grants, parent, to, v}`. `data` is the
+/// SHA-384 of the encrypted data that moves with the identity. `entry` is the hash
 /// of the successor entry, or empty for a handoff to the sender's own build. `generation` and
 /// `grants` are the values that the receiver continues from. `parent` is the sender's chain
 /// head: the genesis hash at generation 0.
@@ -449,6 +470,7 @@ pub struct RecordTo {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub ca_epoch: u32,
+    pub data: String,
     pub entry: String,
     pub from: RecordFrom,
     pub generation: u64,
@@ -468,6 +490,7 @@ impl Record {
             return bad("entry must be empty or 128 lowercase hex characters");
         }
         for (name, value, len) in [
+            ("data", &self.data, 96),
             ("genesis", &self.genesis, 128),
             ("parent", &self.parent, 128),
             ("from.chip_id", &self.from.chip_id, 128),
@@ -493,8 +516,9 @@ impl Record {
     pub fn canonical_json(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let json = format!(
-            r#"{{"ca_epoch":{},"entry":"{}","from":{{"chip_id":"{}","measurement":"{}","release":"{}"}},"generation":{},"genesis":"{}","grants":{},"parent":"{}","to":{{"chip_id":"{}","handoff_authority":"{}","hpke_pub":"{}","measurement":"{}","release":"{}"}},"v":{}}}"#,
+            r#"{{"ca_epoch":{},"data":"{}","entry":"{}","from":{{"chip_id":"{}","measurement":"{}","release":"{}"}},"generation":{},"genesis":"{}","grants":{},"parent":"{}","to":{{"chip_id":"{}","handoff_authority":"{}","hpke_pub":"{}","measurement":"{}","release":"{}"}},"v":{}}}"#,
             self.ca_epoch,
+            self.data,
             self.entry,
             self.from.chip_id,
             self.from.measurement,
@@ -547,7 +571,90 @@ impl Record {
     }
 }
 
-pub mod adopt;
+/// The statement that voids one grant whose receiver is lost for good:
+/// `{chip_id, generation, genesis_id, grants, measurement, record, series, v}`. It names the
+/// grant by its record hash, and the receiver by its chip and MEASUREMENT.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Void {
+    pub chip_id: String,
+    /// The generation that the receiver would hold.
+    pub generation: u64,
+    pub genesis_id: String,
+    pub grants: u64,
+    pub measurement: String,
+    pub record: String,
+    pub series: String,
+    pub v: u32,
+}
+
+impl Void {
+    /// The one statement that voids the grant of `record` in this series.
+    pub fn of(record: &Record, genesis_id: &str, series: &str) -> Result<Self> {
+        Ok(Self {
+            chip_id: record.to.chip_id.clone(),
+            generation: record.generation,
+            genesis_id: genesis_id.to_owned(),
+            grants: record.grants,
+            measurement: record.to.measurement.clone(),
+            record: hex::encode(record.hash()?),
+            series: series.to_owned(),
+            v: VERSION,
+        })
+    }
+
+    pub fn canonical_json(&self) -> Result<Vec<u8>> {
+        if self.v != VERSION {
+            return bad(format!("unknown void statement version {}", self.v));
+        }
+        for (name, value, len) in [
+            ("chip_id", &self.chip_id, 128),
+            ("genesis_id", &self.genesis_id, 32),
+            ("measurement", &self.measurement, 96),
+            ("record", &self.record, 128),
+        ] {
+            if !is_lower_hex(value, len) {
+                return bad(format!("{name} must be {len} lowercase hex characters"));
+            }
+        }
+        crate::series::check_label(&self.series)?;
+        Ok(format!(
+            r#"{{"chip_id":"{}","generation":{},"genesis_id":"{}","grants":{},"measurement":"{}","record":"{}","series":"{}","v":{}}}"#,
+            self.chip_id,
+            self.generation,
+            self.genesis_id,
+            self.grants,
+            self.measurement,
+            self.record,
+            self.series,
+            self.v
+        )
+        .into_bytes())
+    }
+
+    pub fn from_canonical_json(json: &[u8]) -> Result<Self> {
+        if json.len() > MAX_VOID_LEN {
+            return bad("the void statement is too long");
+        }
+        let void: Self = serde_json::from_slice(json)
+            .map_err(|e| Error::Handoff(format!("void statement: {e}")))?;
+        if void.canonical_json()? != json {
+            return bad("the void statement is not in canonical form");
+        }
+        Ok(void)
+    }
+
+    /// The bytes that the approval key signs: the prefix, then the canonical statement.
+    pub fn message(&self) -> Result<Vec<u8>> {
+        Ok([VOID_DOMAIN, &self.canonical_json()?].concat())
+    }
+
+    /// Verifies the signature of the approval key, in the form of an entry approval.
+    pub fn verify(&self, key: &VerifyingKey, signature: &[u8]) -> Result<()> {
+        verify_signed(key, &self.message()?, signature)
+    }
+}
+
 pub mod chain;
 
 #[cfg(test)]

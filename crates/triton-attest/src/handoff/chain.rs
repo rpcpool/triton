@@ -524,6 +524,7 @@ mod tests {
         let fields = testing::ReportFields::default();
         Record {
             ca_epoch: 0,
+            data: "da".repeat(48),
             entry: String::new(),
             from: RecordFrom {
                 chip_id: hex::encode(testing::chip_id()),
@@ -747,6 +748,7 @@ mod tests {
         let turin = hex::encode(testing::turin::chip_id());
         let first = Record {
             ca_epoch: 0,
+            data: "da".repeat(48),
             entry: hex::encode(parts.entry.hash().unwrap()),
             from: RecordFrom {
                 chip_id: milan,

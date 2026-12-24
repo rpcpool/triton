@@ -12,10 +12,10 @@ use crate::{Error, Result};
 
 /// The list format version.
 pub const VERSION: u32 = 1;
-/// The last release that cannot send the identity to a later one.
-const LAST_WITHOUT_HANDOFF: &str = "kbs-v0.2.3";
 /// The most releases in a list.
 pub const MAX_RELEASES: usize = 8;
+/// The last release that cannot send the identity to a later one.
+const LAST_WITHOUT_HANDOFF: &str = "kbs-v0.2.3";
 
 /// The MEASUREMENTs of each release, by tag.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -139,6 +139,7 @@ pub fn required(release: &ReleaseTag, published: &[ReleaseTag]) -> Option<Releas
         .iter()
         .filter(|tag| tag.precedence(&last).is_gt())
         .filter(|tag| tag.is_stable() && tag.precedence(release).is_lt())
+        .filter(|tag| tag.precedence(&last).is_gt())
         .max_by(|a, b| a.precedence(b))
         .cloned()
 }

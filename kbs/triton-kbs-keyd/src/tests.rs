@@ -12,13 +12,15 @@ use triton_attest::testing::{self, ReportFields};
 use triton_attest::{Allowlist, Expectations, Tcb, verify_evidence, verify_leaf};
 use x509_cert::der::{Decode as _, Encode as _};
 
-use crate::boot::{self, FORMAT_FILE, GENESIS_PENDING_FILE, GENESIS_RECORD_FILE, Header, Origin};
+use crate::boot::{
+    self, Blank, FLOOR_FILE, GENESIS_PENDING_FILE, GENESIS_RECORD_FILE, Header, Origin,
+};
 use crate::disk::Storage as _;
 use crate::doubles::{FakeDisk, FakePsp, FakeReports};
 use crate::header::Slot;
 use crate::keys::DerivedKeys;
 use crate::ratls::{Issuer, ServerNames};
-use crate::seal::{self, Identity, State};
+use crate::seal::{self, Contents, Identity, Role, State};
 use crate::snp::{Evidence, ReportSource};
 use crate::{Error, front, header};
 use triton_kbs_front::evidence::{self, EvidenceResponse};
@@ -63,6 +65,25 @@ fn state() -> State {
     }
 }
 
+fn contents() -> Contents {
+    Contents {
+        disk: zeroize::Zeroizing::new([0x24; 32]),
+        role: Role::Holding(state()),
+    }
+}
+
+/// The identity that the contents hold.
+fn held(contents: &Contents) -> &State {
+    contents.state().unwrap()
+}
+
+/// A fresh boot of `disk`. A blank one runs genesis of series a.
+fn boot_disk(disk: &FakeDisk, psp: &FakePsp, me: &Identity) -> crate::Result<boot::Booted> {
+    let header = boot::read_header(disk)?;
+    let blank = Blank::Genesis(Some("a"));
+    boot::start(disk, &header, psp, me, RELEASE, &ZERO_TCB, blank)
+}
+
 #[test]
 fn identity_from_the_public_milan_report() {
     let hex = include_str!("../../../crates/triton-attest/tests/data/report_milan.hex");
@@ -80,19 +101,19 @@ fn identity_from_the_public_milan_report() {
 fn seal_round_trips() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let blob = seal::seal(&psp, &me, &state(), 1).unwrap();
+    let blob = seal::seal(&psp, &me, &contents(), 1).unwrap();
     let out = seal::unseal(&psp, &me, &ZERO_TCB, &blob).unwrap();
-    assert_eq!(out.state, state());
+    assert_eq!(out.contents, contents());
     assert_eq!((out.generation, out.tcb_moved), (1, false));
     // A second seal of the same state uses a new nonce.
-    assert_ne!(seal::seal(&psp, &me, &state(), 1).unwrap(), blob);
+    assert_ne!(seal::seal(&psp, &me, &contents(), 1).unwrap(), blob);
 }
 
 #[test]
 fn any_tampered_byte_fails() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let blob = seal::seal(&psp, &me, &state(), 1).unwrap();
+    let blob = seal::seal(&psp, &me, &contents(), 1).unwrap();
     for i in 0..blob.len() {
         let mut bad = blob.clone();
         bad[i] ^= 0x01;
@@ -108,7 +129,7 @@ fn any_tampered_byte_fails() {
 fn other_build_or_policy_cannot_unseal() {
     let fields = ReportFields::default();
     let me = identity(&fields);
-    let blob = seal::seal(&FakePsp::new(CHIP, &me), &me, &state(), 1).unwrap();
+    let blob = seal::seal(&FakePsp::new(CHIP, &me), &me, &contents(), 1).unwrap();
     for other in [
         ReportFields {
             measurement: [0x22; 48],
@@ -128,7 +149,7 @@ fn other_build_or_policy_cannot_unseal() {
 #[test]
 fn other_chip_cannot_unseal() {
     let me = identity(&ReportFields::default());
-    let blob = seal::seal(&FakePsp::new(CHIP, &me), &me, &state(), 1).unwrap();
+    let blob = seal::seal(&FakePsp::new(CHIP, &me), &me, &contents(), 1).unwrap();
     let err = seal::unseal(&FakePsp::new([0x5b; 32], &me), &me, &ZERO_TCB, &blob).unwrap_err();
     assert!(matches!(err, Error::Unseal), "{err}");
 }
@@ -148,7 +169,7 @@ fn firmware_update_reseals_under_the_new_tcb() {
         committed_tcb: tcb_snp(8),
         ..ReportFields::default()
     });
-    let blob = seal::seal(&FakePsp::new(CHIP, &old), &old, &state(), 1).unwrap();
+    let blob = seal::seal(&FakePsp::new(CHIP, &old), &old, &contents(), 1).unwrap();
 
     let new = identity(&ReportFields {
         committed_tcb: tcb_snp(9),
@@ -156,9 +177,9 @@ fn firmware_update_reseals_under_the_new_tcb() {
     });
     let psp = FakePsp::new(CHIP, &new);
     let out = seal::unseal(&psp, &new, &ZERO_TCB, &blob).unwrap();
-    assert_eq!(out.state, state());
+    assert_eq!(out.contents, contents());
     assert!(out.tcb_moved);
-    let resealed = seal::seal(&psp, &new, &out.state, 2).unwrap();
+    let resealed = seal::seal(&psp, &new, &out.contents, 2).unwrap();
     let again = seal::unseal(&psp, &new, &ZERO_TCB, &resealed).unwrap();
     assert_eq!((again.generation, again.tcb_moved), (2, false));
     // Firmware at the old TCB cannot open the new seal, and the PSP is never asked.
@@ -185,7 +206,7 @@ impl crate::snp::DerivedKeySource for FailingPsp {
 fn firmware_errors_during_unseal_are_fatal_and_never_skip_a_slot() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let blob = seal::seal(&psp, &me, &state(), 1).unwrap();
+    let blob = seal::seal(&psp, &me, &contents(), 1).unwrap();
     let err = seal::unseal(&FailingPsp, &me, &ZERO_TCB, &blob).unwrap_err();
     assert!(matches!(err, Error::Firmware(_)), "{err}");
 
@@ -203,7 +224,7 @@ fn firmware_errors_during_unseal_are_fatal_and_never_skip_a_slot() {
 fn seal_below_the_minimum_tcb_is_refused() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let blob = seal::seal(&psp, &me, &state(), 1).unwrap();
+    let blob = seal::seal(&psp, &me, &contents(), 1).unwrap();
     let err = seal::unseal(&psp, &me, &tcb_snp(9), &blob).unwrap_err();
     assert!(matches!(err, Error::Seal(_)), "{err}");
 }
@@ -232,7 +253,11 @@ fn set_slot(disk: &FakeDisk, s: Slot, sector: [u8; header::SECTOR]) {
 }
 
 fn sealed_slot(psp: &FakePsp, me: &Identity, slot_gen: u64, seal_gen: u64) -> [u8; header::SECTOR] {
-    header::encode(slot_gen, &seal::seal(psp, me, &state(), seal_gen).unwrap()).unwrap()
+    header::encode(
+        slot_gen,
+        &seal::seal(psp, me, &contents(), seal_gen).unwrap(),
+    )
+    .unwrap()
 }
 
 /// A slot whose blob no longer opens: one flipped byte in the GCM nonce.
@@ -250,108 +275,21 @@ fn a_blank_disk_runs_genesis_once_then_unseals() {
     assert!(matches!(header, Header::Blank));
     assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
 
-    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
+    let first = boot_disk(&disk, &psp, &me).unwrap();
     assert_eq!(first.origin, Origin::Genesis);
     assert_eq!((first.slot, first.generation), (Slot::A, 1));
     assert_eq!(*disk.opens.borrow(), [true]);
     // The header is written last, slot A after slot B.
     assert_eq!(*disk.writes.borrow(), [Slot::B, Slot::A]);
-    finish_genesis(&disk.dir, &first.state);
+    finish_genesis(&disk.dir, held(&first.contents));
 
     let header = boot::read_header(&disk).unwrap();
     assert!(matches!(header, Header::Sealed(_)));
-    let again = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
+    let again = boot_disk(&disk, &psp, &me).unwrap();
     assert_eq!(again.origin, Origin::Unsealed { resealed: false });
-    assert_eq!(*again.state.tmk, *first.state.tmk);
+    assert_eq!(held(&again.contents).tmk, held(&first.contents).tmk);
     assert_eq!(*disk.opens.borrow(), [true, false]);
     assert_eq!(disk.writes.borrow().len(), 2);
-    std::fs::remove_dir_all(&disk.dir).unwrap();
-}
-
-#[test]
-fn genesis_writes_the_layout_marker_and_later_boots_check_it() {
-    let disk = disk();
-    let me = identity(&ReportFields::default());
-    let psp = FakePsp::new(CHIP, &me);
-    let start = |release: &str| {
-        boot::read_header(&disk)
-            .and_then(|h| boot::start(&disk, &h, &psp, &me, release, &ZERO_TCB, Some("a")))
-    };
-    let first = start(RELEASE).unwrap();
-    finish_genesis(&disk.dir, &first.state);
-    let path = disk.dir.join(FORMAT_FILE);
-    let marker = format!(r#"{{"release":"{RELEASE}","v":1}}"#);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), marker);
-    assert_eq!(boot::LAYOUT_VERSION, 1);
-
-    // A later release reads the marker and keeps it.
-    start("kbs-v9.9.9").unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), marker);
-    // A later minor revision may add fields.
-    std::fs::write(&path, r#"{"release":"kbs-v9.9.9","trustee":"x","v":1}"#).unwrap();
-    assert_eq!(boot::check_format(&disk.dir, RELEASE).unwrap(), 1);
-
-    // A newer layout, version 0 and a marker that does not parse all stop the boot.
-    for (bad, want) in [
-        (r#"{"release":"kbs-v9.9.9","v":2}"#, "newer than version 1"),
-        (r#"{"release":"kbs-v9.9.9","v":0}"#, "layout version 0"),
-        (r#"{"release":"kbs-v9.9.9"}"#, "not a layout marker"),
-        ("", "not a layout marker"),
-    ] {
-        std::fs::write(&path, bad).unwrap();
-        let err = start(RELEASE).unwrap_err();
-        assert!(matches!(err, Error::Disk(_)), "{err}");
-        assert!(err.to_string().contains(want), "{err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
-    }
-    assert!(
-        boot::check_format(&disk.dir, RELEASE)
-            .unwrap_err()
-            .to_string()
-            .starts_with("data disk: ")
-    );
-    // A valid marker padded past the size limit, with or without trailing garbage, stops too.
-    for tail in ["", "garbage"] {
-        let padded = format!("{marker}{}{tail}", " ".repeat(4096));
-        std::fs::write(&path, &padded).unwrap();
-        let err = start(RELEASE).unwrap_err();
-        assert!(err.to_string().contains("larger than 4096 bytes"), "{err}");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), padded);
-    }
-    // A marker of exactly the limit still reads.
-    let full = format!("{marker}{}", " ".repeat(4096 - marker.len()));
-    std::fs::write(&path, &full).unwrap();
-    assert_eq!(boot::check_format(&disk.dir, RELEASE).unwrap(), 1);
-    std::fs::remove_dir_all(&disk.dir).unwrap();
-}
-
-#[test]
-fn a_data_area_without_a_layout_marker_is_layout_1() {
-    let disk = disk();
-    let me = identity(&ReportFields::default());
-    let psp = FakePsp::new(CHIP, &me);
-    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
-    finish_genesis(&disk.dir, &first);
-    // A disk from a build without the marker.
-    let path = disk.dir.join(FORMAT_FILE);
-    std::fs::remove_file(&path).unwrap();
-    let header = boot::read_header(&disk).unwrap();
-    let booted = boot::start(
-        &disk,
-        &header,
-        &psp,
-        &me,
-        "kbs-v9.9.9",
-        &ZERO_TCB,
-        Some("a"),
-    )
-    .unwrap();
-    assert_eq!(*booted.state.tmk, *first.tmk);
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        r#"{"release":"kbs-v9.9.9","v":1}"#
-    );
-    assert!(disk.dir.join(GENESIS_RECORD_FILE).exists());
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
@@ -380,9 +318,7 @@ fn a_header_that_is_not_blank_never_runs_genesis() {
         set_slot(&disk, Slot::A, a);
         set_slot(&disk, Slot::B, b);
         disk.unreadable.set(unreadable);
-        let err = boot::read_header(&disk)
-            .and_then(|h| boot::start(&disk, &h, &psp, &me, RELEASE, &ZERO_TCB, Some("a")))
-            .unwrap_err();
+        let err = boot_disk(&disk, &psp, &me).unwrap_err();
         assert!(matches!(err, Error::NoUsableSlot), "case {i}: {err}");
         assert!(disk.opens.borrow().is_empty(), "case {i}");
         assert!(disk.writes.borrow().is_empty(), "case {i}");
@@ -401,12 +337,11 @@ fn a_valid_slot_unseals_without_genesis() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
     set_slot(&disk, Slot::B, sealed_slot(&psp, &me, 1, 1));
-    disk.open(&crate::keys::disk_key(&state().tmk), true)
+    disk.open(&crate::keys::disk_key(&contents().disk), true)
         .unwrap();
-    let header = boot::read_header(&disk).unwrap();
-    let booted = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
+    let booted = boot_disk(&disk, &psp, &me).unwrap();
     assert_eq!(booted.origin, Origin::Unsealed { resealed: false });
-    assert_eq!(*booted.state.tmk, *state().tmk);
+    assert_eq!(held(&booted.contents).tmk, state().tmk);
     assert_eq!(*disk.opens.borrow(), [true, false]);
     assert!(disk.writes.borrow().is_empty());
     std::fs::remove_dir_all(&disk.dir).unwrap();
@@ -420,7 +355,7 @@ fn genesis_once_then_unseal() {
     set_slot(&disk, Slot::B, [0; header::SECTOR]);
 
     let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
-    assert_eq!(first.min_release, RELEASE);
+    assert_eq!(held(&first).min_release, RELEASE);
     assert!(disk.dir.join(GENESIS_PENDING_FILE).exists());
     assert_eq!(*disk.writes.borrow(), [Slot::B, Slot::A]);
     assert_eq!(
@@ -431,13 +366,13 @@ fn genesis_once_then_unseal() {
         1
     );
     assert_eq!(slot(&disk, Slot::B), [0; header::SECTOR]);
-    finish_genesis(&disk.dir, &first);
+    finish_genesis(&disk.dir, held(&first));
 
     let booted = reboot(&disk, &psp, &me).unwrap();
     assert_eq!(booted.origin, Origin::Unsealed { resealed: false });
     assert_eq!((booted.slot, booted.generation), (Slot::A, 1));
     assert!(booted.ignored.is_empty());
-    assert_eq!(*booted.state.tmk, *first.tmk);
+    assert_eq!(held(&booted.contents).tmk, held(&first).tmk);
     assert_eq!(*disk.opens.borrow(), [true, false]);
 
     // A second genesis and a seal that does not open both leave the disk alone.
@@ -501,7 +436,7 @@ fn slot_selection_matrix() {
         let disk = disk();
         set_slot(&disk, Slot::A, a);
         set_slot(&disk, Slot::B, b);
-        disk.open(&crate::keys::disk_key(&state().tmk), true)
+        disk.open(&crate::keys::disk_key(&contents().disk), true)
             .unwrap();
         let got = reboot(&disk, &psp, &me);
         match want {
@@ -513,7 +448,7 @@ fn slot_selection_matrix() {
                     "case {i}"
                 );
                 assert_eq!(booted.ignored.len(), ignored, "case {i}");
-                assert_eq!(*booted.state.tmk, *state().tmk, "case {i}");
+                assert_eq!(held(&booted.contents).tmk, state().tmk, "case {i}");
             }
             None => {
                 let err = got.unwrap_err();
@@ -536,7 +471,7 @@ fn an_unreadable_slot_is_skipped_but_blocks_genesis() {
     for (good, bad) in [(Slot::A, Slot::B), (Slot::B, Slot::A)] {
         let disk = disk();
         set_slot(&disk, good, sealed_slot(&psp, &me, 1, 1));
-        disk.open(&crate::keys::disk_key(&state().tmk), true)
+        disk.open(&crate::keys::disk_key(&contents().disk), true)
             .unwrap();
         disk.unreadable.set(Some(bad));
         let booted = reboot(&disk, &psp, &me).unwrap();
@@ -573,7 +508,7 @@ fn a_slot_below_the_minimum_tcb_falls_back_or_fails() {
         Slot::A,
         sealed_slot(&FakePsp::new(CHIP, &low), &low, 2, 2),
     );
-    disk.open(&crate::keys::disk_key(&state().tmk), true)
+    disk.open(&crate::keys::disk_key(&contents().disk), true)
         .unwrap();
     let slots = sealed(&disk).unwrap();
     let err = boot::boot(&disk, &slots, &psp, &high, &tcb_snp(9)).unwrap_err();
@@ -592,16 +527,26 @@ fn the_largest_state_fits_a_slot() {
     let psp = FakePsp::new(CHIP, &me);
     let state = State {
         min_release: format!("kbs-v{}", "9".repeat(59)),
+        state_version: u64::MAX,
         generation: u64::MAX,
         grants: u64::MAX,
         chain_head: [0xff; 64],
         ..state()
     };
+    // A granted disk has the longest content.
+    let of = |state: State| Contents {
+        role: Role::Granted {
+            state,
+            record: [0xee; 64],
+            accepted: true,
+        },
+        ..contents()
+    };
     let long = State {
         min_release: format!("kbs-v{}", "9".repeat(60)),
         ..state.clone()
     };
-    assert!(seal::seal(&psp, &me, &long, 1).is_err());
+    assert!(seal::seal(&psp, &me, &of(long), 1).is_err());
     // Only generation 0 has no handoff record.
     for (generation, chain_head) in [(0, [1; 64]), (1, [0; 64])] {
         let odd = State {
@@ -609,14 +554,22 @@ fn the_largest_state_fits_a_slot() {
             chain_head,
             ..state.clone()
         };
-        assert!(seal::seal(&psp, &me, &odd, 1).is_err());
+        assert!(seal::seal(&psp, &me, &of(odd), 1).is_err());
     }
-    let blob = seal::seal(&psp, &me, &state, u64::MAX).unwrap();
+    let blob = seal::seal(&psp, &me, &of(state.clone()), u64::MAX).unwrap();
     assert!(blob.len() <= header::MAX_BLOB, "{}", blob.len());
     let sector = header::encode(u64::MAX, &blob).unwrap();
     let parsed = header::decode(&sector).unwrap().unwrap();
     let out = seal::unseal(&psp, &me, &ZERO_TCB, parsed.blob).unwrap();
-    assert_eq!((out.state, out.generation), (state, u64::MAX));
+    assert_eq!((out.contents, out.generation), (of(state), u64::MAX));
+    let waiting = Contents {
+        role: Role::Receiving(crate::ratls::random_key().unwrap()),
+        ..contents()
+    };
+    let blob = seal::seal(&psp, &me, &waiting, 1).unwrap();
+    let out = seal::unseal(&psp, &me, &ZERO_TCB, &blob).unwrap();
+    assert_eq!(out.contents, waiting);
+    assert!(!format!("{waiting:?}{:?}", of(self::state())).contains("66, 66"));
 }
 
 #[test]
@@ -625,7 +578,7 @@ fn reseals_alternate_slots_and_never_touch_the_active_one() {
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
     let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
-    finish_genesis(&disk.dir, &first);
+    finish_genesis(&disk.dir, held(&first));
     disk.writes.borrow_mut().clear();
     let mut active = (Slot::A, 1);
     for want in [(Slot::B, 2), (Slot::A, 3), (Slot::B, 4)] {
@@ -642,53 +595,12 @@ fn reseals_alternate_slots_and_never_touch_the_active_one() {
 }
 
 #[test]
-fn a_newer_layout_stops_the_boot_before_a_reseal() {
-    let disk = disk();
-    let old = identity(&ReportFields::default());
-    let first = boot::genesis(
-        &disk,
-        &FakePsp::new(CHIP, &old),
-        &old,
-        RELEASE,
-        &ZERO_TCB,
-        "a",
-    )
-    .unwrap();
-    finish_genesis(&disk.dir, &first);
-    disk.writes.borrow_mut().clear();
-    let slots = (slot(&disk, Slot::A), slot(&disk, Slot::B));
-    // The committed TCB moved, so this boot would reseal into slot B.
-    let new = identity(&ReportFields {
-        committed_tcb: tcb_snp(9),
-        ..ReportFields::default()
-    });
-    let psp = FakePsp::new(CHIP, &new);
-    let start = || {
-        boot::read_header(&disk)
-            .and_then(|h| boot::start(&disk, &h, &psp, &new, RELEASE, &ZERO_TCB, Some("a")))
-    };
-    let path = disk.dir.join(FORMAT_FILE);
-    let marker = std::fs::read(&path).unwrap();
-    std::fs::write(&path, r#"{"release":"kbs-v9.9.9","v":2}"#).unwrap();
-    let err = start().unwrap_err();
-    assert!(err.to_string().contains("newer than version 1"), "{err}");
-    assert!(disk.writes.borrow().is_empty());
-    assert_eq!((slot(&disk, Slot::A), slot(&disk, Slot::B)), slots);
-    // With a layout this build reads, the same boot reseals.
-    std::fs::write(&path, marker).unwrap();
-    let booted = start().unwrap();
-    assert_eq!(booted.origin, Origin::Unsealed { resealed: true });
-    assert_eq!(*disk.writes.borrow(), [Slot::B]);
-    std::fs::remove_dir_all(&disk.dir).unwrap();
-}
-
-#[test]
 fn a_torn_reseal_keeps_the_old_slot() {
     let disk = disk();
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
     let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
-    finish_genesis(&disk.dir, &first);
+    finish_genesis(&disk.dir, held(&first));
     let booted = boot::commit(&disk, &psp, &me, &first, Slot::A, 1).unwrap();
     assert_eq!(booted, (Slot::B, 2));
     // The next reseal writes slot A and stops part way through the blob.
@@ -698,7 +610,7 @@ fn a_torn_reseal_keeps_the_old_slot() {
     assert_eq!((booted.slot, booted.generation), (Slot::B, 2));
     assert_eq!(booted.ignored.len(), 1, "{:?}", booted.ignored);
     assert_eq!(booted.ignored[0].0, Slot::A);
-    assert_eq!(*booted.state.tmk, *first.tmk);
+    assert_eq!(held(&booted.contents).tmk, held(&first).tmk);
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
@@ -715,7 +627,7 @@ fn boot_reseals_into_the_other_slot_after_a_firmware_update() {
         "a",
     )
     .unwrap();
-    finish_genesis(&disk.dir, &first);
+    finish_genesis(&disk.dir, held(&first));
     let slot_a = slot(&disk, Slot::A);
     let new = identity(&ReportFields {
         committed_tcb: tcb_snp(9),
@@ -725,7 +637,7 @@ fn boot_reseals_into_the_other_slot_after_a_firmware_update() {
     let booted = reboot(&disk, &psp, &new).unwrap();
     assert_eq!(booted.origin, Origin::Unsealed { resealed: true });
     assert_eq!((booted.slot, booted.generation), (Slot::B, 2));
-    assert_eq!(*booted.state.tmk, *first.tmk);
+    assert_eq!(held(&booted.contents).tmk, held(&first).tmk);
     assert_eq!(slot(&disk, Slot::A), slot_a);
     let booted = reboot(&disk, &psp, &new).unwrap();
     assert_eq!(booted.origin, Origin::Unsealed { resealed: false });
@@ -758,11 +670,11 @@ fn interrupted_genesis_record_is_finished_on_reboot() {
     let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
     let second = reboot(&disk, &psp, &me).unwrap();
     assert_eq!(second.origin, Origin::Genesis);
-    assert_eq!(*second.state.tmk, *first.tmk);
+    assert_eq!(held(&second.contents).tmk, held(&first).tmk);
 
     let path = boot::write_genesis_record(
         &disk.dir,
-        &second.state.tmk,
+        &held(&second.contents).tmk,
         RELEASE,
         "a",
         &reports,
@@ -780,7 +692,7 @@ fn interrupted_genesis_record_is_finished_on_reboot() {
     assert_eq!(third.origin, Origin::Genesis);
     boot::write_genesis_record(
         &disk.dir,
-        &third.state.tmk,
+        &held(&third.contents).tmk,
         "kbs-v0.2.0",
         "a",
         &reports,
@@ -1779,7 +1691,7 @@ async fn the_proxy_bounds_bodies_and_time_and_fails_closed() {
     drop(gone);
     let (port, server) = start_proxy(&inst, addr, proxy::Limits::default()).await;
     let down = send_raw(port, &inst.ca_der, &post("/kbs/v0/attest", "", "{}")).await;
-    assert!(down.starts_with("HTTP/1.1 502"), "{down}");
+    assert!(down.starts_with("HTTP/1.1 503"), "{down}");
     server.abort();
 }
 
@@ -2196,120 +2108,183 @@ fn the_leaf_names_every_configured_server_name_and_nothing_else() {
     }
 }
 
-/// A disk after genesis with one counted grant: slot A at generation 1 with no grant, slot B
-/// at generation 2 with one.
-fn granted_once() -> (FakeDisk, Identity, FakePsp) {
+/// A disk after genesis and one change: slot A at version 0, slot B at version 1.
+fn changed_once() -> (FakeDisk, Identity, FakePsp) {
     let disk = disk();
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let header = boot::read_header(&disk).unwrap();
-    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
-    finish_genesis(&disk.dir, &first.state);
-    let state = count(&disk, &psp, &me, 0).unwrap();
-    assert_eq!(state.grants, 1);
+    let first = boot_disk(&disk, &psp, &me).unwrap();
+    finish_genesis(&disk.dir, held(&first.contents));
+    assert_eq!(held(&raise(&disk, &psp, &me).unwrap()).state_version, 1);
     (disk, me, psp)
 }
 
-/// Counts one grant as a running instance of the sealed identity that holds `grants`.
-fn count(disk: &FakeDisk, psp: &FakePsp, me: &Identity, grants: u64) -> crate::Result<State> {
-    let sealed = boot::sealed_state(disk, psp, me, &ZERO_TCB)?;
-    let held = crate::handoff::Held {
-        genesis_id: crate::keys::genesis_id(&sealed.tmk),
-        genesis_hash: [0; 64],
-        generation: 0,
-        grants,
-        head: [0; 64],
-    };
-    boot::count_grant(disk, psp, me, &ZERO_TCB, &held)
+/// Seals the next state version.
+fn raise(
+    disk: &FakeDisk,
+    psp: &FakePsp,
+    me: &Identity,
+) -> std::result::Result<Contents, boot::NoChange> {
+    boot::change(disk, psp, me, &ZERO_TCB, &mut |contents| {
+        Ok(Role::Holding(State {
+            state_version: held(contents).state_version + 1,
+            ..held(contents).clone()
+        }))
+    })
 }
 
-fn boot_again(disk: &FakeDisk, psp: &FakePsp, me: &Identity) -> crate::Result<boot::Booted> {
-    boot::read_header(disk)
-        .and_then(|h| boot::start(disk, &h, psp, me, RELEASE, &ZERO_TCB, Some("a")))
-}
-
-#[test]
-fn a_counted_grant_raises_the_floor_and_boots_again() {
-    let (disk, me, psp) = granted_once();
-    let floor = boot::read_floor(&disk.dir, &me).unwrap().unwrap();
-    assert_eq!((floor.generation, floor.grants), (0, 1));
-    let booted = boot_again(&disk, &psp, &me).unwrap();
-    assert_eq!((booted.slot, booted.state.grants), (Slot::B, 1));
-    std::fs::remove_dir_all(&disk.dir).unwrap();
+fn floor(disk: &FakeDisk) -> u64 {
+    boot::read_floor(&disk.dir).unwrap().unwrap().state_version
 }
 
 #[test]
-fn a_crash_between_the_slot_and_the_floor_boots_with_the_new_count() {
-    let (disk, me, psp) = granted_once();
-    // The second grant reaches its slot, and the crash comes before the floor write.
-    let before = std::fs::read(disk.dir.join(floor_name(&me))).unwrap();
-    assert_eq!(count(&disk, &psp, &me, 1).unwrap().grants, 2);
-    std::fs::write(disk.dir.join(floor_name(&me)), before).unwrap();
-    let booted = boot_again(&disk, &psp, &me).unwrap();
-    assert_eq!(booted.state.grants, 2);
-    let floor = boot::read_floor(&disk.dir, &me).unwrap().unwrap();
-    assert_eq!(floor.grants, 2);
-    std::fs::remove_dir_all(&disk.dir).unwrap();
-}
-
-#[test]
-fn a_torn_grant_write_boots_from_the_old_slot_with_the_old_count() {
-    let (disk, me, psp) = granted_once();
-    disk.torn.set(true);
-    // The write of the second count stops inside the blob. No count rose and no grant left.
-    assert!(count(&disk, &psp, &me, 1).is_err());
-    let floor = boot::read_floor(&disk.dir, &me).unwrap().unwrap();
-    assert_eq!(floor.grants, 1);
-    let booted = boot_again(&disk, &psp, &me).unwrap();
-    assert_eq!((booted.slot, booted.state.grants), (Slot::B, 1));
-    assert_eq!(booted.ignored.len(), 1);
-    // The next grant counts from the slot that survived.
-    assert_eq!(count(&disk, &psp, &me, 1).unwrap().grants, 2);
-    std::fs::remove_dir_all(&disk.dir).unwrap();
-}
-
-#[test]
-fn a_lost_newest_slot_after_a_counted_grant_stops_the_boot() {
-    let (disk, me, psp) = granted_once();
+fn a_change_raises_the_floor_and_boots_again() {
+    let (disk, me, psp) = changed_once();
+    assert_eq!(floor(&disk), 1);
+    let booted = boot_disk(&disk, &psp, &me).unwrap();
+    assert_eq!(booted.slot, Slot::B);
+    assert_eq!(held(&booted.contents).state_version, 1);
+    // A change that does not raise the version writes nothing.
     let writes = disk.writes.borrow().len();
-    // Slot B held the count. Without it, slot A opens with no grant: below the floor.
+    let same = boot::change(&disk, &psp, &me, &ZERO_TCB, &mut |v| Ok(v.role.clone()));
+    assert!(matches!(same, Err(boot::NoChange::Refused(_))));
+    let back = boot::change(&disk, &psp, &me, &ZERO_TCB, &mut |_| {
+        Ok(Role::Receiving(crate::ratls::random_key().unwrap()))
+    });
+    assert!(matches!(back, Err(boot::NoChange::Refused(_))));
+    assert_eq!(disk.writes.borrow().len(), writes);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_crash_between_the_slot_and_the_floor_boots_with_the_new_version() {
+    let (disk, me, psp) = changed_once();
+    let before = std::fs::read(disk.dir.join(FLOOR_FILE)).unwrap();
+    raise(&disk, &psp, &me).unwrap();
+    std::fs::write(disk.dir.join(FLOOR_FILE), before).unwrap();
+    let booted = boot_disk(&disk, &psp, &me).unwrap();
+    assert_eq!(held(&booted.contents).state_version, 2);
+    assert_eq!(floor(&disk), 2);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_failed_write_gives_no_new_content() {
+    let (disk, me, psp) = changed_once();
+    disk.torn.set(true);
+    assert!(matches!(
+        raise(&disk, &psp, &me),
+        Err(boot::NoChange::Unknown(_))
+    ));
+    assert_eq!(floor(&disk), 1);
+    let booted = boot_disk(&disk, &psp, &me).unwrap();
+    assert_eq!(booted.slot, Slot::B);
+    assert_eq!(booted.ignored.len(), 1);
+    // A write that lands and then reports an error is in the next boot, with its floor.
+    disk.unsynced.set(true);
+    assert!(matches!(
+        raise(&disk, &psp, &me),
+        Err(boot::NoChange::Unknown(_))
+    ));
+    assert_eq!(floor(&disk), 1);
+    let booted = boot_disk(&disk, &psp, &me).unwrap();
+    assert_eq!(held(&booted.contents).state_version, 2);
+    assert_eq!(floor(&disk), 2);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+/// The rename of a floor may be lost when its directory sync failed, so each boot syncs again.
+#[test]
+fn a_boot_syncs_a_floor_that_already_holds_its_version() {
+    let (disk, me, psp) = changed_once();
+    boot::FAIL_DIR_SYNCS.set(1);
+    assert!(matches!(
+        raise(&disk, &psp, &me),
+        Err(boot::NoChange::Unknown(_))
+    ));
+    assert_eq!(floor(&disk), 2);
+    boot::FAIL_DIR_SYNCS.set(1);
+    assert!(boot_disk(&disk, &psp, &me).is_err());
+    let before = boot::DIR_SYNCS.get();
+    boot_disk(&disk, &psp, &me).unwrap();
+    assert_eq!(boot::DIR_SYNCS.get(), before + 1);
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+}
+
+#[test]
+fn a_lost_newest_slot_stops_the_boot() {
+    let (disk, me, psp) = changed_once();
+    let writes = disk.writes.borrow().len();
     for lost in [broken(slot(&disk, Slot::B)), [0xff; header::SECTOR]] {
         set_slot(&disk, Slot::B, lost);
-        let err = boot_again(&disk, &psp, &me).unwrap_err();
+        let err = boot_disk(&disk, &psp, &me).unwrap_err();
         assert!(matches!(err, Error::Rollback(_)), "{err}");
-        assert!(err.to_string().contains("generation 0 with 0 grants"));
-        // The floor refuses the count by itself, for an instance that holds the old slot.
-        let err = count(&disk, &psp, &me, 0).unwrap_err();
-        assert!(matches!(err, Error::Rollback(_)), "{err}");
+        assert!(err.to_string().contains("generation 0 version 0"));
+        // A running instance changes nothing on such a disk.
+        assert!(matches!(
+            raise(&disk, &psp, &me),
+            Err(boot::NoChange::Refused(Error::Rollback(_)))
+        ));
     }
     disk.unreadable.set(Some(Slot::B));
-    assert!(matches!(
-        boot_again(&disk, &psp, &me).unwrap_err(),
-        Error::Rollback(_)
-    ));
+    let err = boot_disk(&disk, &psp, &me).unwrap_err();
+    assert!(matches!(err, Error::Rollback(_)), "{err}");
     assert_eq!(disk.writes.borrow().len(), writes);
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
 #[test]
 fn a_floor_that_does_not_parse_stops_the_boot() {
-    let (disk, me, psp) = granted_once();
-    std::fs::write(disk.dir.join(floor_name(&me)), b"{}").unwrap();
-    assert!(matches!(
-        boot_again(&disk, &psp, &me).unwrap_err(),
-        Error::Rollback(_)
-    ));
+    let (disk, me, psp) = changed_once();
+    for bad in [
+        &b"{}"[..],
+        b"",
+        br#"{"generation":0,"state_version":1,"v":2}"#,
+    ] {
+        std::fs::write(disk.dir.join(FLOOR_FILE), bad).unwrap();
+        let err = boot_disk(&disk, &psp, &me).unwrap_err();
+        assert!(matches!(err, Error::Rollback(_)), "{err}");
+    }
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
+/// A blank disk in receive mode gets its own key and no identity, and a disk in use keeps what
+/// it holds in every boot mode.
 #[test]
-fn another_build_keeps_its_own_floor() {
-    let (disk, me, _) = granted_once();
-    let other = Identity {
-        measurement: [9; 48],
-        ..me.clone()
+fn a_blank_disk_in_receive_mode_waits_for_an_identity() {
+    let disk = disk();
+    let me = identity(&ReportFields::default());
+    let psp = FakePsp::new(CHIP, &me);
+    let receive = || {
+        let header = boot::read_header(&disk).unwrap();
+        boot::start(
+            &disk,
+            &header,
+            &psp,
+            &me,
+            RELEASE,
+            &ZERO_TCB,
+            Blank::Receive,
+        )
+        .unwrap()
     };
-    assert_eq!(boot::read_floor(&disk.dir, &other).unwrap(), None);
+    let first = receive();
+    assert_eq!(first.origin, Origin::Receiver);
+    assert!(matches!(first.contents.role, Role::Receiving(_)));
+    assert_eq!(boot::read_floor(&disk.dir).unwrap(), None);
+    // A later boot is the same receiver, and genesis never runs on its disk.
+    assert_eq!(receive().contents, first.contents);
+    assert_eq!(
+        boot_disk(&disk, &psp, &me).unwrap().contents,
+        first.contents
+    );
+    std::fs::remove_dir_all(&disk.dir).unwrap();
+
+    let (disk, me, psp) = changed_once();
+    let header = boot::read_header(&disk).unwrap();
+    let blank = Blank::Receive;
+    let booted = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, blank).unwrap();
+    assert!(matches!(booted.contents.role, Role::Holding(_)));
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
@@ -2338,10 +2313,6 @@ fn the_release_tag_of_this_tree_passes_the_genesis_check_of_its_kind() {
         boot::check_genesis_tag(tag, true).unwrap();
         crate::handoff::Build::compiled(tag).unwrap();
     }
-}
-
-fn floor_name(me: &Identity) -> String {
-    format!("seal-floor-{}.json", hex::encode(&me.measurement[..16]))
 }
 
 #[test]
@@ -2398,7 +2369,16 @@ fn genesis_without_a_series_label_is_refused() {
     let psp = FakePsp::new(CHIP, &me);
     let header = boot::read_header(&disk).unwrap();
     assert!(matches!(header, Header::Blank));
-    let err = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, None).unwrap_err();
+    let err = boot::start(
+        &disk,
+        &header,
+        &psp,
+        &me,
+        RELEASE,
+        &ZERO_TCB,
+        Blank::Genesis(None),
+    )
+    .unwrap_err();
     assert!(matches!(err, Error::Genesis(_)), "{err}");
     assert_eq!(
         err.to_string(),
@@ -2406,7 +2386,15 @@ fn genesis_without_a_series_label_is_refused() {
          opt/one.triton/series"
     );
     for bad in ["", "A", "kbs-a", "a23456789"] {
-        let err = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some(bad));
+        let err = boot::start(
+            &disk,
+            &header,
+            &psp,
+            &me,
+            RELEASE,
+            &ZERO_TCB,
+            Blank::Genesis(Some(bad)),
+        );
         assert!(matches!(err, Err(Error::Genesis(_))), "{bad}");
     }
     assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
@@ -2448,15 +2436,14 @@ fn a_host_label_that_differs_from_the_record_stops_the_boot() {
     let disk = disk();
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let header = boot::read_header(&disk).unwrap();
-    let first = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("a")).unwrap();
+    let first = boot_disk(&disk, &psp, &me).unwrap();
     let label = boot::pending_series(&disk.dir).unwrap();
     assert_eq!(label, "a");
     let reports = FakeReports::new(ReportFields::default());
     let roots = testing::roots();
     boot::write_genesis_record(
         &disk.dir,
-        &first.state.tmk,
+        &held(&first.contents).tmk,
         RELEASE,
         &label,
         &reports,
@@ -2466,8 +2453,17 @@ fn a_host_label_that_differs_from_the_record_stops_the_boot() {
 
     // The host passes another label on the next boot. The disk keeps series a.
     let header = boot::read_header(&disk).unwrap();
-    let again = boot::start(&disk, &header, &psp, &me, RELEASE, &ZERO_TCB, Some("b")).unwrap();
-    let record = boot::load_genesis_record(&disk.dir, &again.state.tmk).unwrap();
+    let again = boot::start(
+        &disk,
+        &header,
+        &psp,
+        &me,
+        RELEASE,
+        &ZERO_TCB,
+        Blank::Genesis(Some("b")),
+    )
+    .unwrap();
+    let record = boot::load_genesis_record(&disk.dir, &held(&again.contents).tmk).unwrap();
     assert_eq!(record.doc.series, "a");
     boot::check_series(&record.doc, None).unwrap();
     boot::check_series(&record.doc, Some("a")).unwrap();

@@ -83,9 +83,13 @@ pub struct Instance<'a> {
 pub enum Serve {
     Only,
     /// Store the probe secret through the writer.
-    StoreSecret,
+    StoreSecret {
+        mib: u32,
+    },
     /// Get the probe secret of an earlier boot from Trustee as its owner's guest.
-    ReadSecret,
+    ReadSecret {
+        mib: u32,
+    },
 }
 
 /// The longest that an instance only serves.
@@ -95,6 +99,7 @@ const SERVE_TIMEOUT: Duration = Duration::from_secs(1500);
 pub struct Handoff {
     pub sender: Arc<crate::handoff::Sender>,
     pub chain: Arc<crate::handoff::Chain>,
+    pub switch: Arc<supervise::Switch>,
 }
 
 pub fn serve_and_probe(
@@ -112,7 +117,14 @@ pub fn serve_and_probe(
         chain: chain_doc,
         serve,
     } = instance;
-    let Handoff { sender, chain } = handoff;
+    let Handoff {
+        sender,
+        chain,
+        switch,
+    } = handoff;
+    if let Some(serve) = serve {
+        fill(state_dir, serve)?;
+    }
     trustee::prepare(state_dir, confine::KBS.id, confine::KBS.id)?;
     crate::admin::prepare(Path::new(config::ADMIN_DIR), confine::WRITER.id)?;
     let store = Path::new(config::KDS_STORE);
@@ -256,11 +268,48 @@ pub fn serve_and_probe(
              listen, no ptrace, mount or namespace; the channel socket pair still opens"
         );
         tokio::select! {
-            stopped = supervise::run_all(services) => Err(stopped),
+            stopped = supervise::run_all(services, switch) => Err(stopped),
             probed = probed => probed
                 .unwrap_or_else(|_| Err(Error::Supervise("test probe: the probes stopped".into()))),
         }
     })
+}
+
+/// Writes files of 1 MiB below Trustee's storage, or checks the ones of an earlier boot.
+fn fill(state_dir: &Path, serve: Serve) -> Result<()> {
+    use sha2::Digest as _;
+
+    let dir = trustee::storage_dir(state_dir).join("fill");
+    let at = |path: &Path| {
+        let name = path.display().to_string();
+        move |e| Error::Io(name.clone(), e)
+    };
+    let content = |n: u32| -> Vec<u8> {
+        let block = |i: u32| sha2::Sha256::digest([n.to_le_bytes(), i.to_le_bytes()].concat());
+        (0..32 * 1024).flat_map(block).collect()
+    };
+    let (mib, stores) = match serve {
+        Serve::Only => return Ok(()),
+        Serve::StoreSecret { mib } => (mib, true),
+        Serve::ReadSecret { mib } => (mib, false),
+    };
+    if mib == 0 || stores && dir.exists() {
+        return Ok(());
+    }
+    if stores {
+        std::fs::create_dir_all(&dir).map_err(at(&dir))?;
+    }
+    for n in 0..mib {
+        let path = dir.join(n.to_string());
+        if stores {
+            std::fs::write(&path, content(n)).map_err(at(&path))?;
+        } else if std::fs::read(&path).map_err(at(&path))? != content(n) {
+            return Err(Error::Disk(format!("{} differs", path.display())));
+        }
+    }
+    let done = if stores { "stored" } else { "read back" };
+    console!("triton-kbs-keyd: test: {done} {mib} MiB");
+    Ok(())
 }
 
 /// Stores the probe secret, or gets it from Trustee with a token as the AS issues it.
@@ -286,7 +335,7 @@ async fn secret(
         }
     }
     let owner = writer_testing::TEST_OWNER;
-    if serve == Serve::StoreSecret {
+    if matches!(serve, Serve::StoreSecret { .. }) {
         let ticket = bearer(&claims(&client, owner, now()));
         let path = format!("/triton/v1/resource/{owner}/secret/probe");
         let headers = [("authorization", ticket.as_str())];
@@ -297,6 +346,14 @@ async fn secret(
         console!("triton-kbs-keyd: test: stored the probe secret");
         return Ok(());
     }
+    read_secret(&client, keys).await?;
+    console!("triton-kbs-keyd: test: the probe secret of an earlier boot reached its owner");
+    Ok(())
+}
+
+/// Gets the probe secret as its owner's guest.
+pub(super) async fn read_secret(client: &Client, keys: &DerivedKeys) -> Result<()> {
+    let owner = writer_testing::TEST_OWNER;
     let guest = Guest::new();
     let mut claims = ear(owner)?;
     claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = guest.runtime_data()?;
@@ -306,11 +363,9 @@ async fn secret(
     let headers = [("authorization", bearer.as_str())];
     let r = client.tls("GET", &path, &headers, "").await?;
     if r.status != 200 {
-        return Err(failed("the probe secret of an earlier boot", &r));
+        return Err(failed("the probe secret", &r));
     }
-    check_released(&guest, &r.body)?;
-    console!("triton-kbs-keyd: test: the probe secret of an earlier boot reached its owner");
-    Ok(())
+    check_released(&guest, &r.body)
 }
 
 /// Connects from the guest to the host side of the forwarded port. QEMU's `restrict=on` must
@@ -446,7 +501,7 @@ async fn probe(
     released(&client, keys).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
-    super::handoff::probe(&client, &internal, record).await?;
+    super::handoff::probe(&client, &internal, record, keys).await?;
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         let kib = |key: &str| {
             meminfo
@@ -1229,6 +1284,26 @@ async fn writer_restart(client: &Client) -> Result<()> {
     }
     console!("triton-kbs-keyd: test: the writer restarted and lists Trustee's store");
     Ok(())
+}
+
+/// Whether the writer lists the probe secret for its owner.
+pub(super) async fn lists_secret(client: &Client) -> Result<bool> {
+    let owner = writer_testing::TEST_OWNER;
+    let ticket = bearer(&claims(client, owner, now()));
+    let path = format!("/triton/v1/resource/{owner}");
+    let headers = [("authorization", ticket.as_str())];
+    let answer = client.tls("GET", &path, &headers, "").await?;
+    Ok(answer.status == 200 && answer.body.contains(r#""tag":"probe""#))
+}
+
+/// The status of a put of the probe secret with its own value.
+pub(super) async fn put_secret(client: &Client) -> Result<u16> {
+    let owner = writer_testing::TEST_OWNER;
+    let ticket = bearer(&claims(client, owner, now()));
+    let path = format!("/triton/v1/resource/{owner}/secret/probe");
+    let headers = [("authorization", ticket.as_str())];
+    let answer = client.tls("PUT", &path, &headers, PROBE_VALUE).await?;
+    Ok(answer.status)
 }
 
 const PROBE_NONCE: [u8; 32] = [0x6e; 32];

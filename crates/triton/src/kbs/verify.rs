@@ -375,22 +375,17 @@ impl Policy<'_> {
     }
 }
 
-/// What the TLS connections to the KBS returned. A saved one leaves out `signed`, which each run
-/// fills again.
-#[derive(Clone, Serialize, Deserialize)]
+/// What the TLS connections to the KBS returned.
+#[derive(Clone)]
 pub struct Session {
-    #[serde(with = "super::handoff::b64")]
     pub genesis: Vec<u8>,
-    #[serde(with = "super::handoff::b64")]
     pub evidence: Vec<u8>,
     pub nonce: [u8; 32],
     /// Every leaf the server presented, and the other certificates it sent.
     pub leaves: Vec<Vec<u8>>,
     pub chain: Vec<Vec<u8>>,
     /// The handoff chain JSON, and what each release that it names published.
-    #[serde(with = "super::handoff::b64")]
     pub handoffs: Vec<u8>,
-    #[serde(skip)]
     pub signed: BTreeMap<String, Measurements>,
 }
 
@@ -477,9 +472,6 @@ pub struct Checked {
     /// The DER of every leaf this run verified. The writer connects only to one of them.
     #[serde(skip)]
     pub leaves: Vec<Vec<u8>>,
-    /// The verified genesis report, where a walk of the handoff chain starts.
-    #[serde(skip)]
-    pub(super) root: Verified,
 }
 
 impl Checked {
@@ -626,7 +618,6 @@ pub(super) fn check(
         pin: String::new(),
         approval_key: String::new(),
         leaves: session.leaves.clone(),
-        root: genesis,
     })
 }
 
@@ -1067,8 +1058,8 @@ pub(super) fn url_at(url: &str, at: Option<SocketAddr>) -> anyhow::Result<String
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
-/// A client for the KBS at `url` that records every leaf in `capture`. It connects to `at` in
-/// place of the DNS address when `at` is set. The requests go to [`url_at`].
+/// A client for the KBS at `url` that records every leaf in `capture`. When `at` is set, it
+/// connects there directly, without DNS or a proxy. The requests go to [`url_at`].
 pub(super) fn client(
     url: &str,
     at: Option<SocketAddr>,
@@ -1087,8 +1078,10 @@ pub(super) fn client(
         .timeout(timeout);
     if let Some(at) = at {
         let parsed = reqwest::Url::parse(url).with_context(|| format!("parse {url}"))?;
-        let host = parsed.host_str().context("the KBS URL names no host")?;
-        builder = builder.resolve(host, at);
+        let host = parsed.domain().with_context(|| {
+            format!("the KBS URL {url:?} needs a host name to connect to {at}, and it has none")
+        })?;
+        builder = builder.no_proxy().resolve(host, at);
     }
     Ok(builder.build()?)
 }
@@ -1231,6 +1224,73 @@ pub(crate) mod tests {
     ) -> anyhow::Result<Checked> {
         let known = triton_attest::authority::known()?;
         super::check(session, kds_vcek, policy, roots, &known, advance)
+    }
+
+    /// Set in the child process of the proxy test to the address for `at`, or to `none`.
+    const PROXY_CHILD: &str = "TRITON_TEST_PROXY_CHILD";
+
+    /// Sends one request with the proxy of the environment. Its outcome does not matter.
+    #[tokio::test]
+    #[ignore = "the child process of a_direct_address_bypasses_the_proxy"]
+    async fn proxy_child() {
+        let at = std::env::var(PROXY_CHILD).unwrap().parse().ok();
+        let url = "https://kbs.invalid";
+        let capture = Arc::new(CaptureLeaves::new());
+        let client = client(url, at, capture, Duration::from_secs(10)).unwrap();
+        let target = url_at(url, at).unwrap();
+        client.get(target).send().await.unwrap_err();
+    }
+
+    #[test]
+    fn a_direct_address_bypasses_the_proxy() {
+        use std::net::TcpListener;
+        for direct in [true, false] {
+            let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
+            let (proxy, kbs) = (listen(), listen());
+            let at = kbs.local_addr().unwrap().to_string();
+            // Each side closes its first connection, so the request ends.
+            let contacted = [proxy, kbs].map(|listener| {
+                let address = listener.local_addr().unwrap();
+                let (tell, told) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        let _ = tell.send(());
+                        drop(stream);
+                    }
+                });
+                (address, told)
+            });
+            let proxy = format!("http://{}", contacted[0].0);
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for name in ["NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"] {
+                child.env_remove(name);
+            }
+            let done = child
+                .args(["--ignored", "--exact", "kbs::verify::tests::proxy_child"])
+                .env("HTTPS_PROXY", &proxy)
+                .env("https_proxy", &proxy)
+                .env(PROXY_CHILD, if direct { &at } else { "none" })
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&done.stdout);
+            assert!(done.status.success() && out.contains("1 passed"), "{out}");
+            let [through, straight] = contacted.map(|(_, told)| told.try_recv().is_ok());
+            assert_eq!((through, straight), (!direct, direct));
+        }
+    }
+
+    #[test]
+    fn a_direct_address_needs_a_host_name_in_the_url() {
+        let at = "127.0.0.1:1".parse().unwrap();
+        for (url, named) in [
+            ("https://kbs.invalid", true),
+            ("https://192.0.2.1", false),
+            ("https://[2001:db8::1]:8443", false),
+        ] {
+            let client = |at| client(url, at, Arc::new(CaptureLeaves::new()), TIMEOUT);
+            assert_eq!(client(Some(at)).is_ok(), named, "{url}");
+            client(None).unwrap();
+        }
     }
 
     fn releases(measurement: [u8; 48]) -> Allowlist {

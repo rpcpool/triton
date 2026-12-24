@@ -31,7 +31,8 @@ const FAILURE_MARKERS: [&str; 5] = [
     "triton-kbs-keyd: fatal:",
     "triton-kbs-keyd: power off failed",
 ];
-/// The last line of a handoff receiver that accepted an identity. It ends the VM as planned.
+/// The last line of a handoff receiver that accepted an identity. The VM starts again from its
+/// disk and serves the identity.
 const ACCEPTED: &str =
     "triton-kbs-keyd: fatal: shutdown requested by the accepted handoff; powering off";
 /// The kernel's last line on a clean power-off.
@@ -132,13 +133,13 @@ impl Monitor for Idle {
 }
 
 enum End {
-    Exited(ExitStatus),
+    Exited(u8),
     Stop(u8),
     Failed(crate::Error),
 }
 
-/// Runs QEMU, passes its console through to stdout and returns the launcher's exit code.
-/// A [`Check::Stop`] or a monitor error stops and reaps QEMU first.
+/// Runs QEMU with its console on stdout and returns the launcher's exit code. It runs QEMU again
+/// after an accepted handoff. A [`Check::Stop`] or a monitor error stops and reaps QEMU first.
 pub async fn supervise<M: Monitor>(
     argv: &[String],
     monitor: Option<(Duration, M)>,
@@ -147,15 +148,19 @@ pub async fn supervise<M: Monitor>(
     let mut term = signal(SignalKind::terminate()).map_err(|e| err!("SIGTERM handler: {e}"))?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| err!("SIGINT handler: {e}"))?;
     let (program, args) = argv.split_first().ok_or_else(|| err!("no QEMU argv"))?;
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| err!("start {program}: {e}"))?;
-    let pid = child.id().ok_or_else(|| err!("QEMU has no pid"))? as libc::pid_t;
-    let pump = tokio::spawn(pump(child.stdout.take().expect("piped stdout")));
+    let start = || {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| err!("start {program}: {e}"))?;
+        let pid = child.id().ok_or_else(|| err!("QEMU has no pid"))? as libc::pid_t;
+        let console = tokio::spawn(pump(child.stdout.take().expect("piped stdout")));
+        Ok::<_, crate::Error>((child, pid, console))
+    };
+    let (mut child, mut pid, mut console) = start()?;
 
     let (tx, mut rx) = mpsc::channel(1);
     let mut watching = monitor.is_some();
@@ -178,10 +183,29 @@ pub async fn supervise<M: Monitor>(
     let mut kill_at: Option<Instant> = None;
     let end = loop {
         tokio::select! {
-            status = child.wait() => break match status {
-                Ok(s) => End::Exited(s),
-                Err(e) => End::Failed(err!("wait for QEMU: {e}")),
-            },
+            status = child.wait() => {
+                let status = match status {
+                    Ok(status) => status,
+                    Err(e) => break End::Failed(err!("wait for QEMU: {e}")),
+                };
+                let seen = finish(&mut console).await;
+                let (code, why) = exit_code(status, forwarded, &seen);
+                if code != 0 || !seen.accepted {
+                    log(format!("{why}; exit {code}"));
+                    break End::Exited(code);
+                }
+                log(format!("{why}; starting the VM again from its disk"));
+                match start() {
+                    Ok(next) => (child, pid, console) = next,
+                    // No QEMU runs and its console ended, so there is nothing to stop.
+                    Err(e) => {
+                        if let Some(w) = &watcher {
+                            w.abort();
+                        }
+                        return Err(e);
+                    }
+                }
+            }
             _ = term.recv() => {
                 forward(pid, libc::SIGTERM, "SIGTERM");
                 forwarded.get_or_insert(libc::SIGTERM);
@@ -218,20 +242,15 @@ pub async fn supervise<M: Monitor>(
         w.abort();
     }
     match end {
-        End::Exited(status) => {
-            let console = finish(pump).await;
-            let (code, why) = exit_code(status, forwarded, &console);
-            log(format!("{why}; exit {code}"));
-            Ok(code)
-        }
+        End::Exited(code) => Ok(code),
         End::Stop(code) => {
             stop(&mut child, pid, grace).await;
-            finish(pump).await;
+            finish(&mut console).await;
             Ok(code)
         }
         End::Failed(e) => {
             stop(&mut child, pid, grace).await;
-            finish(pump).await;
+            finish(&mut console).await;
             Err(e)
         }
     }
@@ -300,7 +319,7 @@ async fn pump(mut out: ChildStdout) -> Console {
     console
 }
 
-async fn finish(pump: tokio::task::JoinHandle<Console>) -> Console {
+async fn finish(pump: &mut tokio::task::JoinHandle<Console>) -> Console {
     match tokio::time::timeout(Duration::from_secs(5), pump).await {
         Ok(Ok(console)) => console,
         _ => Console::default(),
@@ -390,6 +409,46 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// Each boot counts itself in a file. The first one accepts, and the next one ends with `then`.
+    #[tokio::test]
+    async fn an_accepted_handoff_starts_the_vm_again() {
+        let dir = std::env::temp_dir().join(format!("triton-kbs-again-{}", std::process::id()));
+        for (then, code) in [
+            ("echo 'reboot: Power down'", 0),
+            ("echo 'Kernel panic - not syncing'", EXIT_GUEST_FAILED),
+            ("exit 3", 3),
+        ] {
+            let _ = std::fs::remove_file(&dir);
+            let boots = dir.display();
+            let script = format!(
+                "echo x >> {boots}; if [ $(wc -l < {boots}) = 1 ]; then echo '{ACCEPTED}'; \
+                 echo 'reboot: Power down'; else {then}; fi"
+            );
+            let got = supervise::<Idle>(&sh(&script), None, GRACE).await.unwrap();
+            assert_eq!(got, code, "{then}");
+            assert_eq!(std::fs::read_to_string(&dir).unwrap(), "x\nx\n");
+        }
+        // A receiver that fails after it said so does not start again.
+        let _ = std::fs::remove_file(&dir);
+        let script = format!("echo x >> {}; echo '{ACCEPTED}'; exit 0", dir.display());
+        let got = supervise::<Idle>(&sh(&script), None, GRACE).await.unwrap();
+        assert_eq!(got, EXIT_GUEST_FAILED);
+        assert_eq!(std::fs::read_to_string(&dir).unwrap(), "x\n");
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_vm_that_does_not_start_again_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = std::env::temp_dir().join(format!("triton-kbs-gone-{}", std::process::id()));
+        let script = format!("#!/bin/sh\nrm $0\necho '{ACCEPTED}'\necho 'reboot: Power down'\n");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let argv = [path.display().to_string()];
+        let e = supervise::<Idle>(&argv, None, GRACE).await.unwrap_err();
+        assert!(e.to_string().contains("start "), "{e}");
     }
 
     /// Counts checks once the child has written its pidfile, so a stop never races the write.

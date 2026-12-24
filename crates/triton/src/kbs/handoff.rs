@@ -1,53 +1,56 @@
-//! `triton kbs handoff`: moves a KBS identity from the VM that serves it to a VM in receive
-//! mode. It relays the four messages, checks every answer, and writes the adoption file. The
-//! grant is the one step that no run can take back, so it needs `--grant`.
+//! `triton kbs handoff`: moves the identity and the stored data of a KBS to a VM in receive mode.
+//! It relays the messages and checks every answer. It keeps no file: a repeated run reads where
+//! the two VMs are and continues from there. `triton kbs void` ends a grant to a lost receiver.
 
-use std::io::Write as _;
+mod peers;
+pub mod void;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::{Deserialize, Serialize};
-use triton_attest::handoff::adopt::Adopt;
 use triton_attest::handoff::chain::{Chain, Link, MAX_RECORDS};
 use triton_attest::handoff::{Offer, Record, ReleaseTag, SuccessorEntry, check_succession};
 use triton_attest::predecessors::Predecessors;
-use triton_attest::{GenesisRecord, Report, Roots, Tcb, Vcek};
+use triton_attest::{Report, Roots, Tcb, Vcek};
 
+use self::peers::{
+    AcceptRequest, Failure, GrantRequest, Granted, Listener, Offered, PIECE_LEN, Phase, Receives,
+    Sends, SettleRequest, Status,
+};
 use super::establish::{self, Established, Ground, Net};
-use super::http;
 use super::release::{self, Loaded};
-use super::verify::{self, CaptureLeaves, Checked, Instance, Policy, Session, TrustArgs};
+use super::verify::{Checked, Instance, Policy, TrustArgs};
 
-const NONCE_PATH: &str = "/.well-known/triton-kbs/handoff/nonce";
-const GRANT_PATH: &str = "/.well-known/triton-kbs/handoff/grant";
-const OFFER_PATH: &str = "/.well-known/triton-kbs/handoff/offer";
-const ACCEPT_PATH: &str = "/.well-known/triton-kbs/handoff/accept";
-/// The longest answer of any handoff route.
-const MAX_ANSWER: usize = 64 * 1024;
-/// A grant and an acceptance run firmware calls.
-const STEP_TIMEOUT: Duration = Duration::from_secs(180);
+/// The failed data calls in a row that end a run.
+const TRIES: u32 = 10;
 
-/// The grant that a run saved before it asked the receiver to accept.
-const GRANT_FILE: &str = "grant.json";
-/// The adoption file, the result of a handoff.
-const ADOPT_FILE: &str = "adopt.bin";
+/// The waits of a run.
+#[derive(Clone, Copy)]
+struct Pace {
+    /// Before another try.
+    pause: Duration,
+    /// For the new VM to start again and serve.
+    new_vm: Duration,
+}
+
+const PACE: Pace = Pace {
+    pause: Duration::from_secs(3),
+    new_vm: Duration::from_secs(900),
+};
 
 const LONG_ABOUT: &str = "\
-Move a KBS identity to a VM in receive mode.
+Move a KBS identity and its stored data to a VM in receive mode.
 
-Without --grant the command runs every check, prints the plan and changes nothing. With --grant \
-it asks the sender for the grant. A grant cannot be taken back: the sender counts it for good and \
-gives no other for 120 seconds. A refused grant changes nothing.
+Without --grant the command runs every check, prints the plan and changes nothing.
 
-The receiver accepts one grant and then stops. A run that finds a saved grant in --out needs \
---grant too before it asks the receiver to accept.
+With --grant it stops the writes of the sender, copies the data, hands the identity over, waits \
+for the new VM and verifies it. Reads go on all the time. The writes of the sender stay stopped \
+after the move.
 
-Run the same command again after a failure. It continues from the files in --out.";
+Run the same command again after a failure. It continues where the two VMs are. Before the \
+sender gave the grant, --abort lets its writes go on.";
 
 #[derive(clap::Args)]
 #[command(long_about = LONG_ABOUT)]
@@ -58,10 +61,13 @@ pub struct Args {
     /// alone, so give the local end of a tunnel to that host.
     #[arg(long, value_name = "ADDR:PORT")]
     sender: SocketAddr,
-    /// The handoff listener of the VM in receive mode, which `triton-kbs-launch run --receive`
-    /// started. Its host opens it on 127.0.0.1 alone too.
-    #[arg(long, value_name = "ADDR:PORT")]
-    receiver: SocketAddr,
+    /// The handoff listener of the VM that `triton-kbs-launch run --receive` started. Its host
+    /// opens it on 127.0.0.1 alone too.
+    #[arg(long, value_name = "ADDR:PORT", required_unless_present = "abort")]
+    receiver: Option<SocketAddr>,
+    /// The public address of the receiver, where the command verifies the new VM.
+    #[arg(long, value_name = "ADDR:PORT", required_unless_present = "abort")]
+    receiver_public: Option<SocketAddr>,
     /// Verify the sender at this public address in place of the DNS address of the series.
     #[arg(long, value_name = "ADDR:PORT")]
     public: Option<SocketAddr>,
@@ -71,223 +77,17 @@ pub struct Args {
     /// The approval of --entry, as `triton kbs entry approve` wrote it.
     #[arg(long, value_name = "FILE", requires = "entry")]
     approval: Option<PathBuf>,
-    /// The folder of this one handoff. It gets the grant and the adoption file.
-    #[arg(long, value_name = "DIR")]
-    out: PathBuf,
-    /// Ask the sender for the grant, or take the saved one, and ask the receiver to accept it.
-    /// This step cannot be taken back.
+    /// Move the identity. The grant of the sender cannot be taken back.
     #[arg(long)]
     grant: bool,
-}
-
-/// Bytes as unpadded base64url, the form of every handoff route.
-pub(super) mod b64 {
-    use super::*;
-
-    pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&URL_SAFE_NO_PAD.encode(bytes))
-    }
-
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(d)?;
-        URL_SAFE_NO_PAD
-            .decode(text)
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NonceAnswer {
-    nonce: String,
-}
-
-/// The receiver's offer: the canonical doc, and the report and VCEK that bind it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Offered {
-    #[serde(with = "b64")]
-    pub offer: Vec<u8>,
-    #[serde(with = "b64")]
-    pub report: Vec<u8>,
-    #[serde(with = "b64")]
-    pub vcek: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct GrantRequest {
-    #[serde(flatten)]
-    pub offered: Offered,
-    #[serde(with = "b64")]
-    pub entry: Vec<u8>,
-    #[serde(with = "b64")]
-    pub approval: Vec<u8>,
-}
-
-/// The sender's grant: the record, the report and VCEK that bind it, and the sealed state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Granted {
-    #[serde(with = "b64")]
-    pub record: Vec<u8>,
-    #[serde(with = "b64")]
-    pub report: Vec<u8>,
-    #[serde(with = "b64")]
-    pub vcek: Vec<u8>,
-    #[serde(with = "b64")]
-    pub sealed: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub(super) struct AcceptRequest {
-    #[serde(flatten)]
-    pub granted: Granted,
-    #[serde(with = "b64")]
-    pub genesis: Vec<u8>,
-    #[serde(with = "b64")]
-    pub entry: Vec<u8>,
-}
-
-/// The acceptance: the transfer seal, and the report and VCEK that bind the record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Accepted {
-    #[serde(with = "b64")]
-    pub seal: Vec<u8>,
-    #[serde(with = "b64")]
-    pub report: Vec<u8>,
-    #[serde(with = "b64")]
-    pub vcek: Vec<u8>,
-}
-
-/// The saved grant, with the entry that it was granted under and the answers of the sender that
-/// the run before the grant verified. A later run needs no sender.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Saved {
-    session: Session,
-    granted: Granted,
-    #[serde(with = "b64")]
-    entry: Vec<u8>,
-    #[serde(with = "b64")]
-    approval: Vec<u8>,
-}
-
-/// Why a peer gave no answer.
-#[derive(Debug)]
-pub(super) enum Failure {
-    /// The peer refused with this HTTP status, before it changed anything.
-    Refused(u16),
-    /// The request never reached the peer.
-    Unreachable(anyhow::Error),
-    /// The peer may have acted.
-    Unknown(anyhow::Error),
-}
-
-/// The handoff routes of the sender and the receiver.
-pub(super) trait Peers {
-    async fn nonce(&self) -> anyhow::Result<[u8; 32]>;
-    async fn offer(&self, genesis_id: &str, nonce: &[u8; 32]) -> Result<Offered, Failure>;
-    async fn grant(&self, request: &GrantRequest) -> Result<Granted, Failure>;
-    async fn accept(&self, request: &AcceptRequest) -> Result<Accepted, Failure>;
-}
-
-/// The routes over HTTPS. The certificates prove nothing here: a report binds every answer.
-struct Https {
-    sender_url: String,
-    sender: reqwest::Client,
-    receiver_url: String,
-    receiver: reqwest::Client,
-}
-
-impl Https {
-    fn new(sender_url: &str, sender: SocketAddr, receiver: SocketAddr) -> anyhow::Result<Self> {
-        let sender_url = verify::check_url(sender_url)?;
-        let template = triton_attest::series::HOST_TEMPLATE;
-        let receiver_url = format!("https://{}", triton_attest::series::receive_name(template)?);
-        let capture = || Arc::new(CaptureLeaves::new());
-        Ok(Self {
-            sender: verify::client(&sender_url, Some(sender), capture(), STEP_TIMEOUT)?,
-            receiver: verify::client(&receiver_url, Some(receiver), capture(), STEP_TIMEOUT)?,
-            sender_url: verify::url_at(&sender_url, Some(sender))?,
-            receiver_url: verify::url_at(&receiver_url, Some(receiver))?,
-        })
-    }
-}
-
-/// Sends one request, once. Only an answer with status 200 is a result.
-async fn once<T: serde::de::DeserializeOwned>(
-    request: reqwest::RequestBuilder,
-    what: &str,
-) -> Result<T, Failure> {
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(e) if e.is_connect() || e.is_builder() => {
-            return Err(Failure::Unreachable(
-                anyhow::Error::new(e).context(what.to_owned()),
-            ));
-        }
-        Err(e) => {
-            return Err(Failure::Unknown(
-                anyhow::Error::new(e).context(what.to_owned()),
-            ));
-        }
-    };
-    let status = response.status();
-    if status.is_client_error() {
-        return Err(Failure::Refused(status.as_u16()));
-    }
-    if status != reqwest::StatusCode::OK {
-        return Err(Failure::Unknown(anyhow::anyhow!("{what}: {status}")));
-    }
-    let answer = async {
-        let body = http::read_bounded(response, MAX_ANSWER).await?;
-        serde_json::from_slice(&body).context("the answer has another form")
-    };
-    answer
-        .await
-        .map_err(|e: anyhow::Error| Failure::Unknown(e.context(what.to_owned())))
-}
-
-impl Peers for Https {
-    async fn nonce(&self) -> anyhow::Result<[u8; 32]> {
-        let url = format!("{}{NONCE_PATH}", self.sender_url);
-        let body = http::get_bounded(&self.sender, &url, MAX_ANSWER).await?;
-        let answer: NonceAnswer = serde_json::from_slice(&body).context("the sender's nonce")?;
-        let mut nonce = [0u8; 32];
-        hex::decode_to_slice(&answer.nonce, &mut nonce).context("the sender's nonce")?;
-        Ok(nonce)
-    }
-
-    async fn offer(&self, genesis_id: &str, nonce: &[u8; 32]) -> Result<Offered, Failure> {
-        let nonce = hex::encode(nonce);
-        let url = format!(
-            "{}{OFFER_PATH}?genesis_id={genesis_id}&nonce={nonce}",
-            self.receiver_url
-        );
-        once(self.receiver.get(url), "ask the receiver for its offer").await
-    }
-
-    async fn grant(&self, request: &GrantRequest) -> Result<Granted, Failure> {
-        let url = format!("{}{GRANT_PATH}", self.sender_url);
-        once(
-            self.sender.post(url).json(request),
-            "ask the sender for the grant",
-        )
-        .await
-    }
-
-    async fn accept(&self, request: &AcceptRequest) -> Result<Accepted, Failure> {
-        let url = format!("{}{ACCEPT_PATH}", self.receiver_url);
-        let request = self.receiver.post(url).json(request);
-        once(request, "ask the receiver to accept the grant").await
-    }
+    /// Let the writes of a sender go on that gave no grant, and stop.
+    #[arg(long, conflicts_with = "grant")]
+    abort: bool,
 }
 
 /// The sender: the verified live KBS, as its fresh evidence and its leaf show it.
 struct Sender<'a> {
     checked: &'a Checked,
-    genesis: GenesisRecord,
     release: ReleaseTag,
     /// The hash of the handoff authority of its build.
     authority: String,
@@ -304,7 +104,6 @@ impl<'a> Sender<'a> {
             .last()
             .context("the KBS has no live leaf")?;
         Ok(Self {
-            genesis: GenesisRecord::from_json(&kbs.session.genesis)?,
             release: ReleaseTag::parse(&kbs.checked.evidence_release)?,
             authority: live.handoff_authority.clone(),
             head: live.chain_head.clone(),
@@ -474,6 +273,20 @@ fn check_route(
     Ok(Route::Upgrade)
 }
 
+/// Checks that `record` is the next step of the verified sender.
+fn check_next(record: &Record, sender: &Sender<'_>) -> anyhow::Result<()> {
+    ensure!(
+        record.from.chip_id == hex::encode(sender.instance.chip_id)
+            && record.from.measurement == hex::encode(sender.instance.measurement)
+            && record.from.release == sender.release.as_str()
+            && record.genesis == sender.checked.genesis
+            && record.parent == sender.head
+            && Some(record.generation) == sender.checked.generation.checked_add(1),
+        "the grant is not the next step of this KBS"
+    );
+    Ok(())
+}
+
 /// Checks the sender's grant: its report binds the record, and the record continues the chain
 /// of the sender and names both VMs, the entry and the offer.
 fn check_granted(
@@ -491,172 +304,26 @@ fn check_granted(
         json => hex::encode(SuccessorEntry::from_canonical_json(json)?.hash()?),
     };
     let to = &receiver.instance;
+    check_next(&record, sender)?;
     ensure!(
         (from.chip_id, from.measurement) == (sender.instance.chip_id, sender.instance.measurement)
-            && record.from.chip_id == hex::encode(from.chip_id)
-            && record.from.measurement == hex::encode(from.measurement)
-            && record.from.release == sender.release.as_str()
-            && record.genesis == sender.checked.genesis
-            && record.parent == sender.head
-            && Some(record.generation) == sender.checked.generation.checked_add(1)
             && record.entry == entry,
-        "the grant is not the next step of this KBS"
+        "the sender's report or the entry is not that of this handoff"
     );
     ensure!(
         record.to.chip_id == hex::encode(to.chip_id)
             && record.to.measurement == hex::encode(to.measurement)
             && record.to.release == receiver.release.as_str()
             && record.to.handoff_authority == receiver.offer.handoff_authority
-            && record.to.hpke_pub == receiver.offer.hpke_pub,
+            && record.to.hpke_pub == receiver.offer.hpke_pub
+            && record.data == receiver.offer.data,
         "the grant names another receiver than the one that answers now"
     );
     Ok(record)
 }
 
-/// The adoption file for a checked acceptance: the chain of the sender with the new record,
-/// walked from the pinned genesis as every client of the new VM walks it.
-fn adoption(
-    kbs: &mut Established,
-    saved: &Saved,
-    accepted: &Accepted,
-    release: Option<(String, Loaded)>,
-    ground: &Ground,
-) -> anyhow::Result<Vec<u8>> {
-    let mut chain = Chain::from_json(&kbs.session.handoffs)?;
-    chain.records.push(Link {
-        accept_report: accepted.report.clone(),
-        accept_vcek: accepted.vcek.clone(),
-        approval: saved.approval.clone(),
-        entry: saved.entry.clone(),
-        record: saved.granted.record.clone(),
-        report: saved.granted.report.clone(),
-        vcek: saved.granted.vcek.clone(),
-    });
-    if let Some((tag, loaded)) = release {
-        kbs.session.signed.insert(tag, loaded.measurements);
-    }
-    let session = verify::Session {
-        handoffs: chain.to_json()?,
-        ..kbs.session.clone()
-    };
-    let record = GenesisRecord::from_json(&session.genesis)?;
-    let policy = Policy {
-        releases: &kbs.releases,
-        floor: ground.floor,
-        signed: &kbs.minimums,
-        checkpoint: kbs.checkpoint.as_ref(),
-    };
-    verify::walk(
-        &session,
-        &record.doc,
-        &kbs.checked.root,
-        &ground.authorities,
-        &policy,
-        &ground.roots,
-    )
-    .context("verify the chain with the new record")?;
-    Ok(Adopt::encode(&accepted.seal, &chain)?)
-}
-
-/// Makes the names in `dir` survive a power loss. Windows opens no folder as a file.
-fn sync_folder(dir: &Path) -> anyhow::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .with_context(|| format!("sync {}", dir.display()))?;
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
-}
-
-/// Writes a file that only this user reads. It exists whole or not at all, and it is on disk
-/// when this returns.
-fn save(dir: &Path, name: &str, data: &[u8]) -> anyhow::Result<PathBuf> {
-    let path = dir.join(name);
-    let fail = || format!("write {}", path.display());
-    let mut file = tempfile::NamedTempFile::new_in(dir).with_context(fail)?;
-    file.write_all(data).with_context(fail)?;
-    file.as_file().sync_all().with_context(fail)?;
-    file.persist(&path).with_context(fail)?;
-    sync_folder(dir)?;
-    Ok(path)
-}
-
-/// Makes the folder of one handoff, for this user alone, and syncs the name of each new folder.
-fn folder(path: &Path) -> anyhow::Result<()> {
-    let path = &std::path::absolute(path).with_context(|| path.display().to_string())?;
-    let new: Vec<&Path> = path.ancestors().take_while(|p| !p.exists()).collect();
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    for parent in new.iter().filter_map(|folder| folder.parent()) {
-        sync_folder(parent)?;
-    }
-    Ok(())
-}
-
-fn read_if_there(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
-    }
-}
-
-impl Failure {
-    /// A failure before the sender could count a grant.
-    fn nothing_changed(self, who: &str, what: &str) -> anyhow::Error {
-        match self {
-            Self::Refused(429) => anyhow::anyhow!("{who} is busy. Nothing changed; try again"),
-            Self::Refused(status) => anyhow::anyhow!(
-                "{who} refused the {what} with HTTP {status}. Nothing changed. Its console names \
-                 the reason"
-            ),
-            Self::Unreachable(e) | Self::Unknown(e) => e.context("nothing changed"),
-        }
-    }
-
-    /// The sender gave no grant.
-    fn no_grant(self) -> anyhow::Error {
-        match self {
-            Self::Refused(429) => anyhow::anyhow!(
-                "the sender is busy or gave a grant less than 120 seconds ago. This request \
-                 changed nothing; try again later"
-            ),
-            Self::Unknown(e) => e.context(
-                "the sender may have counted a grant that never arrived. `triton kbs verify` \
-                 shows its grants. Run the command again after 120 seconds",
-            ),
-            other => other.nothing_changed("the sender", "grant"),
-        }
-    }
-
-    /// The receiver sent no acceptance for the grant in `out`.
-    fn no_acceptance(self, out: &Path) -> anyhow::Error {
-        let again = format!(
-            "The grant is in {}. If the receiver still runs, run the command again. If it does \
-             not, that grant is spent: move the folder away and start again with a new receiver",
-            out.join(GRANT_FILE).display()
-        );
-        match self {
-            Self::Refused(status) => anyhow::anyhow!(
-                "the receiver refused the grant with HTTP {status}. Its console names the \
-                 reason. {again}"
-            ),
-            Self::Unreachable(e) | Self::Unknown(e) => e.context(again),
-        }
-    }
-}
-
 /// What the handoff does, for the operator to check.
-fn plan(sender: &Sender<'_>, receiver: &Receiver, route: &Route) -> String {
+fn plan(sender: &Sender<'_>, receiver: &Receiver, route: &Route, bytes: u64) -> String {
     let vm = |vm: &Instance, release: &ReleaseTag| {
         format!(
             "{release} on {} chip {}\n             MEASUREMENT {}\n             TCB {}\n",
@@ -668,7 +335,7 @@ fn plan(sender: &Sender<'_>, receiver: &Receiver, route: &Route) -> String {
     };
     let c = sender.checked;
     format!(
-        "series       {}, genesis {}\ngeneration   {} to {}\nsender       {}receiver     {}move         {}\n",
+        "series       {}, genesis {}\ngeneration   {} to {}\nsender       {}receiver     {}move         {}\nneeds        {} MiB free on the receiver\n",
         c.series,
         c.genesis,
         c.generation,
@@ -678,234 +345,434 @@ fn plan(sender: &Sender<'_>, receiver: &Receiver, route: &Route) -> String {
         match route {
             Route::SameBuild => "to the same build",
             Route::Upgrade => "to another release under the approved entry",
-        }
+        },
+        bytes.div_ceil(1 << 20)
     )
 }
 
-/// What is left to do by hand once the receiver holds the identity.
-fn next_steps(chain: &Chain, adopt: &Path) -> anyhow::Result<String> {
-    let last = chain.records.last().context("the chain has no record")?;
-    let record = last.record()?;
-    let (n, file) = (record.generation, adopt.display());
-    Ok(format!(
-        "\nThe receiver accepted the identity at generation {n}. No VM serves that generation yet.\n\
+/// What is left to do by hand once the new VM serves the identity.
+fn next_steps(record: &Record) -> String {
+    let n = record.generation;
+    format!(
+        "\nThe new VM serves the identity at generation {n}, on chip {}.\n\
          \n\
-         1. Stop the sender: {} on chip {}.\n\
-         \x20  Until step 3 is done you can start it again on its own disk.\n\
-         2. Copy its whole data disk, byte for byte, to the host of the receiver.\n\
-         \x20  A secret that the sender stores after the copy is lost.\n\
-         3. Copy {file} to that host. There, on chip {},\n\
-         \x20  start {} on the copy:\n\
-         \x20    triton-kbs-launch run --image <image> --disk <copy> --adopt <{ADOPT_FILE}>\n\
-         4. Point the host name of the series at the new VM and run `triton kbs verify`.\n\
-         \x20  It must show generation {n}.\n\
-         5. Never start the old disk again: it still holds the generation before. Set the minimum\n\
-         \x20  generation of the series to {n} in the trust document.\n",
-        record.from.release, record.from.chip_id, record.to.chip_id, record.to.release
-    ))
+         1. Point the host name of the series at the new VM.\n\
+         2. Wait for one lifetime of the DNS record, then run `triton kbs verify`. It must show\n\
+         \x20  generation {n}. Until then a client may read old data from the sender.\n\
+         3. Stop the sender, on chip {}, and delete its disk.\n\
+         4. Set the minimum generation of the series to {n} in the trust document.\n",
+        record.to.chip_id, record.from.chip_id
+    )
 }
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
+    let sender = Listener::new(args.sender)?;
+    if args.abort {
+        let done = sender.abort().await;
+        done.map_err(|why| why.at("the sender", "let its writes go on"))?;
+        println!("The sender takes writes again.");
+        return Ok(());
+    }
+    let (Some(receiver), Some(public)) = (args.receiver, args.receiver_public) else {
+        bail!("pass --receiver and --receiver-public");
+    };
     let dir = release::dir_or_default(args.trust.measurements.as_deref())?;
-    let net = establish::Live::new(dir, args.public)?;
-    let peers = |url: &str| Https::new(url, args.sender, args.receiver);
-    let text = drive(&args, &net, &Ground::compiled()?, peers).await?;
+    let ground = Ground::compiled()?;
+    let net = establish::Live::new(dir.clone(), args.public)?;
+    let new = Public {
+        trust: &args.trust,
+        net: establish::Live::new(dir, Some(public))?,
+        ground: &ground,
+    };
+    let receiver = Listener::new(receiver)?;
+    let text = drive(&args, &net, &ground, &sender, &receiver, &new, PACE).await?;
     print!("{text}");
     Ok(())
 }
 
-/// The network of a run that continues: the saved answers of the sender in place of new ones.
-struct Resumed<'a, N> {
-    net: &'a N,
-    session: Option<&'a Session>,
+/// The KBS at the public address of the receiver, verified as any client verifies it.
+struct Served {
+    generation: u64,
+    chip_id: String,
+    measurement: String,
+    chain: Chain,
 }
 
-impl<N: Net> Net for Resumed<'_, N> {
-    async fn trust_document(&self, url: &str) -> anyhow::Result<Vec<u8>> {
-        self.net.trust_document(url).await
+trait NewVm {
+    async fn served(&self) -> anyhow::Result<Served>;
+}
+
+struct Public<'a, N> {
+    trust: &'a TrustArgs,
+    net: N,
+    ground: &'a Ground,
+}
+
+impl<N: Net> NewVm for Public<'_, N> {
+    async fn served(&self) -> anyhow::Result<Served> {
+        let kbs = establish::run_session(self.trust, &self.net, self.ground, &mut |_| {}).await?;
+        let live = kbs.session.instance(&self.ground.roots)?;
+        Ok(Served {
+            generation: kbs.checked.generation,
+            chip_id: hex::encode(live.chip_id),
+            measurement: hex::encode(live.measurement),
+            chain: Chain::from_json(&kbs.session.handoffs)?,
+        })
+    }
+}
+
+/// Checks that the data of `source` fits on the disk of `target`. The pieces that the receiver
+/// holds already count: it keeps them, or drops them for the first piece of another snapshot.
+fn check_room(source: &Status, target: &Status) -> anyhow::Result<()> {
+    let held = target.pieces.saturating_mul(PIECE_LEN as u64);
+    let need = source.bytes.saturating_sub(held);
+    ensure!(
+        target.bytes >= need,
+        "the disk of the receiver has {} free bytes, and the data needs {need}",
+        target.bytes
+    );
+    Ok(())
+}
+
+/// Refuses a receiver that its host started for another series, before any write stops. The label
+/// is a guard against mistakes only: the receiver checks it again before it takes the identity.
+fn check_label(sender: &Sender<'_>, target: &Status) -> anyhow::Result<()> {
+    let series = &sender.checked.series;
+    ensure!(
+        target.series.is_empty() || target.series == *series,
+        "the receiver has the series label {:?}, and the sender serves series {series:?}. Start \
+         the receiver again on the same disk with --series {series}",
+        target.series
+    );
+    Ok(())
+}
+
+/// The checks of one move, which every step of a run shares.
+struct Move<'a, S, R> {
+    sender: Sender<'a>,
+    entry: Vec<u8>,
+    approval: Vec<u8>,
+    approved: Option<Approved>,
+    policy: Policy<'a>,
+    ground: &'a Ground,
+    from: &'a S,
+    to: &'a R,
+    pace: Pace,
+}
+
+impl<S: Sends, R: Receives> Move<'_, S, R> {
+    /// The receiver's offer over the data that it holds, checked, and the route to it.
+    async fn receiver(&self) -> anyhow::Result<(Offered, Receiver, Route)> {
+        let nonce = self.from.nonce().await;
+        let nonce = nonce.map_err(|why| why.at("the sender", "give a nonce"))?;
+        let mut busy = 0;
+        let offered = loop {
+            match self.to.offer(&self.sender.checked.genesis_id, &nonce).await {
+                Err(Failure::Refused(429)) if busy < TRIES => busy += 1,
+                other => break other.map_err(|why| why.at("the receiver", "make an offer"))?,
+            }
+            tokio::time::sleep(self.pace.pause).await;
+        };
+        let receiver = check_offer(&offered, &self.sender, &nonce, &self.ground.roots)
+            .context("the receiver's offer")?;
+        let floor = |vm: &Instance| self.policy.min_for(vm.product, vm.cpu);
+        let route = check_route(
+            &self.sender,
+            &receiver,
+            self.approved.as_ref(),
+            self.ground,
+            &floor,
+        )?;
+        Ok((offered, receiver, route))
     }
 
-    async fn session(&self, url: &str) -> anyhow::Result<Session> {
-        match self.session {
-            Some(saved) => Ok(saved.clone()),
-            None => self.net.session(url).await,
+    /// Stops the writes and copies every piece that the receiver does not hold yet.
+    async fn copy(&self) -> anyhow::Result<()> {
+        let frozen = self.from.freeze().await;
+        frozen.map_err(|why| why.at("the sender", "stop its writes"))?;
+        let source = self.from.status().await;
+        let source = source.map_err(|why| why.at("the sender", "give its status"))?;
+        ensure!(
+            source.phase == Phase::Frozen,
+            "the sender takes writes again"
+        );
+        eprintln!("triton: the sender takes no write now");
+        // The data may have grown until the writes stopped.
+        let target = self.to.status().await;
+        check_room(
+            &source,
+            &target.map_err(|why| why.at("the receiver", "give its status"))?,
+        )?;
+        let mut failed = 0;
+        let mut next = self.position(&source).await;
+        loop {
+            let step = match &next {
+                Ok(at) if *at == source.pieces => return Ok(()),
+                Ok(at) => self.relay(&source.snapshot, *at).await,
+                Err(_) => Ok(0),
+            };
+            if let (Ok(at), Ok(done)) = (&next, &step)
+                && *done > 0
+            {
+                failed = 0;
+                next = Ok(at + done);
+                continue;
+            }
+            failed += 1;
+            let why = next.err().or(step.err());
+            let why = why.unwrap_or_else(|| anyhow::anyhow!("the sender gave no data"));
+            if failed == TRIES {
+                return Err(why.context("copy the data"));
+            }
+            tokio::time::sleep(self.pace.pause).await;
+            // A sender that started again takes writes, and its next snapshot is another one.
+            if let Ok(now) = self.from.status().await {
+                ensure!(
+                    now.phase == Phase::Frozen && now.snapshot == source.snapshot,
+                    "the sender started again and takes writes"
+                );
+            }
+            next = self.position(&source).await;
         }
     }
 
-    async fn release(&self, tag: &str) -> anyhow::Result<Loaded> {
-        self.net.release(tag).await
+    /// The first piece that the receiver needs.
+    async fn position(&self, source: &Status) -> anyhow::Result<u64> {
+        let status = self.to.status().await;
+        let status = status.map_err(|why| why.at("the receiver", "give its status"))?;
+        Ok(match status.snapshot == source.snapshot {
+            true => status.pieces,
+            false => 0,
+        })
     }
 
-    async fn kds_vcek(&self, report: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.net.kds_vcek(report).await
+    /// Moves one call of pieces. Returns their number.
+    async fn relay(&self, snapshot: &str, from: u64) -> anyhow::Result<u64> {
+        let data = self.from.data(snapshot, from).await;
+        let data = data.map_err(|why| why.at("the sender", "give its data"))?;
+        let count = data.len().div_ceil(PIECE_LEN) as u64;
+        let taken = self.to.take(snapshot, from, data).await;
+        taken.map_err(|why| why.at("the receiver", "take the data"))?;
+        Ok(count)
     }
+
+    /// Gets the grant for the data that the receiver holds. A sender that gave its grant repeats
+    /// it to the same receiver.
+    async fn grant(&self) -> anyhow::Result<(Record, Granted)> {
+        let (offered, receiver, _) = self.receiver().await?;
+        let request = GrantRequest {
+            offered,
+            entry: self.entry.clone(),
+            approval: self.approval.clone(),
+        };
+        let granted = self.from.grant(&request).await;
+        let granted = granted.map_err(|why| why.at("the sender", "give the grant"))?;
+        let roots = &self.ground.roots;
+        let record = check_granted(&granted, &self.entry, &self.sender, &receiver, roots)
+            .context("the sender's grant")?;
+        Ok((record, granted))
+    }
+
+    /// Gives a checked grant to the receiver.
+    async fn accept(&self, (record, granted): (Record, Granted)) -> anyhow::Result<Record> {
+        let request = AcceptRequest {
+            granted,
+            entry: self.entry.clone(),
+            approval: self.approval.clone(),
+        };
+        match self.to.accept(&request).await {
+            // The receiver may hold the identity now. Only the new VM can show it.
+            Ok(()) | Err(Failure::Unknown(_)) => Ok(record),
+            Err(why) => Err(why
+                .at("the receiver", "accept the grant")
+                .context("the sender gave its grant, and it repeats the grant to this receiver")),
+        }
+    }
+}
+
+/// Finds the handoff of `record` in the verified chain of the new VM.
+async fn link_of(new: &impl NewVm, record: &Record) -> anyhow::Result<Link> {
+    let kbs = new.served().await?;
+    let json = record.canonical_json()?;
+    let link = kbs.chain.records.into_iter().find(|l| l.record == json);
+    let link =
+        link.context("the KBS at --receiver-public does not have this handoff in its chain")?;
+    ensure!(
+        kbs.generation > record.generation
+            || kbs.chip_id == record.to.chip_id && kbs.measurement == record.to.measurement,
+        "the KBS at --receiver-public is another VM than the receiver"
+    );
+    Ok(link)
+}
+
+/// Waits until the new VM serves the identity.
+async fn wait_for(
+    new: &impl NewVm,
+    to: &impl Receives,
+    record: &Record,
+    pace: Pace,
+) -> anyhow::Result<Link> {
+    let started = Instant::now();
+    loop {
+        let why = match link_of(new, record).await {
+            Ok(link) => return Ok(link),
+            Err(e) => e,
+        };
+        ensure!(
+            !matches!(to.status().await, Ok(s) if s.phase == Phase::Receiving),
+            "the receiver did not take the identity, and its console names the reason. The \
+             sender repeats its grant to this receiver: run the command again"
+        );
+        if started.elapsed() >= pace.new_vm {
+            return Err(why.context(
+                "the sender gave its grant, and no new VM serves the identity. Start the \
+                     receiver on its disk and run the command again. If its disk is lost for \
+                     good, see `triton kbs void`",
+            ));
+        }
+        tokio::time::sleep(pace.pause).await;
+    }
+}
+
+/// The entry and its approval from the flags.
+async fn approved(
+    args: &Args,
+    net: &impl Net,
+) -> anyhow::Result<(Vec<u8>, Vec<u8>, Option<Approved>)> {
+    let (Some(entry), Some(approval)) = (&args.entry, &args.approval) else {
+        return Ok(Default::default());
+    };
+    let read = |p: &Path| std::fs::read(p).with_context(|| format!("read {}", p.display()));
+    let (entry, approval) = (read(entry)?, read(approval)?);
+    let parsed = SuccessorEntry::from_canonical_json(&entry).context("the entry")?;
+    let only: Vec<&str> = args.trust.releases.iter().map(String::as_str).collect();
+    ensure!(
+        only.iter().all(|tag| tag.is_empty()) || only.contains(&parsed.release.as_str()),
+        "the entry names the release {}, and --release accepts only {}",
+        parsed.release,
+        only.join(", ")
+    );
+    let release = net.release(parsed.release.as_str()).await?;
+    let approved = Approved {
+        approval: approval.clone(),
+        entry: parsed,
+        release,
+    };
+    Ok((entry, approval, Some(approved)))
 }
 
 /// Runs one handoff as far as the flags allow. Returns what the operator reads.
-async fn drive<P: Peers>(
+async fn drive(
     args: &Args,
     net: &impl Net,
     ground: &Ground,
-    peers: impl FnOnce(&str) -> anyhow::Result<P>,
+    from: &impl Sends,
+    to: &impl Receives,
+    new: &impl NewVm,
+    pace: Pace,
 ) -> anyhow::Result<String> {
-    let (grant_path, adopt_path) = (args.out.join(GRANT_FILE), args.out.join(ADOPT_FILE));
-    if let Some(raw) = read_if_there(&adopt_path)? {
-        let adopt = Adopt::parse(&raw).with_context(|| adopt_path.display().to_string())?;
-        return next_steps(&adopt.chain, &adopt_path);
-    }
-    let saved = read_if_there(&grant_path)?
-        .map(|raw| serde_json::from_slice::<Saved>(&raw))
-        .transpose()
-        .with_context(|| grant_path.display().to_string())?;
-    let resumed = saved.is_some();
-    let net = Resumed {
-        net,
-        session: saved.as_ref().map(|s| &s.session),
-    };
-    let mut kbs = establish::run_session(&args.trust, &net, ground, &mut |_| {})
+    let kbs = establish::run_session(&args.trust, net, ground, &mut |_| {})
         .await
         .context("verify the sender")?;
-    let peers = peers(&kbs.checked.url)?;
-
     let sender = Sender::of(&kbs, &ground.roots)?;
-    // The sender takes only its own nonce. A saved grant asks the receiver alone.
-    let nonce = if resumed {
-        let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random nonce: {e}"))?;
-        nonce
-    } else {
-        peers.nonce().await.context("ask the sender for a nonce")?
+    let source = from.status().await;
+    let source = source.map_err(|why| why.at("the sender", "give its status"))?;
+    let (entry, approval, approved) = approved(args, net).await?;
+    let step = Move {
+        sender,
+        entry,
+        approval,
+        approved,
+        policy: Policy {
+            releases: &kbs.releases,
+            floor: ground.floor,
+            signed: &kbs.minimums,
+            checkpoint: kbs.checkpoint.as_ref(),
+        },
+        ground,
+        from,
+        to,
+        pace,
     };
-    let offered = match peers.offer(&sender.checked.genesis_id, &nonce).await {
-        Ok(offered) => offered,
-        Err(Failure::Refused(403)) if resumed => bail!(
-            "the receiver accepted a grant and gives no other answer. If this folder has no \
-             {ADOPT_FILE}, its transfer seal is lost: move {} away, start a new receiver and run \
-             the command again",
-            args.out.display()
-        ),
-        Err(why) => return Err(why.nothing_changed("the receiver", "offer")),
-    };
-    let receiver =
-        check_offer(&offered, &sender, &nonce, &ground.roots).context("the receiver's offer")?;
-
-    let (entry, approval) = match (&saved, &args.entry, &args.approval) {
-        (Some(saved), _, _) => (saved.entry.clone(), saved.approval.clone()),
-        (None, Some(entry), Some(approval)) => {
-            let read = |p: &Path| std::fs::read(p).with_context(|| format!("read {}", p.display()));
-            (read(entry)?, read(approval)?)
-        }
-        _ => Default::default(),
-    };
-    let approved = if entry.is_empty() {
-        None
-    } else {
-        let parsed = SuccessorEntry::from_canonical_json(&entry).context("the entry")?;
-        let only: Vec<&str> = args.trust.releases.iter().map(String::as_str).collect();
-        ensure!(
-            only.iter().all(|tag| tag.is_empty()) || only.contains(&parsed.release.as_str()),
-            "the entry names the release {}, and --release accepts only {}",
-            parsed.release,
-            only.join(", ")
-        );
-        let release = net.release(parsed.release.as_str()).await?;
-        Some(Approved {
-            approval: approval.clone(),
-            entry: parsed,
-            release,
-        })
-    };
-    let policy = Policy {
-        releases: &kbs.releases,
-        floor: ground.floor,
-        signed: &kbs.minimums,
-        checkpoint: kbs.checkpoint.as_ref(),
-    };
-    let floor = |vm: &Instance| policy.min_for(vm.product, vm.cpu);
-    let route = check_route(&sender, &receiver, approved.as_ref(), ground, &floor)?;
-
-    let mut out = plan(&sender, &receiver, &route);
-    let saved = match saved {
-        Some(saved) => {
-            check_granted(
-                &saved.granted,
-                &saved.entry,
-                &sender,
-                &receiver,
-                &ground.roots,
-            )
-            .with_context(|| {
-                format!(
-                    "{} holds a grant that this receiver cannot use. The grant is spent: move \
-                         {} away and run the command again",
-                    grant_path.display(),
-                    args.out.display()
-                )
-            })?;
-            out.push_str("grant        from the earlier run of this handoff\n");
+    let mut out = String::new();
+    let record = match source.phase {
+        Phase::Receiving => bail!("the VM at --sender waits for a handoff and holds no identity"),
+        Phase::Serving | Phase::Frozen => {
+            let target = to.status().await;
+            let target = target.map_err(|why| why.at("the receiver", "give its status"))?;
+            ensure!(
+                target.phase == Phase::Receiving,
+                "the VM at --receiver holds an identity: a handoff needs a blank disk"
+            );
+            check_label(&step.sender, &target)?;
+            let (_, receiver, route) = step.receiver().await?;
+            out = plan(&step.sender, &receiver, &route, source.bytes);
+            check_room(&source, &target)?;
             if !args.grant {
                 out.push_str(
-                    "\nEvery check passed and nothing changed. To give the saved grant to the \
-                     receiver, run the command again with --grant.\n",
+                    "\nEvery check passed and nothing changed. To move the identity, run the \
+                     command again with --grant.\nThe sender takes no write from then on.\n",
                 );
                 return Ok(out);
             }
-            saved
-        }
-        None if !args.grant => {
-            out.push_str(
-                "\nEvery check passed and nothing changed. To hand the identity over, run the \
-                 command again with --grant.\nThe grant cannot be taken back: the sender counts \
-                 it for good.\n",
-            );
-            return Ok(out);
-        }
-        None => {
-            // The folder must take the grant before the sender counts one.
-            folder(&args.out)?;
-            tempfile::NamedTempFile::new_in(&args.out)
-                .with_context(|| format!("write in {}", args.out.display()))?;
-            let request = GrantRequest {
-                offered,
-                entry: entry.clone(),
-                approval: approval.clone(),
+            let started = Instant::now();
+            let moved = async {
+                step.copy().await?;
+                let copied = started.elapsed();
+                Ok::<_, anyhow::Error>((step.grant().await?, copied))
             };
-            let granted = peers.grant(&request).await.map_err(Failure::no_grant)?;
-            let saved = Saved {
-                session: kbs.session.clone(),
-                granted,
-                entry,
-                approval,
-            };
-            save(&args.out, GRANT_FILE, &serde_json::to_vec(&saved)?)?;
-            check_granted(
-                &saved.granted,
-                &saved.entry,
-                &sender,
-                &receiver,
-                &ground.roots,
-            )
-            .context("the sender's grant")?;
-            saved
+            let (granted, copied) = moved.await.context(
+                "The writes of the sender may stay stopped. Run the same command again, or run \
+                 it with --abort to let them go on",
+            )?;
+            out.push_str(&format!("copied       in {:.1} s\n", copied.as_secs_f64()));
+            step.accept(granted).await?
+        }
+        Phase::Granted | Phase::Accepted => {
+            let record = Record::from_canonical_json(&source.record)?;
+            check_next(&record, &step.sender).context(
+                "the saved grant of the sender. If the name of the series leads to the new VM \
+                 already, pass --public with the address of the sender",
+            )?;
+            let target = to.status().await.ok();
+            let target = target.filter(|target| target.phase == Phase::Receiving);
+            if let Some(target) = &target {
+                check_label(&step.sender, target)?;
+            }
+            let waits = target.is_some();
+            out.push_str(&format!(
+                "The sender gave its grant to chip {}, for generation {}.\n",
+                record.to.chip_id, record.generation
+            ));
+            if !args.grant {
+                out.push_str(match waits {
+                    true => "The receiver waits for it. ",
+                    false => "The receiver waits for no grant. ",
+                });
+                out.push_str("Nothing changed. Run the command with --grant to continue.\n");
+                return Ok(out);
+            }
+            match waits {
+                true => step.accept(step.grant().await?).await?,
+                false => record,
+            }
         }
     };
-
-    let request = AcceptRequest {
-        granted: saved.granted.clone(),
-        genesis: sender.genesis.to_json()?,
-        entry: saved.entry.clone(),
-    };
-    let accepted = peers
-        .accept(&request)
-        .await
-        .map_err(|why| why.no_acceptance(&args.out))?;
-    let release = approved.map(|a| (a.entry.release.to_string(), a.release));
-    let adopt = adoption(&mut kbs, &saved, &accepted, release, ground)?;
-    let path = save(&args.out, ADOPT_FILE, &adopt)?;
-    out.push_str(&next_steps(&Adopt::parse(&adopt)?.chain, &path)?);
+    let link = wait_for(new, to, &record, pace).await?;
+    if source.phase != Phase::Accepted {
+        let proof = SettleRequest {
+            report: link.accept_report,
+            vcek: link.accept_vcek,
+        };
+        let settled = from.settle(&proof).await;
+        settled.map_err(|why| {
+            why.at("the sender", "take the proof of the new VM")
+                .context("the new VM serves the identity. Run the command again")
+        })?;
+    }
+    out.push_str(&next_steps(&record));
     Ok(out)
 }
-
 #[cfg(all(test, target_os = "linux"))]
 mod live;
 
@@ -913,6 +780,8 @@ mod live;
 mod tests {
     use std::cell::{Cell, RefCell};
 
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use p384::ecdsa::signature::Signer as _;
     use triton_attest::handoff::{RecordFrom, RecordTo};
     use triton_attest::release::Measurements;
@@ -927,6 +796,9 @@ mod tests {
     const NEXT: [u8; 48] = [0x22; 48];
     const V1: &str = "kbs-v0.1.0";
     const V2: &str = "kbs-v0.2.0";
+    /// The pieces of the data: more than one call moves, and a short last piece.
+    const PIECES: u64 = 5;
+    const PER_CALL: u64 = 2;
 
     fn report(report_data: [u8; 64], measurement: [u8; 48]) -> Vec<u8> {
         testing::signed_report(&testing::ReportFields {
@@ -936,7 +808,21 @@ mod tests {
         })
     }
 
-    /// A sender and a receiver of the same build that answer as the two VMs do.
+    fn lost() -> Failure {
+        Failure::Unknown(anyhow::anyhow!("the connection broke"))
+    }
+
+    /// What happens to the next call of a step.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Break {
+        /// The peer never acts on it.
+        Before,
+        /// The peer acts, and its answer is lost.
+        After,
+        Refuse,
+    }
+
+    /// Both VMs of a move. They follow the phases of the real ones. A step fails as `broken` says.
     struct Pair {
         genesis: String,
         release: String,
@@ -945,127 +831,299 @@ mod tests {
         head: String,
         generation: u64,
         authority: String,
-        hpke: Cell<u8>,
-        nonces: Cell<u8>,
-        grants: Cell<u64>,
-        /// The sender answers no more.
-        down: Cell<bool>,
-        /// Answers in place of the next grant or acceptance.
-        fail_grant: Cell<Option<Failure>>,
-        fail_accept: Cell<Option<Failure>>,
-        /// Changes the record before the sender binds it.
+        /// The sender: its phase, its boot and its grant.
+        phase: Cell<Phase>,
+        boot: Cell<u8>,
+        granted: RefCell<Option<Granted>>,
+        /// The receiver: its key, the snapshot and the pieces that it holds, and its link after
+        /// it accepted.
+        key: Cell<u8>,
+        held: RefCell<(String, Vec<u8>)>,
+        link: RefCell<Option<Link>>,
+        free: Cell<u64>,
+        /// The label that the host passed to the receiver.
+        label: Cell<&'static str>,
+        /// The data grows by this much until the writes stop.
+        grows: Cell<u64>,
+        /// The new VM answers at its public address.
+        up: Cell<bool>,
+        /// The receiver restarts without the identity after an accept.
+        forgets: Cell<bool>,
         edit: Cell<fn(&mut Record)>,
-        accepted: Cell<bool>,
+        edit_offer: Cell<fn(&mut Offer)>,
+        broken: RefCell<Vec<(&'static str, Break)>>,
         calls: RefCell<Vec<&'static str>>,
     }
 
     impl Pair {
-        fn of(kbs: &Established) -> Self {
-            let live = &kbs.checked.live[0];
-            Self {
-                genesis: kbs.checked.genesis.clone(),
-                release: live.release.clone(),
-                measurement: hex::decode(&live.measurement).unwrap().try_into().unwrap(),
-                head: live.chain_head.clone(),
-                generation: live.generation,
-                authority: kbs.checked.live[0].handoff_authority.clone(),
-                hpke: Cell::new(1),
-                nonces: Cell::new(0),
-                grants: Cell::new(live.grants),
-                down: Cell::new(false),
-                fail_grant: Cell::new(None),
-                fail_accept: Cell::new(None),
-                edit: Cell::new(|_| {}),
-                accepted: Cell::new(false),
-                calls: RefCell::default(),
+        fn piece(boot: u8, index: u64) -> Vec<u8> {
+            let len = if index + 1 == PIECES { 100 } else { PIECE_LEN };
+            vec![boot ^ index as u8; len]
+        }
+
+        fn snapshot(&self) -> String {
+            hex::encode([self.boot.get(); 16])
+        }
+
+        fn all(&self) -> Vec<u8> {
+            (0..PIECES)
+                .flat_map(|i| Self::piece(self.boot.get(), i))
+                .collect()
+        }
+
+        /// Notes the call and runs `act` as the planned failure of `step` allows.
+        fn step<T>(
+            &self,
+            step: &'static str,
+            act: impl FnOnce() -> Result<T, Failure>,
+        ) -> Result<T, Failure> {
+            self.calls.borrow_mut().push(step);
+            let mut broken = self.broken.borrow_mut();
+            let at = broken.iter().position(|(name, _)| *name == step);
+            let why = at.map(|at| broken.remove(at).1);
+            drop(broken);
+            match why {
+                Some(Break::Before) => Err(lost()),
+                Some(Break::Refuse) => Err(Failure::Refused(403)),
+                Some(Break::After) => act().and(Err(lost())),
+                None => act(),
             }
+        }
+
+        fn room(&self) -> u64 {
+            2 * self.all().len() as u64
+        }
+
+        fn digest(data: &[u8]) -> String {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha384::digest(data))
+        }
+
+        fn count(&self, step: &str) -> usize {
+            self.calls.borrow().iter().filter(|c| **c == step).count()
         }
     }
 
-    impl Peers for &Pair {
-        async fn nonce(&self) -> anyhow::Result<[u8; 32]> {
-            anyhow::ensure!(!self.down.get(), "connection refused");
-            self.nonces.set(self.nonces.get() + 1);
-            Ok([self.nonces.get(); 32])
+    struct From<'a>(&'a Pair);
+    struct To<'a>(&'a Pair);
+
+    impl Sends for From<'_> {
+        async fn status(&self) -> Result<Status, Failure> {
+            let phase = self.0.phase.get();
+            let frozen = phase == Phase::Frozen;
+            let granted = self.0.granted.borrow();
+            Ok(Status {
+                phase,
+                snapshot: if frozen {
+                    self.0.snapshot()
+                } else {
+                    "00".repeat(16)
+                },
+                pieces: if frozen { PIECES } else { 0 },
+                bytes: self.0.room() + if frozen { self.0.grows.get() } else { 0 },
+                record: granted
+                    .as_ref()
+                    .map(|g| g.record.clone())
+                    .unwrap_or_default(),
+                series: String::new(),
+            })
         }
 
-        async fn offer(&self, genesis_id: &str, nonce: &[u8; 32]) -> Result<Offered, Failure> {
-            if self.accepted.get() {
-                return Err(Failure::Refused(403));
-            }
-            let offer = Offer {
-                genesis_id: genesis_id.to_owned(),
-                handoff_authority: self.authority.clone(),
-                hpke_pub: URL_SAFE_NO_PAD.encode([self.hpke.get(); 6]),
-                nonce: hex::encode(nonce),
-                release: self.release.clone(),
-                v: 1,
-            };
-            Ok(Offered {
-                offer: offer.canonical_json().unwrap(),
-                report: report(offer.report_data().unwrap(), self.measurement),
-                vcek: testing::VCEK_DER.to_vec(),
+        async fn freeze(&self) -> Result<(), Failure> {
+            self.0.step("freeze", || {
+                self.0.phase.set(Phase::Frozen);
+                Ok(())
             })
+        }
+
+        async fn abort(&self) -> Result<(), Failure> {
+            unreachable!("only the flag aborts")
+        }
+
+        async fn data(&self, snapshot: &str, from: u64) -> Result<Vec<u8>, Failure> {
+            self.0.step("data", || {
+                if self.0.phase.get() != Phase::Frozen || snapshot != self.0.snapshot() {
+                    return Err(Failure::Refused(403));
+                }
+                let call = from..PIECES.min(from + PER_CALL);
+                Ok(call
+                    .flat_map(|i| Pair::piece(self.0.boot.get(), i))
+                    .collect())
+            })
+        }
+
+        async fn nonce(&self) -> Result<[u8; 32], Failure> {
+            Ok([7; 32])
         }
 
         async fn grant(&self, request: &GrantRequest) -> Result<Granted, Failure> {
-            self.calls.borrow_mut().push("grant");
-            if let Some(why) = self.fail_grant.take() {
-                return Err(why);
-            }
-            self.grants.set(self.grants.get() + 1);
-            let offer = Offer::from_canonical_json(&request.offered.offer).unwrap();
-            let chip = hex::encode(testing::chip_id());
-            let mut record = Record {
-                ca_epoch: 0,
-                entry: String::new(),
-                from: RecordFrom {
-                    chip_id: chip.clone(),
-                    measurement: hex::encode(self.measurement),
-                    release: self.release.clone(),
-                },
-                generation: self.generation + 1,
-                genesis: self.genesis.clone(),
-                grants: self.grants.get(),
-                parent: self.head.clone(),
-                to: RecordTo {
-                    chip_id: chip,
-                    handoff_authority: offer.handoff_authority,
-                    hpke_pub: offer.hpke_pub,
-                    measurement: hex::encode(self.measurement),
-                    release: self.release.clone(),
-                },
-                v: 1,
-            };
-            self.edit.get()(&mut record);
-            Ok(Granted {
-                record: record.canonical_json().unwrap(),
-                report: report(record.grant_report_data().unwrap(), self.measurement),
-                vcek: testing::VCEK_DER.to_vec(),
-                sealed: vec![9; 40],
+            self.0.step("grant", || {
+                let offer = Offer::from_canonical_json(&request.offered.offer).unwrap();
+                if let Some(granted) = &*self.0.granted.borrow() {
+                    let record = Record::from_canonical_json(&granted.record).unwrap();
+                    return match record.to.hpke_pub == offer.hpke_pub {
+                        true => Ok(granted.clone()),
+                        false => Err(Failure::Refused(403)),
+                    };
+                }
+                if self.0.phase.get() != Phase::Frozen || offer.data != Pair::digest(&self.0.all())
+                {
+                    return Err(Failure::Refused(403));
+                }
+                let chip = hex::encode(testing::chip_id());
+                let mut record = Record {
+                    ca_epoch: 0,
+                    data: offer.data,
+                    entry: String::new(),
+                    from: RecordFrom {
+                        chip_id: chip.clone(),
+                        measurement: hex::encode(self.0.measurement),
+                        release: self.0.release.clone(),
+                    },
+                    generation: self.0.generation + 1,
+                    genesis: self.0.genesis.clone(),
+                    grants: 1,
+                    parent: self.0.head.clone(),
+                    to: RecordTo {
+                        chip_id: chip,
+                        handoff_authority: offer.handoff_authority,
+                        hpke_pub: offer.hpke_pub,
+                        measurement: hex::encode(self.0.measurement),
+                        release: self.0.release.clone(),
+                    },
+                    v: triton_attest::handoff::VERSION,
+                };
+                self.0.edit.get()(&mut record);
+                let granted = Granted {
+                    record: record.canonical_json().unwrap(),
+                    report: report(record.grant_report_data().unwrap(), self.0.measurement),
+                    vcek: testing::VCEK_DER.to_vec(),
+                    sealed: vec![9; 40],
+                };
+                self.0.granted.replace(Some(granted.clone()));
+                self.0.phase.set(Phase::Granted);
+                Ok(granted)
             })
         }
 
-        async fn accept(&self, request: &AcceptRequest) -> Result<Accepted, Failure> {
-            self.calls.borrow_mut().push("accept");
-            if let Some(why) = self.fail_accept.take() {
-                return Err(why);
+        async fn settle(&self, request: &SettleRequest) -> Result<(), Failure> {
+            self.0.step("settle", || {
+                assert_eq!(self.0.phase.get(), Phase::Granted);
+                let link = self.0.link.borrow();
+                assert_eq!(request.report, link.as_ref().unwrap().accept_report);
+                self.0.phase.set(Phase::Accepted);
+                Ok(())
+            })
+        }
+    }
+
+    impl Receives for To<'_> {
+        async fn status(&self) -> Result<Status, Failure> {
+            if self.0.link.borrow().is_some() {
+                return Err(Failure::Refused(403));
             }
-            self.accepted.set(true);
-            let record = Record::from_canonical_json(&request.granted.record).unwrap();
-            Ok(Accepted {
-                seal: vec![7; 100],
-                report: report(record.accept_report_data().unwrap(), self.measurement),
-                vcek: testing::VCEK_DER.to_vec(),
+            let held = self.0.held.borrow();
+            Ok(Status {
+                phase: Phase::Receiving,
+                snapshot: held.0.clone(),
+                pieces: held.1.len().div_ceil(PIECE_LEN) as u64,
+                bytes: self.0.free.get(),
+                record: Vec::new(),
+                series: self.0.label.get().to_owned(),
+            })
+        }
+
+        async fn take(&self, snapshot: &str, from: u64, pieces: Vec<u8>) -> Result<(), Failure> {
+            self.0.step("take", || {
+                let mut held = self.0.held.borrow_mut();
+                if held.0 != snapshot {
+                    *held = (snapshot.to_owned(), Vec::new());
+                }
+                if held.1.len() as u64 != from * PIECE_LEN as u64 {
+                    return Err(Failure::Refused(403));
+                }
+                held.1.extend(pieces);
+                Ok(())
+            })
+        }
+
+        async fn offer(&self, genesis_id: &str, nonce: &[u8; 32]) -> Result<Offered, Failure> {
+            self.0.step("offer", || {
+                let mut offer = Offer {
+                    data: Pair::digest(&self.0.held.borrow().1),
+                    genesis_id: genesis_id.to_owned(),
+                    handoff_authority: self.0.authority.clone(),
+                    hpke_pub: URL_SAFE_NO_PAD.encode([self.0.key.get(); 6]),
+                    nonce: hex::encode(nonce),
+                    release: self.0.release.clone(),
+                    v: triton_attest::handoff::VERSION,
+                };
+                self.0.edit_offer.get()(&mut offer);
+                Ok(Offered {
+                    offer: offer.canonical_json().unwrap(),
+                    report: report(offer.report_data().unwrap(), self.0.measurement),
+                    vcek: testing::VCEK_DER.to_vec(),
+                })
+            })
+        }
+
+        async fn accept(&self, request: &AcceptRequest) -> Result<(), Failure> {
+            self.0.step("accept", || {
+                if self.0.forgets.take() {
+                    return Err(lost());
+                }
+                let granted = &request.granted;
+                let record = Record::from_canonical_json(&granted.record).unwrap();
+                self.0.link.replace(Some(Link {
+                    accept_report: report(record.accept_report_data().unwrap(), self.0.measurement),
+                    accept_vcek: testing::VCEK_DER.to_vec(),
+                    approval: Vec::new(),
+                    entry: Vec::new(),
+                    record: granted.record.clone(),
+                    report: granted.report.clone(),
+                    vcek: granted.vcek.clone(),
+                }));
+                Ok(())
+            })
+        }
+    }
+
+    impl NewVm for To<'_> {
+        async fn served(&self) -> anyhow::Result<Served> {
+            let link = self.0.link.borrow().clone().filter(|_| self.0.up.get());
+            let link = link.context("connection refused")?;
+            Ok(Served {
+                generation: self.0.generation + 1,
+                chip_id: hex::encode(testing::chip_id()),
+                measurement: hex::encode(self.0.measurement),
+                chain: Chain {
+                    genesis: [0; 64],
+                    records: vec![link],
+                },
             })
         }
     }
 
     struct Bench {
-        dir: tempfile::TempDir,
+        _dir: tempfile::TempDir,
         ground: Ground,
         net: Fake,
         pair: Pair,
+    }
+
+    fn args(grant: bool) -> Args {
+        let at = "127.0.0.1:1".parse().unwrap();
+        Args {
+            trust: series_a(),
+            sender: at,
+            receiver: Some(at),
+            receiver_public: Some(at),
+            public: None,
+            entry: None,
+            approval: None,
+            grant,
+            abort: false,
+        }
     }
 
     impl Bench {
@@ -1079,203 +1137,313 @@ mod tests {
             let kbs = establish::run_session(&series_a(), &net, &ground, &mut |_| {})
                 .await
                 .unwrap();
-            let pair = Pair::of(&kbs);
+            let live = &kbs.checked.live[0];
+            let pair = Pair {
+                genesis: kbs.checked.genesis.clone(),
+                release: live.release.clone(),
+                measurement: hex::decode(&live.measurement).unwrap().try_into().unwrap(),
+                head: live.chain_head.clone(),
+                generation: live.generation,
+                authority: live.handoff_authority.clone(),
+                phase: Cell::new(Phase::Serving),
+                boot: Cell::new(1),
+                granted: RefCell::default(),
+                key: Cell::new(1),
+                held: RefCell::new(("00".repeat(16), Vec::new())),
+                link: RefCell::default(),
+                free: Cell::new(1 << 30),
+                label: Cell::new("a"),
+                grows: Cell::new(0),
+                up: Cell::new(true),
+                forgets: Cell::new(false),
+                edit: Cell::new(|_| {}),
+                edit_offer: Cell::new(|_| {}),
+                broken: RefCell::default(),
+                calls: RefCell::default(),
+            };
             Self {
-                dir,
+                _dir: dir,
                 ground,
                 net,
                 pair,
             }
         }
 
-        fn out(&self) -> PathBuf {
-            self.dir.path().join("handoff")
+        async fn run_with(&self, args: &Args) -> anyhow::Result<String> {
+            let pace = Pace {
+                pause: Duration::from_millis(1),
+                new_vm: Duration::from_millis(30),
+            };
+            let (from, to) = (From(&self.pair), To(&self.pair));
+            drive(args, &self.net, &self.ground, &from, &to, &to, pace).await
         }
 
         async fn run(&self, grant: bool) -> anyhow::Result<String> {
-            let args = Args {
-                trust: series_a(),
-                sender: "127.0.0.1:1".parse().unwrap(),
-                receiver: "127.0.0.1:1".parse().unwrap(),
-                public: None,
-                entry: None,
-                approval: None,
-                out: self.out(),
-                grant,
-            };
-            drive(&args, &self.net, &self.ground, |_| Ok(&self.pair)).await
+            self.run_with(&args(grant)).await
         }
 
         async fn fails(&self, grant: bool, want: &str) {
             let e = format!("{:#}", self.run(grant).await.unwrap_err());
             assert!(e.contains(want), "{want}: {e}");
         }
+
+        /// The move is complete, with one grant and every byte of the data.
+        fn moved(&self, text: &str) {
+            assert_eq!(self.pair.phase.get(), Phase::Accepted);
+            let generation = self.pair.generation + 1;
+            let serves = format!("serves the identity at generation {generation}");
+            assert!(text.contains(&serves), "{text}");
+            assert!(self.pair.link.borrow().is_some());
+            assert!(self.pair.held.borrow().1 == self.pair.all());
+        }
     }
 
     #[tokio::test]
-    async fn without_the_grant_flag_nothing_changes() {
+    async fn without_the_grant_flag_nothing_changes_at_any_point() {
         let bench = Bench::new().await;
         let text = bench.run(false).await.unwrap();
         assert!(text.contains("generation   0 to 1"), "{text}");
         assert!(text.contains("nothing changed"), "{text}");
-        assert!(bench.pair.calls.borrow().is_empty() && !bench.out().exists());
+        assert_eq!(*bench.pair.calls.borrow(), ["offer"]);
+        // The sender gave its grant, and the receiver still waits for it.
+        bench
+            .pair
+            .broken
+            .borrow_mut()
+            .push(("accept", Break::Refuse));
+        bench.fails(true, "accept the grant").await;
+        let before = bench.pair.calls.borrow().len();
+        let text = bench.run(false).await.unwrap();
+        assert!(
+            text.contains("The receiver waits for it. Nothing changed"),
+            "{text}"
+        );
+        assert_eq!(bench.pair.calls.borrow().len(), before);
+        assert!(bench.pair.link.borrow().is_none());
+        // The receiver took it, and the sender has no proof yet.
+        bench.pair.up.set(false);
+        bench.fails(true, "no new VM serves").await;
+        bench.pair.up.set(true);
+        let text = bench.run(false).await.unwrap();
+        assert!(
+            text.contains("waits for no grant. Nothing changed"),
+            "{text}"
+        );
+        assert_eq!(bench.pair.phase.get(), Phase::Granted);
+        assert_eq!(bench.pair.count("settle"), 0);
     }
 
     #[tokio::test]
-    async fn a_grant_ends_in_the_adoption_file_and_a_second_run_only_repeats_the_steps() {
+    async fn a_move_ends_at_a_verified_new_vm_and_a_second_run_only_repeats_the_steps() {
         let bench = Bench::new().await;
         let text = bench.run(true).await.unwrap();
-        for want in ["Stop the sender", "--adopt", "generation 1"] {
+        bench.moved(&text);
+        let steps = [
+            "offer", "freeze", "data", "take", "data", "take", "data", "take", "offer", "grant",
+            "accept", "settle",
+        ];
+        assert_eq!(*bench.pair.calls.borrow(), steps);
+        for want in ["Point the host name", "Stop the sender", "minimum"] {
             assert!(text.contains(want), "{want}: {text}");
         }
-        let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
-        assert_eq!(adopt.seal, [7; 100]);
-        assert_eq!(adopt.chain.records.len(), 1);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&bench.out()), 0o700);
-            for file in [GRANT_FILE, ADOPT_FILE] {
-                assert_eq!(mode(&bench.out().join(file)), 0o600, "{file}");
-            }
-        }
-        // The second run talks to nobody, so it cannot spend another grant.
-        assert!(text.ends_with(&bench.run(true).await.unwrap()));
-        assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept"]);
+        let again = bench.run(true).await.unwrap();
+        bench.moved(&again);
+        assert_eq!(*bench.pair.calls.borrow(), steps);
     }
 
     #[tokio::test]
     async fn a_series_with_old_history_moves_under_its_checkpoint() {
-        // The adoption walks the chain again after the grant, which cannot be taken back.
-        let dir = tempfile::tempdir().unwrap();
         let old = [At::Genesis, At::Sender(1), At::Receiver(1)];
         let kbs = LiveKbs::new(1, |at| old.contains(&at).then_some(LOW));
         kbs.net.serve(&kbs.signed(Some(1)));
+        let dir = tempfile::tempdir().unwrap();
         let ground = live_ground(dir.path());
         let bench = Bench::of(dir, ground, kbs.net).await;
         let text = bench.run(true).await.unwrap();
         assert!(text.contains("generation   1 to 2"), "{text}");
-        let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
-        assert_eq!(adopt.chain.records.len(), 2);
+        bench.moved(&text);
     }
 
+    /// Each step breaks once, before or after the peer acted. A run that fails is repeated.
     #[tokio::test]
-    async fn a_lost_acceptance_continues_with_the_saved_grant() {
-        let bench = Bench::new().await;
-        let lost = Failure::Unknown(anyhow::anyhow!("timeout"));
-        bench.pair.fail_accept.set(Some(lost));
-        bench.fails(true, "run the command again").await;
-        assert!(!bench.out().join(ADOPT_FILE).exists());
-        // The sender gives no second grant.
-        bench.run(true).await.unwrap();
-        assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept", "accept"]);
-    }
-
-    #[tokio::test]
-    async fn a_saved_grant_without_the_flag_is_only_shown() {
-        let bench = Bench::new().await;
-        let lost = Failure::Unknown(anyhow::anyhow!("timeout"));
-        bench.pair.fail_accept.set(Some(lost));
-        bench.fails(true, "run the command again").await;
-        let text = bench.run(false).await.unwrap();
-        for want in ["generation   0 to 1", "earlier run", "nothing changed"] {
-            assert!(text.contains(want), "{want}: {text}");
+    async fn a_repeated_run_finishes_the_move_after_any_lost_message() {
+        for step in [
+            "offer", "freeze", "data", "take", "grant", "accept", "settle",
+        ] {
+            for how in [Break::Before, Break::After] {
+                let bench = Bench::new().await;
+                bench.pair.broken.borrow_mut().push((step, how));
+                let mut text = bench.run(true).await;
+                if let Err(e) = &text {
+                    // Only a failure while the writes are stopped and before the grant names it.
+                    let named = format!("{e:#}").contains("--abort");
+                    let stopped = matches!(step, "freeze" | "grant");
+                    assert_eq!(named, stopped, "{step} {how:?}: {e:#}");
+                    text = bench.run(true).await;
+                }
+                bench.moved(&text.unwrap_or_else(|e| panic!("{step} {how:?}: {e:#}")));
+                assert!(bench.pair.broken.borrow().is_empty());
+                let taken = bench.pair.count("take");
+                assert!(taken <= 4, "{step} {how:?}: {taken} calls moved the data");
+            }
         }
-        assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept"]);
-        assert!(!bench.pair.accepted.get() && !bench.out().join(ADOPT_FILE).exists());
-        // A grant that this receiver cannot use is an error here too.
-        bench.pair.hpke.set(2);
-        bench.fails(false, "The grant is spent").await;
     }
 
+    /// The receiver holds the identity, and the command ends before it knows. The chain of the
+    /// new VM has the proof for the sender.
     #[tokio::test]
-    async fn a_saved_grant_continues_without_the_sender() {
+    async fn a_repeated_run_finds_the_new_vm_through_its_chain() {
         let bench = Bench::new().await;
-        let lost = Failure::Unknown(anyhow::anyhow!("timeout"));
-        bench.pair.fail_accept.set(Some(lost));
-        bench.fails(true, "run the command again").await;
-        bench.net.down.set(true);
-        bench.pair.down.set(true);
+        bench
+            .pair
+            .broken
+            .borrow_mut()
+            .push(("accept", Break::After));
+        bench.pair.up.set(false);
+        bench.fails(true, "no new VM serves the identity").await;
+        assert_eq!(bench.pair.phase.get(), Phase::Granted);
+        bench.pair.up.set(true);
         let text = bench.run(true).await.unwrap();
-        assert!(text.contains("accepted the identity"), "{text}");
-        let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
-        assert_eq!(adopt.chain.records.len(), 1);
-        // Without a saved grant, the sender must answer.
-        std::fs::remove_dir_all(bench.out()).unwrap();
-        bench.fails(false, "verify the sender").await;
+        bench.moved(&text);
+        assert_eq!(bench.pair.count("grant"), 1);
+        assert_eq!(bench.pair.count("accept"), 1);
     }
 
     #[tokio::test]
-    async fn a_saved_grant_is_spent_when_the_receiver_is_another_one() {
+    async fn a_receiver_that_lost_the_accept_gets_the_same_grant_again() {
         let bench = Bench::new().await;
-        bench.pair.fail_accept.set(Some(Failure::Refused(500)));
-        bench.fails(true, "The grant is in").await;
-        bench.pair.hpke.set(2);
-        bench.fails(true, "The grant is spent").await;
-        bench.pair.accepted.set(true);
-        bench.fails(true, "its transfer seal is lost").await;
-        assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept"]);
+        bench.pair.forgets.set(true);
+        bench.fails(true, "did not take the identity").await;
+        let first = bench.pair.granted.borrow().clone().unwrap().record;
+        let text = bench.run(true).await.unwrap();
+        bench.moved(&text);
+        assert_eq!(bench.pair.link.borrow().as_ref().unwrap().record, first);
+        assert_eq!(bench.pair.count("grant"), 2);
     }
 
     #[tokio::test]
-    async fn the_release_list_also_holds_the_release_of_the_entry() {
+    async fn a_receiver_with_the_label_of_another_series_stops_no_write() {
         let bench = Bench::new().await;
-        let (entry, approval) = (
-            bench.dir.path().join("entry"),
-            bench.dir.path().join("approval"),
-        );
-        let to_v2 = approved(SENDER, |e| e.genesis_id = "ab".repeat(16));
-        std::fs::write(&entry, to_v2.entry.canonical_json().unwrap()).unwrap();
-        std::fs::write(&approval, &to_v2.approval).unwrap();
-        let mut args = Args {
-            trust: series_a(),
-            sender: "127.0.0.1:1".parse().unwrap(),
-            receiver: "127.0.0.1:1".parse().unwrap(),
-            public: None,
-            entry: Some(entry),
-            approval: Some(approval),
-            out: bench.out(),
-            grant: true,
-        };
-        // The list decides before the signed files of the release are read.
-        for (only, refused) in [(vec![V1], true), (vec![V1, V2], false), (vec![""], false)] {
-            args.trust.releases = only.iter().map(|t| (*t).to_owned()).collect();
-            let e = drive(&args, &bench.net, &bench.ground, |_| Ok(&bench.pair))
-                .await
-                .unwrap_err();
-            let listed = format!("{e:#}").contains("--release accepts only");
-            assert_eq!(listed, refused, "{only:?}: {e:#}");
+        bench.pair.label.set("b");
+        for grant in [false, true] {
+            bench.fails(grant, "with --series a").await;
         }
         assert!(bench.pair.calls.borrow().is_empty());
+        assert_eq!(bench.pair.phase.get(), Phase::Serving);
+
+        // A receiver that started without a label gets the grant, then starts with a wrong one.
+        bench.pair.label.set("");
+        let refused = ("accept", Break::Refuse);
+        bench.pair.broken.borrow_mut().push(refused);
+        bench.fails(true, "accept the grant").await;
+        bench.pair.label.set("b");
+        for grant in [false, true] {
+            bench.fails(grant, "with --series a").await;
+        }
+        assert_eq!(bench.pair.count("accept"), 1);
+        bench.pair.label.set("a");
+        let text = bench.run(true).await.unwrap();
+        bench.moved(&text);
     }
 
     #[tokio::test]
-    async fn a_refused_grant_leaves_no_file() {
+    async fn a_grant_stays_with_its_receiver() {
         let bench = Bench::new().await;
-        for (why, want) in [
-            (Failure::Refused(403), "Nothing changed"),
-            (Failure::Refused(429), "120 seconds"),
-            (
-                Failure::Unreachable(anyhow::anyhow!("x")),
-                "nothing changed",
-            ),
-            (Failure::Unknown(anyhow::anyhow!("x")), "may have counted"),
-        ] {
-            bench.pair.fail_grant.set(Some(why));
-            bench.fails(true, want).await;
-            assert!(!bench.out().join(GRANT_FILE).exists(), "{want}");
+        bench.pair.forgets.set(true);
+        bench.fails(true, "did not take the identity").await;
+        bench.pair.key.set(2);
+        bench.fails(true, "refused to give the grant").await;
+        assert!(bench.pair.link.borrow().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_sender_that_starts_again_sends_all_of_its_new_data() {
+        let bench = Bench::new().await;
+        let refused = std::iter::repeat_n(("take", Break::Refuse), 1 + TRIES as usize);
+        bench.pair.broken.borrow_mut().extend(refused);
+        bench.fails(true, "copy the data").await;
+        bench.pair.broken.borrow_mut().clear();
+        // Every piece arrived, then the sender starts again.
+        *bench.pair.held.borrow_mut() = (bench.pair.snapshot(), bench.pair.all());
+        bench.pair.boot.set(2);
+        bench.pair.phase.set(Phase::Serving);
+        let text = bench.run(true).await.unwrap();
+        bench.moved(&text);
+    }
+
+    #[tokio::test]
+    async fn a_move_needs_room_for_the_frozen_data_and_a_blank_receiver() {
+        let bench = Bench::new().await;
+        let need = bench.pair.room();
+        bench.pair.free.set(need - 1);
+        bench.fails(true, "free bytes").await;
+        assert_eq!(bench.pair.phase.get(), Phase::Serving);
+        bench.pair.free.set(need);
+        bench.pair.grows.set(1);
+        bench.fails(true, "free bytes").await;
+        assert_eq!(bench.pair.count("data"), 0);
+        bench.pair.grows.set(0);
+        // The pieces that a stopped run left count.
+        bench
+            .pair
+            .broken
+            .borrow_mut()
+            .push(("grant", Break::Before));
+        bench.fails(true, "--abort").await;
+        bench
+            .pair
+            .free
+            .set(need - 4 * PIECE_LEN as u64 - PIECE_LEN as u64);
+        bench.run(true).await.unwrap();
+        bench.pair.phase.set(Phase::Serving);
+        bench
+            .fails(true, "the receiver refused to give its status")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_receiver_answers_this_request_and_holds_no_identity() {
+        let edits: [fn(&mut Offer); 2] = [
+            |o| o.genesis_id = "ab".repeat(16),
+            |o| o.nonce = "ab".repeat(32),
+        ];
+        for edit in edits {
+            let bench = Bench::new().await;
+            bench.pair.edit_offer.set(edit);
+            bench.fails(true, "the offer answers another request").await;
+            assert_eq!(bench.pair.phase.get(), Phase::Serving);
         }
-        assert!(!bench.pair.calls.borrow().contains(&"accept"));
+        /// A sender at the address of the receiver.
+        struct Holder<'a>(&'a Pair);
+        impl Receives for Holder<'_> {
+            async fn status(&self) -> Result<Status, Failure> {
+                Sends::status(&From(self.0)).await
+            }
+            async fn take(&self, _: &str, _: u64, _: Vec<u8>) -> Result<(), Failure> {
+                unreachable!("it holds an identity")
+            }
+            async fn offer(&self, _: &str, _: &[u8; 32]) -> Result<Offered, Failure> {
+                unreachable!("it holds an identity")
+            }
+            async fn accept(&self, _: &AcceptRequest) -> Result<(), Failure> {
+                unreachable!("it holds an identity")
+            }
+        }
+        let bench = Bench::new().await;
+        let (from, to, new) = (From(&bench.pair), Holder(&bench.pair), To(&bench.pair));
+        let args = args(true);
+        let done = drive(&args, &bench.net, &bench.ground, &from, &to, &new, PACE).await;
+        assert!(format!("{:#}", done.unwrap_err()).contains("holds an identity"));
     }
 
     #[tokio::test]
     async fn a_grant_for_another_step_never_reaches_the_receiver() {
-        let edits: [fn(&mut Record); 6] = [
+        let edits: [fn(&mut Record); 7] = [
             |r| r.parent = "ab".repeat(64),
             |r| r.generation = 2,
             |r| r.genesis = "ab".repeat(64),
             |r| r.entry = "ab".repeat(64),
+            |r| r.data = "ab".repeat(48),
             |r| r.to.hpke_pub = "AAAA".into(),
             |r| r.to.measurement = "ab".repeat(48),
         ];
@@ -1283,8 +1451,113 @@ mod tests {
             let bench = Bench::new().await;
             bench.pair.edit.set(edit);
             bench.fails(true, "the sender's grant").await;
-            assert_eq!(*bench.pair.calls.borrow(), ["grant"]);
+            assert_eq!(bench.pair.count("accept"), 0);
         }
+    }
+
+    /// A saved grant that is not the next step of the verified sender gives no instructions.
+    #[tokio::test]
+    async fn a_saved_grant_must_follow_the_verified_sender() {
+        let edits: [fn(&mut Record); 6] = [
+            |r| r.parent = "ab".repeat(64),
+            |r| r.generation = 2,
+            |r| r.genesis = "ab".repeat(64),
+            |r| r.from.chip_id = "ab".repeat(64),
+            |r| r.from.measurement = "ab".repeat(48),
+            |r| r.from.release = V2.into(),
+        ];
+        for edit in edits {
+            for phase in [Phase::Granted, Phase::Accepted] {
+                let bench = Bench::new().await;
+                bench.run(true).await.unwrap();
+                let settled = bench.pair.count("settle");
+                let mut granted = bench.pair.granted.borrow().clone().unwrap();
+                let mut record = Record::from_canonical_json(&granted.record).unwrap();
+                edit(&mut record);
+                granted.record = record.canonical_json().unwrap();
+                // The KBS at the address of the receiver has the same old record.
+                bench.pair.link.borrow_mut().as_mut().unwrap().record = granted.record.clone();
+                bench.pair.granted.replace(Some(granted));
+                bench.pair.phase.set(phase);
+                for grant in [false, true] {
+                    bench.fails(grant, "the saved grant of the sender").await;
+                }
+                assert_eq!(bench.pair.count("settle"), settled);
+            }
+        }
+    }
+
+    /// Another KBS at the address of the receiver ends no move, and gives the sender no proof.
+    #[tokio::test]
+    async fn only_the_receiver_of_the_record_counts_as_the_new_vm() {
+        struct Other<'a>(To<'a>, fn(&mut Served));
+        impl NewVm for Other<'_> {
+            async fn served(&self) -> anyhow::Result<Served> {
+                let mut served = self.0.served().await?;
+                (self.1)(&mut served);
+                Ok(served)
+            }
+        }
+        type Edit = fn(&mut Served);
+        let edits: [(Edit, bool); 6] = [
+            (|_| {}, true),
+            (|s| s.chain.records[0].record.push(b' '), false),
+            (|s| s.chain.records.clear(), false),
+            (|s| s.chip_id = "ab".repeat(64), false),
+            (|s| s.measurement = "ab".repeat(48), false),
+            // The identity moved on to a third VM.
+            (
+                |s| {
+                    s.generation = 2;
+                    s.chip_id = "ab".repeat(64);
+                },
+                true,
+            ),
+        ];
+        for (n, (edit, ok)) in edits.into_iter().enumerate() {
+            let bench = Bench::new().await;
+            let pace = Pace {
+                pause: Duration::from_millis(1),
+                new_vm: Duration::from_millis(5),
+            };
+            let (from, to) = (From(&bench.pair), To(&bench.pair));
+            let new = Other(To(&bench.pair), edit);
+            let done = drive(
+                &args(true),
+                &bench.net,
+                &bench.ground,
+                &from,
+                &to,
+                &new,
+                pace,
+            )
+            .await;
+            assert_eq!(done.is_ok(), ok, "{n}: {done:?}");
+            assert_eq!(bench.pair.count("settle") == 1, ok, "{n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_release_list_also_holds_the_release_of_the_entry() {
+        let bench = Bench::new().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (entry, approval) = (dir.path().join("entry"), dir.path().join("approval"));
+        let to_v2 = approved(SENDER, |e| e.genesis_id = "ab".repeat(16));
+        std::fs::write(&entry, to_v2.entry.canonical_json().unwrap()).unwrap();
+        std::fs::write(&approval, &to_v2.approval).unwrap();
+        let mut args = Args {
+            entry: Some(entry),
+            approval: Some(approval),
+            ..args(true)
+        };
+        // The list decides before the signed files of the release are read.
+        for (only, refused) in [(vec![V1], true), (vec![V1, V2], false), (vec![""], false)] {
+            args.trust.releases = only.iter().map(|t| (*t).to_owned()).collect();
+            let e = bench.run_with(&args).await.unwrap_err();
+            let listed = format!("{e:#}").contains("--release accepts only");
+            assert_eq!(listed, refused, "{only:?}: {e:#}");
+        }
+        assert!(bench.pair.calls.borrow().is_empty());
     }
 
     /// The release kbs-v0.2.0 with the predecessor `listed`, an entry for it and its approval.
@@ -1331,6 +1604,7 @@ mod tests {
         let id = kbs.checked.genesis_id.clone();
         let receiver = |measurement, release: &str| Receiver {
             offer: Offer {
+                data: "00".repeat(48),
                 genesis_id: id.clone(),
                 handoff_authority: authority.clone(),
                 hpke_pub: "AAAA".into(),

@@ -1,25 +1,27 @@
-//! The sender against a reference receiver: one test per rule and per refusal.
+//! The sender against receivers that each test makes up: one test per rule and per refusal.
 
-use std::sync::atomic::AtomicUsize;
+use std::collections::BTreeMap;
+use std::sync::RwLock;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p384::SecretKey;
 use p384::ecdsa::signature::Signer as _;
 use p384::ecdsa::{Signature, SigningKey};
 use p384::pkcs8::EncodePublicKey as _;
+use sha2::{Digest as _, Sha384};
 use triton_attest::authority::{self, Authority};
+use triton_attest::handoff::chain::Chain as Links;
 use triton_attest::testing::{self, ReportFields};
 use triton_attest::{BindingDoc, GenesisRecord};
 
-use super::receive::{Expect, Receiver};
-use crate::header::Slot;
-use crate::seal;
+use super::*;
+use crate::boot::{self, Blank};
+use crate::doubles::{FakeDisk, FakePsp, FakeReports};
+use crate::ratls::{Issuer, ServerNames, spki_b64};
 
 mod station;
-use super::*;
-use crate::boot;
-use crate::doubles::{FakeDisk, FakePsp, FakeReports};
-use crate::ratls::{Issuer, ServerNames};
 
 const RELEASE: &str = "kbs-v1.2.3";
 const NEXT: &str = "kbs-v1.3.0";
@@ -37,108 +39,152 @@ const TURIN_ZERO_TCB: Tcb = Tcb {
 /// The MEASUREMENT of the successor build in these tests.
 const NEXT_MEASUREMENT: [u8; 48] = [0x22; 48];
 
-/// The data disk and the fake PSP of one instance.
+/// A data disk with its chip and build. It outlives the boots of its VM.
 struct Disk {
     inner: Mutex<(FakeDisk, FakePsp)>,
     me: Identity,
-    /// The next count fails after the firmware gave the key, as a disk error would.
-    torn: std::sync::atomic::AtomicBool,
-    /// The next slot write lands in full and then reports a flush failure.
-    unsynced: std::sync::atomic::AtomicBool,
-    /// The next write of a landed slot lands in full and then reports a flush failure.
-    landed_unsynced: std::sync::atomic::AtomicBool,
-    /// In the next recovery of a landed count, the directory sync of the floor write fails.
-    landed_floor_unsynced: std::sync::atomic::AtomicBool,
-    /// In the next recovery, the host puts these bytes into the slot after the header read.
-    landed_replaced: Mutex<Option<(crate::header::Slot, [u8; crate::header::SECTOR])>>,
+    dir: PathBuf,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 impl Sealed for Disk {
-    fn count_grant(&self, held: &Held) -> Result<State> {
+    fn change(
+        &self,
+        apply: &mut dyn FnMut(&Contents) -> Result<Role>,
+    ) -> std::result::Result<Contents, NoChange> {
         let inner = self.inner.lock().unwrap();
-        inner.0.torn.set(self.torn.swap(false, Ordering::SeqCst));
-        inner
-            .0
-            .unsynced
-            .set(self.unsynced.swap(false, Ordering::SeqCst));
-        boot::count_grant(&inner.0, &inner.1, &self.me, &ZERO_TCB, held)
+        boot::change(&inner.0, &inner.1, &self.me, self.min_tcb(), apply)
     }
 
-    fn hold_landed(&self, landed: &Held) -> Result<()> {
-        let inner = self.inner.lock().unwrap();
-        let unsynced = self.landed_unsynced.swap(false, Ordering::SeqCst);
-        inner.0.unsynced.set(unsynced);
-        let replaced = self.landed_replaced.lock().unwrap().take();
-        inner.0.replaced_after_read.set(replaced);
-        if self.landed_floor_unsynced.swap(false, Ordering::SeqCst) {
-            boot::FAIL_DIR_SYNCS.set(1);
-        }
-        boot::hold_landed(&inner.0, &inner.1, &self.me, &ZERO_TCB, landed)
+    fn dir(&self) -> &Path {
+        &self.dir
     }
 }
 
 impl Disk {
-    /// The sealed state in the newest slot that opens, with no write.
-    fn read(&self) -> Result<State> {
+    /// A new disk in the VM that `reports` come from.
+    fn blank(reports: &dyn ReportSource) -> Self {
+        let mut name = [0u8; 8];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut name);
+        let dir = std::env::temp_dir().join(format!("triton-kbs-handoff-{}", hex::encode(name)));
+        std::fs::create_dir(&dir).unwrap();
+        let me = Identity::from_report(&reports.report(&[0; 64]).unwrap().report).unwrap();
+        let psp = FakePsp::new([0x5a; 32], &me);
+        Self {
+            inner: Mutex::new((FakeDisk::new(dir.clone()), psp)),
+            me,
+            dir,
+        }
+    }
+
+    fn min_tcb(&self) -> &'static Tcb {
+        if self.me.turin {
+            &TURIN_ZERO_TCB
+        } else {
+            &ZERO_TCB
+        }
+    }
+
+    fn boot(&self, release: &str, blank: Blank<'_>) -> Result<boot::Booted> {
         let inner = self.inner.lock().unwrap();
-        boot::sealed_state(&inner.0, &inner.1, &self.me, &ZERO_TCB)
+        let header = boot::read_header(&inner.0)?;
+        let min_tcb = self.min_tcb();
+        boot::start(
+            &inner.0, &header, &inner.1, &self.me, release, min_tcb, blank,
+        )
     }
 
-    /// The generation and the grant count of the seal floor.
-    fn floor(&self) -> (u64, u64) {
-        let dir = self.inner.lock().unwrap().0.dir.clone();
-        let floor = boot::read_floor(&dir, &self.me).unwrap().unwrap();
-        (floor.generation, floor.grants)
-    }
-
-    /// Boots the disk as it is, with the header slot `lost` zeroed first.
-    fn boot_without(&self, lost: crate::header::Slot) -> Result<State> {
+    /// The sealed content in the newest slot that opens, with no write.
+    fn contents(&self) -> Contents {
         let inner = self.inner.lock().unwrap();
-        inner.0.slots.borrow_mut()[lost as usize] = [0; crate::header::SECTOR];
-        let boot::Header::Sealed(slots) = boot::read_header(&inner.0)? else {
-            panic!("blank header");
-        };
-        boot::boot(&inner.0, &slots, &inner.1, &self.me, &ZERO_TCB).map(|booted| booted.state)
+        boot::sealed_contents(&inner.0, &inner.1, &self.me, self.min_tcb()).unwrap()
     }
 
-    /// The slot of the last write.
-    fn last_written(&self) -> crate::header::Slot {
-        *self.inner.lock().unwrap().0.writes.borrow().last().unwrap()
+    fn state(&self) -> State {
+        self.contents().state().unwrap().clone()
     }
 
     fn writes(&self) -> usize {
         self.inner.lock().unwrap().0.writes.borrow().len()
     }
 
-    /// The sealed state as a boot would read it.
-    fn state(&self) -> State {
-        let inner = self.inner.lock().unwrap();
-        let boot::Header::Sealed(slots) = boot::read_header(&inner.0).unwrap() else {
-            panic!("blank header");
-        };
-        boot::boot(&inner.0, &slots, &inner.1, &self.me, &ZERO_TCB)
-            .unwrap()
-            .state
+    fn slots(&self) -> [[u8; crate::header::SECTOR]; 2] {
+        *self.inner.lock().unwrap().0.slots.borrow()
+    }
+
+    fn put_slots(&self, slots: [[u8; crate::header::SECTOR]; 2]) {
+        *self.inner.lock().unwrap().0.slots.borrow_mut() = slots;
+    }
+
+    /// The files that a handoff moves, with their content.
+    fn data(&self) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, name: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+            let Ok(listed) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in listed {
+                let entry = entry.unwrap();
+                let name = format!("{name}/{}", entry.file_name().to_str().unwrap());
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), &name, out);
+                } else {
+                    out.insert(name, std::fs::read(entry.path()).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.dir.join("trustee"), "trustee", &mut out);
+        let genesis = std::fs::read(self.dir.join(boot::GENESIS_RECORD_FILE));
+        out.extend(genesis.ok().map(|raw| ("genesis.json".to_owned(), raw)));
+        out
     }
 }
 
+/// The services of a sender: a write holds the lock, and a freeze waits for it.
+#[derive(Default)]
+struct Writers {
+    frozen: RwLock<bool>,
+}
+
+impl Services for Writers {
+    fn freeze(&self) -> Result<()> {
+        *self.frozen.write().unwrap() = true;
+        Ok(())
+    }
+
+    fn thaw(&self) {
+        *self.frozen.write().unwrap() = false;
+    }
+}
+
+impl Writers {
+    fn frozen(&self) -> bool {
+        *self.frozen.read().unwrap()
+    }
+}
+
+/// A serving VM: its sender, its disk and what it is.
 struct Fixture {
     sender: Arc<Sender>,
     disk: Arc<Disk>,
     chain: Arc<Chain>,
+    links: Links,
+    services: Arc<Writers>,
     genesis: GenesisRecord,
     tmk: [u8; 32],
     approval: SigningKey,
-    dir: std::path::PathBuf,
+    build: Build,
+    reports: Arc<dyn ReportSource>,
     start: Instant,
     /// Seconds after `start` of the last nonce that [`Fixture::peer`] asked for.
     ticks: std::cell::Cell<u64>,
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
+    /// The digest of the last snapshot that [`Fixture::data`] read.
+    sent: std::cell::RefCell<([u8; 16], String)>,
 }
 
 /// How a test changes the sender before it starts.
@@ -148,7 +194,7 @@ struct Setup {
     pipeline_only: bool,
     floor: Option<Tcb>,
     min_release: Option<&'static str>,
-    /// The sender's reports fail after this many more.
+    /// The sender's reports in place of [`FakeReports`].
     reports: Option<Arc<dyn ReportSource>>,
 }
 
@@ -158,40 +204,47 @@ fn approval_descriptor(key: &SigningKey) -> Descriptor {
     authority::descriptor_with(Some(("test-only:v1", &spki)))
 }
 
+fn roots() -> Roots {
+    testing::roots().and(testing::turin::roots())
+}
+
+fn approval_key() -> SigningKey {
+    SigningKey::from_slice(&[0x17; 48]).unwrap()
+}
+
+/// The files that the disk of a new fixture holds. One is empty and one spans several pieces.
+fn stored() -> [(&'static str, Vec<u8>); 4] {
+    let long = (0..100_000u32).map(|i| (i * 7) as u8).collect();
+    [
+        ("default/key/one", b"secret one".to_vec()),
+        ("default/key/empty", Vec::new()),
+        ("policy", b"package policy".to_vec()),
+        ("team/images/long", long),
+    ]
+}
+
+fn put(disk: &Disk, path: &str, content: &[u8]) {
+    let path = disk.dir.join("trustee").join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+/// A VM that ran genesis of series a.
 fn fixture(setup: Setup) -> Fixture {
-    let mut name = [0u8; 8];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut name);
-    let dir = std::env::temp_dir().join(format!("triton-kbs-handoff-{}", hex::encode(name)));
-    std::fs::create_dir(&dir).unwrap();
     let release = setup.release.unwrap_or(RELEASE);
-    let roots = testing::roots().and(testing::turin::roots());
     let own: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
-    let identity = Identity::from_report(&own.report(&[0; 64]).unwrap().report).unwrap();
-    let disk = FakeDisk::new(dir.clone());
-    let psp = FakePsp::new([0x5a; 32], &identity);
-    let header = boot::read_header(&disk).unwrap();
-    let booted = boot::start(
-        &disk,
-        &header,
-        &psp,
-        &identity,
-        release,
-        &ZERO_TCB,
-        Some("a"),
-    )
-    .unwrap();
-    boot::write_genesis_record(&dir, &booted.state.tmk, release, "a", own.as_ref(), &roots)
-        .unwrap();
-    let approval = SigningKey::from_slice(&[0x17; 48]).unwrap();
+    let disk = Arc::new(Disk::blank(own.as_ref()));
+    let booted = disk.boot(release, Blank::Genesis(Some("a"))).unwrap();
+    let state = booted.contents.state().unwrap().clone();
     let descriptor = if setup.pipeline_only {
         authority::descriptor_with(None)
     } else {
-        approval_descriptor(&approval)
+        approval_descriptor(&approval_key())
     };
     // The genesis doc names the authority of the build that ran genesis: this sender's.
     let doc = triton_attest::GenesisDoc {
         handoff_authority: hex::encode(descriptor.hash().unwrap()),
-        ..boot::genesis_doc(&booted.state.tmk, release, "a").unwrap()
+        ..boot::genesis_doc(&state.tmk, release, "a").unwrap()
     };
     let evidence = own.report(&doc.hash().unwrap()).unwrap();
     let record = GenesisRecord {
@@ -199,25 +252,26 @@ fn fixture(setup: Setup) -> Fixture {
         report: evidence.report,
         vcek: Some(evidence.vcek),
     };
-    std::fs::write(
-        dir.join(boot::GENESIS_RECORD_FILE),
-        record.to_json().unwrap(),
-    )
-    .unwrap();
-    let genesis = boot::load_genesis_record(&dir, &booted.state.tmk).unwrap();
-    assert_eq!(genesis, record);
-    let genesis_hash = genesis.hash().unwrap();
-    let me = Me::from_report(
-        own.as_ref(),
-        &roots,
-        &genesis.doc.genesis_id,
-        genesis_hash,
-        setup.min_release.unwrap_or(&booted.state.min_release),
-    )
-    .unwrap();
-    assert_eq!(me.chip_id, testing::chip_id());
+    let path = disk.dir.join(boot::GENESIS_RECORD_FILE);
+    std::fs::write(path, record.to_json().unwrap()).unwrap();
+    std::fs::remove_file(disk.dir.join(boot::GENESIS_PENDING_FILE)).unwrap();
+    for (path, content) in stored() {
+        put(&disk, path, &content);
+    }
+    if let Some(min_release) = setup.min_release {
+        disk.change(&mut |contents| {
+            let state = contents.state().unwrap().clone();
+            Ok(Role::Holding(State {
+                min_release: min_release.into(),
+                state_version: state.state_version + 1,
+                ..state
+            }))
+        })
+        .unwrap();
+    }
     let build = Build {
         release: release.to_owned(),
+        known: vec![descriptor.clone()],
         descriptor,
         floors: vec![
             (Product::Milan, setup.floor.unwrap_or(ZERO_TCB)),
@@ -225,43 +279,54 @@ fn fixture(setup: Setup) -> Fixture {
         ],
         predecessors: Vec::new(),
     };
-    let chain = Arc::new(Chain::of(&booted.state, &genesis_hash));
-    let tmk = *booted.state.tmk;
-    let disk = Arc::new(Disk {
-        inner: Mutex::new((disk, psp)),
-        me: identity,
-        torn: false.into(),
-        unsynced: false.into(),
-        landed_unsynced: false.into(),
-        landed_floor_unsynced: false.into(),
-        landed_replaced: Mutex::new(None),
-    });
-    let sender = Arc::new(Sender::new(
-        build,
-        me,
+    serve(disk, build, setup.reports.unwrap_or(own))
+}
+
+/// Boots a disk that holds an identity, or that gave it away.
+fn serve(disk: Arc<Disk>, build: Build, reports: Arc<dyn ReportSource>) -> Fixture {
+    let booted = disk.boot(&build.release, Blank::Receive).unwrap();
+    let role = booted.contents.role;
+    let (Role::Holding(state) | Role::Granted { state, .. }) = &role else {
+        panic!("the disk holds no identity");
+    };
+    let genesis = boot::load_genesis_record(&disk.dir, &state.tmk).unwrap();
+    let approvers = chain::Approvers::of(&genesis.doc, &build);
+    let hash = genesis.hash().unwrap();
+    let links = chain::load_chain(&disk.dir, &hash, state, &roots(), &approvers).unwrap();
+    let services = Arc::new(Writers::default());
+    *services.frozen.write().unwrap() = matches!(role, Role::Granted { .. });
+    let (sender, chain) = Sender::start(
+        build.clone(),
+        &role,
+        &genesis,
         disk.clone(),
-        setup.reports.unwrap_or(own),
-        roots,
-        chain.clone(),
-    ));
+        reports.clone(),
+        services.clone(),
+        roots(),
+    )
+    .unwrap();
     Fixture {
         sender,
-        disk,
         chain,
+        links,
+        services,
         genesis,
-        tmk,
-        approval,
-        dir,
+        tmk: *state.tmk,
+        approval: approval_key(),
+        build,
+        reports,
         start: Instant::now(),
         ticks: 0.into(),
+        sent: Default::default(),
+        disk,
     }
 }
 
-/// A receiver, its request and what it expects of the sender.
+/// A receiver with its own key, and its request.
 struct Peer {
-    receiver: Receiver,
+    key: SecretKey,
+    offer: Offer,
     request: Grant,
-    expect: Expect,
 }
 
 /// The entry for a successor release with `measurement`.
@@ -280,33 +345,81 @@ fn sign(key: &SigningKey, entry: &SuccessorEntry) -> Vec<u8> {
 }
 
 impl Fixture {
+    /// The same disk after a reboot of its VM.
+    fn reboot(&self) -> Fixture {
+        serve(self.disk.clone(), self.build.clone(), self.reports.clone())
+    }
+
     fn authority(&self) -> [u8; 64] {
         self.sender.build.descriptor.hash().unwrap()
     }
 
-    /// A receiver whose reports carry `fields`, with an offer for a new nonce under `release`.
-    fn peer(&self, release: &str, fields: &ReportFields) -> Peer {
-        // Each nonce comes two seconds after the last, inside the nonce rate.
+    fn phase(&self) -> Phase {
+        self.sender.status().unwrap().phase
+    }
+
+    /// Every piece of the frozen data.
+    fn pieces(&self) -> ([u8; 16], Vec<Vec<u8>>) {
+        self.sender.freeze().unwrap();
+        let status = self.sender.status().unwrap();
+        let read = |index| self.sender.piece(&status.snapshot, index).unwrap();
+        (status.snapshot, (0..status.pieces).map(read).collect())
+    }
+
+    /// Freezes the data, reads all of it and gives its digest.
+    fn data(&self) -> String {
+        let phase = self.phase();
+        let kept = self.sent.borrow().clone();
+        let current = self.sender.status().unwrap().snapshot;
+        if phase == Phase::Granted || phase == Phase::Frozen && kept.0 == current {
+            return kept.1;
+        }
+        let (snapshot, pieces) = self.pieces();
+        let digest = hex::encode(Sha384::digest(pieces.concat()));
+        *self.sent.borrow_mut() = (snapshot, digest.clone());
+        digest
+    }
+
+    /// A new nonce, two seconds after the last and so inside the nonce rate.
+    fn nonce(&self) -> [u8; 32] {
         self.ticks.set(self.ticks.get() + 2);
         let at = self.start + Duration::from_secs(self.ticks.get());
-        let nonce = self.sender.nonce(at).unwrap();
-        self.peer_for(&nonce, release, fields)
+        self.sender.nonce(at).unwrap()
+    }
+
+    /// A receiver whose reports carry `fields`, with an offer for a new nonce under `release`.
+    fn peer(&self, release: &str, fields: &ReportFields) -> Peer {
+        self.peer_for(&self.nonce(), release, fields)
     }
 
     fn peer_for(&self, nonce: &[u8; 32], release: &str, fields: &ReportFields) -> Peer {
         let genesis_id = &self.genesis.doc.genesis_id;
-        let receiver = Receiver::new(genesis_id, nonce, release, &self.authority()).unwrap();
-        let request = offer_request(receiver.offer(), fields);
-        let expect = Expect {
-            measurement: fields.measurement,
-            chip_id: testing::chip_id(),
-            senders: vec![ReportFields::default().measurement],
-            min_tcb: ZERO_TCB,
+        self.peer_of(genesis_id, nonce, release, &self.authority(), fields)
+    }
+
+    fn peer_of(
+        &self,
+        genesis_id: &str,
+        nonce: &[u8; 32],
+        release: &str,
+        authority: &[u8; 64],
+        fields: &ReportFields,
+    ) -> Peer {
+        let key = crate::ratls::random_key().unwrap();
+        let offer = Offer {
+            data: self.data(),
+            genesis_id: genesis_id.into(),
+            handoff_authority: hex::encode(authority),
+            hpke_pub: spki_b64(&key).unwrap(),
+            nonce: hex::encode(nonce),
+            release: release.into(),
+            v: triton_attest::handoff::VERSION,
         };
+        let request = offer_request(&offer, fields);
         Peer {
-            receiver,
+            key,
+            offer,
             request,
-            expect,
         }
     }
 
@@ -335,32 +448,35 @@ impl Fixture {
     }
 
     fn grant(&self, request: &Grant) -> std::result::Result<Granted, Refused> {
-        self.sender.grant(request, self.start)
+        self.sender.grant(request)
     }
 
     /// The request is denied with `why`, and nothing changed: no slot write and no count.
     fn denied(&self, request: &Grant, why: &str) {
-        let writes = self.disk.writes();
+        let (slots, grants) = (self.disk.slots(), self.disk.state().grants);
         match self.grant(request) {
             Err(Refused::Denied(got)) => assert!(got.contains(why), "{got:?} lacks {why:?}"),
             other => panic!("{other:?}, want a denial with {why:?}"),
         }
-        assert_eq!(self.disk.writes(), writes);
-        assert_eq!(self.chain.grants.load(Ordering::SeqCst), 0);
-        assert_eq!(self.disk.state().grants, 0);
+        assert_eq!(self.disk.slots(), slots);
+        assert_eq!(self.chain.grants.load(Ordering::SeqCst), grants);
     }
 
-    /// The request is denied with `why`, whatever was granted before.
-    fn denied_after(&self, request: &Grant, why: &str) {
-        match self.grant(request) {
-            Err(Refused::Denied(got)) => assert!(got.contains(why), "{got:?} lacks {why:?}"),
-            other => panic!("{other:?}, want a denial with {why:?}"),
-        }
+    /// The state that `granted` gives to `peer`, and the key of the data.
+    fn open(&self, peer: &Peer, granted: &Granted) -> Result<(State, [u8; 32])> {
+        let record = Record::from_canonical_json(&granted.record)?;
+        let bound = record.grant_report_data()?;
+        checked_report(&granted.report, &granted.vcek, &bound, &roots())?;
+        let hash = record.hash()?;
+        let info = [SEAL_INFO, &hash].concat();
+        let payload = hpke::open(&peer.key, &info, &hash, &granted.sealed)?;
+        assert_eq!(payload[0], PAYLOAD_VERSION);
+        let state = State::decode(&payload[33..])?;
+        Ok((state, payload[1..33].try_into().unwrap()))
     }
 
     fn accept(&self, peer: &Peer, granted: &Granted) -> Result<State> {
-        peer.receiver
-            .accept(&peer.expect, granted, &self.genesis, &testing::roots())
+        Ok(self.open(peer, granted)?.0)
     }
 }
 
@@ -404,8 +520,15 @@ fn a_handoff_to_the_same_build_needs_no_signature() {
     let peer = f.same_build();
     let writes = f.disk.writes();
     let granted = f.grant(&peer.request).unwrap();
-    // The counter rose on the disk and in the binding doc before the ciphertext left.
+    // The seal and the binding doc changed before the ciphertext left.
     assert_eq!(f.disk.writes(), writes + 1);
+    assert!(matches!(
+        f.disk.contents().role,
+        Role::Granted {
+            accepted: false,
+            ..
+        }
+    ));
     assert_eq!(f.disk.state().grants, 1);
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
 
@@ -421,6 +544,7 @@ fn a_handoff_to_the_same_build_needs_no_signature() {
     assert_eq!(record.from.chip_id, hex::encode(testing::chip_id()));
     assert_eq!(record.to.handoff_authority, hex::encode(f.authority()));
     assert_eq!(record.to.release, RELEASE);
+    assert_eq!(record.data, f.data());
 
     let state = f.accept(&peer, &granted).unwrap();
     assert_eq!(*state.tmk, f.tmk);
@@ -451,10 +575,12 @@ fn a_new_leaf_shows_the_grant_count() {
     };
     let before = binding(&issuer);
     assert_eq!((before.generation, before.grants), (0, 0));
+    assert_eq!(before.state_version, 0);
     assert_eq!(before.chain_head, hex::encode(f.genesis.hash().unwrap()));
     f.grant(&f.same_build().request).unwrap();
     let after = binding(&issuer);
     assert_eq!((after.generation, after.grants), (0, 1));
+    assert_eq!(after.state_version, 1);
     assert_eq!(after.chain_head, before.chain_head);
 }
 
@@ -557,7 +683,7 @@ fn a_tag_outside_the_pattern_is_refused() {
     f.denied(&peer.request, "seq");
     // An offer under a tag outside the pattern.
     let peer = f.same_build();
-    let mut offer = peer.receiver.offer().clone();
+    let mut offer = peer.offer.clone();
     offer.release = "kbs-v1.2.3+x".into();
     let json = String::from_utf8(peer.request.offer.clone())
         .unwrap()
@@ -621,7 +747,7 @@ fn a_pre_release_sender_accepts_higher_precedence_only() {
 fn on_turin(peer: Peer, measurement: [u8; 48]) -> Grant {
     let fields = ReportFields {
         measurement,
-        report_data: peer.receiver.offer().report_data().unwrap(),
+        report_data: peer.offer.report_data().unwrap(),
         ..testing::turin::fields()
     };
     Grant {
@@ -691,9 +817,9 @@ fn another_identity_is_refused() {
     assert_ne!(f.genesis.doc.genesis_id, other);
     // An offer for another identity.
     let nonce = f.sender.nonce(f.start).unwrap();
-    let receiver = Receiver::new(other, &nonce, RELEASE, &f.authority()).unwrap();
-    let request = offer_request(receiver.offer(), &ReportFields::default());
-    f.denied(&request, "the offer names another identity");
+    let fields = ReportFields::default();
+    let peer = f.peer_of(other, &nonce, RELEASE, &f.authority(), &fields);
+    f.denied(&peer.request, "the offer names another identity");
     // An entry for another identity, with a valid approval.
     let mut next = f.next();
     next.genesis_id = other.into();
@@ -733,12 +859,7 @@ fn a_replayed_grant_is_refused() {
     let peer = f.same_build();
     let granted = f.grant(&peer.request).unwrap();
     let writes = f.disk.writes();
-    for now in [f.start, f.start + GRANT_INTERVAL * 2] {
-        match f.sender.grant(&peer.request, now) {
-            Err(Refused::Denied(why)) => assert!(why.contains("no unused nonce"), "{why}"),
-            other => panic!("{other:?}"),
-        }
-    }
+    f.denied(&peer.request, "no unused nonce");
     assert_eq!(f.disk.writes(), writes);
     assert_eq!(f.disk.state().grants, 1);
     // The grant itself opens once more for the same receiver, and for no other key.
@@ -748,45 +869,13 @@ fn a_replayed_grant_is_refused() {
 }
 
 #[test]
-fn the_nonce_and_grant_rates_are_bounded() {
+fn the_nonce_rate_is_bounded() {
     let f = fixture(Setup::default());
     for _ in 0..8 {
         f.sender.nonce(f.start).unwrap();
     }
     assert!(matches!(f.sender.nonce(f.start), Err(Refused::Busy)));
-    let later = f.start + Duration::from_secs(3);
-    let first = f.peer_for(
-        &f.sender.nonce(later).unwrap(),
-        RELEASE,
-        &ReportFields::default(),
-    );
-    let second = f.peer_for(
-        &f.sender.nonce(later).unwrap(),
-        RELEASE,
-        &ReportFields::default(),
-    );
-    let third = f.peer_for(
-        &f.sender.nonce(later).unwrap(),
-        RELEASE,
-        &ReportFields::default(),
-    );
-    f.sender.grant(&first.request, later).unwrap();
-    // A second grant inside the interval waits, and leaves the counter alone.
-    let soon = later + GRANT_INTERVAL - Duration::from_secs(1);
-    assert!(matches!(
-        f.sender.grant(&second.request, soon),
-        Err(Refused::Busy)
-    ));
-    assert_eq!(f.disk.state().grants, 1);
-    let granted = f
-        .sender
-        .grant(&third.request, later + GRANT_INTERVAL)
-        .unwrap();
-    let record = Record::from_canonical_json(&granted.record).unwrap();
-    // The sender stays at generation 0, so both records have the genesis as parent.
-    assert_eq!((record.generation, record.grants), (1, 2));
-    assert_eq!(record.parent, record.genesis);
-    assert_eq!(f.accept(&third, &granted).unwrap().grants, 2);
+    f.sender.nonce(f.start + Duration::from_secs(1)).unwrap();
 }
 
 #[test]
@@ -919,7 +1008,7 @@ fn the_receiver_evidence_is_checked() {
     f.denied(&peer.request, "report");
     // An approved upgrade meets the compiled floor and the policy of its entry too.
     let mut peer = f.upgrade(&f.next());
-    let offer = peer.receiver.offer().report_data().unwrap();
+    let offer = peer.offer.report_data().unwrap();
     let next_fields = |fields| ReportFields {
         measurement: NEXT_MEASUREMENT,
         report_data: offer,
@@ -937,7 +1026,7 @@ fn the_receiver_evidence_is_checked() {
     let mut other_build = f.next();
     other_build.measurement = [0x23; 48];
     let mut peer = f.upgrade(&other_build);
-    let offer = peer.receiver.offer().report_data().unwrap();
+    let offer = peer.offer.report_data().unwrap();
     peer.request.report = testing::signed_report(&ReportFields {
         measurement: NEXT_MEASUREMENT,
         report_data: offer,
@@ -946,11 +1035,9 @@ fn the_receiver_evidence_is_checked() {
     f.denied(&peer.request, "not in the allowlist");
     // The offer names another authority than this build, with no entry.
     let nonce = f.sender.nonce(f.start).unwrap();
-    let receiver = Receiver::new(&f.genesis.doc.genesis_id, &nonce, RELEASE, &[0x44; 64]).unwrap();
-    f.denied(
-        &offer_request(receiver.offer(), &good),
-        "another handoff authority",
-    );
+    let id = &f.genesis.doc.genesis_id;
+    let peer = f.peer_of(id, &nonce, RELEASE, &[0x44; 64], &good);
+    f.denied(&peer.request, "another handoff authority");
     // An offer for the successor release with no entry.
     let peer = f.peer(NEXT, &good);
     f.denied(&peer.request, "this handoff goes to kbs-v1.2.3");
@@ -992,12 +1079,8 @@ fn the_offer_key_must_be_a_p384_key() {
         URL_SAFE_NO_PAD.encode(b"not a key"),
     ] {
         let offer = Offer {
-            genesis_id: f.genesis.doc.genesis_id.clone(),
-            handoff_authority: hex::encode(f.authority()),
             hpke_pub,
-            nonce: hex::encode(nonce),
-            release: RELEASE.into(),
-            v: 1,
+            ..f.peer_for(&nonce, RELEASE, &ReportFields::default()).offer
         };
         let request = offer_request(&offer, &ReportFields::default());
         match f.grant(&request) {
@@ -1013,635 +1096,405 @@ fn the_offer_key_must_be_a_p384_key() {
     assert_eq!(f.disk.state().grants, 0);
 }
 
-/// Reports that fail after the first `left` of them.
-struct Failing {
-    inner: FakeReports,
-    left: AtomicUsize,
-}
-
-impl ReportSource for Failing {
-    fn report(&self, report_data: &[u8; 64]) -> Result<crate::snp::Evidence> {
-        if self
-            .left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_err()
-        {
-            return Err(Error::Firmware("no report".into()));
-        }
-        self.inner.report(report_data)
-    }
-}
-
 #[test]
-fn the_counter_rises_before_the_ciphertext_and_stays_after_a_failure() {
-    // The disk write fails: no count, no grant.
-    let f = fixture(Setup::default());
-    f.disk.torn.store(true, Ordering::SeqCst);
-    let peer = f.same_build();
-    assert!(matches!(f.grant(&peer.request), Err(Refused::Failed(_))));
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
-    assert_eq!(f.disk.state().grants, 0);
-
-    // The grant report fails after the count: the count stays and no ciphertext leaves.
-    let failing = Arc::new(Failing {
-        inner: FakeReports::new(ReportFields::default()),
-        left: AtomicUsize::new(0),
-    });
+fn a_grant_without_a_report_changes_nothing() {
+    let fails = Arc::new(FakeReports::new(ReportFields::default()));
     let f = fixture(Setup {
-        reports: Some(failing),
+        reports: Some(fails.clone()),
         ..Setup::default()
     });
     let peer = f.same_build();
-    match f.grant(&peer.request) {
-        Err(Refused::Failed(why)) => assert!(why.contains("no report"), "{why}"),
+    // The report that the firmware gives now is of another guest policy.
+    fails.fields.lock().unwrap().policy = 0xb0000;
+    let slots = f.disk.slots();
+    assert!(matches!(f.grant(&peer.request), Err(Refused::Failed(_))));
+    assert_eq!(f.disk.slots(), slots);
+    // The data did not move, so the writes can go on.
+    f.sender.abort().unwrap();
+    assert!(!f.services.frozen());
+    assert_eq!(f.phase(), Phase::Serving);
+}
+
+#[test]
+fn a_failed_slot_write_stops_the_sender() {
+    let f = fixture(Setup::default());
+    let peer = f.same_build();
+    f.disk.inner.lock().unwrap().0.torn.set(true);
+    assert!(matches!(f.grant(&peer.request), Err(Refused::Failed(_))));
+    // The content of the disk is unknown, so no step goes on and the writes stay frozen.
+    let stopped = |r: std::result::Result<(), Refused>| match r {
+        Err(Refused::Failed(why)) => assert!(why.contains("must start again"), "{why}"),
         other => panic!("{other:?}"),
-    }
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    assert_eq!(f.disk.state().grants, 1);
-}
-
-#[test]
-fn the_reference_receiver_checks_its_sender() {
-    let f = fixture(Setup::default());
-    let peer = f.same_build();
-    let granted = f.grant(&peer.request).unwrap();
-    f.accept(&peer, &granted).unwrap();
-    let roots = testing::roots();
-    let accept = |expect: &Expect, granted: &Granted, genesis: &GenesisRecord| {
-        peer.receiver.accept(expect, granted, genesis, &roots)
     };
-    // A sender build that is no predecessor, another receiver chip or MEASUREMENT, a high floor.
-    for expect in [
-        Expect {
-            senders: vec![[0x99; 48]],
-            ..peer.expect.clone()
-        },
-        Expect {
-            chip_id: [0x99; 64],
-            ..peer.expect.clone()
-        },
-        Expect {
-            measurement: [0x99; 48],
-            ..peer.expect.clone()
-        },
-        Expect {
-            min_tcb: Tcb {
-                snp: 200,
-                ..ZERO_TCB
-            },
-            ..peer.expect.clone()
-        },
-    ] {
-        assert!(accept(&expect, &granted, &f.genesis).is_err());
-    }
-    // A changed record, report or ciphertext.
-    let mut changed = granted.clone();
-    changed.record = String::from_utf8(changed.record)
-        .unwrap()
-        .replace("\"grants\":1", "\"grants\":2")
-        .into_bytes();
-    assert!(accept(&peer.expect, &changed, &f.genesis).is_err());
-    let mut changed = granted.clone();
-    changed.report[0x90] ^= 1;
-    assert!(accept(&peer.expect, &changed, &f.genesis).is_err());
-    let mut changed = granted.clone();
-    let last = changed.sealed.len() - 1;
-    changed.sealed[last] ^= 1;
-    assert!(accept(&peer.expect, &changed, &f.genesis).is_err());
-    // Another pinned genesis.
-    let other = fixture(Setup::default());
-    assert!(accept(&peer.expect, &granted, &other.genesis).is_err());
+    stopped(f.sender.abort());
+    stopped(f.sender.status().map(drop));
+    stopped(f.grant(&peer.request).map(drop));
+    assert!(f.services.frozen());
+    // The torn slot does not open, so the next boot holds the identity.
+    let f = f.reboot();
+    assert_eq!((f.phase(), f.disk.state().grants), (Phase::Serving, 0));
+    assert!(!f.disk.dir.join(GRANT_FILE).exists());
 }
 
 #[test]
-fn one_grant_runs_at_a_time() {
+fn one_step_runs_at_a_time() {
     let f = fixture(Setup::default());
     let peer = f.same_build();
-    let held = f.sender.granting.lock().unwrap();
+    let held = f.sender.stage.lock().unwrap();
     assert!(matches!(f.grant(&peer.request), Err(Refused::Busy)));
+    assert!(matches!(f.sender.abort(), Err(Refused::Busy)));
     drop(held);
     // The busy answer came before the nonce check, so the nonce is still good.
     f.grant(&peer.request).unwrap();
 }
 
 #[test]
-fn the_channel_serves_the_sender_and_a_grant_spends_the_leaf() {
-    use crate::front::{Context, Limits, Session};
-    use triton_kbs_ipc::{Refusal, Request, Response};
-
+fn a_header_replayed_under_a_running_sender_gets_no_change() {
     let f = fixture(Setup::default());
-    let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
-    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
-        .unwrap()
-        .with_chain(f.chain.clone());
-    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
-    let context = Context::new(
-        issuer,
-        reports,
-        testing::roots(),
-        b"{}".to_vec(),
-        Limits::default(),
-    );
-    let (genesis, disk) = (&f.genesis, &f.disk);
-    let authority = f.authority();
-    let mut session = Session::new(Arc::new(context.with_handoff(f.sender.clone())));
-    let now = Instant::now();
-    let mut ask = |request: &Request| {
-        let step = session.handle(&request.encode(5), now);
-        assert_eq!(step.close, None);
-        Response::decode(&step.answer).unwrap().1
-    };
-    let leaf = crate::ratls::random_key().unwrap().public_key();
-    let public_key = p384::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&leaf, false)
-        .as_bytes()
-        .try_into()
-        .unwrap();
-    assert!(matches!(
-        ask(&Request::IssueLeaf { public_key }),
-        Response::Leaf { .. }
-    ));
-    assert!(matches!(
-        ask(&Request::Evidence { nonce: [1; 32] }),
-        Response::Evidence { .. }
-    ));
-    let Response::HandoffNonce { nonce } = ask(&Request::HandoffNonce) else {
-        panic!("no nonce");
-    };
-    // A refused request leaves the leaf in use.
-    let receiver = Receiver::new(&genesis.doc.genesis_id, &[9; 32], RELEASE, &authority).unwrap();
-    let unknown = offer_request(receiver.offer(), &ReportFields::default());
-    assert_eq!(
-        ask(&Request::Grant(Box::new(unknown))),
-        Response::Refused(Refusal::Denied)
-    );
-    assert!(matches!(
-        ask(&Request::Evidence { nonce: [2; 32] }),
-        Response::Evidence { .. }
-    ));
-    let receiver = Receiver::new(&genesis.doc.genesis_id, &nonce, RELEASE, &authority).unwrap();
-    let request = offer_request(receiver.offer(), &ReportFields::default());
-    let Response::Grant {
-        record,
-        report,
-        vcek,
-        sealed,
-    } = ask(&Request::Grant(Box::new(request)))
-    else {
-        panic!("no grant");
-    };
-    let granted = Granted {
-        record,
-        report,
-        vcek,
-        sealed,
-    };
-    let expect = Expect {
-        measurement: ReportFields::default().measurement,
-        chip_id: testing::chip_id(),
-        senders: vec![ReportFields::default().measurement],
-        min_tcb: ZERO_TCB,
-    };
-    receiver
-        .accept(&expect, &granted, genesis, &testing::roots())
-        .unwrap();
-    assert_eq!(disk.state().grants, 1);
-    // The leaf of this channel names the count before the grant: it gets no more evidence.
-    assert_eq!(
-        ask(&Request::Evidence { nonce: [3; 32] }),
-        Response::Refused(Refusal::Spent)
-    );
-}
-
-/// The front's routes over a real channel: the driver's JSON reaches the sender and the grant
-/// comes back.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_front_routes_carry_a_handoff() {
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt as _;
-    use triton_kbs_front::handoff::{
-        GRANT_PATH, GrantRequest, GrantResponse, NONCE_PATH, NonceResponse, router,
-    };
-
-    let f = fixture(Setup::default());
-    let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
-    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names).unwrap();
-    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
-    let context = crate::front::Context::new(
-        issuer,
-        reports,
-        testing::roots(),
-        b"{}".to_vec(),
-        crate::front::Limits::default(),
-    )
-    .with_handoff(f.sender.clone());
-    let (ours, theirs) = crate::front::pair().unwrap();
-    let context = Arc::new(context);
-    std::thread::spawn(move || crate::front::serve(&triton_kbs_ipc::Channel::new(ours), context));
-    let broken: fn(&triton_kbs_front::Error) = |e| panic!("the channel broke: {e}");
-    let client = triton_kbs_front::keyd::Client::new(triton_kbs_ipc::Channel::new(theirs), broken);
-    let routes = router(Arc::new(client.unwrap()), || {});
-    let call = |method: &'static str, path: &'static str, body: Vec<u8>| {
-        let routes = routes.clone();
-        async move {
-            let request = Request::builder()
-                .method(method)
-                .uri(path)
-                .body(Body::from(body))
-                .unwrap();
-            let response = routes.oneshot(request).await.unwrap();
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
-            (status, body.unwrap().to_vec())
-        }
-    };
-
-    let (status, body) = call("GET", NONCE_PATH, Vec::new()).await;
-    assert_eq!(status, StatusCode::OK);
-    let parsed: NonceResponse = serde_json::from_slice(&body).unwrap();
-    let mut nonce = [0u8; 32];
-    hex::decode_to_slice(&parsed.nonce, &mut nonce).unwrap();
-    let peer = f.peer_for(&nonce, RELEASE, &ReportFields::default());
-    let json = serde_json::to_vec(&GrantRequest::encode(&peer.request)).unwrap();
-    let (status, body) = call("POST", GRANT_PATH, json.clone()).await;
-    assert_eq!(status, StatusCode::OK);
-    let granted = serde_json::from_slice::<GrantResponse>(&body)
-        .unwrap()
-        .decode()
-        .unwrap();
-    let granted = Granted {
-        record: granted.record,
-        report: granted.report,
-        vcek: granted.vcek,
-        sealed: granted.sealed,
-    };
-    assert_eq!(*f.accept(&peer, &granted).unwrap().tmk, f.tmk);
-    // The replay, and an upgrade with no approval, get 403 and an empty body.
-    let (status, body) = call("POST", GRANT_PATH, json).await;
-    assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));
-    let mut upgrade = f.upgrade(&f.next());
-    upgrade.request.approval.clear();
-    let json = serde_json::to_vec(&GrantRequest::encode(&upgrade.request)).unwrap();
-    let (status, body) = call("POST", GRANT_PATH, json).await;
-    assert_eq!((status, body.len()), (StatusCode::FORBIDDEN, 0));
-    assert_eq!(f.disk.state().grants, 1);
-}
-
-#[test]
-fn a_header_replayed_under_a_running_sender_gets_no_grant() {
-    let f = fixture(Setup::default());
-    let before = *f.disk.inner.lock().unwrap().0.slots.borrow();
-    f.grant(&f.same_build().request).unwrap();
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    // The host writes the authentic header from before the grant back under the instance.
-    *f.disk.inner.lock().unwrap().0.slots.borrow_mut() = before;
-    let writes = f.disk.writes();
+    let before = f.disk.slots();
     let peer = f.same_build();
-    match f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 2) {
-        Err(Refused::Failed(why)) => {
-            assert!(why.contains("holds generation 0 with 0 grants"), "{why}");
-            assert!(
-                why.contains("this instance holds generation 0 with 1 grants"),
-                "{why}"
-            );
-        }
+    let granted = f.grant(&peer.request).unwrap();
+    // The host writes the authentic header from before the grant back under the instance.
+    f.disk.put_slots(before);
+    let report = accept_report(&granted, &ReportFields::default());
+    match f.sender.settle(&report, testing::VCEK_DER) {
+        Err(Refused::Failed(why)) => assert!(why.contains("this disk held"), "{why}"),
         other => panic!("{other:?}"),
     }
-    // No slot write, no reused count and no ciphertext.
-    assert_eq!(f.disk.writes(), writes);
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    assert_eq!(*f.disk.inner.lock().unwrap().0.slots.borrow(), before);
+    assert_eq!(f.disk.slots(), before);
+    // A boot from it is refused: the data area holds the floor.
+    match f.disk.boot(RELEASE, Blank::Receive) {
+        Err(Error::Rollback(why)) => assert!(why.contains("version 0"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The acceptance report of the receiver that `granted` names, with `fields`.
+fn accept_report(granted: &Granted, fields: &ReportFields) -> Vec<u8> {
+    let record = Record::from_canonical_json(&granted.record).unwrap();
+    testing::signed_report(&ReportFields {
+        report_data: record.accept_report_data().unwrap(),
+        ..fields.clone()
+    })
 }
 
 #[test]
 fn a_header_of_another_identity_under_a_running_sender_gets_no_grant() {
     let f = fixture(Setup::default());
-    // Another identity on the same chip and build, at the same generation and grant count.
-    let dir = f.dir.join("other");
-    std::fs::create_dir(&dir).unwrap();
-    let other = FakeDisk::new(dir);
-    let psp = FakePsp::new([0x5a; 32], &f.disk.me);
-    let header = boot::read_header(&other).unwrap();
-    let booted = boot::start(
-        &other,
-        &header,
-        &psp,
-        &f.disk.me,
-        RELEASE,
-        &ZERO_TCB,
-        Some("a"),
-    )
-    .unwrap();
-    assert_ne!(*booted.state.tmk, f.tmk);
-    assert_eq!((booted.state.generation, booted.state.grants), (0, 0));
-    // The host puts that authentic header under the running instance.
-    let swapped = *other.slots.borrow();
-    *f.disk.inner.lock().unwrap().0.slots.borrow_mut() = swapped;
-    let writes = f.disk.writes();
-    match f.grant(&f.same_build().request) {
-        Err(Refused::Failed(why)) => assert!(why.contains("holds another identity"), "{why}"),
+    // Another identity on the same chip and build, at the same position.
+    let other = fixture(Setup::default());
+    assert_ne!(other.tmk, f.tmk);
+    let peer = f.same_build();
+    let swapped = other.disk.slots();
+    f.disk.put_slots(swapped);
+    match f.grant(&peer.request) {
+        Err(Refused::Failed(why)) => assert!(why.contains("another identity"), "{why}"),
         other => panic!("{other:?}"),
     }
-    // No slot write, no count and no ciphertext of the other key.
-    assert_eq!(f.disk.writes(), writes);
+    assert_eq!(f.disk.slots(), swapped);
     assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
-    assert_eq!(*f.disk.inner.lock().unwrap().0.slots.borrow(), swapped);
 }
 
 #[test]
-fn a_count_that_lands_with_a_flush_failure_is_adopted() {
+fn a_frozen_sender_gives_the_data_that_was_there() {
     let f = fixture(Setup::default());
-    assert_eq!(f.disk.floor(), (0, 0));
-    let writes = f.disk.writes();
-    f.disk.unsynced.store(true, Ordering::SeqCst);
-    match f.grant(&f.same_build().request) {
-        Err(Refused::Failed(why)) => assert!(why.contains("flush failed"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    // The header holds one grant. The sender names it, so the old leaf is spent.
-    assert_eq!(f.disk.read().unwrap().grants, 1);
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    // The slot was written a second time, and the floor holds the count that the sender names.
-    assert_eq!(f.disk.writes(), writes + 2);
-    assert_eq!(f.disk.floor(), (0, 1));
-    // The next grant counts from the header.
-    let peer = f.same_build();
-    f.sender
-        .grant(&peer.request, f.start + GRANT_INTERVAL * 2)
-        .unwrap();
-    assert_eq!(f.disk.read().unwrap().grants, 2);
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 2);
-    assert_eq!(f.disk.floor(), (0, 2));
+    let plain: usize = f.disk.data().values().map(Vec::len).sum();
+    let serving = f.sender.status().unwrap();
+    assert!(serving.bytes > 2 * plain as u64);
+    // No piece without a freeze, and none of another snapshot.
+    assert!(f.sender.piece(&[0; 16], 0).is_err());
+    let (snapshot, pieces) = f.pieces();
+    assert!(f.services.frozen());
+    let status = f.sender.status().unwrap();
+    assert_eq!((status.phase, status.snapshot), (Phase::Frozen, snapshot));
+    assert_eq!(status.bytes, serving.bytes);
+    assert_eq!(pieces.len() as u64, status.pieces);
+    // The same piece again is the same bytes, and nothing of the content is in the clear.
+    assert_eq!(f.sender.piece(&snapshot, 1).unwrap(), pieces[1]);
+    let stream = pieces.concat();
+    assert!(!stream.windows(10).any(|w| w == b"secret one"));
+    // A second freeze keeps the snapshot. An abort drops it for good.
+    f.sender.freeze().unwrap();
+    assert_eq!(f.sender.status().unwrap().snapshot, snapshot);
+    f.sender.abort().unwrap();
+    assert!(!f.services.frozen());
+    assert!(f.sender.piece(&snapshot, 0).is_err());
+    assert_ne!(f.pieces().0, snapshot);
 }
 
-/// After the sender named a landed count, a boot that finds only the older slot is refused.
 #[test]
-fn a_boot_below_an_adopted_count_is_refused() {
+fn a_grant_needs_the_data_that_the_sender_gave() {
     let f = fixture(Setup::default());
-    f.disk.unsynced.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        f.grant(&f.same_build().request),
-        Err(Refused::Failed(_))
-    ));
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    // The slot with the landed count is lost, and the other slot holds no grant.
-    let err = f.disk.boot_without(f.disk.last_written()).unwrap_err();
-    assert!(matches!(err, Error::Rollback(_)), "{err}");
-    assert!(err.to_string().contains("with 0 grants"), "{err}");
-}
-
-/// The floor never passes the durable slot: a landed count whose second write fails too is
-/// not named, the floor stays, and the disk boots from either slot.
-#[test]
-fn a_landed_count_that_is_not_durable_is_not_adopted() {
-    for lost_newer in [false, true] {
-        let f = fixture(Setup::default());
-        f.disk.unsynced.store(true, Ordering::SeqCst);
-        f.disk.landed_unsynced.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            f.grant(&f.same_build().request),
-            Err(Refused::Failed(_))
-        ));
-        assert_eq!(f.disk.read().unwrap().grants, 1);
-        assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
-        assert_eq!(f.disk.floor(), (0, 0));
-        let newer = f.disk.last_written();
-        let lost = if lost_newer { newer } else { newer.other() };
-        let state = f.disk.boot_without(lost).unwrap();
-        assert_eq!(state.grants, u64::from(!lost_newer));
-    }
-}
-
-/// A landed count that was not adopted is adopted by the next grant request, floor first.
-#[test]
-fn a_later_grant_adopts_a_landed_count_that_was_left() {
-    let f = fixture(Setup::default());
-    f.disk.unsynced.store(true, Ordering::SeqCst);
-    f.disk.landed_unsynced.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        f.grant(&f.same_build().request),
-        Err(Refused::Failed(_))
-    ));
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
-    // The header is one grant ahead of the sender, so this request gets no ciphertext.
-    let peer = f.same_build();
-    match f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 2) {
-        Err(Refused::Failed(why)) => assert!(why.contains("with 1 grants"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(f.disk.read().unwrap().grants, 1);
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    assert_eq!(f.disk.floor(), (0, 1));
-    let peer = f.same_build();
-    f.sender
-        .grant(&peer.request, f.start + GRANT_INTERVAL * 4)
-        .unwrap();
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 2);
-    assert_eq!(f.disk.floor(), (0, 2));
-}
-
-#[test]
-fn a_torn_count_is_not_adopted() {
-    let f = fixture(Setup::default());
-    let writes = f.disk.writes();
-    f.disk.torn.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        f.grant(&f.same_build().request),
-        Err(Refused::Failed(_))
-    ));
-    assert_eq!(f.disk.read().unwrap().grants, 0);
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
-    // The header does not hold the count, so no slot is written again and the floor stays.
-    assert_eq!(f.disk.writes(), writes + 1);
-    assert_eq!(f.disk.floor(), (0, 0));
-}
-
-/// The host replaces the landed slot between the header read and the second write. The
-/// recovery writes the bytes that it checked, so the disk still boots at the named count.
-#[test]
-fn a_slot_replaced_during_the_recovery_gets_the_checked_bytes() {
-    for stale in ["blank", "older"] {
-        let f = fixture(Setup::default());
-        if stale == "older" {
-            // Two grants first, so the slot of the third count holds the first count.
-            for i in 0..2 {
-                let peer = f.same_build();
-                let at = f.start + GRANT_INTERVAL * (2 * i + 2);
-                f.sender.grant(&peer.request, at).unwrap();
-            }
-        }
-        let before = f.chain.grants.load(Ordering::SeqCst);
-        // The slot that the next count goes to, as it reads now.
-        let target = f.disk.last_written().other();
-        let old = f.disk.inner.lock().unwrap().0.slots.borrow()[target as usize];
-        *f.disk.landed_replaced.lock().unwrap() = Some((target, old));
-        f.disk.unsynced.store(true, Ordering::SeqCst);
-        let peer = f.same_build();
-        assert!(matches!(
-            f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 8),
-            Err(Refused::Failed(_))
-        ));
-        assert_eq!(f.chain.grants.load(Ordering::SeqCst), before + 1, "{stale}");
-        assert_eq!(f.disk.floor(), (0, before + 1), "{stale}");
-        assert_eq!(f.disk.last_written(), target);
-        // The other slot is lost, and the slot of the named count opens.
-        let state = f.disk.boot_without(target.other()).unwrap();
-        assert_eq!(state.grants, before + 1, "{stale}");
-    }
-}
-
-/// A floor write whose directory sync failed is visible and may not be durable. The next
-/// recovery writes the floor again before the sender names the count.
-#[test]
-fn a_floor_whose_sync_failed_is_written_again_before_the_count_is_named() {
-    let f = fixture(Setup::default());
-    f.disk.unsynced.store(true, Ordering::SeqCst);
-    f.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        f.grant(&f.same_build().request),
-        Err(Refused::Failed(_))
-    ));
-    // The floor file names the count, its rename is not synced, and the sender names nothing.
-    assert_eq!(f.disk.floor(), (0, 1));
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 0);
-    let synced = boot::DIR_SYNCS.get();
-    let peer = f.same_build();
-    assert!(matches!(
-        f.sender.grant(&peer.request, f.start + GRANT_INTERVAL * 2),
-        Err(Refused::Failed(_))
-    ));
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
-    assert!(
-        boot::DIR_SYNCS.get() > synced,
-        "the sender named a count whose floor was never synced"
-    );
-    // A recovery whose floor sync keeps failing names nothing.
-    let g = fixture(Setup::default());
-    g.disk.unsynced.store(true, Ordering::SeqCst);
-    g.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
-    assert!(g.grant(&g.same_build().request).is_err());
-    g.disk.landed_floor_unsynced.store(true, Ordering::SeqCst);
-    let peer = g.same_build();
-    assert!(
-        g.sender
-            .grant(&peer.request, g.start + GRANT_INTERVAL * 2)
-            .is_err()
-    );
-    assert_eq!(g.chain.grants.load(Ordering::SeqCst), 0);
-}
-
-/// A floor that already holds the state is written and synced again: the earlier write may
-/// have failed after its rename.
-#[test]
-fn hold_floor_syncs_a_floor_that_already_holds_the_state() {
-    let f = fixture(Setup::default());
-    let me = f.disk.me.clone();
-    let mut state = State::genesis(zeroize::Zeroizing::new(f.tmk), RELEASE);
-    state.grants = 4;
-    boot::FAIL_DIR_SYNCS.set(1);
-    assert!(boot::hold_floor(&f.dir, &me, &state).is_err());
-    assert_eq!(f.disk.floor(), (0, 4));
-    let synced = boot::DIR_SYNCS.get();
-    // The floor file is synced as it is: a full data area still boots.
-    use std::os::unix::fs::MetadataExt as _;
-    let path = f.dir.join(format!(
-        "seal-floor-{}.json",
-        hex::encode(&me.measurement[..16])
-    ));
-    let inode = std::fs::metadata(&path).unwrap().ino();
-    boot::hold_floor(&f.dir, &me, &state).unwrap();
-    assert!(boot::DIR_SYNCS.get() > synced);
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
-    assert_eq!(std::fs::read_dir(&f.dir).unwrap().count(), {
-        boot::hold_floor(&f.dir, &me, &state).unwrap();
-        std::fs::read_dir(&f.dir).unwrap().count()
-    });
-    // A sync that fails again is an error again, and a state below the floor is still refused.
-    boot::FAIL_DIR_SYNCS.set(1);
-    assert!(boot::hold_floor(&f.dir, &me, &state).is_err());
-    state.grants = 3;
-    let synced = boot::DIR_SYNCS.get();
-    let err = boot::hold_floor(&f.dir, &me, &state).unwrap_err();
-    assert!(matches!(err, Error::Rollback(_)), "{err}");
-    assert_eq!(boot::DIR_SYNCS.get(), synced);
-    assert_eq!(f.disk.floor(), (0, 4));
-}
-
-/// A header at another position than the landed count gets no write and no floor.
-#[test]
-fn a_header_that_is_not_the_landed_count_gets_no_write_and_no_floor() {
-    let f = fixture(Setup::default());
-    let held = |generation, grants| Held {
-        genesis_id: f.sender.me.genesis_id.clone(),
-        genesis_hash: f.sender.me.genesis_hash,
-        generation,
-        grants,
-        head: f.chain.head,
+    let first = f.same_build();
+    // The offer names the data of a snapshot that an abort dropped.
+    f.sender.abort().unwrap();
+    f.denied(&first.request, "no data was sent");
+    let first = f.same_build();
+    f.sender.abort().unwrap();
+    f.sender.freeze().unwrap();
+    f.denied(&first.request, "does not hold the data");
+    // Some pieces of the new snapshot never left.
+    let snapshot = f.sender.status().unwrap().snapshot;
+    let piece = f.sender.piece(&snapshot, 0).unwrap();
+    let offer = Offer {
+        data: hex::encode(Sha384::digest(&piece)),
+        nonce: hex::encode(f.nonce()),
+        ..first.offer
     };
+    let request = offer_request(&offer, &ReportFields::default());
+    f.denied(&request, "does not hold the data");
     f.grant(&f.same_build().request).unwrap();
-    assert_eq!(f.disk.floor(), (0, 1));
-    let writes = f.disk.writes();
-    for (generation, grants) in [(0, 0), (0, 2), (1, 1)] {
-        let err = f.disk.hold_landed(&held(generation, grants)).unwrap_err();
-        assert!(matches!(err, Error::Handoff(_)), "{err}");
-    }
-    let mut other = held(0, 1);
-    other.genesis_id = "another".into();
-    assert!(f.disk.hold_landed(&other).is_err());
-    assert_eq!(f.disk.writes(), writes);
-    assert_eq!(f.disk.floor(), (0, 1));
-    // The position that the header holds is written again and keeps the floor.
-    f.disk.hold_landed(&held(0, 1)).unwrap();
-    assert_eq!(f.disk.writes(), writes + 1);
-    assert_eq!(f.disk.floor(), (0, 1));
 }
 
-/// A front session on the sender of `f`, with its own leaf.
-fn session_with_leaf(f: &Fixture) -> crate::front::Session {
-    session_on(f, Arc::new(FakeReports::new(ReportFields::default())))
+#[test]
+fn a_granted_sender_repeats_its_grant_to_the_same_receiver_alone() {
+    let f = fixture(Setup::default());
+    let peer = f.same_build();
+    let granted = f.grant(&peer.request).unwrap();
+    let slots = f.disk.slots();
+    let again = |nonce: [u8; 32]| {
+        let offer = Offer {
+            nonce: hex::encode(nonce),
+            ..peer.offer.clone()
+        };
+        offer_request(&offer, &ReportFields::default())
+    };
+    assert_eq!(f.grant(&again(f.nonce())).unwrap(), granted);
+    // Another key, and other data under the same key.
+    f.denied(&f.same_build().request, "another receiver");
+    let offer = Offer {
+        nonce: hex::encode(f.nonce()),
+        data: "ab".repeat(48),
+        ..peer.offer.clone()
+    };
+    let other = offer_request(&offer, &ReportFields::default());
+    f.denied(&other, "another receiver");
+    // The sender after a reboot does the same, and takes no write.
+    let f = f.reboot();
+    assert_eq!(f.phase(), Phase::Granted);
+    assert_eq!(f.sender.status().unwrap().record, granted.record);
+    assert!(f.services.frozen());
+    assert!(matches!(f.sender.abort(), Err(Refused::Denied(_))));
+    assert!(matches!(f.sender.freeze(), Err(Refused::Denied(_))));
+    assert_eq!(f.grant(&again(f.nonce())).unwrap(), granted);
+    assert_eq!(f.disk.slots(), slots);
+    assert_eq!(f.disk.state().grants, 1);
 }
 
-/// Reports that raise the grant count while armed, as a grant on another channel would.
-struct Racing {
-    inner: FakeReports,
-    chain: Arc<Chain>,
-    armed: std::sync::atomic::AtomicBool,
+/// The canonical void statement for `granted`, signed by `key`.
+fn void_of(f: &Fixture, granted: &Granted, key: &SigningKey) -> (Vec<u8>, Vec<u8>) {
+    let record = Record::from_canonical_json(&granted.record).unwrap();
+    let doc = &f.genesis.doc;
+    let void = Void::of(&record, &doc.genesis_id, &doc.series).unwrap();
+    (void.canonical_json().unwrap(), sign_void(key, &void))
 }
 
-impl ReportSource for Racing {
-    fn report(&self, report_data: &[u8; 64]) -> Result<crate::snp::Evidence> {
-        if self.armed.swap(false, Ordering::SeqCst) {
-            self.chain.grants.fetch_add(1, Ordering::SeqCst);
+fn sign_void(key: &SigningKey, void: &Void) -> Vec<u8> {
+    let signature: Signature = key.sign(&void.message().unwrap());
+    signature.normalize_s().to_bytes().to_vec()
+}
+
+#[test]
+fn a_signed_void_statement_ends_the_grant_that_it_names() {
+    let f = fixture(Setup::default());
+    let first = f.grant(&f.same_build().request).unwrap();
+    let (statement, signature) = void_of(&f, &first, &f.approval);
+    let denied = |f: &Fixture, statement: &[u8], signature: &[u8], why: &str| {
+        let slots = f.disk.slots();
+        match f.sender.void(statement, signature) {
+            Err(Refused::Denied(got)) => assert!(got.contains(why), "{got:?} lacks {why:?}"),
+            other => panic!("{other:?}, want {why:?}"),
         }
-        self.inner.report(report_data)
+        assert_eq!(f.disk.slots(), slots);
+        assert!(f.services.frozen());
+    };
+    // Another key, no signature, and a statement for another series or identity.
+    let stranger = SigningKey::from_slice(&[0x29; 48]).unwrap();
+    let (_, forged) = void_of(&f, &first, &stranger);
+    denied(&f, &statement, &forged, "");
+    denied(&f, &statement, &[], "");
+    let record = Record::from_canonical_json(&first.record).unwrap();
+    let id = &f.genesis.doc.genesis_id;
+    for (id, series) in [(id.as_str(), "b"), (&"0f".repeat(16), "a")] {
+        let void = Void::of(&record, id, series).unwrap();
+        let signature = sign_void(&f.approval, &void);
+        let json = void.canonical_json().unwrap();
+        denied(&f, &json, &signature, "names another grant");
+    }
+    // The right one works, also after a reboot. The writes go on, and the count stays.
+    let f = f.reboot();
+    f.sender.void(&statement, &signature).unwrap();
+    assert!(!f.services.frozen());
+    assert_eq!(f.phase(), Phase::Serving);
+    let state = f.disk.state();
+    assert_eq!((state.grants, state.state_version), (1, 2));
+    assert!(matches!(f.disk.contents().role, Role::Holding(_)));
+    assert!(!f.disk.dir.join(GRANT_FILE).exists());
+    assert!(matches!(
+        f.sender.void(&statement, &signature),
+        Err(Refused::Denied(_))
+    ));
+    // The next grant has another count, and the old statement does not fit it.
+    let f = f.reboot();
+    let second = f.grant(&f.same_build().request).unwrap();
+    denied(&f, &statement, &signature, "names another grant");
+    let (statement, signature) = void_of(&f, &second, &f.approval);
+    f.sender.void(&statement, &signature).unwrap();
+}
+
+#[test]
+fn an_accepted_grant_has_no_void() {
+    let f = fixture(Setup::default());
+    let granted = f.grant(&f.same_build().request).unwrap();
+    let (statement, signature) = void_of(&f, &granted, &f.approval);
+    let settle = |report: &[u8]| f.sender.settle(report, testing::VCEK_DER);
+    // A report of another build, and one over the grant in place of the acceptance.
+    let other = ReportFields {
+        measurement: NEXT_MEASUREMENT,
+        ..ReportFields::default()
+    };
+    for bad in [accept_report(&granted, &other), granted.report.clone()] {
+        assert!(matches!(settle(&bad), Err(Refused::Denied(_))));
+        assert_eq!(f.phase(), Phase::Granted);
+    }
+    let good = accept_report(&granted, &ReportFields::default());
+    settle(&good).unwrap();
+    // Again is no error and no write.
+    let slots = f.disk.slots();
+    settle(&good).unwrap();
+    let refused = |f: &Fixture| {
+        assert_eq!(f.phase(), Phase::Accepted);
+        match f.sender.void(&statement, &signature) {
+            Err(Refused::Denied(why)) => assert!(why.contains("receiver holds"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(f.services.frozen());
+        assert_eq!(f.disk.slots(), slots);
+    };
+    refused(&f);
+    refused(&f.reboot());
+}
+
+#[test]
+fn a_build_without_an_approval_key_voids_nothing() {
+    let f = fixture(Setup {
+        pipeline_only: true,
+        ..Setup::default()
+    });
+    let granted = f.grant(&f.same_build().request).unwrap();
+    let (statement, signature) = void_of(&f, &granted, &f.approval);
+    match f.sender.void(&statement, &signature) {
+        Err(Refused::Denied(why)) => assert!(why.contains("no approval key"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Runs `step` on a new sender in `stage` and stops it after each of its writes. `check` sees the
+/// VM after the reboot, and whether the step had reported success.
+fn stopped_at_each_write(
+    prepare: impl Fn() -> Fixture,
+    step: impl Fn(&Fixture) -> bool,
+    check: impl Fn(&Fixture, bool),
+) {
+    for writes in 0.. {
+        let f = prepare();
+        let run = {
+            let _off = PowerLoss::after(writes);
+            step(&f)
+        };
+        check(&f.reboot(), run);
+        if run {
+            assert!(writes > 2, "the step has {writes} writes");
+            return;
+        }
+    }
+}
+
+/// This thread loses power after some writes, until the value drops.
+struct PowerLoss;
+
+impl PowerLoss {
+    fn after(writes: u32) -> Self {
+        boot::WRITES_LEFT.set(Some(writes));
+        Self
+    }
+}
+
+impl Drop for PowerLoss {
+    fn drop(&mut self) {
+        boot::WRITES_LEFT.set(None);
     }
 }
 
 #[test]
-fn a_grant_during_the_evidence_report_spends_the_leaf() {
-    use triton_kbs_ipc::{Refusal, Request, Response};
+fn a_sender_that_stops_at_any_write_of_a_grant_is_whole() {
+    let requests = std::cell::RefCell::new(None);
+    stopped_at_each_write(
+        || {
+            let f = fixture(Setup::default());
+            *requests.borrow_mut() = Some((f.same_build(), f.disk.data()));
+            f
+        },
+        |f| {
+            f.grant(&requests.borrow().as_ref().unwrap().0.request)
+                .is_ok()
+        },
+        |f, given| {
+            let requests = requests.borrow();
+            let (peer, data) = requests.as_ref().unwrap();
+            assert_eq!(f.disk.data(), *data);
+            match f.phase() {
+                // No grant left, and the identity is where it was.
+                Phase::Serving => {
+                    assert!(!given && !f.services.frozen());
+                    assert!(!f.disk.dir.join(GRANT_FILE).exists());
+                    f.grant(&f.same_build().request).unwrap();
+                }
+                Phase::Granted => {
+                    assert!(f.services.frozen());
+                    let offer = Offer {
+                        nonce: hex::encode(f.nonce()),
+                        ..peer.offer.clone()
+                    };
+                    let request = offer_request(&offer, &ReportFields::default());
+                    let state = f.accept(peer, &f.grant(&request).unwrap()).unwrap();
+                    assert_eq!((*state.tmk, state.grants), (f.tmk, 1));
+                }
+                other => panic!("{other:?}"),
+            }
+        },
+    );
+}
 
-    let f = fixture(Setup::default());
-    let racing = Arc::new(Racing {
-        inner: FakeReports::new(ReportFields::default()),
-        chain: f.chain.clone(),
-        armed: false.into(),
-    });
-    let mut session = session_on(&f, racing.clone());
-    let mut evidence = || {
-        let step = session.handle(
-            &Request::Evidence { nonce: [3; 32] }.encode(2),
-            Instant::now(),
-        );
-        Response::decode(&step.answer).unwrap().1
+#[test]
+fn a_sender_that_stops_at_any_write_of_a_void_or_a_settle_is_whole() {
+    let given = std::cell::RefCell::new(None);
+    let prepare = || {
+        let f = fixture(Setup::default());
+        *given.borrow_mut() = Some(f.grant(&f.same_build().request).unwrap());
+        f
     };
-    assert!(matches!(evidence(), Response::Evidence { .. }));
-    // The count rises after the check and before the report returns. The report is dropped.
-    racing.armed.store(true, Ordering::SeqCst);
-    assert_eq!(evidence(), Response::Refused(Refusal::Spent));
-    assert_eq!(evidence(), Response::Refused(Refusal::Spent));
+    let void = |f: &Fixture| {
+        let (statement, signature) = void_of(f, given.borrow().as_ref().unwrap(), &f.approval);
+        f.sender.void(&statement, &signature).is_ok()
+    };
+    stopped_at_each_write(prepare, void, |f, done| match f.phase() {
+        Phase::Granted => assert!(!done && f.services.frozen() && void(f)),
+        Phase::Serving => {
+            assert!(!f.services.frozen());
+            f.grant(&f.same_build().request).unwrap();
+        }
+        other => panic!("{other:?}"),
+    });
+    let settle = |f: &Fixture| {
+        let report = accept_report(given.borrow().as_ref().unwrap(), &ReportFields::default());
+        f.sender.settle(&report, testing::VCEK_DER).is_ok()
+    };
+    stopped_at_each_write(prepare, settle, |f, done| {
+        assert!(!done || f.phase() == Phase::Accepted);
+        assert!(f.services.frozen() && settle(f));
+        assert_eq!(f.phase(), Phase::Accepted);
+    });
 }
 
 /// A front session on the sender of `f` that reads `reports`, with its own leaf.
@@ -1654,107 +1507,129 @@ fn session_on(f: &Fixture, reports: Arc<dyn ReportSource>) -> crate::front::Sess
     let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
         .unwrap()
         .with_chain(f.chain.clone());
-    let context = Context::new(
-        issuer,
-        reports,
-        testing::roots(),
-        b"{}".to_vec(),
-        Limits::default(),
-    );
+    let limits = Limits::default();
+    let context = Context::new(issuer, reports, roots(), b"{}".to_vec(), limits);
     let mut session = Session::new(Arc::new(context.with_handoff(f.sender.clone())));
     let leaf = crate::ratls::random_key().unwrap().public_key();
     let public_key = p384::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&leaf, false)
         .as_bytes()
         .try_into()
         .unwrap();
-    let step = session.handle(&Request::IssueLeaf { public_key }.encode(1), Instant::now());
     assert!(matches!(
-        Response::decode(&step.answer).unwrap().1,
+        ask(&mut session, &Request::IssueLeaf { public_key }),
         Response::Leaf { .. }
     ));
     session
 }
 
-#[test]
-fn a_grant_on_one_channel_spends_the_leaf_of_another() {
-    use triton_kbs_ipc::{Refusal, Request, Response};
+fn ask(
+    session: &mut crate::front::Session,
+    request: &triton_kbs_ipc::Request,
+) -> triton_kbs_ipc::Response {
+    let step = session.handle(&request.encode(5), Instant::now());
+    assert_eq!(step.close, None);
+    triton_kbs_ipc::Response::decode(&step.answer).unwrap().1
+}
 
-    let f = fixture(Setup::default());
-    let evidence = |session: &mut crate::front::Session| {
-        let step = session.handle(
-            &Request::Evidence { nonce: [3; 32] }.encode(2),
-            Instant::now(),
-        );
-        Response::decode(&step.answer).unwrap().1
-    };
-    // A new front gets its leaf while the grant of the front before it still runs.
-    let mut stale = session_with_leaf(&f);
-    assert!(matches!(evidence(&mut stale), Response::Evidence { .. }));
-    f.grant(&f.same_build().request).unwrap();
-    // Its leaf names the count before the grant, so it gets no more evidence.
-    assert_eq!(evidence(&mut stale), Response::Refused(Refusal::Spent));
-    // A leaf issued after the grant names the new count.
-    let mut fresh = session_with_leaf(&f);
-    assert!(matches!(evidence(&mut fresh), Response::Evidence { .. }));
+fn evidence(session: &mut crate::front::Session) -> triton_kbs_ipc::Response {
+    ask(
+        session,
+        &triton_kbs_ipc::Request::Evidence { nonce: [3; 32] },
+    )
 }
 
 #[test]
-fn a_grant_that_fails_after_the_count_spends_the_leaf() {
-    use crate::front::{Context, Limits, Session};
+fn a_sealed_change_spends_every_leaf_that_names_the_old_version() {
     use triton_kbs_ipc::{Refusal, Request, Response};
 
-    // The sender's grant report fails after the sealed count rose.
-    let failing = Arc::new(Failing {
-        inner: FakeReports::new(ReportFields::default()),
-        left: AtomicUsize::new(0),
-    });
-    let f = fixture(Setup {
-        reports: Some(failing),
-        ..Setup::default()
-    });
-    let keys = crate::keys::DerivedKeys::derive(&f.tmk, 0);
-    let names = ServerNames::parse("kbs-a.ontriton.io").unwrap();
-    let issuer = Issuer::new(&keys, 0, &f.genesis.hash().unwrap(), RELEASE, &names)
-        .unwrap()
-        .with_chain(f.chain.clone());
-    let reports: Arc<dyn ReportSource> = Arc::new(FakeReports::new(ReportFields::default()));
-    let context = Context::new(
-        issuer,
-        reports,
-        testing::roots(),
-        b"{}".to_vec(),
-        Limits::default(),
+    let f = fixture(Setup::default());
+    let (mut own, mut other) = (
+        session_on(&f, f.reports.clone()),
+        session_on(&f, f.reports.clone()),
     );
-    let mut session = Session::new(Arc::new(context.with_handoff(f.sender.clone())));
-    let now = Instant::now();
-    let mut ask = |request: &Request| {
-        let step = session.handle(&request.encode(5), now);
-        assert_eq!(step.close, None);
-        Response::decode(&step.answer).unwrap().1
-    };
-    let leaf = crate::ratls::random_key().unwrap().public_key();
-    let public_key = p384::elliptic_curve::sec1::ToSec1Point::to_sec1_point(&leaf, false)
-        .as_bytes()
-        .try_into()
-        .unwrap();
-    assert!(matches!(
-        ask(&Request::IssueLeaf { public_key }),
-        Response::Leaf { .. }
-    ));
-    let Response::HandoffNonce { nonce } = ask(&Request::HandoffNonce) else {
+    // Steps that seal nothing, and a refused grant, leave the leaves in use.
+    assert_eq!(ask(&mut own, &Request::Freeze), Response::Done);
+    let Response::HandoffNonce { nonce } = ask(&mut own, &Request::HandoffNonce) else {
         panic!("no nonce");
     };
-    let authority = f.authority();
-    let receiver = Receiver::new(&f.genesis.doc.genesis_id, &nonce, RELEASE, &authority).unwrap();
-    let request = offer_request(receiver.offer(), &ReportFields::default());
-    // The front learns that the leaf is spent, and the leaf gets no more evidence.
+    let fields = ReportFields::default();
+    let stray = f.peer_for(&[9; 32], RELEASE, &fields).request;
     assert_eq!(
-        ask(&Request::Grant(Box::new(request))),
-        Response::Refused(Refusal::Spent)
+        ask(&mut own, &Request::Grant(Box::new(stray))),
+        Response::Refused(Refusal::Denied)
     );
-    assert_eq!(f.chain.grants.load(Ordering::SeqCst), 1);
+    assert!(matches!(evidence(&mut own), Response::Evidence { .. }));
+    assert!(matches!(evidence(&mut other), Response::Evidence { .. }));
+    let peer = f.peer_for(&nonce, RELEASE, &fields);
+    let Response::Grant {
+        record,
+        report,
+        vcek,
+        sealed,
+    } = ask(&mut own, &Request::Grant(Box::new(peer.request.clone())))
+    else {
+        panic!("no grant");
+    };
+    let granted = Granted {
+        record,
+        report,
+        vcek,
+        sealed,
+    };
+    assert_eq!(*f.accept(&peer, &granted).unwrap().tmk, f.tmk);
+    let spent = Response::Refused(Refusal::Spent);
+    assert_eq!(evidence(&mut own), spent);
+    assert_eq!(evidence(&mut other), spent);
+    // So does a settle, for a leaf from after the grant.
+    let mut own = session_on(&f, f.reports.clone());
+    assert!(matches!(evidence(&mut own), Response::Evidence { .. }));
+    let settle = Request::Settle {
+        report: accept_report(&granted, &fields),
+        vcek: testing::VCEK_DER.to_vec(),
+    };
+    assert_eq!(ask(&mut own, &settle), Response::Done);
+    assert_eq!(evidence(&mut own), spent);
+    // A sender takes no step of a receiver.
+    let offer = Request::Offer {
+        genesis_id: [0; 16],
+        nonce: [0; 32],
+    };
     assert_eq!(
-        ask(&Request::Evidence { nonce: [3; 32] }),
-        Response::Refused(Refusal::Spent)
+        ask(&mut own, &offer),
+        Response::Refused(Refusal::Unsupported)
     );
+}
+
+/// Reports that raise the state version while armed, as a grant on another channel would.
+struct Racing {
+    inner: FakeReports,
+    chain: Arc<Chain>,
+    armed: AtomicBool,
+}
+
+impl ReportSource for Racing {
+    fn report(&self, report_data: &[u8; 64]) -> Result<crate::snp::Evidence> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.chain.version.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.report(report_data)
+    }
+}
+
+#[test]
+fn a_change_during_the_evidence_report_spends_the_leaf() {
+    use triton_kbs_ipc::{Refusal, Response};
+
+    let f = fixture(Setup::default());
+    let racing = Arc::new(Racing {
+        inner: FakeReports::new(ReportFields::default()),
+        chain: f.chain.clone(),
+        armed: false.into(),
+    });
+    let mut session = session_on(&f, racing.clone());
+    assert!(matches!(evidence(&mut session), Response::Evidence { .. }));
+    // The version rises after the check and before the report returns. The report is dropped.
+    racing.armed.store(true, Ordering::SeqCst);
+    assert_eq!(evidence(&mut session), Response::Refused(Refusal::Spent));
+    assert_eq!(evidence(&mut session), Response::Refused(Refusal::Spent));
 }

@@ -1,22 +1,16 @@
-//! INSECURE TEST BUILD only: a handoff through the handoff listener with the
-//! reference receiver.
+//! INSECURE TEST BUILD only: the steps of a sender that seal nothing, through the handoff
+//! listener. The two-VM test moves an identity.
 
 use std::time::Duration;
 use triton_kbs_sandbox::console;
 
 use tokio::time::{Instant, sleep};
-use triton_attest::handoff::{ReleaseTag, SuccessorEntry};
-use triton_attest::{BindingDoc, GenesisRecord, GuestPolicy, Tcb, testing};
-use triton_kbs_front::evidence::EvidenceResponse;
-use triton_kbs_front::handoff::{
-    GRANT_PATH, GrantRequest, GrantResponse, NONCE_PATH, NonceResponse,
-};
-use triton_kbs_front::receive::{ACCEPT_PATH, OFFER_PATH};
-use triton_kbs_ipc::Grant;
+use triton_attest::handoff::{Offer, ReleaseTag, SuccessorEntry};
+use triton_attest::{GenesisRecord, GuestPolicy, Tcb, testing};
+use triton_kbs_front::handoff::*;
 
-use super::RELEASE;
-use super::probe::Client;
-use crate::handoff::receive::{Expect, Receiver};
+use super::probe::{Client, lists_secret, put_secret, read_secret};
+use crate::keys::DerivedKeys;
 use crate::{Error, Result};
 
 /// The lowest TCB: the test chain's TCB is below every release floor.
@@ -27,180 +21,149 @@ pub const ZERO_TCB: Tcb = Tcb {
     microcode: 0,
     fmc: None,
 };
-/// A release after [`RELEASE`], with another MEASUREMENT.
+/// A release after [`super::RELEASE`], with another MEASUREMENT.
 const NEXT: &str = "kbs-v0.0.1";
 const NEXT_MEASUREMENT: [u8; 48] = [0x22; 48];
+/// How long the services get to run again after a change of the switch.
+const READY: Duration = Duration::from_secs(120);
 
 fn bad(why: impl Into<String>) -> Error {
     Error::Supervise(format!("test probe: handoff: {}", why.into()))
 }
 
-/// The binding doc of the leaf that serves now, from fresh evidence.
-async fn binding(client: &Client) -> Result<(BindingDoc, Vec<u8>)> {
-    let answer = client
-        .tls("GET", &super::probe::evidence_path(), &[], "")
-        .await?;
-    if answer.status != 200 {
-        return Err(bad(format!("evidence {}", answer.status)));
+async fn step(client: &Client, method: &str, path: &str, body: &str, want: u16) -> Result<String> {
+    let answer = client.tls(method, path, &[], body).await?;
+    if answer.status != want {
+        return Err(bad(format!("{method} {path} got {}", answer.status)));
     }
-    super::probe::check_evidence(&answer)?;
-    let parsed: EvidenceResponse =
-        serde_json::from_str(&answer.body).map_err(|e| bad(e.to_string()))?;
-    let doc = BindingDoc::from_canonical_json(parsed.binding.as_bytes())?;
-    Ok((doc, answer.leaf))
+    Ok(answer.body)
 }
 
-async fn nonce(client: &Client) -> Result<[u8; 32]> {
-    let answer = client.tls("GET", NONCE_PATH, &[], "").await?;
-    if answer.status != 200 {
-        return Err(bad(format!("nonce {}", answer.status)));
-    }
-    let parsed: NonceResponse =
-        serde_json::from_str(&answer.body).map_err(|e| bad(e.to_string()))?;
-    let mut nonce = [0u8; 32];
-    hex::decode_to_slice(&parsed.nonce, &mut nonce).map_err(|e| bad(e.to_string()))?;
-    Ok(nonce)
+fn parse<T: serde::de::DeserializeOwned>(body: &str) -> Result<T> {
+    serde_json::from_str(body).map_err(|e| bad(e.to_string()))
 }
 
-/// A receiver for `release` whose test-signed report has `measurement`, and its request.
-async fn receiver(
-    client: &Client,
-    record: &GenesisRecord,
-    release: &str,
-    measurement: [u8; 48],
-) -> Result<(Receiver, Grant)> {
-    let nonce = nonce(client).await?;
-    let authority = triton_attest::authority::descriptor().hash()?;
-    let receiver = Receiver::new(&record.doc.genesis_id, &nonce, release, &authority)?;
-    let fields = testing::ReportFields {
-        report_data: receiver.offer().report_data()?,
-        measurement,
-        ..testing::ReportFields::default()
-    };
-    let request = Grant {
-        offer: receiver.offer().canonical_json()?,
-        report: testing::signed_report(&fields),
-        vcek: testing::VCEK_DER.to_vec(),
-        ..Grant::default()
-    };
-    Ok((receiver, request))
-}
-
-async fn post(client: &Client, request: &Grant) -> Result<super::probe::Response> {
-    let body =
-        serde_json::to_string(&GrantRequest::encode(request)).map_err(|e| bad(e.to_string()))?;
-    client.tls("POST", GRANT_PATH, &[], &body).await
+async fn status(client: &Client) -> Result<StatusResponse> {
+    parse(&step(client, "GET", STATUS_PATH, "", 200).await?)
 }
 
 /// An upgrade request with a well-formed entry and no approval signature.
-async fn unsigned_upgrade(client: &Client, record: &GenesisRecord) -> Result<Grant> {
+async fn unsigned_upgrade(client: &Client, record: &GenesisRecord) -> Result<String> {
+    let nonce: NonceResponse = parse(&step(client, "GET", NONCE_PATH, "", 200).await?)?;
+    let offer = Offer {
+        data: "00".repeat(48),
+        genesis_id: record.doc.genesis_id.clone(),
+        handoff_authority: record.doc.handoff_authority.clone(),
+        hpke_pub: crate::ratls::spki_b64(&crate::ratls::random_key()?)?,
+        nonce: nonce.nonce,
+        release: NEXT.into(),
+        v: triton_attest::handoff::VERSION,
+    };
+    let report = testing::signed_report(&testing::ReportFields {
+        report_data: offer.report_data()?,
+        measurement: NEXT_MEASUREMENT,
+        ..testing::ReportFields::default()
+    });
     let entry = SuccessorEntry {
         genesis_id: record.doc.genesis_id.clone(),
         release: ReleaseTag::parse(NEXT)?,
         measurement: NEXT_MEASUREMENT,
         policy: GuestPolicy(0x30000),
     };
-    let (_, request) = receiver(client, record, NEXT, NEXT_MEASUREMENT).await?;
-    Ok(Grant {
-        entry: entry.canonical_json()?,
-        ..request
-    })
+    let request = GrantRequest::encode(
+        &offer.canonical_json()?,
+        &report,
+        testing::VCEK_DER,
+        &entry.canonical_json()?,
+        &[],
+    );
+    serde_json::to_string(&request).map_err(|e| bad(e.to_string()))
 }
 
-/// Moves the identity to a receiver of the same build through `handoff`, and checks that an
-/// upgrade without an approval, a replay and the public listener give nothing.
-pub async fn probe(client: &Client, handoff: &Client, record: &GenesisRecord) -> Result<()> {
-    let (before, old_leaf) = binding(client).await?;
-
-    let upgrade = unsigned_upgrade(handoff, record).await?;
-    let answer = post(handoff, &upgrade).await?;
-    if answer.status != 403 || !answer.body.is_empty() {
-        return Err(bad(format!("an unsigned upgrade got {}", answer.status)));
-    }
-    console!("triton-kbs-keyd: test: handoff: an upgrade without an approval refused 403");
-
-    let own = testing::ReportFields::default().measurement;
-    let (receiver, request) = receiver(handoff, record, RELEASE, own).await?;
-    // The request that gets the grant below gets nothing on the public listener.
-    let public = [
-        client.tls("GET", NONCE_PATH, &[], "").await?.status,
-        client.tls("GET", OFFER_PATH, &[], "").await?.status,
-        client.tls("POST", ACCEPT_PATH, &[], "").await?.status,
-        post(client, &request).await?.status,
-    ];
-    if public != [404; 4] {
-        return Err(bad(format!("the public listener answered {public:?}")));
+/// Freezes the data and lets it go again: while it is frozen a guest reads its secret and no
+/// write goes through. An upgrade without an approval and the public listener give nothing.
+pub async fn probe(
+    client: &Client,
+    handoff: &Client,
+    record: &GenesisRecord,
+    keys: &DerivedKeys,
+) -> Result<()> {
+    for (method, path) in [
+        ("GET", STATUS_PATH),
+        ("GET", NONCE_PATH),
+        ("GET", OFFER_PATH),
+        ("GET", DATA_PATH),
+        ("POST", DATA_PATH),
+        ("POST", FREEZE_PATH),
+        ("POST", ABORT_PATH),
+        ("POST", GRANT_PATH),
+        ("POST", ACCEPT_PATH),
+        ("POST", SETTLE_PATH),
+        ("POST", VOID_PATH),
+    ] {
+        step(client, method, path, "{}", 404).await?;
     }
     console!("triton-kbs-keyd: test: handoff: the public listener answers 404 on every path");
-    let answer = post(handoff, &request).await?;
-    if answer.status != 200 {
-        return Err(bad(format!("the same-build grant got {}", answer.status)));
+    if status(handoff).await?.phase != "serving" {
+        return Err(bad("the sender does not serve"));
     }
-    let granted = serde_json::from_str::<GrantResponse>(&answer.body)
-        .ok()
-        .and_then(|g| g.decode())
-        .map(|g| crate::handoff::Granted {
-            record: g.record,
-            report: g.report,
-            vcek: g.vcek,
-            sealed: g.sealed,
-        })
-        .ok_or_else(|| bad("the grant does not decode"))?;
-    let expect = Expect {
-        measurement: own,
-        chip_id: testing::chip_id(),
-        senders: vec![own],
-        min_tcb: ZERO_TCB,
-    };
-    let state = receiver.accept(&expect, &granted, record, &testing::roots())?;
-    if state.generation != before.generation + 1 || state.grants != before.grants + 1 {
+
+    let started = Instant::now();
+    step(handoff, "POST", FREEZE_PATH, "", 204).await?;
+    let took = started.elapsed();
+    let frozen = status(handoff).await?;
+    let started = Instant::now();
+    while let Err(e) = read_secret(client, keys).await {
+        if started.elapsed() > READY {
+            return Err(e);
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    let back = started.elapsed();
+    // Trustee runs again, so its storage and not its absence refuses the put.
+    let (listed, put) = (lists_secret(client).await?, put_secret(client).await?);
+    if frozen.phase != "frozen" || !listed || put != 502 {
         return Err(bad(format!(
-            "the receiver got generation {} grants {} after generation {} grants {}",
-            state.generation, state.grants, before.generation, before.grants
+            "{}: a put got {put}, listed: {listed}",
+            frozen.phase
         )));
     }
     console!(
-        "triton-kbs-keyd: test: handoff: a receiver of the same build got the identity: \
-         generation {} after {}, the record and the sender's report verified",
-        state.generation,
-        before.generation
+        "triton-kbs-keyd: test: handoff: frozen in {took:?}: a guest read its secret after \
+         {back:?}, the writer lists it and a put got 502"
     );
-
-    // The same request again: its nonce is used up.
-    let replay = post(handoff, &request).await;
-    if !matches!(&replay, Ok(answer) if answer.status == 403) {
-        // The front may stop between the two requests. A new front refuses the replay too.
-        sleep(Duration::from_secs(3)).await;
-        let again = post(handoff, &request).await?;
-        if again.status != 403 {
-            return Err(bad(format!("a replayed request got {}", again.status)));
-        }
+    let data = format!("{DATA_PATH}?snapshot={}&from=0", frozen.snapshot);
+    let answer = client_bytes(handoff, &data).await?;
+    if answer == 0 || frozen.pieces == 0 {
+        return Err(bad("the sender gave no data"));
     }
-    console!("triton-kbs-keyd: test: handoff: a replayed request refused 403");
+    let upgrade = unsigned_upgrade(handoff, record).await?;
+    step(handoff, "POST", GRANT_PATH, &upgrade, 403).await?;
+    console!("triton-kbs-keyd: test: handoff: an upgrade without an approval refused 403");
 
-    // The front stops after the grant. The next leaf names the new grant count.
+    step(handoff, "POST", ABORT_PATH, "", 204).await?;
     let started = Instant::now();
-    let after = loop {
-        match binding(client).await {
-            Ok((doc, leaf)) if leaf != old_leaf => break doc,
-            _ if started.elapsed() > Duration::from_secs(60) => {
-                return Err(bad("no new leaf after the grant"));
+    loop {
+        match put_secret(client).await {
+            Ok(204) => break,
+            other if started.elapsed() > READY => {
+                return Err(bad(format!("a put after the abort got {other:?}")));
             }
             _ => sleep(Duration::from_millis(200)).await,
         }
-    };
-    if after.grants != before.grants + 1
-        || after.generation != before.generation
-        || after.chain_head != before.chain_head
-    {
-        return Err(bad(format!(
-            "the new leaf names grants {} generation {}",
-            after.grants, after.generation
-        )));
     }
     console!(
-        "triton-kbs-keyd: test: handoff: the new leaf names one more grant at the same \
-         generation"
+        "triton-kbs-keyd: test: handoff: a put works {:?} after the abort",
+        started.elapsed()
     );
     Ok(())
+}
+
+/// The length of the answer to a data call.
+async fn client_bytes(client: &Client, path: &str) -> Result<usize> {
+    let answer = client.tls("GET", path, &[], "").await?;
+    match answer.status {
+        200 => Ok(answer.body.len()),
+        other => Err(bad(format!("the data call got {other}"))),
+    }
 }

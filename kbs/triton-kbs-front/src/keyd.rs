@@ -1,17 +1,17 @@
-//! The front's side of the channel to the key holder: five typed calls, one at a time. Any
+//! The front's side of the channel to the key holder: typed calls, one at a time. Any
 //! answer that is not the typed answer to the call breaks the channel, and the front stops.
 
 use std::sync::Mutex;
 use std::time::Duration;
 
-use triton_kbs_ipc::{
-    Accept, Channel, GENESIS_ID_LEN, Grant, NONCE_LEN, PUBLIC_KEY_LEN, Refusal, Request, Response,
-};
+use triton_kbs_ipc::{Channel, NONCE_LEN, PUBLIC_KEY_LEN, Refusal, Request, Response};
 
 use crate::{Error, Result};
 
 /// How long the front waits for one answer. A report takes milliseconds.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the front waits for a handoff step. An accept writes all of the data to the disk.
+const STEP_TIMEOUT: Duration = crate::handoff::CONNECTION_TIMEOUT;
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The leaf that the key holder issued for this front's key.
@@ -34,31 +34,6 @@ pub struct Evidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unavailable;
 
-/// A handoff grant as the key holder made it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Granted {
-    pub record: Vec<u8>,
-    pub report: Vec<u8>,
-    pub vcek: Vec<u8>,
-    pub sealed: Vec<u8>,
-}
-
-/// A receiver's offer with the report that binds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Offered {
-    pub offer: Vec<u8>,
-    pub report: Vec<u8>,
-    pub vcek: Vec<u8>,
-}
-
-/// A receiver's acceptance: the transfer seal and the acceptance report.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Accepted {
-    pub seal: Vec<u8>,
-    pub report: Vec<u8>,
-    pub vcek: Vec<u8>,
-}
-
 /// The handoff chain of an instance: the genesis hash and each record as JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainParts {
@@ -66,46 +41,25 @@ pub struct ChainParts {
     pub links: Vec<Vec<u8>>,
 }
 
-/// Why the key holder gave no nonce or no grant.
+/// Why the key holder did not carry out a handoff step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoGrant {
     /// The request fails a rule of the sender.
     Denied,
     /// Over the rate limit, or another handoff runs.
     Busy,
-    /// This key holder has no sender.
+    /// This key holder does not serve the step.
     Unsupported,
     /// The firmware or the disk failed.
     Failed,
-    /// The grant failed after the count rose. The leaf is spent, and the front must stop.
-    Spent,
 }
 
 /// The key holder as the endpoints see it: the channel in production, a fake in tests.
 pub trait Keyd: Send + Sync + 'static {
     fn evidence(&self, nonce: &[u8; NONCE_LEN]) -> std::result::Result<Evidence, Unavailable>;
 
-    /// A nonce for one handoff offer.
-    fn handoff_nonce(&self) -> std::result::Result<[u8; NONCE_LEN], NoGrant> {
-        Err(NoGrant::Unsupported)
-    }
-
-    /// One handoff request. The key holder checks it and decides.
-    fn grant(&self, _request: Grant) -> std::result::Result<Granted, NoGrant> {
-        Err(NoGrant::Unsupported)
-    }
-
-    /// A receiver's offer for an identity and a sender's nonce.
-    fn offer(
-        &self,
-        _genesis_id: &[u8; GENESIS_ID_LEN],
-        _nonce: &[u8; NONCE_LEN],
-    ) -> std::result::Result<Offered, NoGrant> {
-        Err(NoGrant::Unsupported)
-    }
-
-    /// One grant for the receiver to check and open.
-    fn accept(&self, _request: Accept) -> std::result::Result<Accepted, NoGrant> {
+    /// One handoff step. The key holder checks it and decides.
+    fn step(&self, _request: Request) -> std::result::Result<Response, NoGrant> {
         Err(NoGrant::Unsupported)
     }
 }
@@ -128,9 +82,6 @@ pub struct Client {
 impl Client {
     /// Wraps the channel that the key holder passed in.
     pub fn new(channel: Channel, on_broken: fn(&Error)) -> Result<Self> {
-        channel
-            .set_timeouts(Some(ANSWER_TIMEOUT), Some(SEND_TIMEOUT))
-            .map_err(|e| Error::Io("channel timeouts".into(), e))?;
         Ok(Self {
             link: Mutex::new(Link {
                 channel,
@@ -149,6 +100,10 @@ impl Client {
 
     /// Sends one request and returns the answer that carries its id.
     fn call(&self, request: &Request) -> Result<Response> {
+        self.call_within(request, ANSWER_TIMEOUT)
+    }
+
+    fn call_within(&self, request: &Request, answer: Duration) -> Result<Response> {
         let mut link = self
             .link
             .lock()
@@ -156,6 +111,9 @@ impl Client {
         let id = link.next_id;
         link.next_id = link.next_id.wrapping_add(1);
         let io = |e| Error::Io("channel".into(), e);
+        link.channel
+            .set_timeouts(Some(answer), Some(SEND_TIMEOUT))
+            .map_err(io)?;
         link.channel.send(&request.encode(id)).map_err(io)?;
         let frame = link
             .channel
@@ -199,7 +157,7 @@ impl Client {
                     .map_err(|_| Error::Keyd("evidence: the VCEK is not PEM text".into()))?;
                 Ok(Some(Evidence { report, vcek_pem }))
             }
-            // The leaf names a grant count that a grant has passed: this front must retire.
+            // The leaf names an old state version: this front must retire.
             Response::Refused(Refusal::Spent) => {
                 (self.on_spent)();
                 Ok(None)
@@ -218,85 +176,18 @@ fn no_grant(why: Refusal) -> Option<NoGrant> {
         Refusal::Busy => Some(NoGrant::Busy),
         Refusal::Unsupported => Some(NoGrant::Unsupported),
         Refusal::Failed => Some(NoGrant::Failed),
-        Refusal::Spent => Some(NoGrant::Spent),
         _ => None,
     }
 }
 
 impl Client {
-    /// Asks for a handoff nonce. The inner error is the key holder's refusal.
-    pub fn fresh_handoff_nonce(&self) -> Result<std::result::Result<[u8; NONCE_LEN], NoGrant>> {
-        match self.call(&Request::HandoffNonce)? {
-            Response::HandoffNonce { nonce } => Ok(Ok(nonce)),
+    /// Passes one handoff step. The inner error is the key holder's refusal.
+    fn ask(&self, request: &Request) -> Result<std::result::Result<Response, NoGrant>> {
+        match self.call_within(request, STEP_TIMEOUT)? {
             Response::Refused(why) => no_grant(why)
                 .map(Err)
-                .ok_or_else(|| Error::Keyd(format!("handoff nonce refused: {why:?}"))),
-            _ => Err(Error::Keyd("handoff nonce: another answer".into())),
-        }
-    }
-
-    /// Passes one handoff request. The inner error is the key holder's refusal.
-    pub fn ask_grant(&self, request: Grant) -> Result<std::result::Result<Granted, NoGrant>> {
-        if !request.fits() {
-            return Ok(Err(NoGrant::Denied));
-        }
-        match self.call(&Request::Grant(Box::new(request)))? {
-            Response::Grant {
-                record,
-                report,
-                vcek,
-                sealed,
-            } => Ok(Ok(Granted {
-                record,
-                report,
-                vcek,
-                sealed,
-            })),
-            Response::Refused(why) => no_grant(why)
-                .map(Err)
-                .ok_or_else(|| Error::Keyd(format!("grant refused: {why:?}"))),
-            _ => Err(Error::Keyd("grant: another answer".into())),
-        }
-    }
-
-    /// Asks a receiver for an offer. The inner error is the key holder's refusal.
-    pub fn ask_offer(
-        &self,
-        genesis_id: &[u8; GENESIS_ID_LEN],
-        nonce: &[u8; NONCE_LEN],
-    ) -> Result<std::result::Result<Offered, NoGrant>> {
-        let request = Request::Offer {
-            genesis_id: *genesis_id,
-            nonce: *nonce,
-        };
-        match self.call(&request)? {
-            Response::Offer {
-                offer,
-                report,
-                vcek,
-            } => Ok(Ok(Offered {
-                offer,
-                report,
-                vcek,
-            })),
-            Response::Refused(why) => no_grant(why)
-                .map(Err)
-                .ok_or_else(|| Error::Keyd(format!("offer refused: {why:?}"))),
-            _ => Err(Error::Keyd("offer: another answer".into())),
-        }
-    }
-
-    /// Passes one grant to a receiver. The inner error is the key holder's refusal.
-    pub fn ask_accept(&self, request: Accept) -> Result<std::result::Result<Accepted, NoGrant>> {
-        if !request.fits() {
-            return Ok(Err(NoGrant::Denied));
-        }
-        match self.call(&Request::Accept(Box::new(request)))? {
-            Response::Accepted { seal, report, vcek } => Ok(Ok(Accepted { seal, report, vcek })),
-            Response::Refused(why) => no_grant(why)
-                .map(Err)
-                .ok_or_else(|| Error::Keyd(format!("accept refused: {why:?}"))),
-            _ => Err(Error::Keyd("accept: another answer".into())),
+                .ok_or_else(|| Error::Keyd(format!("handoff step refused: {why:?}"))),
+            answer => Ok(Ok(answer)),
         }
     }
 
@@ -331,38 +222,15 @@ impl Client {
             }
         }
     }
-
-    /// A broken channel may be out of step. A new process gets a new channel.
-    fn or_broken<T>(
-        &self,
-        answer: Result<std::result::Result<T, NoGrant>>,
-    ) -> std::result::Result<T, NoGrant> {
-        answer.unwrap_or_else(|e| {
-            (self.on_broken)(&e);
-            Err(NoGrant::Failed)
-        })
-    }
 }
 
 impl Keyd for Client {
-    fn handoff_nonce(&self) -> std::result::Result<[u8; NONCE_LEN], NoGrant> {
-        self.or_broken(self.fresh_handoff_nonce())
-    }
-
-    fn grant(&self, request: Grant) -> std::result::Result<Granted, NoGrant> {
-        self.or_broken(self.ask_grant(request))
-    }
-
-    fn offer(
-        &self,
-        genesis_id: &[u8; GENESIS_ID_LEN],
-        nonce: &[u8; NONCE_LEN],
-    ) -> std::result::Result<Offered, NoGrant> {
-        self.or_broken(self.ask_offer(genesis_id, nonce))
-    }
-
-    fn accept(&self, request: Accept) -> std::result::Result<Accepted, NoGrant> {
-        self.or_broken(self.ask_accept(request))
+    fn step(&self, request: Request) -> std::result::Result<Response, NoGrant> {
+        // A broken channel may be out of step. A new process gets a new channel.
+        self.ask(&request).unwrap_or_else(|e| {
+            (self.on_broken)(&e);
+            Err(NoGrant::Failed)
+        })
     }
 
     fn evidence(&self, nonce: &[u8; NONCE_LEN]) -> std::result::Result<Evidence, Unavailable> {

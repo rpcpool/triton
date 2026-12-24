@@ -29,19 +29,38 @@ fn requests() -> Vec<Request> {
             report: vec![3; 1184],
             vcek: vec![4; 1400],
             sealed: vec![5; 297],
-            genesis: b"{}".to_vec(),
-            entry: Vec::new(),
+            ..Accept::default()
         })),
         Request::Accept(Box::new(Accept {
             record: vec![1; MAX_RECORD],
             report: vec![2; MAX_REPORT],
             vcek: vec![3; MAX_VCEK_DER],
             sealed: vec![4; MAX_SEALED],
-            genesis: vec![5; MAX_GENESIS],
             entry: vec![6; MAX_ENTRY],
+            approval: vec![5; MAX_APPROVAL],
         })),
         Request::ChainLink { index: 0 },
         Request::ChainLink { index: u32::MAX },
+        Request::Status,
+        Request::Freeze,
+        Request::Abort,
+        Request::ReadPiece {
+            snapshot: [0x5a; SNAPSHOT_LEN],
+            index: 1,
+        },
+        Request::WritePiece {
+            snapshot: [0x5a; SNAPSHOT_LEN],
+            index: u64::MAX,
+            piece: vec![7; MAX_PIECE],
+        },
+        Request::Settle {
+            report: vec![2; MAX_REPORT],
+            vcek: vec![3; MAX_VCEK_DER],
+        },
+        Request::Void {
+            statement: vec![1; MAX_VOID],
+            signature: vec![2; MAX_APPROVAL],
+        },
     ]
 }
 
@@ -113,11 +132,17 @@ fn responses() -> Vec<Response> {
             report: vec![2; MAX_REPORT],
             vcek: vec![3; MAX_VCEK_DER],
         },
-        Response::Accepted {
-            seal: vec![1; MAX_TRANSFER_SEAL],
-            report: vec![2; MAX_REPORT],
-            vcek: vec![3; MAX_VCEK_DER],
-        },
+        Response::Status(Status::default()),
+        Response::Status(Status {
+            phase: Phase::Receiving,
+            snapshot: [0x5a; SNAPSHOT_LEN],
+            pieces: 9,
+            bytes: u64::MAX,
+            record: vec![1; MAX_RECORD],
+            series: "a".repeat(MAX_SERIES),
+        }),
+        Response::Piece(vec![7; MAX_PIECE]),
+        Response::Done,
         Response::ChainLink {
             genesis: [0; GENESIS_HASH_LEN],
             count: 0,
@@ -305,7 +330,7 @@ fn only_the_defined_kinds_and_version_decode() {
     for k in 0..=u8::MAX {
         // Each body length that some kind accepts, so only the kind decides.
         // 65 bytes is a P-256 point, which no kind accepts.
-        for body in [0, 1, 4, 20, 24, NONCE_LEN, 48, 65, PUBLIC_KEY_LEN] {
+        for body in [0, 1, 4, 8, 20, 24, 28, NONCE_LEN, 48, 65, PUBLIC_KEY_LEN] {
             let mut frame = vec![VERSION, k, 0, 0, 0, 0];
             frame.resize(HEAD_LEN + body, 0);
             let request = Request::decode(&frame);
@@ -318,6 +343,12 @@ fn only_the_defined_kinds_and_version_decode() {
                 kind::OFFER => assert_eq!(request.is_ok(), body == GENESIS_ID_LEN + NONCE_LEN),
                 kind::ACCEPT => assert_eq!(request.is_ok(), body == 24),
                 kind::CHAIN_LINK => assert_eq!(request.is_ok(), body == 4),
+                kind::STATUS | kind::FREEZE | kind::ABORT => {
+                    assert_eq!(request.is_ok(), body == 0);
+                }
+                kind::READ_PIECE => assert_eq!(request.is_ok(), body == SNAPSHOT_LEN + 8),
+                kind::WRITE_PIECE => assert_eq!(request.is_ok(), body == SNAPSHOT_LEN + 12),
+                kind::SETTLE | kind::VOID => assert_eq!(request.is_ok(), body == 8),
                 _ => assert_eq!(request, Err(DecodeError::UnknownKind(k))),
             }
             let known = [
@@ -327,7 +358,9 @@ fn only_the_defined_kinds_and_version_decode() {
                 kind::HANDOFF_NONCE_REPLY,
                 kind::GRANT_REPLY,
                 kind::OFFER_REPLY,
-                kind::ACCEPT_REPLY,
+                kind::STATUS_REPLY,
+                kind::PIECE_REPLY,
+                kind::DONE,
                 kind::CHAIN_LINK_REPLY,
                 kind::REFUSED,
             ];

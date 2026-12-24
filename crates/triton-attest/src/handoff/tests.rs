@@ -282,6 +282,7 @@ fn the_entry_names_the_one_measurement_of_the_release() {
 
 fn offer() -> Offer {
     Offer {
+        data: "da".repeat(48),
         genesis_id: "ab".repeat(16),
         handoff_authority: "cd".repeat(64),
         hpke_pub: "AAECAwQF".into(),
@@ -294,6 +295,7 @@ fn offer() -> Offer {
 fn record() -> Record {
     Record {
         ca_epoch: 0,
+        data: "da".repeat(48),
         entry: String::new(),
         from: RecordFrom {
             chip_id: "01".repeat(64),
@@ -316,9 +318,9 @@ fn record() -> Record {
 }
 
 /// Known answers of the offer and record hashes. A change to one is a format change.
-const OFFER_REPORT_DATA: &str = "d3e04a117592fc8b26de5fd6ed118cda88aa7d5132a0ddf1b503415840a293b7429f0169c5ca5cf43545ddacd8818519da4e5ad7c074e2ed0b6c3321c2165e71";
-const RECORD_HASH: &str = "bf0bbc5549c511043786b56cfb8109e763d51566f00a14f1b7d2dfa2f73274ad44f4b635d4a71648afecc5d31a8eea3f86473819d6d5be47132c62b33bbc823e";
-const GRANT_REPORT_DATA: &str = "da2511b452952a70b5d14866afb5ac2b85c7ce28cac73ff860a422545db8621ab79942376186d51fe08aa4b2b4f4ff32a792fba7bc567997553489339ea2d4f3";
+const OFFER_REPORT_DATA: &str = "dfd0f6a594f6edbb51880246c34d9961346a8c1fc0412a65553a723953cf22af6c6a742038f8f6e825078c706455b78415be9530c98731ee787398b598d43522";
+const RECORD_HASH: &str = "afd1f2ac9332df3bfe07c03ee2121edcc895216df665028ab144cdc1649d925b6658ddfea5ff07f97a5ef1e4933b72bedb93bcb85314c829b6d75470a55e0f7a";
+const GRANT_REPORT_DATA: &str = "8ef63f36943ba9e45e4464b2a7c972659387e9baa3c49f5301ad5117a7a0f671bb73a64276799875f45afce991c43d618002c00d4c21383f9580191139584a6d";
 
 #[test]
 fn offer_known_answer() {
@@ -327,7 +329,8 @@ fn offer_known_answer() {
     assert_eq!(
         std::str::from_utf8(&json).unwrap(),
         format!(
-            r#"{{"genesis_id":"{}","handoff_authority":"{}","hpke_pub":"AAECAwQF","nonce":"{}","release":"kbs-v1.2.3","v":1}}"#,
+            r#"{{"data":"{}","genesis_id":"{}","handoff_authority":"{}","hpke_pub":"AAECAwQF","nonce":"{}","release":"kbs-v1.2.3","v":1}}"#,
+            "da".repeat(48),
             "ab".repeat(16),
             "cd".repeat(64),
             "ef".repeat(32)
@@ -350,6 +353,7 @@ fn offers_parse_strictly() {
         ("nonce", json.replace(&"ef".repeat(32), &"EF".repeat(32))),
         ("short nonce", json.replace(&"ef".repeat(32), "ef")),
         ("key", json.replace("AAECAwQF", "AAECAwQF==")),
+        ("data", json.replace(&"da".repeat(48), &"da".repeat(47))),
         ("empty key", json.replace("AAECAwQF", "")),
         ("tag", json.replace("kbs-v1.2.3", "kbs-v1.2")),
         (
@@ -375,7 +379,8 @@ fn record_known_answer() {
     assert_eq!(
         std::str::from_utf8(&json).unwrap(),
         format!(
-            r#"{{"ca_epoch":0,"entry":"","from":{{"chip_id":"{c1}","measurement":"{m}","release":"kbs-v1.2.3"}},"generation":1,"genesis":"{g}","grants":1,"parent":"{g}","to":{{"chip_id":"{c2}","handoff_authority":"{a}","hpke_pub":"AAECAwQF","measurement":"{m}","release":"kbs-v1.2.3"}},"v":1}}"#,
+            r#"{{"ca_epoch":0,"data":"{d}","entry":"","from":{{"chip_id":"{c1}","measurement":"{m}","release":"kbs-v1.2.3"}},"generation":1,"genesis":"{g}","grants":1,"parent":"{g}","to":{{"chip_id":"{c2}","handoff_authority":"{a}","hpke_pub":"AAECAwQF","measurement":"{m}","release":"kbs-v1.2.3"}},"v":1}}"#,
+            d = "da".repeat(48),
             c1 = "01".repeat(64),
             c2 = "02".repeat(64),
             m = "11".repeat(48),
@@ -408,6 +413,7 @@ fn records_parse_strictly() {
             "entry",
             json.replace("\"entry\":\"\"", "\"entry\":\"abcd\""),
         ),
+        ("data", json.replace(&"da".repeat(48), "")),
         ("chip", json.replace(&"02".repeat(64), &"02".repeat(63))),
         ("tag", json.replace("kbs-v1.2.3", "kbs-v1.2.3+x")),
         (
@@ -422,4 +428,52 @@ fn records_parse_strictly() {
     with_entry.entry = "ee".repeat(64);
     let json = with_entry.canonical_json().unwrap();
     assert_eq!(Record::from_canonical_json(&json).unwrap(), with_entry);
+}
+
+#[test]
+fn void_known_answer() {
+    let void = Void::of(&record(), &"ab".repeat(16), "b").unwrap();
+    let json = void.canonical_json().unwrap();
+    assert_eq!(
+        std::str::from_utf8(&json).unwrap(),
+        format!(
+            r#"{{"chip_id":"{}","generation":1,"genesis_id":"{}","grants":1,"measurement":"{}","record":"{RECORD_HASH}","series":"b","v":1}}"#,
+            "02".repeat(64),
+            "ab".repeat(16),
+            "11".repeat(48),
+        )
+    );
+    assert_eq!(Void::from_canonical_json(&json).unwrap(), void);
+    let message = void.message().unwrap();
+    assert_eq!(message.strip_prefix(VOID_DOMAIN), Some(json.as_slice()));
+    let text = String::from_utf8(json).unwrap();
+    for bad in [
+        text.replace("\"v\":1", "\"v\":2"),
+        text.replace("\"v\":1", "\"v\":1,\"x\":0"),
+        text.replace("\"series\":\"b\"", "\"series\":\"B\""),
+        text.replace(RECORD_HASH, &RECORD_HASH[2..]),
+        text.replace(",\"v\"", ", \"v\""),
+        text.clone() + &" ".repeat(MAX_VOID_LEN),
+    ] {
+        assert_ne!(bad, text);
+        assert!(Void::from_canonical_json(bad.as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_void_needs_the_approval_key_and_names_one_grant() {
+    let void = Void::of(&record(), &"ab".repeat(16), "b").unwrap();
+    let sign = |message: &[u8]| -> Vec<u8> {
+        let signature: Signature = key().sign(message);
+        signature.normalize_s().to_bytes().to_vec()
+    };
+    let good = sign(&void.message().unwrap());
+    void.verify(key().verifying_key(), &good).unwrap();
+    let other = SigningKey::from_slice(&[8; 48]).unwrap();
+    assert!(void.verify(other.verifying_key(), &good).is_err());
+    // The signature covers the domain, so no entry approval passes as a void.
+    let bare = sign(&void.canonical_json().unwrap());
+    assert!(void.verify(key().verifying_key(), &bare).is_err());
+    let next = Void { grants: 2, ..void };
+    assert!(next.verify(key().verifying_key(), &good).is_err());
 }
