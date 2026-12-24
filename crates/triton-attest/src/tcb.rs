@@ -33,6 +33,17 @@ pub struct Cpu {
 }
 
 impl Cpu {
+    /// The SEV-SNP product. An unknown model has none, so it never gets another product's floor,
+    /// VCEK URL or TCB layout.
+    pub fn product(self) -> Option<Product> {
+        match (self.family, self.model) {
+            (0x19, 0x00..=0x0f) => Some(Product::Milan),
+            (0x19, 0x10..=0x1f | 0xa0..=0xaf) => Some(Product::Genoa),
+            (0x1a, 0x00..=0x1f) => Some(Product::Turin),
+            _ => None,
+        }
+    }
+
     /// Zen 4c EPYC (family 19h, models A0h to AFh). Its VCEK chains to the Genoa ASK.
     fn is_zen4c(self) -> bool {
         self.family == 0x19 && (0xa0..=0xaf).contains(&self.model)
@@ -217,6 +228,30 @@ mod tests {
                 GUEST_FLOORS.iter().filter(|(p, _)| *p == product).count(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn a_cpu_names_its_product() {
+        let product = |family, model| Cpu { family, model }.product();
+        for (family, first, last, want) in [
+            (0x19, 0x00, 0x0f, Product::Milan),
+            (0x19, 0x10, 0x1f, Product::Genoa),
+            (0x19, 0xa0, 0xaf, Product::Genoa),
+            (0x1a, 0x00, 0x1f, Product::Turin),
+        ] {
+            for model in first..=last {
+                assert_eq!(product(family, model), Some(want), "{family:#x} {model:#x}");
+            }
+        }
+        for (family, model) in [
+            (0x19, 0x20),
+            (0x19, 0x9f),
+            (0x19, 0xb0),
+            (0x1a, 0x20),
+            (0x17, 0x31),
+        ] {
+            assert_eq!(product(family, model), None, "{family:#x} {model:#x}");
         }
     }
 

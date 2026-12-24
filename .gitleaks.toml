@@ -1,5 +1,5 @@
 # The golden ticket is signed by a fixed, public test key that only test builds trust.
-# The P-256 token is signed by a fixed, public test key that no build trusts.
+# No build trusts the test keys of the P-256 token and of the expired Trustee token.
 # A measurement key names a firmware, kernel and command line of the SNP check matrix.
 # The kbs-v0.2.2 test files are a published release: file hashes, not secrets.
 [extend]
@@ -9,6 +9,7 @@ useDefault = true
 paths = [
     'kbs/triton-kbs-writer/tests/data/golden-ticket\.txt',
     'kbs/triton-kbs-keyd/src/test_boot/p256-token\.jwt',
+    'crates/triton-attest/tests/data/trustee-snp-token\.jwt',
     'crates/triton-release/testdata/kbs-v0\.2\.2/',
 ]
 regexTarget = "line"

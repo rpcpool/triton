@@ -35,9 +35,6 @@ pub struct Args {
     /// vCPU count the machine was created with. Defaults to the scheduler record.
     #[arg(long)]
     vcpus: Option<u32>,
-    /// Minimum TCB, like `bl=3,tee=2,snp=6,ucode=98`. Missing keys keep the default.
-    #[arg(long, default_value_t = attest::DEFAULT_MIN_TCB, value_parser = attest::parse_min_tcb)]
-    min_tcb: triton_attest::Tcb,
     /// Accept only these CHIP_IDs, as 128 hex characters. Repeat for more chips.
     #[arg(long = "chip-id")]
     chip_ids: Vec<String>,
@@ -91,7 +88,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
         machine_id: args.id.clone(),
         host_data: init.host_data,
         measurement,
-        min_tcb: args.min_tcb,
         chip_ids: args.chip_ids,
         now,
         max_age_secs: args.max_age.as_secs() as i64,
@@ -270,6 +266,22 @@ mod tests {
         assert_eq!(images(pod), ["ghcr.io/a/b@sha256:00"]);
     }
 
+    #[test]
+    fn no_option_changes_the_minimum_tcb() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            _args: Args,
+        }
+        let base = ["t", attest::tests::ID, "--token", "t", "--broker-key", "k"];
+        assert!(Cli::try_parse_from(base).is_ok());
+        let err = Cli::try_parse_from(base.into_iter().chain(["--min-tcb", "ucode=1"]))
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
     fn args(dir: &std::path::Path, token: &str) -> Args {
         Args {
             id: attest::tests::ID.into(),
@@ -277,7 +289,6 @@ mod tests {
             broker_key: dir.join("key.pem").to_string_lossy().into(),
             init_data: Some(dir.join("init-data.toml")),
             vcpus: Some(2),
-            min_tcb: attest::DEFAULT_MIN_TCB,
             chip_ids: vec![],
             max_age: Duration::from_secs(600),
         }
@@ -302,8 +313,8 @@ mod tests {
         let mut c = claims();
         c["iat"] = now.into();
         c["exp"] = (now + 300).into();
-        let ev = &mut c["submods"]["cpu0"]["ear.veraison.annotated-evidence"];
-        ev["init_data"] = hex::encode(host_data).into();
+        let attester = &mut c["submods"]["cpu0"]["ear_attester_claims"];
+        attester["init_data"] = hex::encode(host_data).into();
         let body = serde_json::json!({ "token": token(&c) }).to_string();
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/aa/token", l.local_addr().unwrap());

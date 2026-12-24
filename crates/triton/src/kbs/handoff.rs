@@ -521,7 +521,6 @@ fn adoption(
     accepted: &Accepted,
     release: Option<(String, Loaded)>,
     ground: &Ground,
-    raise: verify::TcbRaise,
 ) -> anyhow::Result<Vec<u8>> {
     let mut chain = Chain::from_json(&kbs.session.handoffs)?;
     chain.records.push(Link {
@@ -545,7 +544,7 @@ fn adoption(
         releases: &kbs.releases,
         floor: ground.floor,
         signed: &kbs.minimums,
-        raise,
+        checkpoint: kbs.checkpoint.as_ref(),
     };
     verify::walk(
         &session,
@@ -816,12 +815,11 @@ async fn drive<P: Peers>(
             release,
         })
     };
-    let raise = args.trust.min_tcb.unwrap_or_default();
     let policy = Policy {
         releases: &kbs.releases,
         floor: ground.floor,
         signed: &kbs.minimums,
-        raise,
+        checkpoint: kbs.checkpoint.as_ref(),
     };
     let floor = |vm: &Instance| policy.min_for(vm.product, vm.cpu);
     let route = check_route(&sender, &receiver, approved.as_ref(), ground, &floor)?;
@@ -902,7 +900,7 @@ async fn drive<P: Peers>(
         .await
         .map_err(|why| why.no_acceptance(&args.out))?;
     let release = approved.map(|a| (a.entry.release.to_string(), a.release));
-    let adopt = adoption(&mut kbs, &saved, &accepted, release, ground, raise)?;
+    let adopt = adoption(&mut kbs, &saved, &accepted, release, ground)?;
     let path = save(&args.out, ADOPT_FILE, &adopt)?;
     out.push_str(&next_steps(&Adopt::parse(&adopt)?.chain, &path)?);
     Ok(out)
@@ -921,7 +919,9 @@ mod tests {
     use triton_attest::{GuestPolicy, Product, testing};
 
     use super::*;
-    use crate::kbs::establish::tests::{Fake, approval, ground, series_a};
+    use crate::kbs::establish::tests::{
+        At, Fake, LOW, LiveKbs, approval, ground, live_ground, series_a,
+    };
 
     const SENDER: [u8; 48] = [0x11; 48];
     const NEXT: [u8; 48] = [0x22; 48];
@@ -939,6 +939,11 @@ mod tests {
     /// A sender and a receiver of the same build that answer as the two VMs do.
     struct Pair {
         genesis: String,
+        release: String,
+        measurement: [u8; 48],
+        /// The chain head and the generation of the sender.
+        head: String,
+        generation: u64,
         authority: String,
         hpke: Cell<u8>,
         nonces: Cell<u8>,
@@ -956,12 +961,17 @@ mod tests {
 
     impl Pair {
         fn of(kbs: &Established) -> Self {
+            let live = &kbs.checked.live[0];
             Self {
                 genesis: kbs.checked.genesis.clone(),
+                release: live.release.clone(),
+                measurement: hex::decode(&live.measurement).unwrap().try_into().unwrap(),
+                head: live.chain_head.clone(),
+                generation: live.generation,
                 authority: kbs.checked.live[0].handoff_authority.clone(),
                 hpke: Cell::new(1),
                 nonces: Cell::new(0),
-                grants: Cell::new(0),
+                grants: Cell::new(live.grants),
                 down: Cell::new(false),
                 fail_grant: Cell::new(None),
                 fail_accept: Cell::new(None),
@@ -988,12 +998,12 @@ mod tests {
                 handoff_authority: self.authority.clone(),
                 hpke_pub: URL_SAFE_NO_PAD.encode([self.hpke.get(); 6]),
                 nonce: hex::encode(nonce),
-                release: V1.into(),
+                release: self.release.clone(),
                 v: 1,
             };
             Ok(Offered {
                 offer: offer.canonical_json().unwrap(),
-                report: report(offer.report_data().unwrap(), SENDER),
+                report: report(offer.report_data().unwrap(), self.measurement),
                 vcek: testing::VCEK_DER.to_vec(),
             })
         }
@@ -1011,26 +1021,26 @@ mod tests {
                 entry: String::new(),
                 from: RecordFrom {
                     chip_id: chip.clone(),
-                    measurement: hex::encode(SENDER),
-                    release: V1.into(),
+                    measurement: hex::encode(self.measurement),
+                    release: self.release.clone(),
                 },
-                generation: 1,
+                generation: self.generation + 1,
                 genesis: self.genesis.clone(),
                 grants: self.grants.get(),
-                parent: self.genesis.clone(),
+                parent: self.head.clone(),
                 to: RecordTo {
                     chip_id: chip,
                     handoff_authority: offer.handoff_authority,
                     hpke_pub: offer.hpke_pub,
-                    measurement: hex::encode(SENDER),
-                    release: V1.into(),
+                    measurement: hex::encode(self.measurement),
+                    release: self.release.clone(),
                 },
                 v: 1,
             };
             self.edit.get()(&mut record);
             Ok(Granted {
                 record: record.canonical_json().unwrap(),
-                report: report(record.grant_report_data().unwrap(), SENDER),
+                report: report(record.grant_report_data().unwrap(), self.measurement),
                 vcek: testing::VCEK_DER.to_vec(),
                 sealed: vec![9; 40],
             })
@@ -1045,7 +1055,7 @@ mod tests {
             let record = Record::from_canonical_json(&request.granted.record).unwrap();
             Ok(Accepted {
                 seal: vec![7; 100],
-                report: report(record.accept_report_data().unwrap(), SENDER),
+                report: report(record.accept_report_data().unwrap(), self.measurement),
                 vcek: testing::VCEK_DER.to_vec(),
             })
         }
@@ -1061,7 +1071,11 @@ mod tests {
     impl Bench {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let (ground, net) = (ground(dir.path()), Fake::fixture());
+            let ground = ground(dir.path());
+            Self::of(dir, ground, Fake::fixture()).await
+        }
+
+        async fn of(dir: tempfile::TempDir, ground: Ground, net: Fake) -> Self {
             let kbs = establish::run_session(&series_a(), &net, &ground, &mut |_| {})
                 .await
                 .unwrap();
@@ -1129,6 +1143,21 @@ mod tests {
         // The second run talks to nobody, so it cannot spend another grant.
         assert!(text.ends_with(&bench.run(true).await.unwrap()));
         assert_eq!(*bench.pair.calls.borrow(), ["grant", "accept"]);
+    }
+
+    #[tokio::test]
+    async fn a_series_with_old_history_moves_under_its_checkpoint() {
+        // The adoption walks the chain again after the grant, which cannot be taken back.
+        let dir = tempfile::tempdir().unwrap();
+        let old = [At::Genesis, At::Sender(1), At::Receiver(1)];
+        let kbs = LiveKbs::new(1, |at| old.contains(&at).then_some(LOW));
+        kbs.net.serve(&kbs.signed(Some(1)));
+        let ground = live_ground(dir.path());
+        let bench = Bench::of(dir, ground, kbs.net).await;
+        let text = bench.run(true).await.unwrap();
+        assert!(text.contains("generation   1 to 2"), "{text}");
+        let adopt = Adopt::parse(&std::fs::read(bench.out().join(ADOPT_FILE)).unwrap()).unwrap();
+        assert_eq!(adopt.chain.records.len(), 2);
     }
 
     #[tokio::test]

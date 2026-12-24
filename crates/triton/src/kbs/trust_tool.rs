@@ -8,9 +8,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p384::pkcs8::DecodePublicKey as _;
 use sha2::{Digest as _, Sha512};
+use triton_attest::handoff::chain::Chain;
 
+use super::establish::{self, Ground, Net};
 use super::transit::Transit;
 use super::trust::{self, Document, Key, Signed};
+use super::{release, verify as kbs};
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -28,12 +31,16 @@ pub enum Command {
 
 #[derive(clap::Args)]
 pub struct BuildArgs {
-    /// The input, as TOML: `seq`, `not_after` at most 90 days ahead, and the tables `genesis`,
-    /// `genesis_release_sums`, `min_generation` and `min_tcb.<product>` with bl, tee, snp,
-    /// ucode and fmc on Turin.
+    /// The input, as TOML: `seq`, `not_after` at most 90 days ahead, `min_tcb.<product>` with
+    /// bl, tee, snp, ucode and fmc on Turin, and one table `series.<label>` for each series with
+    /// genesis, genesis_release_sums and min_generation. `series.<label>.checkpoint` is optional,
+    /// with generation and chain_head. The TCB minimum does not apply to the past reports up to
+    /// it. For a new or moved checkpoint, and when min_tcb rises, the command verifies the live
+    /// KBS and lists them.
     #[arg(long, verbatim_doc_comment)]
     input: PathBuf,
-    /// The trust document that is live now. The new one must keep everything it holds.
+    /// The trust document that is live now. The new one must keep everything it holds. Without
+    /// this option the command builds a first document, with `seq` 1, and compares nothing.
     #[arg(long)]
     previous: Option<PathBuf>,
     /// The approval public key that signed `--previous`, PEM. The default is the key of this
@@ -98,7 +105,10 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
     let text = match command {
-        Command::Build(a) => build(&a, now)?,
+        Command::Build(a) => {
+            let net = establish::Live::new(release::dir_or_default(None)?, None)?;
+            build(&a, now, &net, &Ground::compiled()?).await?
+        }
         Command::Sign(a) => sign(&a, &key(&None)?, now, Transit::from_environment).await?,
         Command::Assemble(a) => assemble(&a)?,
         Command::Verify(a) => verify(&a)?,
@@ -165,18 +175,21 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
         date(signed.not_after),
         signed.not_after
     );
-    for (series, hash) in &signed.genesis {
-        text += &format!("genesis         series {series} {hash}\n");
-    }
-    for (series, sums) in &signed.genesis_release_sums {
-        text += &format!("genesis sums    series {series} {sums}\n");
-    }
-    for (series, min) in &signed.min_generation {
-        text += &format!("min generation  series {series} {min}\n");
-    }
     for (product, min) in &signed.min_tcb {
         text += &format!("min tcb         {product} {}\n", min.tcb());
     }
+    for (label, series) in &signed.series {
+        let checkpoint = match &series.checkpoint {
+            Some(c) => format!("generation {} {}", c.generation, c.chain_head),
+            None => "none: the TCB minimum applies to the whole history".into(),
+        };
+        text += &format!(
+            "\nSERIES {label}\n  genesis         {}\n  genesis sums    {}\n  \
+             min generation  {}\n  checkpoint      {checkpoint}\n",
+            series.genesis, series.genesis_release_sums, series.min_generation
+        );
+    }
+    text.push('\n');
     text += &format!(
         "sha512          {}\n",
         hex::encode(Sha512::digest(canonical))
@@ -185,23 +198,99 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
     text
 }
 
-fn build(a: &BuildArgs, now: u64) -> anyhow::Result<String> {
+/// Verifies the live KBS of `series` under the unsigned document `next`, which excuses more than
+/// `previous` does. Returns the history that the key holder signs off with it.
+async fn sign_off(
+    series: &str,
+    next: &Signed,
+    previous: &Signed,
+    key: &Key,
+    net: &impl Net,
+    ground: &Ground,
+) -> anyhow::Result<String> {
+    let live = establish::run_unsigned(series, next, &key.id, net, ground)
+        .await
+        .with_context(|| format!("verify the live KBS of series {series} under this document"))?;
+    let old = previous.series.get(series);
+    if let Some(old) = old.and_then(|s| s.checkpoint.as_ref()) {
+        let chain = Chain::from_json(&live.session.handoffs)?;
+        kbs::check_contains(&chain, old).context("--previous")?;
+    }
+    let checked = &live.checked;
+    let below = checked.excused().count();
+    let mut text = format!(
+        "\nHISTORY of series {series} that this checkpoint signs off: {} reports, {below} below the \
+         minimum.\nClients no longer hold these reports to a TCB minimum, now or after a later raise:\n",
+        checked.history.len()
+    );
+    for past in &checked.history {
+        text += &format!("  {past}\n");
+    }
+    text += &format!(
+        "The live KBS is {} at generation {} and meets the minimum.\n\n",
+        checked.evidence_release, checked.generation
+    );
+    Ok(text)
+}
+
+async fn build(a: &BuildArgs, now: u64, net: &impl Net, ground: &Ground) -> anyhow::Result<String> {
     let input = String::from_utf8(read(&a.input)?).context("the input is not text")?;
     let signed: Signed =
         toml::from_str(&input).with_context(|| format!("parse {}", a.input.display()))?;
     let canonical = signed.canonical_json()?;
     check_max_validity(&signed, now)?;
+    let mut history = String::new();
     if let Some(previous) = &a.previous {
         let key = key(&a.public_key)?;
         let (bytes, previous, raw) = signed_of(previous)?;
         key.verify(&bytes, &raw)
             .with_context(|| format!("--previous and the approval key {}", key.id))?;
         trust::check_successor(&previous, &signed).context("against --previous")?;
+        // [`trust::check_successor`] refuses a lower minimum, so a different one is higher.
+        let raised = signed.min_tcb != previous.min_tcb;
+        for (series, block) in &signed.series {
+            if block.checkpoint.is_none() {
+                continue;
+            }
+            let old = previous.series.get(series);
+            let unchanged = old.is_some_and(|old| old.checkpoint == block.checkpoint);
+            history += &if unchanged && !raised {
+                format!(
+                    "The checkpoint of series {series} is the one of --previous. The live KBS was \
+                     not read.\n"
+                )
+            } else {
+                let why = if unchanged {
+                    "this document raises min_tcb, so the checkpoint can excuse more reports"
+                } else {
+                    "the checkpoint is new or moved"
+                };
+                sign_off(series, &signed, &previous, &key, net, ground)
+                    .await
+                    .with_context(|| {
+                        format!("series {series}: {why}, and the live KBS must verify first")
+                    })?
+            };
+        }
+    } else {
+        ensure!(
+            signed.seq == 1,
+            "seq is {}, and a document without --previous is a first document, with seq 1. Pass \
+             the trust document that is live now with --previous",
+            signed.seq
+        );
+        ensure!(
+            signed.series.values().all(|s| s.checkpoint.is_none()),
+            "a checkpoint needs --previous, the trust document that is live now"
+        );
+        history += "FIRST DOCUMENT: no --previous, so NOTHING WAS COMPARED. A series or a minimum \
+                    of a live document can be missing here.\n";
     }
     let (json, tbs) = (a.out.join("trust.json"), a.out.join("trust.tbs"));
     write(&json, &canonical)?;
     write(&tbs, &trust::message(&canonical))?;
     let mut text = summary(&signed, &canonical);
+    text += &history;
     text += &format!("to sign         {}\n", tbs.display());
     text += &format!(
         "Sign it through Transit: triton kbs trust sign --signed {json} --transit-key <name> --key-version <n>\n\
@@ -379,17 +468,17 @@ mod tests {
     use p384::pkcs8::EncodePublicKey as _;
 
     use super::*;
-    use crate::kbs::trust::tests::{NOW, URL, key, signer};
+    use crate::kbs::establish::tests::{At, Fake, LOW, LiveKbs, live_ground};
+    use crate::kbs::trust::tests::{NOW, URL, body, key, signer};
 
     const INPUT: &str = r#"
-seq = 2
+seq = 1
 not_after = 1800086400
 
-[genesis]
-a = "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
-
-[min_generation]
-a = 1
+[series.a]
+genesis = "01010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+genesis_release_sums = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+min_generation = 1
 
 [min_tcb.turin]
 bl = 4
@@ -417,7 +506,20 @@ fmc = 1
             self.dir.path().join(name)
         }
 
-        fn build(&self, input: &str, previous: Option<&str>) -> anyhow::Result<String> {
+        /// Builds without a KBS to read: any read fails the test.
+        async fn build(&self, input: &str, previous: Option<&str>) -> anyhow::Result<String> {
+            let net = Fake::fixture();
+            let built = self.build_on(&net, input, previous).await;
+            assert!(net.calls().is_empty(), "{:?}", net.calls());
+            built
+        }
+
+        async fn build_on(
+            &self,
+            net: &Fake,
+            input: &str,
+            previous: Option<&str>,
+        ) -> anyhow::Result<String> {
             std::fs::write(self.path("in.toml"), input).unwrap();
             build(
                 &BuildArgs {
@@ -427,7 +529,10 @@ fmc = 1
                     out: self.dir.path().to_owned(),
                 },
                 NOW,
+                net,
+                &live_ground(self.dir.path()),
             )
+            .await
         }
 
         /// Signs `trust.tbs` as the key holder does, in DER, and assembles `out`.
@@ -466,13 +571,14 @@ fmc = 1
 
             let tbs = std::fs::read(self.path("trust.tbs")).unwrap();
             let want = serde_json::json!({
+                "hash_algorithm": "sha2-384",
                 "input": base64::engine::general_purpose::STANDARD.encode(tbs),
                 "key_version": 7,
                 "marshaling_algorithm": "jws",
                 "prehashed": false,
             });
             let app = axum::Router::new().route(
-                "/v1/transit/sign/example-approval/sha2-384",
+                "/v1/transit/sign/example-approval",
                 axum::routing::post(
                     move |headers: HeaderMap, axum::Json(body): axum::Json<serde_json::Value>| {
                         let want = want.clone();
@@ -495,6 +601,216 @@ fmc = 1
         }
     }
 
+    impl Bench {
+        /// Writes `signed` as the signed document `name`.
+        fn live(&self, name: &str, signed: &Signed) {
+            std::fs::write(self.path(name), body(signed)).unwrap();
+        }
+
+        fn wrote(&self) -> bool {
+            self.path("trust.json").exists() || self.path("trust.tbs").exists()
+        }
+    }
+
+    /// The input of a document with sequence `seq` that pins `kbs`, with its checkpoint.
+    fn input(kbs: &LiveKbs, seq: u64, checkpoint: Option<(usize, &str)>) -> String {
+        let mut text = format!(
+            "seq = {seq}\nnot_after = 1800086400\n[series.a]\ngenesis = \"{}\"\n\
+             genesis_release_sums = \"{}\"\nmin_generation = 0\n",
+            kbs.genesis,
+            "11".repeat(32)
+        );
+        if let Some((generation, head)) = checkpoint {
+            text += &format!(
+                "[series.a.checkpoint]\ngeneration = {generation}\nchain_head = \"{head}\"\n"
+            );
+        }
+        text
+    }
+
+    #[tokio::test]
+    async fn a_new_checkpoint_shows_the_history_that_it_signs_off() {
+        let bench = Bench::new();
+        let old = [At::Genesis, At::Receiver(1)];
+        let kbs = LiveKbs::new(3, |at| old.contains(&at).then_some(LOW));
+        bench.live("live.json", &kbs.signed(None));
+        let next = input(&kbs, 2, Some((2, &kbs.heads[2])));
+        let text = bench
+            .build_on(&kbs.net, &next, Some("live.json"))
+            .await
+            .unwrap();
+        assert!(
+            text.contains(&format!(
+                "  checkpoint      generation 2 {}\n",
+                kbs.heads[2]
+            )),
+            "{text}"
+        );
+        assert!(text.contains("5 reports, 2 below the minimum"), "{text}");
+        let min = triton_attest::testing::TCB;
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("  generation "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!(
+                    "  generation 0 as genesis: kbs-v0.1.0 on Milan tcb {LOW}, BELOW the minimum {min}"
+                ),
+                format!(
+                    "  generation 0 as sender: kbs-v0.1.0 on Milan tcb {min}, meets the minimum {min}"
+                ),
+                format!(
+                    "  generation 1 as receiver: kbs-v0.2.0 on Milan tcb {LOW}, BELOW the minimum {min}"
+                ),
+                format!(
+                    "  generation 1 as sender: kbs-v0.2.0 on Milan tcb {min}, meets the minimum {min}"
+                ),
+                format!(
+                    "  generation 2 as receiver: kbs-v0.2.1 on Milan tcb {min}, meets the minimum {min}"
+                ),
+            ]
+        );
+        assert!(
+            text.contains("The live KBS is kbs-v0.2.2 at generation 3 and meets the minimum."),
+            "{text}"
+        );
+        let written = std::fs::read(bench.path("trust.json")).unwrap();
+        let written = Signed::from_canonical_json(&written).unwrap();
+        assert_eq!(written.series["a"].checkpoint, Some(kbs.checkpoint(2)));
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_checkpoint_needs_no_kbs_and_a_moved_one_does() {
+        let bench = Bench::new();
+        let kbs = LiveKbs::new(2, |_| None);
+        kbs.net.down.set(true);
+        bench.live("live.json", &kbs.signed(Some(1)));
+        // A new or moved checkpoint stops when the live KBS does not answer.
+        bench.live("plain.json", &kbs.signed(None));
+        for (previous, n) in [("plain.json", 1), ("live.json", 2)] {
+            let next = input(&kbs, 2, Some((n, &kbs.heads[n])));
+            let err = bench
+                .build_on(&kbs.net, &next, Some(previous))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("connection refused"), "{err:#}");
+            assert!(!bench.wrote());
+        }
+        // The same checkpoint is carried over without a read.
+        let same = input(&kbs, 2, Some((1, &kbs.heads[1])));
+        let text = bench.build(&same, Some("live.json")).await.unwrap();
+        assert!(
+            text.contains("checkpoint of series a is the one of --previous. The live KBS was not"),
+            "{text}"
+        );
+        assert!(bench.wrote());
+        // It moves once the KBS answers.
+        kbs.net.down.set(false);
+        let next = input(&kbs, 2, Some((2, &kbs.heads[2])));
+        bench
+            .build_on(&kbs.net, &next, Some("live.json"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_raised_minimum_shows_what_an_unchanged_checkpoint_newly_excuses() {
+        let kbs = LiveKbs::new(2, |at| (at == At::Receiver(1)).then_some(LOW));
+        let min = |snp: u8| format!("[min_tcb.milan]\nbl = 0\ntee = 0\nsnp = {snp}\nucode = 0\n");
+        let same = input(&kbs, 2, Some((1, &kbs.heads[1])));
+        // The compiled floor of this build is the old one, and the history meets it.
+        let mut previous = kbs.signed(Some(1));
+        let start = trust::Min {
+            bl: 0,
+            fmc: None,
+            snp: LOW.snp,
+            tee: 0,
+            ucode: 0,
+        };
+        previous.min_tcb.insert("milan".into(), start);
+        let high = triton_attest::testing::TCB.snp;
+        // The first document has a lower minimum, or none for the product.
+        for previous in [previous.clone(), kbs.signed(Some(1))] {
+            let bench = Bench::new();
+            bench.live("live.json", &previous);
+            let raised = same.clone() + &min(high);
+            let build = async || {
+                std::fs::write(bench.path("in.toml"), &raised).unwrap();
+                let args = BuildArgs {
+                    input: bench.path("in.toml"),
+                    previous: Some(bench.path("live.json")),
+                    public_key: Some(bench.pem.clone()),
+                    out: bench.dir.path().to_owned(),
+                };
+                let mut ground = live_ground(bench.dir.path());
+                ground.floor = |_| LOW;
+                super::build(&args, NOW, &kbs.net, &ground).await
+            };
+            kbs.net.down.set(true);
+            let err = format!("{:#}", build().await.unwrap_err());
+            assert!(err.contains("raises min_tcb"), "{err}");
+            assert!(err.contains("connection refused"), "{err}");
+            assert!(!bench.wrote());
+            kbs.net.down.set(false);
+            let text = build().await.unwrap();
+            assert!(text.contains("3 reports, 1 below the minimum"), "{text}");
+            let below: Vec<_> = text.lines().filter(|l| l.contains("BELOW")).collect();
+            assert_eq!(below.len(), 1, "{text}");
+            assert!(below[0].contains("generation 1 as receiver"), "{text}");
+        }
+        // The same minimum needs no KBS.
+        let bench = Bench::new();
+        bench.live("live.json", &previous);
+        let kept = same + &min(LOW.snp);
+        bench.build(&kept, Some("live.json")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_tool_refuses_a_checkpoint_that_a_client_or_the_previous_document_refuses() {
+        let other = "07".repeat(64);
+        let kbs = LiveKbs::new(3, |_| None);
+        let refused = async |kbs: &LiveKbs, previous: Option<&Signed>, next: String, want: &str| {
+            let bench = Bench::new();
+            if let Some(previous) = previous {
+                bench.live("live.json", previous);
+            }
+            let err = bench
+                .build_on(&kbs.net, &next, previous.map(|_| "live.json"))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+            assert!(!bench.wrote(), "{want}");
+        };
+        let plain = kbs.signed(None);
+        let at = |n: usize| input(&kbs, 2, Some((n, &kbs.heads[n])));
+        // The rule against the previous document needs that document.
+        let first = at(1).replace("seq = 2", "seq = 1");
+        refused(&kbs, None, first, "a checkpoint needs --previous").await;
+        // The live chain does not hold it.
+        let forked = input(&kbs, 2, Some((2, &other)));
+        refused(&kbs, Some(&plain), forked, "has another history").await;
+        let ahead = input(&kbs, 2, Some((4, &other)));
+        refused(&kbs, Some(&plain), ahead, "ends at generation 3").await;
+        // It moves back, changes or goes away.
+        let second = kbs.signed(Some(2));
+        refused(&kbs, Some(&second), at(1), "moves back").await;
+        let changed = input(&kbs, 2, Some((2, &other)));
+        refused(&kbs, Some(&second), changed, "another chain_head").await;
+        refused(&kbs, Some(&second), input(&kbs, 2, None), "is missing").await;
+        // The live chain holds the new one and lacks the previous one.
+        let mut lost = kbs.signed(Some(1));
+        lost.a().checkpoint.as_mut().unwrap().chain_head = other;
+        refused(&kbs, Some(&lost), at(3), "--previous: the checkpoint names").await;
+        // The live VM, or a holder after the checkpoint, is below the new minimum.
+        for low in [At::Leaf, At::Receiver(3)] {
+            let kbs = LiveKbs::new(3, |at| (at == low).then_some(LOW));
+            let next = input(&kbs, 2, Some((2, &kbs.heads[2])));
+            refused(&kbs, Some(&kbs.signed(None)), next, "below the minimum").await;
+        }
+    }
+
     fn signature_response(signature: &str) -> String {
         serde_json::json!({"data": {"signature": signature}}).to_string()
     }
@@ -513,7 +829,7 @@ fmc = 1
     #[tokio::test]
     async fn transit_signs_the_domain_message_and_writes_the_verified_document() {
         let bench = Bench::new();
-        bench.build(INPUT, None).unwrap();
+        bench.build(INPUT, None).await.unwrap();
         let tbs = std::fs::read(bench.path("trust.tbs")).unwrap();
         let signature: p384::ecdsa::Signature = signer().sign(&tbs);
         let signature = format!(
@@ -534,20 +850,24 @@ fmc = 1
         );
         let body = std::fs::read(bench.path("v1.json")).unwrap();
         let (signed, series) = trust::read(Ok(body), &key(), URL, NOW).unwrap();
-        assert_eq!(signed.seq, 2);
+        assert_eq!(signed.seq, 1);
         assert_eq!(series.as_deref(), Some("a"));
     }
 
     #[tokio::test]
     async fn transit_sign_preserves_output_when_verification_fails() {
+        use p384::ecdsa::signature::hazmat::PrehashSigner as _;
         let bench = Bench::new();
-        bench.build(INPUT, None).unwrap();
+        bench.build(INPUT, None).await.unwrap();
         let args = bench.sign_args();
         std::fs::write(&args.out, b"existing document").unwrap();
         let tbs = std::fs::read(bench.path("trust.tbs")).unwrap();
         let signature: p384::ecdsa::Signature = signer().sign(&tbs);
         let other = p384::ecdsa::SigningKey::from_slice(&[3; 48]).unwrap();
         let wrong_key: p384::ecdsa::Signature = other.sign(&tbs);
+        // The approval key over the SHA-256 of the message, the default hash of the Transit API.
+        let sha256 = sha2::Sha256::digest(&tbs);
+        let wrong_hash: p384::ecdsa::Signature = signer().sign_prehash(&sha256).unwrap();
         for (reply, status, message) in [
             (
                 signature_response(&format!(
@@ -561,6 +881,14 @@ fmc = 1
                 signature_response(&format!(
                     "transit:v7:{}",
                     URL_SAFE_NO_PAD.encode(wrong_key.to_bytes())
+                )),
+                200,
+                "not a signature of this signed part by the approval key",
+            ),
+            (
+                signature_response(&format!(
+                    "transit:v7:{}",
+                    URL_SAFE_NO_PAD.encode(wrong_hash.to_bytes())
                 )),
                 200,
                 "not a signature of this signed part by the approval key",
@@ -591,7 +919,7 @@ fmc = 1
     #[tokio::test]
     async fn invalid_trust_input_stops_before_the_client_runs() {
         let bench = Bench::new();
-        bench.build(INPUT, None).unwrap();
+        bench.build(INPUT, None).await.unwrap();
         let mut args = bench.sign_args();
         let canonical = std::fs::read(&args.signed).unwrap();
         std::fs::write(&args.out, b"existing document").unwrap();
@@ -624,21 +952,27 @@ fmc = 1
         assert_eq!(std::fs::read(&args.out).unwrap(), b"existing document");
     }
 
-    #[test]
-    fn the_tool_builds_the_bytes_and_wraps_a_signature_made_elsewhere() {
+    #[tokio::test]
+    async fn the_tool_builds_the_bytes_and_wraps_a_signature_made_elsewhere() {
         let bench = Bench::new();
-        let text = bench.build(INPUT, None).unwrap();
+        let text = bench.build(INPUT, None).await.unwrap();
         let canonical = std::fs::read(bench.path("trust.json")).unwrap();
         let signed = Signed::from_canonical_json(&canonical).unwrap();
-        assert_eq!(signed.min_generation["a"], 1);
+        assert_eq!(signed.series["a"].min_generation, 1);
         assert_eq!(
             std::fs::read(bench.path("trust.tbs")).unwrap(),
             [trust::DOMAIN, &canonical].concat()
         );
         for want in [
-            "sequence        2\n",
+            "sequence        1\n",
             "NOT AFTER       2027-01-16T08:00:00Z (unix 1800086400)",
-            "min generation  series a 1\n",
+            &format!(
+                "\nSERIES a\n  genesis         {}\n  genesis sums    {}\n  min generation  1\n  \
+                 checkpoint      none: the TCB minimum applies to the whole history\n",
+                "01".repeat(64),
+                "0a".repeat(32)
+            ),
+            "FIRST DOCUMENT: no --previous, so NOTHING WAS COMPARED.",
             &format!(
                 "sha512          {}\n",
                 hex::encode(Sha512::digest(&canonical))
@@ -658,7 +992,7 @@ fmc = 1
         let body = std::fs::read(bench.path("v1.json")).unwrap();
         assert_eq!(crate::kbs::series::hint_of(&body).unwrap(), "a");
         let (read, _) = trust::read(Ok(body), &key(), URL, NOW).unwrap();
-        assert_eq!(read.min_generation["a"], 1);
+        assert_eq!(read, signed);
         // A signature over other bytes is not wrapped, and a changed document fails.
         std::fs::write(bench.path("trust.tbs"), b"other").unwrap();
         assert!(bench.assemble("bad.json").is_err());
@@ -672,27 +1006,39 @@ fmc = 1
         assert!(bench.verify("cut.json").is_err());
     }
 
-    #[test]
-    fn the_tool_shows_an_expiry_and_checks_the_previous_document() {
+    #[tokio::test]
+    async fn the_tool_shows_an_expiry_and_checks_the_previous_document() {
         let bench = Bench::new();
-        bench.build(INPUT, None).unwrap();
+        bench.build(INPUT, None).await.unwrap();
         bench.assemble("live.json").unwrap();
         // A higher sequence that keeps everything passes, with any expiry in the window.
         let next = INPUT
-            .replace("seq = 2", "seq = 3")
+            .replace("seq = 1", "seq = 2")
             .replace("1800086400", "1800000000");
-        let text = bench.build(&next, Some("live.json")).unwrap();
+        let text = bench.build(&next, Some("live.json")).await.unwrap();
         assert!(
             text.contains("NOT AFTER       2027-01-15T08:00:00Z (unix 1800000000)"),
             "{text}"
         );
+        assert!(!text.contains("FIRST DOCUMENT"), "{text}");
         for (want, input) in [
-            ("seq 2 is not above", INPUT.to_owned()),
-            ("min_generation of series a", next.replace("a = 1", "a = 0")),
+            ("seq 1 is not above", INPUT.to_owned()),
+            (
+                "min_generation 0 is below",
+                next.replace("min_generation = 1", "min_generation = 0"),
+            ),
+            (
+                "genesis_release_sums is changed",
+                next.replace("\"0a", "\"0b"),
+            ),
+            (
+                "series a: the block is missing",
+                next.replace("series.a", "series.b"),
+            ),
             ("min_tcb of turin", next.replace("ucode = 70", "ucode = 69")),
-            ("genesis of series a", next.replace("a = \"01", "a = \"02")),
+            ("the genesis is changed", next.replace("\"01", "\"02")),
         ] {
-            let err = bench.build(&input, Some("live.json")).unwrap_err();
+            let err = bench.build(&input, Some("live.json")).await.unwrap_err();
             assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
         }
         // A previous document that the approval key did not sign hides nothing.
@@ -704,7 +1050,7 @@ fmc = 1
                 .unwrap(),
         )
         .unwrap();
-        loose.min_generation.insert("a".into(), 0);
+        loose.a().min_generation = 0;
         let loose = loose.canonical_json().unwrap();
         let sign = |prefix: &[u8], key: &p384::ecdsa::SigningKey| {
             let signature: p384::ecdsa::Signature = key.sign(&[prefix, &loose[..]].concat());
@@ -712,7 +1058,7 @@ fmc = 1
         };
         let other = p384::ecdsa::SigningKey::from_slice(&[9; 48]).unwrap();
         let handoff = triton_attest::handoff::APPROVAL_DOMAIN;
-        let dropped = next.replace("a = 1", "a = 0");
+        let dropped = next.replace("min_generation = 1", "min_generation = 0");
         for (name, signature) in [
             ("tampered", live.signature.clone()),
             ("other key", sign(trust::DOMAIN, &other)),
@@ -728,7 +1074,7 @@ fmc = 1
                 serde_json::to_vec(&document).unwrap(),
             )
             .unwrap();
-            let err = bench.build(&dropped, Some("bad.json")).unwrap_err();
+            let err = bench.build(&dropped, Some("bad.json")).await.unwrap_err();
             assert!(
                 format!("{err:#}").contains("--previous and the approval key"),
                 "{name}: {err:#}"
@@ -745,7 +1091,7 @@ fmc = 1
             serde_json::to_vec(&document).unwrap(),
         )
         .unwrap();
-        bench.build(&dropped, Some("ok.json")).unwrap();
+        bench.build(&dropped, Some("ok.json")).await.unwrap();
         // With no key named, `--previous` is checked under the key of the build. The test
         // signer is another key, so the document is refused.
         std::fs::write(bench.path("in.toml"), &next).unwrap();
@@ -757,57 +1103,92 @@ fmc = 1
                 out: bench.dir.path().to_owned(),
             },
             NOW,
+            &Fake::fixture(),
+            &live_ground(bench.dir.path()),
         )
+        .await
         .unwrap_err();
         let want = match crate::kbs::domain::OFFICIAL.approval_key {
             Some(_) => "--previous and the approval key",
             None => "pass --public-key",
         };
         assert!(format!("{err:#}").contains(want), "{err:#}");
-        // The hash of the genesis release files may be added, and then never changes.
-        let sums = |hex: &str| {
-            format!(
-                "{next}\n[genesis_release_sums]\na = \"{}\"\n",
-                hex.repeat(32)
-            )
-        };
-        let text = bench.build(&sums("0a"), Some("live.json")).unwrap();
-        let line = format!("genesis sums    series a {}\n", "0a".repeat(32));
-        assert!(text.contains(&line), "{text}");
-        bench.assemble("bound.json").unwrap();
-        let later =
-            |input: String| bench.build(&input.replace("seq = 3", "seq = 4"), Some("bound.json"));
-        later(sums("0a")).unwrap();
-        for input in [sums("0b"), next.clone()] {
-            let err = later(input).unwrap_err();
-            let want = "genesis_release_sums of series a is changed or missing";
-            assert!(format!("{err:#}").contains(want), "{err:#}");
-        }
         // An expiry past the year 9999 is refused before any summary.
         let late = INPUT.replace("1800086400", "18446744073709551615");
-        assert!(bench.build(&late, None).is_err());
+        assert!(bench.build(&late, None).await.is_err());
         // An input with an unknown key or a bad value writes nothing new.
-        assert!(bench.build(&format!("{INPUT}\n[extra]\n"), None).is_err());
         assert!(
             bench
-                .build(&INPUT.replace("seq = 2", "seq = 0"), None)
+                .build(&format!("{INPUT}\n[extra]\n"), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            bench
+                .build(&INPUT.replace("seq = 1", "seq = 0"), None)
+                .await
                 .is_err()
         );
     }
 
-    #[test]
-    fn the_tool_writes_an_end_within_the_window_only() {
+    #[tokio::test]
+    async fn only_a_first_document_goes_without_the_previous_one() {
+        let bench = Bench::new();
+        let later = INPUT.replace("seq = 1", "seq = 2");
+        let err = bench.build(&later, None).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("seq is 2, and a document without --previous"),
+            "{err}"
+        );
+        assert!(!bench.wrote());
+        // A signed document of format version 1 is no previous document.
+        let v1 = br#"{"genesis":{},"min_generation":{},"min_tcb":{},"not_after":1800086400,"seq":1,"v":1}"#;
+        let signature: p384::ecdsa::Signature = signer().sign(&trust::message(v1));
+        let document = Document {
+            series: Some("a".into()),
+            signed: Some(URL_SAFE_NO_PAD.encode(v1)),
+            signature: Some(URL_SAFE_NO_PAD.encode(signature.normalize_s().to_bytes())),
+        };
+        let document = serde_json::to_vec(&document).unwrap();
+        std::fs::write(bench.path("v1-format.json"), document).unwrap();
+        let err = bench
+            .build(&later, Some("v1-format.json"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .ends_with("it has format version 1, and this triton build reads version 2 only"),
+            "{err:#}"
+        );
+        assert!(!bench.wrote());
+        // The input takes the shape of the signed part alone.
+        let old = format!("{INPUT}\n[genesis]\na = \"{}\"\n", "01".repeat(64));
+        let err = bench.build(&old, None).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unknown field `genesis`"),
+            "{err:#}"
+        );
+        assert!(!bench.wrote());
+    }
+
+    #[tokio::test]
+    async fn the_tool_writes_an_end_within_the_window_only() {
         let bench = Bench::new();
         let open = INPUT.replace("not_after = 1800086400\n", "");
-        let err = bench.build(&open, None).unwrap_err();
+        let err = bench.build(&open, None).await.unwrap_err();
         assert!(
             format!("{err:#}").contains("missing field `not_after`"),
             "{err:#}"
         );
         let end = |at: u64| INPUT.replace("1800086400", &at.to_string());
-        bench.build(&end(NOW + trust::MAX_VALIDITY), None).unwrap();
+        bench
+            .build(&end(NOW + trust::MAX_VALIDITY), None)
+            .await
+            .unwrap();
         let err = bench
             .build(&end(NOW + trust::MAX_VALIDITY + 1), None)
+            .await
             .unwrap_err();
         let want = "not_after 2027-04-15T08:00:01Z is more than 90 days after now, \
                     2027-01-15T08:00:00Z, the longest validity that this tool writes";

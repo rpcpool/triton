@@ -179,8 +179,9 @@ pub(super) struct Established {
     pub session: Session,
     /// The releases that the KBS names, with verified signed files.
     pub releases: Allowlist,
-    /// The TCB minimums of the signed trust document.
+    /// The TCB minimums of the signed trust document, and its checkpoint of this series.
     pub minimums: Vec<(Product, Tcb)>,
+    pub checkpoint: Option<trust::Checkpoint>,
 }
 
 /// Runs every check against the KBS of the resolved series, then the pin of that series.
@@ -233,6 +234,39 @@ pub(super) async fn run_session(
             series::hinted(label, trust_url)?
         }
     };
+    verify_target(args, &target, &signed, &key.id, net, ground, advance).await
+}
+
+/// Verifies the live KBS of `series` as a client does that reads `signed` as the trust document.
+/// The document tool runs it before the key holder signs. `key_id` names the approval key.
+pub(super) async fn run_unsigned(
+    series: &str,
+    signed: &trust::Signed,
+    key_id: &str,
+    net: &impl Net,
+    ground: &Ground,
+) -> anyhow::Result<Established> {
+    let args = TrustArgs {
+        series: Some(series.to_owned()),
+        url: None,
+        releases: Vec::new(),
+        measurements: None,
+    };
+    let target = series::local(Some(series), None, None)?.context("the series has no URL")?;
+    verify_target(&args, &target, signed, key_id, net, ground, &mut |_| {}).await
+}
+
+/// Runs every check against the KBS at `target` under the signed data `signed`.
+async fn verify_target(
+    args: &TrustArgs,
+    target: &series::Target,
+    signed: &trust::Signed,
+    key_id: &str,
+    net: &impl Net,
+    ground: &Ground,
+    advance: &mut impl FnMut(Stage),
+) -> anyhow::Result<Established> {
+    let trust_url = ground.trust_url.as_str();
     let url = target.url.clone();
     advance(Stage::KbsSession);
     let mut session = net.session(&url).await?;
@@ -258,7 +292,11 @@ pub(super) async fn run_session(
         releases: &releases,
         floor: ground.floor,
         signed: &minimums,
-        raise: args.min_tcb.unwrap_or_default(),
+        // The pin below binds this label to the genesis that the document names for it.
+        checkpoint: signed
+            .series
+            .get(&record.doc.series)
+            .and_then(|series| series.checkpoint.as_ref()),
     };
     let mut checked = verify::check(
         &session,
@@ -270,8 +308,14 @@ pub(super) async fn run_session(
     )?;
     advance(Stage::SignedPolicy);
     checked.url = url.clone();
-    series::check_target(&target, &checked.series)?;
-    if let Some(named) = signed.genesis_release_sums.get(&checked.series) {
+    series::check_target(target, &checked.series)?;
+    let pinned = signed.series.get(&checked.series);
+    let pin = pinned
+        .map(|series| triton_attest::genesis::parse_pin(&series.genesis))
+        .transpose()?;
+    verify::check_pin(&checked.series, &checked.genesis, pin.as_ref(), trust_url)?;
+    if let Some(series) = pinned {
+        let named = &series.genesis_release_sums;
         let tag = &checked.genesis_release;
         let have = hex::encode(genesis_sums);
         anyhow::ensure!(
@@ -281,28 +325,24 @@ pub(super) async fn run_session(
              hash {have}: the release files are not the ones that the approval key holder named",
             checked.series
         );
-    }
-    let pin = match signed.genesis.get(&checked.series) {
-        Some(hash) => Some(triton_attest::genesis::parse_pin(hash)?),
-        None => None,
-    };
-    verify::check_pin(&checked.series, &checked.genesis, pin.as_ref(), trust_url)?;
-    if let Some(min) = signed.min_generation.get(&checked.series) {
+        let min = series.min_generation;
         anyhow::ensure!(
-            checked.generation >= *min,
+            checked.generation >= min,
             "the KBS of series {} is at generation {}, below the minimum generation {min} of \
              the trust document",
             checked.series,
             checked.generation
         );
     }
-    checked.approval_key = key.id.clone();
+    checked.approval_key = key_id.to_owned();
     checked.pin = "matched".into();
+    let checkpoint = checked.checkpoint.clone();
     Ok(Established {
         checked,
         session,
         releases,
         minimums,
+        checkpoint,
     })
 }
 
@@ -312,16 +352,18 @@ pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use p384::ecdsa::signature::Signer as _;
     use p384::pkcs8::EncodePublicKey as _;
     use triton_attest::authority::{self, Descriptor};
     use triton_attest::handoff::chain::{Chain, Link};
     use triton_attest::handoff::{Record, RecordFrom, RecordTo, ReleaseTag, SuccessorEntry};
     use triton_attest::release::Measurements;
-    use triton_attest::{GuestPolicy, Verified, testing};
+    use triton_attest::{BindingDoc, GuestPolicy, RaTlsEvidence, Verified, testing};
 
     use super::*;
-    use crate::kbs::verify::tests::{GENESIS, LEAF, session};
+    use crate::kbs::verify::tests::{CA, GENESIS, LEAF, NONCE, evidence_of, session};
 
     const NOW: u64 = 1_800_000_000;
     const V1: &str = "kbs-v0.1.0";
@@ -343,7 +385,7 @@ pub(super) mod tests {
 
     /// A network that serves one session and the given releases, and records every read.
     pub(crate) struct Fake {
-        session: Session,
+        pub(crate) session: Session,
         pub(crate) releases: BTreeMap<String, Loaded>,
         /// The body of the trust document. None: the read fails.
         document: RefCell<Option<Vec<u8>>>,
@@ -371,7 +413,12 @@ pub(super) mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<String> {
+        /// Serves `signed` as the trust document.
+        pub(crate) fn serve(&self, signed: &trust::Signed) {
+            *self.document.borrow_mut() = Some(trust::tests::body(signed));
+        }
+
+        pub(crate) fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
         }
     }
@@ -447,7 +494,6 @@ pub(super) mod tests {
             url: None,
             releases: Vec::new(),
             measurements: None,
-            min_tcb: None,
         }
     }
 
@@ -618,8 +664,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_signed_pin_of_another_genesis_stops_the_run() {
         let dir = tempfile::tempdir().unwrap();
-        let mut signed = trust::tests::signed(1);
-        signed.genesis.insert("a".into(), OTHER.into());
+        let signed = trust::tests::signed(1, "a", OTHER);
         let (ground, net) = with_trust(dir.path(), &signed);
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(
@@ -652,8 +697,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn the_pin_of_another_series_never_stands_in() {
         let dir = tempfile::tempdir().unwrap();
-        let mut signed = trust::tests::signed(1);
-        signed.genesis.insert("b".into(), fixture_genesis());
+        let signed = trust::tests::signed(1, "b", &fixture_genesis());
         let (ground, net) = with_trust(dir.path(), &signed);
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(
@@ -665,7 +709,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_series_without_a_signed_pin_stores_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1));
+        let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1, "b", OTHER));
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -774,10 +818,9 @@ pub(super) mod tests {
 
     /// A test-only approval key, and the descriptor that requires it after the pipeline.
     pub(crate) fn approval() -> (p384::ecdsa::SigningKey, Descriptor) {
-        use base64::Engine as _;
         let key = p384::ecdsa::SigningKey::from_slice(&[7; 48]).unwrap();
         let der = key.verifying_key().to_public_key_der().unwrap();
-        let public = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(der.as_bytes());
+        let public = URL_SAFE_NO_PAD.encode(der.as_bytes());
         (
             key,
             authority::descriptor_with(Some(("test-only:v1", &public))),
@@ -804,21 +847,50 @@ pub(super) mod tests {
 
     /// `count` handoffs, each to the next [`successor`].
     fn upgraded_times(count: u8) -> Upgraded {
+        history(count, |_| None)
+    }
+
+    /// One report of a series. The number is the generation of the record that carries it.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum At {
+        Genesis,
+        Sender(u8),
+        Receiver(u8),
+        Leaf,
+        Evidence,
+    }
+
+    /// A TCB below the minimum [`testing::TCB`].
+    pub(crate) const LOW: Tcb = Tcb {
+        snp: testing::TCB.snp - 1,
+        ..testing::TCB
+    };
+
+    /// The key of the genesis CA of [`history`].
+    fn ca_key() -> p384::ecdsa::SigningKey {
+        p384::ecdsa::SigningKey::from_slice(&[5; 48]).unwrap()
+    }
+
+    /// [`upgraded_times`], where `launch` gives the launch TCB of each report.
+    fn history(count: u8, launch: impl Fn(At) -> Option<Tcb>) -> Upgraded {
         let (key, descriptor) = approval();
         let authority = hex::encode(descriptor.hash().unwrap());
         let mut doc = GenesisRecord::from_json(GENESIS).unwrap().doc;
         doc.handoff_authority = authority.clone();
+        let ca = ca_key().verifying_key().to_public_key_der().unwrap();
+        doc.ca_pub = URL_SAFE_NO_PAD.encode(ca.as_bytes());
         let genesis_hash = doc.hash().unwrap();
-        let report = |report_data, byte| {
+        let report = |at, report_data, byte| {
             testing::signed_report(&testing::ReportFields {
                 report_data,
                 measurement: [byte; 48],
+                launch_tcb: launch(at),
                 ..Default::default()
             })
         };
         let record = GenesisRecord {
             doc: doc.clone(),
-            report: report(genesis_hash, 0x11),
+            report: report(At::Genesis, genesis_hash, 0x11),
             vcek: Some(testing::VCEK_DER.to_vec()),
         };
         let chip = testing::chip_id();
@@ -858,12 +930,20 @@ pub(super) mod tests {
                 v: 1,
             };
             chain.records.push(Link {
-                accept_report: report(handoff.accept_report_data().unwrap(), to.1),
+                accept_report: report(
+                    At::Receiver(i + 1),
+                    handoff.accept_report_data().unwrap(),
+                    to.1,
+                ),
                 accept_vcek: testing::VCEK_DER.to_vec(),
                 approval: signature.normalize_s().to_bytes().to_vec(),
                 entry: entry.canonical_json().unwrap(),
                 record: handoff.canonical_json().unwrap(),
-                report: report(handoff.grant_report_data().unwrap(), from.1),
+                report: report(
+                    At::Sender(i + 1),
+                    handoff.grant_report_data().unwrap(),
+                    from.1,
+                ),
                 vcek: testing::VCEK_DER.to_vec(),
             });
             (from, head) = (to, handoff.hash().unwrap());
@@ -886,6 +966,337 @@ pub(super) mod tests {
         }
     }
 
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        // DER takes the shortest form of a length only.
+        let [high, low] = u16::try_from(body.len()).unwrap().to_be_bytes();
+        let len = match (high, low) {
+            (0, 0..=127) => vec![low],
+            (0, _) => vec![0x81, low],
+            _ => vec![0x82, high, low],
+        };
+        [&[tag], &len[..], body].concat()
+    }
+
+    /// `cert` signed again by [`ca_key`], with `spki` as its key or `cmw` as its evidence.
+    fn reissue(cert: &[u8], spki: Option<&[u8]>, cmw: Option<&str>) -> Vec<u8> {
+        use x509_cert::der::{Decode as _, Encode as _};
+        let cert = x509_cert::Certificate::from_der(cert).unwrap();
+        let tbs = cert.tbs_certificate();
+        let mut extensions = Vec::new();
+        for ext in tbs.extensions().into_iter().flatten() {
+            let evidence = ext.extn_id == triton_attest::ratls::OID_CMW;
+            extensions.extend(match cmw.filter(|_| evidence) {
+                Some(cmw) => {
+                    let value = tlv(0x04, &tlv(0x0c, cmw.as_bytes()));
+                    tlv(0x30, &[ext.extn_id.to_der().unwrap(), value].concat())
+                }
+                None => ext.to_der().unwrap(),
+            });
+        }
+        let algorithm = tbs.signature().to_der().unwrap();
+        let key = tbs.subject_public_key_info().to_der().unwrap();
+        let fields = [
+            vec![0xa0, 3, 2, 1, 2],
+            tbs.serial_number().to_der().unwrap(),
+            algorithm.clone(),
+            tbs.issuer().to_der().unwrap(),
+            tbs.validity().to_der().unwrap(),
+            tbs.subject().to_der().unwrap(),
+            spki.map_or(key, <[u8]>::to_vec),
+            tlv(0xa3, &tlv(0x30, &extensions)),
+        ];
+        let tbs = tlv(0x30, &fields.concat());
+        let signature: p384::ecdsa::Signature = ca_key().sign(&tbs);
+        let bits = tlv(0x03, &[&[0], signature.to_der().as_bytes()].concat());
+        tlv(0x30, &[tbs, algorithm, bits].concat())
+    }
+
+    /// A live KBS after `count` upgrades.
+    pub(crate) struct LiveKbs {
+        pub net: Fake,
+        pub genesis: String,
+        /// The chain head of each generation, from 0.
+        pub heads: Vec<String>,
+    }
+
+    impl LiveKbs {
+        /// `launch` gives the launch TCB of each report. None is the minimum.
+        pub fn new(count: u8, launch: impl Fn(At) -> Option<Tcb>) -> Self {
+            let u = history(count, &launch);
+            let mut session = u.session;
+            let chain = Chain::from_json(&session.handoffs).unwrap();
+            let mut heads = vec![hex::encode(chain.genesis)];
+            for link in &chain.records {
+                heads.push(hex::encode(link.record().unwrap().hash().unwrap()));
+            }
+            let mut releases = vec![(V1.to_owned(), 0x11)];
+            releases.extend((0..count).map(successor));
+            let (release, byte) = releases.last().unwrap().clone();
+
+            let old = RaTlsEvidence::from_certificate(LEAF).unwrap();
+            let mut binding = BindingDoc::from_canonical_json(&old.binding).unwrap();
+            binding.ca_pub = u.record.doc.ca_pub.clone();
+            binding.chain_head = heads.last().unwrap().clone();
+            binding.generation = u64::from(count);
+            binding.grants = u64::from(count);
+            binding.handoff_authority = u.record.doc.handoff_authority.clone();
+            binding.release = release;
+            let fields = |at, report_data| testing::ReportFields {
+                report_data,
+                measurement: [byte; 48],
+                launch_tcb: launch(at),
+                ..Default::default()
+            };
+            let evidence = RaTlsEvidence {
+                report: testing::signed_report(&fields(At::Leaf, binding.report_data().unwrap())),
+                binding: binding.canonical_json().unwrap(),
+                ..old
+            };
+            let ca = ca_key().verifying_key().to_public_key_der().unwrap();
+            session.chain = vec![reissue(CA, Some(ca.as_bytes()), None)];
+            session.leaves = vec![reissue(LEAF, None, Some(&evidence.to_cmw_json()))];
+            session.evidence = evidence_of(&binding, NONCE, fields(At::Evidence, [0; 64]));
+            let served: Vec<_> = releases.iter().map(|(t, b)| (t.as_str(), *b)).collect();
+            Self {
+                net: Fake::with(session, &served),
+                genesis: heads[0].clone(),
+                heads,
+            }
+        }
+
+        /// A signed part that pins this series, with a checkpoint at `generation`.
+        pub fn signed(&self, generation: Option<usize>) -> trust::Signed {
+            let mut signed = trust::tests::signed(1, "a", &self.genesis);
+            signed.a().checkpoint = generation.map(|n| self.checkpoint(n));
+            signed
+        }
+
+        pub fn checkpoint(&self, generation: usize) -> trust::Checkpoint {
+            trust::Checkpoint {
+                chain_head: self.heads[generation].clone(),
+                generation: generation as u64,
+            }
+        }
+
+        /// Runs `triton kbs verify` under `signed`.
+        async fn verify(
+            &self,
+            signed: &trust::Signed,
+            args: &TrustArgs,
+            edit: impl FnOnce(&mut Ground),
+        ) -> anyhow::Result<Checked> {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ground = live_ground(dir.path());
+            edit(&mut ground);
+            self.net.serve(signed);
+            run(args, &self.net, &ground, &mut |_| {}).await
+        }
+
+        async fn accepts(&self, signed: &trust::Signed) -> Checked {
+            self.verify(signed, &series_a(), |_| {}).await.unwrap()
+        }
+
+        async fn refuses(&self, signed: &trust::Signed, want: &str) {
+            let err = self.verify(signed, &series_a(), |_| {}).await.unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{want}: {err:#}");
+        }
+    }
+
+    /// [`ground`] of a build that knows the authority of [`LiveKbs`].
+    pub(crate) fn live_ground(dir: &Path) -> Ground {
+        Ground {
+            authorities: known_with_approval(),
+            ..ground(dir)
+        }
+    }
+
+    const BELOW: &str = "is below the minimum";
+
+    #[tokio::test]
+    async fn without_a_checkpoint_the_minimum_holds_for_the_whole_history() {
+        let kbs = LiveKbs::new(2, |_| None);
+        let checked = kbs.accepts(&kbs.signed(None)).await;
+        assert_eq!(checked.generation, 2);
+        assert!(checked.checkpoint.is_none() && checked.history.is_empty());
+        for low in [
+            At::Genesis,
+            At::Sender(1),
+            At::Receiver(1),
+            At::Sender(2),
+            At::Receiver(2),
+            At::Leaf,
+            At::Evidence,
+        ] {
+            let kbs = LiveKbs::new(2, |at| (at == low).then_some(LOW));
+            kbs.refuses(&kbs.signed(None), BELOW).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_covers_the_reports_up_to_it_and_no_later_one() {
+        // Every report is at the minimum, except one. The checkpoint is at generation 2 of 3.
+        let covered = [
+            At::Genesis,
+            At::Sender(1),
+            At::Receiver(1),
+            At::Sender(2),
+            At::Receiver(2),
+        ];
+        for (i, low) in covered.into_iter().enumerate() {
+            let kbs = LiveKbs::new(3, |at| (at == low).then_some(LOW));
+            let checked = kbs.accepts(&kbs.signed(Some(2))).await;
+            let below: Vec<_> = checked.history.iter().map(|p| p.below_minimum).collect();
+            assert_eq!(below, [0, 1, 2, 3, 4].map(|n| n == i), "{low:?}");
+        }
+        // The VM of generation 2 makes a new report when it hands over, after the checkpoint.
+        for low in [At::Sender(3), At::Receiver(3), At::Leaf, At::Evidence] {
+            let kbs = LiveKbs::new(3, |at| (at == low).then_some(LOW));
+            kbs.refuses(&kbs.signed(Some(2)), BELOW).await;
+        }
+        // The live VM meets the minimum under a checkpoint at its own generation too.
+        for low in [At::Leaf, At::Evidence] {
+            for n in [0, 3] {
+                let kbs = LiveKbs::new(n, |at| (at == low).then_some(LOW));
+                kbs.refuses(&kbs.signed(Some(n.into())), BELOW).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_verification_shows_the_reports_that_the_checkpoint_excuses() {
+        let kbs = LiveKbs::new(2, |at| {
+            [At::Genesis, At::Sender(2)].contains(&at).then_some(LOW)
+        });
+        let checked = kbs.accepts(&kbs.signed(Some(2))).await;
+        let seen: Vec<_> = checked
+            .history
+            .iter()
+            .map(|p| (p.generation, p.role, p.release.as_str(), p.below_minimum))
+            .collect();
+        let want = [
+            (0, "genesis", V1, true),
+            (0, "sender", V1, false),
+            (1, "receiver", V2, false),
+            (1, "sender", V2, true),
+            (2, "receiver", "kbs-v0.2.1", false),
+        ];
+        assert_eq!(seen, want);
+        let text = verify::render(&checked);
+        let head = &kbs.heads[2];
+        assert!(text.contains(&format!("checkpoint   generation 2 chain head {head}: ")));
+        let shown: Vec<_> = text.lines().filter(|l| l.starts_with("excused")).collect();
+        let (low, min) = (LOW, testing::TCB);
+        assert_eq!(
+            shown,
+            [
+                format!(
+                    "excused      generation 0 as genesis: {V1} on Milan tcb {low}, BELOW the \
+                     minimum {min}"
+                ),
+                format!(
+                    "excused      generation 1 as sender: {V2} on Milan tcb {low}, BELOW the \
+                     minimum {min}"
+                ),
+            ]
+        );
+        let json = serde_json::to_value(&checked).unwrap();
+        assert_eq!(json["checkpoint"]["generation"], 2);
+        assert_eq!(json["history"][0]["below_minimum"], true);
+    }
+
+    #[tokio::test]
+    async fn the_chain_must_hold_the_checkpoint() {
+        let kbs = LiveKbs::new(2, |_| None);
+        // Another history at that generation: a fork before the checkpoint.
+        let mut signed = kbs.signed(Some(1));
+        signed.a().checkpoint.as_mut().unwrap().chain_head = OTHER.into();
+        kbs.refuses(&signed, "this KBS has another history").await;
+        // A record of the chain at another generation.
+        signed.a().checkpoint.as_mut().unwrap().chain_head = kbs.heads[2].clone();
+        kbs.refuses(&signed, "this KBS has another history").await;
+        // A KBS that is behind the checkpoint.
+        let mut signed = kbs.signed(Some(2));
+        signed.a().checkpoint.as_mut().unwrap().generation = 3;
+        kbs.refuses(&signed, "ends at generation 2").await;
+        // The checkpoint of another series covers nothing here.
+        let low = LiveKbs::new(1, |at| (at == At::Genesis).then_some(LOW));
+        let mut signed = low.signed(None);
+        let mut other = trust::tests::block(&low.genesis);
+        other.checkpoint = Some(low.checkpoint(1));
+        signed.series.insert("b".into(), other);
+        low.refuses(&signed, BELOW).await;
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_excuses_the_history_from_nothing_else() {
+        type Edit = fn(&mut Link);
+        let edits: [(&str, Edit); 4] = [
+            ("approval signature", |l| l.approval[95] ^= 1),
+            ("record 0", |l| l.report[0x2a0] ^= 1),
+            ("record 0", |l| l.accept_report[0x90] ^= 1),
+            ("record 0", |l| l.accept_vcek = Vec::new()),
+        ];
+        for (want, edit) in edits {
+            let mut kbs = LiveKbs::new(2, |_| None);
+            let mut chain = Chain::from_json(&kbs.net.session.handoffs).unwrap();
+            edit(&mut chain.records[0]);
+            kbs.net.session.handoffs = chain.to_json().unwrap();
+            kbs.refuses(&kbs.signed(Some(2)), want).await;
+        }
+        // The signed release files of a covered successor still count.
+        let mut kbs = LiveKbs::new(2, |_| None);
+        kbs.net.releases.insert(V2.into(), loaded(0x77));
+        kbs.refuses(&kbs.signed(Some(2)), "the MEASUREMENT of the release")
+            .await;
+        kbs.net.releases.remove(V2);
+        kbs.refuses(&kbs.signed(Some(2)), "404 Not Found").await;
+    }
+
+    #[tokio::test]
+    async fn a_raised_minimum_from_any_source_does_not_end_a_series_with_a_checkpoint() {
+        let old = |at: At| (at == At::Genesis || at == At::Receiver(1)).then_some(LOW);
+        let kbs = LiveKbs::new(1, old);
+        let low_floor = |g: &mut Ground| g.floor = |_| LOW;
+        let min = trust::Min {
+            bl: 0,
+            fmc: None,
+            snp: testing::TCB.snp,
+            tee: 0,
+            ucode: 0,
+        };
+        for checkpoint in [None, Some(1)] {
+            let plain = kbs.signed(checkpoint);
+            let mut raised = plain.clone();
+            raised.min_tcb.insert("milan".into(), min);
+            // The history meets the old floor, with or without a checkpoint.
+            let before = kbs.verify(&plain, &series_a(), low_floor).await.unwrap();
+            assert_eq!(before.excused().count(), 0);
+            // Then the signed minimum or the compiled floor goes up.
+            let runs = [
+                kbs.verify(&raised, &series_a(), low_floor).await,
+                kbs.verify(&plain, &series_a(), |_| {}).await,
+            ];
+            for run in runs {
+                match checkpoint {
+                    Some(_) => assert_eq!(run.unwrap().excused().count(), 2),
+                    None => {
+                        let err = format!("{:#}", run.unwrap_err());
+                        assert!(err.contains(BELOW), "{err}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_document_covers_no_more_history_than_the_new_one() {
+        let kbs = LiveKbs::new(2, |at| (at == At::Receiver(2)).then_some(LOW));
+        kbs.accepts(&kbs.signed(Some(2))).await;
+        for replayed in [None, Some(0), Some(1)] {
+            kbs.refuses(&kbs.signed(replayed), BELOW).await;
+        }
+    }
+
     /// Walks the chain of `u` with the releases in `releases` and the descriptors in `known`.
     fn walk_upgraded(
         u: &Upgraded,
@@ -896,7 +1307,7 @@ pub(super) mod tests {
             releases,
             signed: &[],
             floor: |_| testing::TCB,
-            raise: Default::default(),
+            checkpoint: None,
         };
         let roots = testing::roots();
         verify::walk(
@@ -907,6 +1318,7 @@ pub(super) mod tests {
             &policy,
             &roots,
         )
+        .map(|(end, _)| end)
     }
 
     /// The descriptors that a build knows when its list of earlier ones holds [`approval`]'s.
@@ -1091,9 +1503,7 @@ pub(super) mod tests {
     }
 
     fn signed_pin(seq: u64) -> trust::Signed {
-        let mut signed = trust::tests::signed(seq);
-        signed.genesis.insert("a".into(), fixture_genesis());
-        signed
+        trust::tests::signed(seq, "a", &fixture_genesis())
     }
 
     #[tokio::test]
@@ -1191,7 +1601,7 @@ pub(super) mod tests {
         run_fixture(&series_a(), &net, &ground).await.unwrap();
         // A newer document without the minimum of an older one no longer applies it.
         let mut strict = signed_pin(3);
-        strict.min_generation.insert("a".into(), 1);
+        strict.a().min_generation = 1;
         *net.document.borrow_mut() = Some(trust::tests::body(&strict));
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(
@@ -1244,7 +1654,7 @@ pub(super) mod tests {
             assert!(no_state(&ground), "{want}");
         };
         fails(
-            |s| _ = s.min_generation.insert("a".into(), 1),
+            |s| s.a().min_generation = 1,
             "the KBS of series a is at generation 0, below the minimum generation 1 of the trust document",
         )
         .await;
@@ -1264,8 +1674,9 @@ pub(super) mod tests {
         .await;
         // Values at or below what the KBS presents, and values for others, change nothing.
         let mut signed = signed_pin(1);
-        signed.min_generation.insert("a".into(), 0);
-        signed.min_generation.insert("b".into(), 9);
+        let mut other = trust::tests::block(OTHER);
+        other.min_generation = 9;
+        signed.series.insert("b".into(), other);
         let low = trust::Min {
             bl: 0,
             fmc: None,
@@ -1282,10 +1693,7 @@ pub(super) mod tests {
     async fn a_signed_hash_of_the_genesis_release_files_binds_the_release() {
         // The fixture release kbs-v0.1.0 has the SHA256SUMS hash 11..11.
         let dir = tempfile::tempdir().unwrap();
-        let mut signed = signed_pin(1);
-        signed
-            .genesis_release_sums
-            .insert("a".into(), "11".repeat(32));
+        let signed = signed_pin(1);
         let (ground, net) = with_trust(dir.path(), &signed);
         let checked = run_fixture(&series_a(), &net, &ground).await.unwrap();
         assert_eq!(checked.pin, "matched");
@@ -1313,10 +1721,9 @@ pub(super) mod tests {
         // A hash for another series changes nothing for this one.
         let dir = tempfile::tempdir().unwrap();
         let mut signed = signed_pin(1);
-        signed.genesis.insert("b".into(), OTHER.into());
-        signed
-            .genesis_release_sums
-            .insert("b".into(), "44".repeat(32));
+        let mut other = trust::tests::block(OTHER);
+        other.genesis_release_sums = "44".repeat(32);
+        signed.series.insert("b".into(), other);
         let (ground, net) = with_trust(dir.path(), &signed);
         run_fixture(&series_a(), &net, &ground).await.unwrap();
     }
@@ -1324,7 +1731,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_series_without_a_signed_pin_cannot_be_verified() {
         let dir = tempfile::tempdir().unwrap();
-        let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1));
+        let (ground, net) = with_trust(dir.path(), &trust::tests::signed(1, "b", OTHER));
         let err = run_fixture(&series_a(), &net, &ground).await.unwrap_err();
         assert!(
             err.to_string().starts_with(&format!(

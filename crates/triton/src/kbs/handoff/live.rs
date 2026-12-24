@@ -121,9 +121,9 @@ impl LiveNet {
             .await
             .unwrap();
         let record = GenesisRecord::from_json(&session.genesis).unwrap();
-        let mut signed = trust::tests::signed(1);
         let hash = hex::encode(record.hash().unwrap());
-        signed.genesis.insert("a".into(), hash);
+        let mut signed = trust::tests::signed(1, "a", &hash);
+        signed.a().genesis_release_sums = "00".repeat(32);
         self.document.replace(trust::tests::body(&signed));
     }
 }

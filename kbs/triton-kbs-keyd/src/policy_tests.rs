@@ -25,7 +25,7 @@ fn claims(generation: &str, product: Product) -> Value {
         "eat_profile": "tag:github.com,2023:veraison/ear",
         "iat": 1_700_000_000,
         "exp": 1_700_000_300,
-        "ear.verifier-id": {"build": "attestation-service 0.23.0", "developer": "https://confidentialcontainers.org"},
+        "ear_verifier_id": {"build": "attestation-service 0.23.0", "developer": "https://confidentialcontainers.org"},
         "submods": {
             "cpu0": {
                 "ear_status": "contraindicated",
@@ -50,6 +50,8 @@ fn claims(generation: &str, product: Product) -> Value {
                         "launch_tcb_tee": f.tee,
                         "launch_tcb_snp": f.snp,
                         "launch_tcb_microcode": f.microcode,
+                        "cpuid_fam_id": if product == Product::Turin { 0x1a } else { 0x19 },
+                        "cpuid_mod_id": if product == Product::Turin { 0x02 } else { 0x11 },
                         "platform_tsme_enabled": false,
                         "platform_smt_enabled": true,
                         "measurement": measurement(),
@@ -119,6 +121,32 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
         snp(&mut c)["measurement"] = launch.clone();
         assert!(allow(&c, &[OWNER, "registry", "auth"]));
     }
+}
+
+/// A token of the patched Trustee, with the values that its report lacks to pass the policy.
+#[test]
+fn the_policy_accepts_the_claims_of_a_real_token() {
+    use base64::Engine as _;
+    let jwt = include_str!("../../../crates/triton-attest/tests/data/trustee-snp-token.jwt");
+    let payload = jwt.split('.').nth(1).unwrap();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    let mut c: Value = serde_json::from_slice(&raw).unwrap();
+    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = json!(OWNER);
+    let good = genoa();
+    for claim in ["chip_id", "measurement"] {
+        snp(&mut c)[claim] = snp(&mut good.clone())[claim].clone();
+    }
+    assert!(!allow(&c, &[OWNER, "registry", "auth"]), "old firmware");
+    for kind in ["reported", "launch"] {
+        for part in ["bootloader", "tee", "snp", "microcode"] {
+            let claim = format!("{kind}_tcb_{part}");
+            snp(&mut c)[&claim] = snp(&mut good.clone())[&claim].clone();
+        }
+    }
+    assert_eq!(snp(&mut c)["cpuid_mod_id"], 0xa0);
+    assert!(allow(&c, &[OWNER, "registry", "auth"]));
 }
 
 #[test]

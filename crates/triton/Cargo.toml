@@ -21,14 +21,14 @@ shreds = [
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
-# Trustee v0.22.0 signs EAR tokens with ear 0.5.0; 0.6 renamed the claims.
-ear = "=0.5.0"
+# Trustee v0.23.0 signs EAR tokens with ear 0.6.0. Another version can name the claims differently.
+ear = { version = "=0.6.0", default-features = false }
 flate2 = "1"
 getrandom = "0.3"
 hex = "0.4"
 hmac = "0.12"
 humantime = "2"
-jsonwebtoken = { version = "10", default-features = false }
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 # The OS credential store: Keychain, Windows Credential Manager, or Secret Service in pure Rust.
 keyring = "4"
 keyring-core = "1"
