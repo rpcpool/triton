@@ -847,7 +847,7 @@ pub(super) mod tests {
 
     /// `count` handoffs, each to the next [`successor`].
     fn upgraded_times(count: u8) -> Upgraded {
-        history(count, |_| None)
+        history("a", count, |_| None)
     }
 
     /// One report of a series. The number is the generation of the record that carries it.
@@ -871,11 +871,12 @@ pub(super) mod tests {
         p384::ecdsa::SigningKey::from_slice(&[5; 48]).unwrap()
     }
 
-    /// [`upgraded_times`], where `launch` gives the launch TCB of each report.
-    fn history(count: u8, launch: impl Fn(At) -> Option<Tcb>) -> Upgraded {
+    /// [`upgraded_times`] of `series`, where `launch` gives the launch TCB of each report.
+    fn history(series: &str, count: u8, launch: impl Fn(At) -> Option<Tcb>) -> Upgraded {
         let (key, descriptor) = approval();
         let authority = hex::encode(descriptor.hash().unwrap());
         let mut doc = GenesisRecord::from_json(GENESIS).unwrap().doc;
+        doc.series = series.to_owned();
         doc.handoff_authority = authority.clone();
         let ca = ca_key().verifying_key().to_public_key_der().unwrap();
         doc.ca_pub = URL_SAFE_NO_PAD.encode(ca.as_bytes());
@@ -1022,7 +1023,12 @@ pub(super) mod tests {
     impl LiveKbs {
         /// `launch` gives the launch TCB of each report. None is the minimum.
         pub fn new(count: u8, launch: impl Fn(At) -> Option<Tcb>) -> Self {
-            let u = history(count, &launch);
+            Self::of("a", count, launch)
+        }
+
+        /// [`Self::new`] for the series `label`, which has one letter as in the fixture leaf.
+        pub fn of(label: &str, count: u8, launch: impl Fn(At) -> Option<Tcb>) -> Self {
+            let u = history(label, count, &launch);
             let mut session = u.session;
             let chain = Chain::from_json(&session.handoffs).unwrap();
             let mut heads = vec![hex::encode(chain.genesis)];
@@ -1054,7 +1060,13 @@ pub(super) mod tests {
             };
             let ca = ca_key().verifying_key().to_public_key_der().unwrap();
             session.chain = vec![reissue(CA, Some(ca.as_bytes()), None)];
-            session.leaves = vec![reissue(LEAF, None, Some(&evidence.to_cmw_json()))];
+            let mut leaf = LEAF.to_vec();
+            for at in 0..leaf.len() - 6 {
+                if leaf[at..].starts_with(b"kbs-a.") {
+                    leaf[at + 4] = label.as_bytes()[0];
+                }
+            }
+            session.leaves = vec![reissue(&leaf, None, Some(&evidence.to_cmw_json()))];
             session.evidence = evidence_of(&binding, NONCE, fields(At::Evidence, [0; 64]));
             let served: Vec<_> = releases.iter().map(|(t, b)| (t.as_str(), *b)).collect();
             Self {

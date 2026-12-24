@@ -35,8 +35,9 @@ pub struct BuildArgs {
     /// bl, tee, snp, ucode and fmc on Turin, and one table `series.<label>` for each series with
     /// genesis, genesis_release_sums and min_generation. `series.<label>.checkpoint` is optional,
     /// with generation and chain_head. The TCB minimum does not apply to the past reports up to
-    /// it. For a new or moved checkpoint, and when min_tcb rises, the command verifies the live
-    /// KBS and lists them.
+    /// it, and the command lists them. When min_tcb rises, the live KBS of every series must
+    /// verify under the new document. Otherwise that holds for each new or changed series block.
+    /// If one fails, the command writes no file.
     #[arg(long, verbatim_doc_comment)]
     input: PathBuf,
     /// The trust document that is live now. The new one must keep everything it holds. Without
@@ -198,8 +199,8 @@ fn summary(signed: &Signed, canonical: &[u8]) -> String {
     text
 }
 
-/// Verifies the live KBS of `series` under the unsigned document `next`, which excuses more than
-/// `previous` does. Returns the history that the key holder signs off with it.
+/// Verifies the live KBS of `series` under the unsigned document `next`. Returns the history that
+/// its checkpoint signs off, or the result of the check when it has none.
 async fn sign_off(
     series: &str,
     next: &Signed,
@@ -217,6 +218,13 @@ async fn sign_off(
         kbs::check_contains(&chain, old).context("--previous")?;
     }
     let checked = &live.checked;
+    if checked.checkpoint.is_none() {
+        return Ok(format!(
+            "\nLIVE CHECK of series {series}, without a checkpoint: {} at generation {}. Its whole \
+             history meets the minimum.\n\n",
+            checked.evidence_release, checked.generation
+        ));
+    }
     let below = checked.excused().count();
     let mut text = format!(
         "\nHISTORY of series {series} that this checkpoint signs off: {} reports, {below} below the \
@@ -249,28 +257,35 @@ async fn build(a: &BuildArgs, now: u64, net: &impl Net, ground: &Ground) -> anyh
         // [`trust::check_successor`] refuses a lower minimum, so a different one is higher.
         let raised = signed.min_tcb != previous.min_tcb;
         for (series, block) in &signed.series {
-            if block.checkpoint.is_none() {
+            let old = previous.series.get(series);
+            if !raised && old == Some(block) {
+                history += &format!(
+                    "Series {series} is the one of --previous, and no minimum rises. The live KBS \
+                     was not read.\n"
+                );
                 continue;
             }
-            let old = previous.series.get(series);
-            let unchanged = old.is_some_and(|old| old.checkpoint == block.checkpoint);
-            history += &if unchanged && !raised {
-                format!(
-                    "The checkpoint of series {series} is the one of --previous. The live KBS was \
-                     not read.\n"
-                )
-            } else {
-                let why = if unchanged {
+            let old = old.and_then(|old| old.checkpoint.as_ref());
+            let why = match &block.checkpoint {
+                Some(_) if raised => {
                     "this document raises min_tcb, so the checkpoint can excuse more reports"
-                } else {
-                    "the checkpoint is new or moved"
-                };
-                sign_off(series, &signed, &previous, &key, net, ground)
-                    .await
-                    .with_context(|| {
-                        format!("series {series}: {why}, and the live KBS must verify first")
-                    })?
+                }
+                None if raised => "this document raises min_tcb for the whole history",
+                Some(new) if old != Some(new) => "the checkpoint is new or moved",
+                _ => "its block is new or changed",
             };
+            let advice = match block.checkpoint {
+                Some(_) => String::new(),
+                None => format!(
+                    ". If only its past reports are below the minimum, add \
+                     [series.{series}.checkpoint] for it"
+                ),
+            };
+            history += &sign_off(series, &signed, &previous, &key, net, ground)
+                .await
+                .with_context(|| {
+                    format!("series {series}: {why}, and the live KBS must verify first{advice}")
+                })?;
         }
     } else {
         ensure!(
@@ -516,7 +531,7 @@ fmc = 1
 
         async fn build_on(
             &self,
-            net: &Fake,
+            net: &impl Net,
             input: &str,
             previous: Option<&str>,
         ) -> anyhow::Result<String> {
@@ -702,7 +717,9 @@ fmc = 1
         let same = input(&kbs, 2, Some((1, &kbs.heads[1])));
         let text = bench.build(&same, Some("live.json")).await.unwrap();
         assert!(
-            text.contains("checkpoint of series a is the one of --previous. The live KBS was not"),
+            text.contains(
+                "Series a is the one of --previous, and no minimum rises. The live KBS was not"
+            ),
             "{text}"
         );
         assert!(bench.wrote());
@@ -808,6 +825,216 @@ fmc = 1
             let kbs = LiveKbs::new(3, |at| (at == low).then_some(LOW));
             let next = input(&kbs, 2, Some((2, &kbs.heads[2])));
             refused(&kbs, Some(&kbs.signed(None)), next, "below the minimum").await;
+        }
+    }
+
+    /// Series a and series b, each at its own address.
+    struct Two {
+        a: LiveKbs,
+        b: LiveKbs,
+    }
+
+    impl Net for Two {
+        async fn trust_document(&self, _: &str) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("the tool reads no published document")
+        }
+
+        async fn session(&self, url: &str) -> anyhow::Result<kbs::Session> {
+            match url {
+                "https://kbs-a.ontriton.io" => self.a.net.session(url).await,
+                "https://kbs-b.ontriton.io" => self.b.net.session(url).await,
+                _ => anyhow::bail!("no KBS at {url}"),
+            }
+        }
+
+        async fn release(&self, tag: &str) -> anyhow::Result<release::Loaded> {
+            // Both series run the same releases, and series b ran the most.
+            self.b.net.release(tag).await
+        }
+
+        async fn kds_vcek(&self, report: &[u8]) -> anyhow::Result<Vec<u8>> {
+            self.a.net.kds_vcek(report).await
+        }
+    }
+
+    impl Two {
+        /// The input that pins both series, with a checkpoint for each number.
+        fn input(&self, seq: u64, a: Option<usize>, b: Option<usize>) -> String {
+            let block = |kbs: &LiveKbs, n: Option<usize>| {
+                input(kbs, seq, n.map(|n| (n, kbs.heads[n].as_str())))
+            };
+            let b = block(&self.b, b).replace("series.a", "series.b");
+            let b = b.split_once("[series.b]").unwrap().1;
+            format!("{}[series.b]{b}", block(&self.a, a))
+        }
+
+        /// The live document with both series and the Milan minimum [`LOW`].
+        fn signed(&self, a: Option<usize>, b: Option<usize>) -> Signed {
+            let mut signed = self.a.signed(a);
+            signed
+                .series
+                .insert("b".into(), self.b.signed(b).series["a"].clone());
+            signed.min_tcb.insert("milan".into(), milan(LOW));
+            signed
+        }
+    }
+
+    fn milan(tcb: triton_attest::Tcb) -> trust::Min {
+        trust::Min {
+            bl: tcb.bootloader,
+            fmc: None,
+            snp: tcb.snp,
+            tee: tcb.tee,
+            ucode: tcb.microcode,
+        }
+    }
+
+    /// The input lines of a Milan minimum.
+    fn milan_input(tcb: triton_attest::Tcb) -> String {
+        let min = milan(tcb);
+        format!(
+            "[min_tcb.milan]\nbl = {}\ntee = {}\nsnp = {}\nucode = {}\n",
+            min.bl, min.tee, min.snp, min.ucode
+        )
+    }
+
+    /// Builds against a compiled floor of [`LOW`], so the signed minimum alone decides.
+    async fn build_low(bench: &Bench, net: &impl Net, input: &str) -> Result<String, String> {
+        std::fs::write(bench.path("in.toml"), input).unwrap();
+        let args = BuildArgs {
+            input: bench.path("in.toml"),
+            previous: Some(bench.path("live.json")),
+            public_key: Some(bench.pem.clone()),
+            out: bench.dir.path().to_owned(),
+        };
+        let mut ground = live_ground(bench.dir.path());
+        ground.floor = |_| LOW;
+        let built = build(&args, NOW, net, &ground).await;
+        built.map_err(|e| format!("{e:#}"))
+    }
+
+    /// A raise can end a series without a checkpoint, so its live KBS verifies first too.
+    #[tokio::test]
+    async fn a_raised_minimum_needs_every_series_to_verify() {
+        let high = triton_attest::testing::TCB;
+        let two = |b_genesis: Option<triton_attest::Tcb>| Two {
+            a: LiveKbs::new(1, |at| (at == At::Genesis).then_some(LOW)),
+            b: LiveKbs::of("b", 2, move |at| b_genesis.filter(|_| at == At::Genesis)),
+        };
+        // Series b alone fails: its genesis is below the new minimum, and no checkpoint covers it.
+        let net = two(Some(LOW));
+        let bench = Bench::new();
+        bench.live("live.json", &net.signed(Some(1), None));
+        let raised = net.input(2, Some(1), None) + &milan_input(high);
+        let err = build_low(&bench, &net, &raised).await.unwrap_err();
+        for want in [
+            "series b: this document raises min_tcb",
+            "add [series.b.checkpoint]",
+            "verify the genesis record",
+            "below the minimum",
+        ] {
+            assert!(err.contains(want), "{want}: {err}");
+        }
+        assert!(!bench.wrote());
+        // The checkpoint that the error asks for makes the same raise pass.
+        let covered = net.input(2, Some(1), Some(2)) + &milan_input(high);
+        let text = build_low(&bench, &net, &covered).await.unwrap();
+        assert!(text.contains("HISTORY of series a that"), "{text}");
+        assert!(text.contains("HISTORY of series b that"), "{text}");
+
+        // A series whose whole history meets the new minimum needs no checkpoint.
+        let net = two(None);
+        let bench = Bench::new();
+        bench.live("live.json", &net.signed(Some(1), None));
+        let raised = net.input(2, Some(1), None) + &milan_input(high);
+        let text = build_low(&bench, &net, &raised).await.unwrap();
+        assert!(
+            text.contains("LIVE CHECK of series b, without a checkpoint"),
+            "{text}"
+        );
+        // It must answer.
+        let bench = Bench::new();
+        bench.live("live.json", &net.signed(Some(1), None));
+        net.b.net.down.set(true);
+        let err = build_low(&bench, &net, &raised).await.unwrap_err();
+        assert!(
+            err.contains("series b: ") && err.contains("connection refused"),
+            "{err}"
+        );
+        assert!(!bench.wrote());
+        // The same minimum and the same blocks need no KBS.
+        net.a.net.down.set(true);
+        let same = net.input(2, Some(1), None) + &milan_input(LOW);
+        build_low(&bench, &net, &same).await.unwrap();
+    }
+
+    /// One series without a checkpoint: a genesis at SNP 7 and a minimum that goes to 8.
+    #[tokio::test]
+    async fn a_raise_above_the_genesis_of_a_series_without_a_checkpoint_writes_nothing() {
+        let kbs = LiveKbs::new(2, |at| (at == At::Genesis).then_some(LOW));
+        let high = triton_attest::testing::TCB;
+        assert_eq!((LOW.snp, high.snp), (7, 8));
+        let bench = Bench::new();
+        let mut previous = kbs.signed(None);
+        previous.min_tcb.insert("milan".into(), milan(LOW));
+        // The product had a lower minimum, or none.
+        for previous in [previous, kbs.signed(None)] {
+            bench.live("live.json", &previous);
+            let raised = input(&kbs, 2, None) + &milan_input(high);
+            let err = build_low(&bench, &kbs.net, &raised).await.unwrap_err();
+            assert!(err.contains("add [series.a.checkpoint]"), "{err}");
+            assert!(!bench.wrote());
+        }
+    }
+
+    /// Without a raise, a new or changed block verifies live and an unchanged one stays offline.
+    #[tokio::test]
+    async fn a_new_or_changed_block_verifies_live() {
+        let net = Two {
+            a: LiveKbs::new(1, |_| None),
+            b: LiveKbs::of("b", 1, |_| None),
+        };
+        net.a.net.down.set(true);
+        let mut only_a = net.signed(Some(1), None);
+        only_a.series.remove("b");
+        let min = milan_input(LOW);
+        let new = net.input(2, Some(1), None) + &min;
+        let generation = |n: u64| {
+            let (a, b) = new.split_once("[series.b]").unwrap();
+            let b = b.replace("min_generation = 0", &format!("min_generation = {n}"));
+            format!("{a}[series.b]{b}")
+        };
+        let both = net.signed(Some(1), None);
+        let cases = [
+            (&only_a, new.clone(), None),
+            (
+                &only_a,
+                new.replace(&net.b.genesis, &"07".repeat(64)),
+                Some("is not the pinned genesis"),
+            ),
+            (&both, generation(1), None),
+            (&both, generation(2), Some("below the minimum generation 2")),
+        ];
+        for (previous, input, refused) in cases {
+            let bench = Bench::new();
+            bench.live("live.json", previous);
+            let built = build_low(&bench, &net, &input).await;
+            match refused {
+                None => {
+                    let text = built.unwrap();
+                    assert!(text.contains("LIVE CHECK of series b"), "{text}");
+                    assert!(text.contains("Series a is the one of --previous"), "{text}");
+                }
+                Some(want) => {
+                    let err = built.unwrap_err();
+                    assert!(
+                        err.contains("series b: its block is new or changed"),
+                        "{err}"
+                    );
+                    assert!(err.contains(want), "{want}: {err}");
+                }
+            }
+            assert_eq!(bench.wrote(), refused.is_none());
         }
     }
 
