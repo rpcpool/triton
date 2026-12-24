@@ -95,13 +95,12 @@ impl Transit {
         struct Signature {
             signature: String,
         }
-        let endpoint = self
-            .address
-            .join(&format!("/v1/transit/sign/{key}/sha2-384"))?;
+        let endpoint = self.address.join(&format!("/v1/transit/sign/{key}"))?;
         let response = self
             .client
             .post(endpoint)
             .json(&serde_json::json!({
+                "hash_algorithm": "sha2-384",
                 "input": STANDARD.encode(message),
                 "key_version": version,
                 "marshaling_algorithm": "jws",
@@ -237,7 +236,7 @@ mod tests {
         let probe = Arc::clone(&hits);
         let app = axum::Router::new()
             .route(
-                "/v1/transit/sign/example-approval/sha2-384",
+                "/v1/transit/sign/example-approval",
                 axum::routing::post(|| async {
                     axum::response::Redirect::temporary("/redirected")
                 }),

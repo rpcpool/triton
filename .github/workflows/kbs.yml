@@ -13,6 +13,7 @@ on:
       - crates/triton-attest/**
       - crates/triton/src/kbs/handoff.rs
       - crates/triton/src/kbs/handoff/**
+      - crates/triton/src/machine/attest.rs
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -25,6 +26,7 @@ on:
       - crates/triton-attest/**
       - crates/triton/src/kbs/handoff.rs
       - crates/triton/src/kbs/handoff/**
+      - crates/triton/src/machine/attest.rs
       - flake.lock
       - flake.nix
       - .goreleaser.kbs.yaml
@@ -212,15 +214,34 @@ jobs:
           grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
 
       - name: Run the SNP claims test
-        # The feature set is the one the image builds the AS with. The claims hold the launch TCB.
+        # The feature set is the one the image builds the AS with. The claims hold the launch TCB and the CPU.
         working-directory: trustee
         env:
           CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
           grep -c '": report\.launch_tcb\.' deps/verifier/src/snp/mod.rs | grep -Fx 4
+          grep -c '": report\.cpuid_' deps/verifier/src/snp/mod.rs | grep -Fx 2
           cargo test --locked -p verifier --no-default-features --features snp-verifier --lib snp::tests 2>&1 | tee snp-claims-tests.log
           grep -Fx 'test snp::tests::test_hex_encoding_in_parsed_claims ... ok' snp-claims-tests.log
+          grep -Fx 'test snp::tests::test_cpu_in_parsed_claims ... ok' snp-claims-tests.log
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Issue an SNP token and check it with the CLI
+        # The token comes from the patched verifier and broker, so the CLI reads the claim names that Trustee writes.
+        env:
+          CARGO_TERM_COLOR: never
+          TOKEN_OUT: ${{ runner.temp }}/snp-token
+          TRITON_TRUSTEE_TOKEN: ${{ runner.temp }}/snp-token
+        run: |
+          set -euo pipefail
+          cat kbs/trustee/tests/snp_token.rs >> trustee/attestation-service/src/ear_token/broker.rs
+          (cd trustee && cargo test --locked -p attestation-service --no-default-features --features snp-verifier --lib ear_token::broker::snp_token)
+          test -s "$TOKEN_OUT.jwt"
+          cargo test --locked -p triton --bin triton pinned_trustee 2>&1 | tee cli-token-test.log
+          grep -Fx 'test machine::attest::tests::a_token_of_the_pinned_trustee_is_read ... ok' cli-token-test.log
 
   plan:
     name: Plan parts

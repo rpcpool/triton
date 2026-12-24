@@ -176,6 +176,10 @@ fn attested(report: &[u8], vcek: &[u8], roots: &Roots) -> Result<(Report, Produc
 /// One VM that held the identity, as a report in the chain shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Holder<'a> {
+    /// The generation that this VM held.
+    pub generation: u64,
+    /// The generation of the record that carries the report. A sender held the one before it.
+    pub record: u64,
     pub release: &'a str,
     /// 96 lowercase hex characters.
     pub measurement: &'a str,
@@ -286,6 +290,8 @@ impl Walk<'_> {
             }
             let parties = [
                 (
+                    // [`Chain::linked`] checked that the generation is above 0.
+                    record.generation - 1,
                     &record.from.release,
                     &record.from.measurement,
                     from_product,
@@ -293,6 +299,7 @@ impl Walk<'_> {
                     from_tcb,
                 ),
                 (
+                    record.generation,
                     &record.to.release,
                     &record.to.measurement,
                     to_product,
@@ -300,8 +307,10 @@ impl Walk<'_> {
                     to_tcb,
                 ),
             ];
-            for (release, measurement, product, cpu, tcb) in parties {
+            for (generation, release, measurement, product, cpu, tcb) in parties {
                 (self.holder)(&Holder {
+                    generation,
+                    record: record.generation,
                     release,
                     measurement,
                     product,

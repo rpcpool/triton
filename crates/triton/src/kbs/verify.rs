@@ -28,6 +28,7 @@ use triton_attest::{
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
 
+use super::trust::Checkpoint;
 use super::{http, release};
 
 /// The path where the KBS serves its genesis record.
@@ -86,10 +87,6 @@ pub struct TrustArgs {
         verbatim_doc_comment
     )]
     pub measurements: Option<PathBuf>,
-    /// Raise the per-product TCB floor, such as `ucode=230` or `fmc=2`. Keys: bl, tee, snp, ucode,
-    /// fmc. It never lowers a floor; `fmc` applies to products that report it (Turin).
-    #[arg(long, value_parser = parse_tcb_raise, verbatim_doc_comment)]
-    pub min_tcb: Option<TcbRaise>,
 }
 
 #[derive(clap::Args)]
@@ -171,6 +168,9 @@ enum Outcome<'a> {
         series: &'a str,
         generation: u64,
         release: &'a str,
+        /// The covered reports below the TCB minimum.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        excused: Vec<&'a Past>,
     },
     Failed {
         stage: Stage,
@@ -192,6 +192,7 @@ async fn run_verbose(args: Args) -> anyhow::Result<()> {
                 series: &checked.series,
                 generation: checked.generation,
                 release: &checked.evidence_release,
+                excused: checked.excused().collect(),
             }
         }
         Err(err) => Outcome::Failed {
@@ -214,7 +215,11 @@ async fn run_verbose(args: Args) -> anyhow::Result<()> {
             series,
             generation,
             release,
+            excused,
         } => {
+            for past in excused {
+                println!("Excused   {past}");
+            }
             println!("Verified KBS series {series}, generation {generation}, release {release}");
             Ok(())
         }
@@ -224,58 +229,20 @@ async fn run_verbose(args: Args) -> anyhow::Result<()> {
     }
 }
 
-/// TCB components that `--min-tcb` raises above the per-product floor.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TcbRaise {
-    pub bootloader: Option<u8>,
-    pub tee: Option<u8>,
-    pub snp: Option<u8>,
-    pub microcode: Option<u8>,
-    pub fmc: Option<u8>,
-}
-
-impl TcbRaise {
-    /// The floor with each given component raised. A component below the floor keeps the floor.
-    pub fn apply(&self, floor: Tcb, product: Product) -> Tcb {
-        let up = |f: u8, r: Option<u8>| r.map_or(f, |r| r.max(f));
-        let fmc = match (product.has_fmc(), floor.fmc, self.fmc) {
-            (false, f, _) => f,
-            (true, f, r) => Some(up(f.unwrap_or(0), r)),
-        };
-        Tcb {
-            bootloader: up(floor.bootloader, self.bootloader),
-            tee: up(floor.tee, self.tee),
-            snp: up(floor.snp, self.snp),
-            microcode: up(floor.microcode, self.microcode),
-            fmc,
-        }
+/// `floor` with each component of `signed` that is above it.
+fn raised(floor: Tcb, signed: Tcb, product: Product) -> Tcb {
+    let fmc = if product.has_fmc() {
+        Some(floor.fmc.max(signed.fmc).unwrap_or(0))
+    } else {
+        floor.fmc
+    };
+    Tcb {
+        bootloader: floor.bootloader.max(signed.bootloader),
+        tee: floor.tee.max(signed.tee),
+        snp: floor.snp.max(signed.snp),
+        microcode: floor.microcode.max(signed.microcode),
+        fmc,
     }
-}
-
-/// Parses `snp=32,ucode=230,fmc=2`; spaces also separate keys. Each key may appear once.
-pub fn parse_tcb_raise(s: &str) -> Result<TcbRaise, String> {
-    let mut r = TcbRaise::default();
-    for kv in s.split([',', ' ']).filter(|kv| !kv.is_empty()) {
-        let (k, v) = kv
-            .split_once('=')
-            .ok_or_else(|| format!("{kv}: want key=value"))?;
-        let v: u8 = v.parse().map_err(|_| format!("{kv}: not a number 0-255"))?;
-        let slot = match k.trim() {
-            "bl" | "bootloader" => &mut r.bootloader,
-            "tee" => &mut r.tee,
-            "snp" => &mut r.snp,
-            "ucode" | "microcode" => &mut r.microcode,
-            "fmc" => &mut r.fmc,
-            k => return Err(format!("unknown TCB component {k}")),
-        };
-        if slot.replace(v).is_some() {
-            return Err(format!("{kv}: the component appears twice"));
-        }
-    }
-    if r == TcbRaise::default() {
-        return Err("name at least one component, such as ucode=230".into());
-    }
-    Ok(r)
 }
 
 /// What a report must meet beyond `triton-attest`'s checks.
@@ -285,8 +252,57 @@ pub struct Policy<'a> {
     pub floor: fn(Product) -> Tcb,
     /// The minimums of the signed trust document. They only raise the floor.
     pub signed: &'a [(Product, Tcb)],
-    /// `--min-tcb`, which only raises the floor.
-    pub raise: TcbRaise,
+    /// The signed checkpoint of the series. The minimum does not apply to the reports it covers.
+    pub checkpoint: Option<&'a Checkpoint>,
+}
+
+/// A past report that the signed checkpoint covers, against the minimum that a live VM meets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Past {
+    /// The generation that the VM of the report held.
+    pub generation: u64,
+    /// What the VM did when it made the report: `genesis`, `receiver` or `sender`.
+    pub role: &'static str,
+    pub release: String,
+    pub product: String,
+    /// The lower of the reported TCB and the launch TCB.
+    pub tcb: String,
+    pub minimum: String,
+    pub below_minimum: bool,
+}
+
+impl std::fmt::Display for Past {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "generation {} as {}: {} on {} tcb {}, {} the minimum {}",
+            self.generation,
+            self.role,
+            self.release,
+            self.product,
+            self.tcb,
+            if self.below_minimum { "BELOW" } else { "meets" },
+            self.minimum
+        )
+    }
+}
+
+/// Checks that `chain` holds the record of `checkpoint`: a chain that forked before it does not.
+pub(super) fn check_contains(chain: &Chain, checkpoint: &Checkpoint) -> anyhow::Result<()> {
+    let (n, want) = (checkpoint.generation, &checkpoint.chain_head);
+    let end = chain.records.len();
+    ensure!(
+        usize::try_from(n).is_ok_and(|n| n <= end),
+        "the checkpoint is at generation {n}, and the handoff chain of this KBS ends at \
+         generation {end}"
+    );
+    let have = hex::encode(chain.prefix(n)?.head()?);
+    ensure!(
+        have == *want,
+        "the checkpoint names the chain head {want} at generation {n}, and the handoff chain of \
+         this KBS has {have} there: this KBS has another history"
+    );
+    Ok(())
 }
 
 impl Policy<'_> {
@@ -307,21 +323,14 @@ impl Policy<'_> {
         }
     }
 
-    /// The TCB minimum for `product` on `cpu`: the shared floor, raised by the signed minimum of the
-    /// product and by `--min-tcb`.
+    /// The TCB minimum for `product` on `cpu`: the shared floor, raised by the signed minimum of
+    /// the product.
     pub(super) fn min_for(&self, product: Product, cpu: Option<Cpu>) -> Tcb {
         let mut min = (self.floor)(product).on_cpu(product, cpu);
         for (_, signed) in self.signed.iter().filter(|(p, _)| *p == product) {
-            let raise = TcbRaise {
-                bootloader: Some(signed.bootloader),
-                tee: Some(signed.tee),
-                snp: Some(signed.snp),
-                microcode: Some(signed.microcode),
-                fmc: signed.fmc,
-            };
-            min = raise.apply(min, product);
+            min = raised(min, *signed, product);
         }
-        self.raise.apply(min, product)
+        min
     }
 
     /// Checks the TCB minimum of the VM's CPU.
@@ -349,6 +358,20 @@ impl Policy<'_> {
             )));
         }
         Ok(())
+    }
+
+    /// The report of `holder` against the current minimum, for a report that needs not meet it.
+    fn past(&self, role: &'static str, holder: &Holder<'_>) -> Past {
+        let min = self.min_for(holder.product, holder.cpu);
+        Past {
+            generation: holder.generation,
+            role,
+            release: holder.release.to_owned(),
+            product: holder.product.to_string(),
+            tcb: holder.tcb.to_string(),
+            minimum: min.to_string(),
+            below_minimum: !holder.tcb.meets(&min),
+        }
     }
 }
 
@@ -434,6 +457,11 @@ pub struct Checked {
     pub chip_id: String,
     /// Every handoff from genesis to the live instance, each verified under its sender's authority.
     pub handoffs: Vec<Handoff>,
+    /// The signed checkpoint of the series, and every past report that it covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<Past>,
     /// Where the VCEK came from: the record (the host's certificate table) or AMD KDS.
     pub vcek_source: String,
     pub live: Vec<Live>,
@@ -452,6 +480,13 @@ pub struct Checked {
     /// The verified genesis report, where a walk of the handoff chain starts.
     #[serde(skip)]
     pub(super) root: Verified,
+}
+
+impl Checked {
+    /// The past reports below the TCB minimum that only the signed checkpoint lets pass.
+    pub(super) fn excused(&self) -> impl Iterator<Item = &Past> {
+        self.history.iter().filter(|past| past.below_minimum)
+    }
 }
 
 /// Resolves the series once, runs every check against its KBS and handles the pin of that
@@ -504,14 +539,31 @@ pub(super) fn check(
     let genesis = record
         .verify_with_vcek(vcek, &expect, roots)
         .context("verify the genesis record")?;
-    policy
-        .check(&genesis)
-        .context("verify the genesis record")?;
+    let mut history = Vec::new();
+    match policy.checkpoint {
+        // [`walk`] checks that the chain holds the checkpoint.
+        Some(_) => history.push(policy.past(
+            "genesis",
+            &Holder {
+                generation: 0,
+                record: 0,
+                release: &genesis.release,
+                measurement: &hex::encode(genesis.measurement),
+                product: genesis.product,
+                cpu: genesis.cpu,
+                tcb: genesis.tcb,
+            },
+        )),
+        None => policy
+            .check(&genesis)
+            .context("verify the genesis record")?,
+    }
     advance(Stage::HandoffChain);
     let own = triton_attest::authority::descriptor();
     let own_authority = hex::encode(own.hash()?);
-    let end = walk(session, &record.doc, &genesis, known, policy, roots)
+    let (end, covered) = walk(session, &record.doc, &genesis, known, policy, roots)
         .context("verify the handoff chain from genesis")?;
+    history.extend(covered);
     let marks = Marks::of(&session.handoffs)?;
     advance(Stage::LiveRaTls);
     if session.leaves.is_empty() {
@@ -563,6 +615,8 @@ pub(super) fn check(
                 upgrade: s.upgrade,
             })
             .collect(),
+        checkpoint: policy.checkpoint.cloned(),
+        history,
         vcek_source: vcek_source.into(),
         live,
         nonce: hex::encode(session.nonce),
@@ -722,22 +776,9 @@ fn check_live(end: &End, marks: &Marks, v: &Verified, binding: &BindingDoc) -> a
     marks.open_grants(binding)
 }
 
-/// The fetched chain. A KBS without the chain route gets the empty chain of its genesis
-/// record, and the live binding must then name generation 0.
-fn chain_or_empty(fetched: Option<Vec<u8>>, genesis: &[u8]) -> anyhow::Result<Vec<u8>> {
-    if let Some(chain) = fetched {
-        return Ok(chain);
-    }
-    let record = GenesisRecord::from_json(genesis).context("parse the genesis record")?;
-    let empty = Chain {
-        genesis: record.hash()?,
-        records: Vec::new(),
-    };
-    Ok(empty.to_json()?)
-}
-
 /// Walks the chain from the verified genesis. `authorities` are the descriptors that this
-/// build knows: an upgrade that another one approved fails.
+/// build knows: an upgrade that another one approved fails. The chain must hold the checkpoint
+/// of `policy`. Also returns the reports that it covers.
 pub(super) fn walk(
     session: &Session,
     doc: &GenesisDoc,
@@ -745,15 +786,29 @@ pub(super) fn walk(
     authorities: &[Descriptor],
     policy: &Policy<'_>,
     roots: &Roots,
-) -> anyhow::Result<End> {
+) -> anyhow::Result<(End, Vec<Past>)> {
     let chain = Chain::from_json(&session.handoffs).context("parse the handoff chain")?;
+    if let Some(checkpoint) = policy.checkpoint {
+        check_contains(&chain, checkpoint).context("the signed trust document")?;
+    }
+    // The last record whose reports the checkpoint covers. Without one it covers none.
+    let covered = policy.checkpoint.map_or(0, |c| c.generation);
+    let past = std::cell::RefCell::new(Vec::new());
     let genesis_chip: [u8; 64] = genesis
         .chip_id
         .as_slice()
         .try_into()
         .context("the genesis chip ID")?;
     let release = |tag: &str| session.signed.get(tag).cloned();
-    let holder = |holder: &Holder<'_>| policy.check_holder(holder);
+    let holder = |holder: &Holder<'_>| {
+        if holder.record > covered {
+            return policy.check_holder(holder);
+        }
+        let receives = holder.generation == holder.record;
+        let role = if receives { "receiver" } else { "sender" };
+        past.borrow_mut().push(policy.past(role, holder));
+        Ok(())
+    };
     let end = Walk {
         genesis: doc,
         genesis_measurement: genesis.measurement,
@@ -765,7 +820,7 @@ pub(super) fn walk(
         holder: &holder,
     }
     .verify(&chain)?;
-    Ok(end)
+    Ok((end, past.into_inner()))
 }
 
 /// A live report and its binding doc must be the instance at the end of the chain.
@@ -931,6 +986,15 @@ pub fn render(c: &Checked) -> String {
             }
         ));
     }
+    if let Some(checkpoint) = &c.checkpoint {
+        out.push_str(&format!(
+            "checkpoint   generation {} chain head {}: signed, and the history up to it needs not meet the tcb minimum\n",
+            checkpoint.generation, checkpoint.chain_head
+        ));
+        for past in c.excused() {
+            out.push_str(&format!("excused      {past}\n"));
+        }
+    }
     for l in &c.live {
         out.push_str(&format!(
             "live         {} measurement {} tcb {} generation {} chain head {} grants {}: signed by the genesis CA\n",
@@ -1046,10 +1110,9 @@ pub(super) async fn fetch(url: &str, at: Option<SocketAddr>) -> anyhow::Result<S
         .await
         .context("fetch the evidence")?;
     let target = format!("{base}{CHAIN_PATH}");
-    let handoffs = http::get_bounded_if_found(&client, &target, MAX_CHAIN_LEN)
+    let handoffs = http::get_bounded(&client, &target, MAX_CHAIN_LEN)
         .await
         .context("fetch the handoff chain")?;
-    let handoffs = chain_or_empty(handoffs, &genesis)?;
     let (leaves, chain) = capture.take();
     Ok(Session {
         genesis,
@@ -1156,7 +1219,7 @@ pub(crate) mod tests {
     pub(crate) const CA: &[u8] = include_bytes!("testdata/ca.der");
     const OTHER_LEAF: &[u8] = include_bytes!("testdata/other-leaf.der");
     const RELEASE: &str = "kbs-v0.1.0";
-    const NONCE: [u8; 32] = [0x5a; 32];
+    pub(crate) const NONCE: [u8; 32] = [0x5a; 32];
 
     /// [`super::check`] with the authorities of this build.
     fn check(
@@ -1195,10 +1258,19 @@ pub(crate) mod tests {
         let binding = RaTlsEvidence::from_certificate(leaf).unwrap().binding;
         let mut doc = BindingDoc::from_canonical_json(&binding).unwrap();
         edit(&mut doc);
+        evidence_of(&doc, nonce, testing::ReportFields::default())
+    }
+
+    /// The evidence answer of an instance with `doc` and the report `fields`.
+    pub(crate) fn evidence_of(
+        doc: &BindingDoc,
+        nonce: [u8; 32],
+        fields: testing::ReportFields,
+    ) -> Vec<u8> {
         let binding = doc.canonical_json().unwrap();
         let report = testing::signed_report(&testing::ReportFields {
             report_data: evidence_report_data(&nonce, &doc.report_data().unwrap()),
-            ..Default::default()
+            ..fields
         });
         let vcek = Certificate::from_der(testing::VCEK_DER)
             .unwrap()
@@ -1250,19 +1322,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_kbs_without_the_chain_route_has_the_empty_chain() {
-        // A fetched chain stays as it came.
-        assert_eq!(chain_or_empty(Some(b"x".to_vec()), GENESIS).unwrap(), b"x");
-        // A missing route gives the chain that a generation 0 binding must name.
-        let chain = chain_or_empty(None, GENESIS).unwrap();
-        assert_eq!(chain, empty_chain(GENESIS));
-        let mut s = session(GENESIS, &[LEAF]);
-        s.handoffs = chain;
-        run_with(&s, &good_releases(), test_floor).unwrap();
-        assert!(chain_or_empty(None, b"{}").is_err());
-    }
-
     fn test_floor(_: Product) -> Tcb {
         testing::TCB
     }
@@ -1272,7 +1331,7 @@ pub(crate) mod tests {
             releases: r,
             floor,
             signed: &[],
-            raise: TcbRaise::default(),
+            checkpoint: None,
         };
         check(s, None, &policy, &testing::roots(), &mut |_| {})
     }
@@ -1554,17 +1613,24 @@ pub(crate) mod tests {
             releases: &r,
             floor: test_floor,
             signed: &[],
-            raise: TcbRaise::default(),
+            checkpoint: None,
         };
         check(&s, None, &policy, &testing::roots(), &mut |_| {}).unwrap();
-        policy.raise = parse_tcb_raise(&format!("ucode={}", testing::TCB.microcode + 1)).unwrap();
+        let above = [(
+            Product::Milan,
+            Tcb {
+                microcode: testing::TCB.microcode + 1,
+                ..testing::TCB
+            },
+        )];
+        policy.signed = &above;
         assert!(check(&s, None, &policy, &testing::roots(), &mut |_| {}).is_err());
         policy.floor = triton_attest::tcb::floor;
-        policy.raise = TcbRaise::default();
+        policy.signed = &[];
         for p in Product::ALL {
             assert_eq!(policy.min_for(p, None), triton_attest::tcb::floor(p), "{p}");
         }
-        // Zen 4c has its own microcode floor, and `--min-tcb` still raises it.
+        // Zen 4c has its own microcode floor, and a signed minimum still raises it.
         let genoa = triton_attest::tcb::floor(Product::Genoa);
         let zen4c = Some(Cpu {
             family: 0x19,
@@ -1578,8 +1644,20 @@ pub(crate) mod tests {
                 ..genoa
             }
         );
-        policy.raise = parse_tcb_raise("ucode=31").unwrap();
-        assert_eq!(policy.min_for(Product::Genoa, zen4c).microcode, 31);
+        for (signed, want) in [(27, 28), (31, 31)] {
+            let signed = [(
+                Product::Genoa,
+                Tcb {
+                    microcode: signed,
+                    ..genoa
+                },
+            )];
+            let policy = Policy {
+                signed: &signed,
+                ..policy
+            };
+            assert_eq!(policy.min_for(Product::Genoa, zen4c).microcode, want);
+        }
     }
 
     #[test]
@@ -1587,6 +1665,8 @@ pub(crate) mod tests {
         let r = good_releases();
         let measurement = hex::encode(testing::ReportFields::default().measurement);
         let holder = Holder {
+            generation: 0,
+            record: 1,
             release: "kbs-v0.1.0",
             measurement: &measurement,
             product: Product::Milan,
@@ -1597,7 +1677,7 @@ pub(crate) mod tests {
             releases: &r,
             floor: test_floor,
             signed: &[],
-            raise: TcbRaise::default(),
+            checkpoint: None,
         };
         policy.check_holder(&holder).unwrap();
         // A holder below the product's minimum.
@@ -1607,32 +1687,67 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn min_tcb_only_raises_the_floor_and_keeps_fmc() {
-        let turin = triton_attest::tcb::floor(Product::Turin);
-        let milan = triton_attest::tcb::floor(Product::Milan);
-        // Raising one component keeps the rest of the floor, FMC included.
-        let r = parse_tcb_raise("ucode=99").unwrap();
-        let t = r.apply(turin, Product::Turin);
-        assert_eq!((t.microcode, t.fmc, t.snp), (99, turin.fmc, turin.snp));
+    fn a_signed_minimum_only_raises_the_floor() {
+        let r = good_releases();
+        let floor = triton_attest::tcb::floor;
+        let min_for = |product, signed: Tcb| {
+            let signed = [(product, signed)];
+            let policy = Policy {
+                releases: &r,
+                floor,
+                signed: &signed,
+                checkpoint: None,
+            };
+            // A minimum of one product leaves the others alone.
+            for other in Product::ALL.into_iter().filter(|p| *p != product) {
+                assert_eq!(policy.min_for(other, None), floor(other));
+            }
+            policy.min_for(product, None)
+        };
+        let zero = Tcb {
+            bootloader: 0,
+            tee: 0,
+            snp: 0,
+            microcode: 0,
+            fmc: None,
+        };
+        let (turin, milan) = (floor(Product::Turin), floor(Product::Milan));
         // A value below the floor keeps the floor.
-        let r = parse_tcb_raise("bl=0 snp=0 ucode=0 fmc=0").unwrap();
-        assert_eq!(r.apply(turin, Product::Turin), turin);
-        assert_eq!(r.apply(milan, Product::Milan), milan);
-        // FMC raises Turin and leaves products without FMC alone.
-        let r = parse_tcb_raise("fmc=3").unwrap();
-        assert_eq!(r.apply(turin, Product::Turin).fmc, Some(3));
-        assert_eq!(r.apply(milan, Product::Milan), milan);
-        for bad in ["", "ucode", "ucode=256", "x=1", "snp=1,snp=2"] {
-            assert!(parse_tcb_raise(bad).is_err(), "{bad}");
+        assert_eq!(min_for(Product::Turin, zero), turin);
+        assert_eq!(
+            min_for(
+                Product::Turin,
+                Tcb {
+                    fmc: Some(0),
+                    ..zero
+                }
+            ),
+            turin
+        );
+        assert_eq!(min_for(Product::Milan, zero), milan);
+        // Raising one component keeps the rest of the floor, FMC included.
+        let above = Tcb {
+            bootloader: 250,
+            tee: 251,
+            snp: 252,
+            microcode: 253,
+            fmc: Some(254),
+        };
+        let one: [fn(&mut Tcb, Tcb); 5] = [
+            |t, a| t.bootloader = a.bootloader,
+            |t, a| t.tee = a.tee,
+            |t, a| t.snp = a.snp,
+            |t, a| t.microcode = a.microcode,
+            |t, a| t.fmc = a.fmc,
+        ];
+        for raise in one {
+            let (mut signed, mut want) = (zero, turin);
+            raise(&mut signed, above);
+            raise(&mut want, above);
+            assert_eq!(min_for(Product::Turin, signed), want);
         }
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            trust: TrustArgs,
-        }
-        let cli = Cli::try_parse_from(["t", "--min-tcb", "fmc=2,ucode=100"]).unwrap();
-        assert_eq!(cli.trust.min_tcb.unwrap().fmc, Some(2));
+        // Products without FMC take none.
+        assert_eq!(min_for(Product::Milan, above), Tcb { fmc: None, ..above });
     }
 
     /// The record of the fixtures names series a. Its KBS is trusted at the host of series a
@@ -1711,7 +1826,7 @@ pub(crate) mod tests {
             releases: &r,
             floor: test_floor,
             signed: &[],
-            raise: TcbRaise::default(),
+            checkpoint: None,
         };
         let err = check(
             &session(GENESIS, &[LEAF]),
@@ -1810,7 +1925,7 @@ pub(crate) mod tests {
             releases: &r,
             floor: test_floor,
             signed: &[],
-            raise: TcbRaise::default(),
+            checkpoint: None,
         };
         let roots = testing::roots();
         let s = session(&record, &[LEAF]);
@@ -1877,9 +1992,7 @@ pub(crate) mod tests {
     #[test]
     fn the_help_shows_the_flags_of_the_default_path_and_of_stricter_trust() {
         let help = trust_help();
-        for shown in ["--kbs-series", "--min-tcb"] {
-            assert!(help.contains(shown), "{shown}: {help}");
-        }
+        assert!(help.contains("--kbs-series"), "{help}");
         for hidden in ["--release", "--kbs-url", "--url", "--measurements"] {
             assert!(!help.contains(hidden), "{hidden}: {help}");
         }
@@ -1914,7 +2027,13 @@ pub(crate) mod tests {
             #[command(flatten)]
             trust: TrustArgs,
         }
-        for removed in ["--no-revocations", "--tofu", "--revocations", "--genesis"] {
+        for removed in [
+            "--no-revocations",
+            "--tofu",
+            "--revocations",
+            "--genesis",
+            "--min-tcb",
+        ] {
             let err = Cli::try_parse_from(["t", removed, "r.json"]).unwrap_err();
             assert_eq!(
                 err.kind(),

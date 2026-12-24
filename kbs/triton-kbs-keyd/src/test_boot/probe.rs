@@ -842,6 +842,8 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
                 "launch_tcb_tee": f.tee,
                 "launch_tcb_snp": f.snp,
                 "launch_tcb_microcode": f.microcode,
+                "cpuid_fam_id": 0x19,
+                "cpuid_mod_id": 0x11,
             }},
             "ear_verifier_claims": {"init_data": {"triton.owner": owner}},
         }},

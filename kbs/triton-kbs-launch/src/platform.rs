@@ -4,7 +4,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
-use triton_attest::{Product, Tcb};
+use triton_attest::{Cpu, Product, Tcb};
 
 use crate::{Result, err};
 
@@ -114,17 +114,11 @@ fn signature(eax: u32) -> (u32, u32, u32) {
     (family, model, stepping)
 }
 
-/// The SEV-SNP product for a CPU family and model. Unknown models fail, so a new product line
-/// never gets another product's VCEK URL or TCB layout.
+/// The SEV-SNP product for a CPU family and model. An unknown model is an error.
 pub fn product_of(family: u32, model: u32) -> Result<Product> {
-    match (family, model) {
-        (0x19, 0x00..=0x0f) => Ok(Product::Milan),
-        (0x19, 0x10..=0x1f | 0xa0..=0xaf) => Ok(Product::Genoa),
-        (0x1a, 0x00..=0x1f) => Ok(Product::Turin),
-        _ => Err(err!(
-            "unknown SEV-SNP product: CPU family {family:#x} model {model:#x}"
-        )),
-    }
+    let cpu = u8::try_from(family).ok().zip(u8::try_from(model).ok());
+    cpu.and_then(|(family, model)| Cpu { family, model }.product())
+        .ok_or_else(|| err!("unknown SEV-SNP product: CPU family {family:#x} model {model:#x}"))
 }
 
 /// This host's product from CPUID.
@@ -213,7 +207,13 @@ mod tests {
         assert_eq!(product_of(0x1a, 0x02).unwrap(), Product::Turin);
         assert_eq!(product_of(0x1a, 0x11).unwrap(), Product::Turin);
         // Not every family 1Ah part is Turin, and other families fail.
-        for (family, model) in [(0x1a, 0x24), (0x1a, 0x44), (0x19, 0x21), (0x17, 0x31)] {
+        for (family, model) in [
+            (0x1a, 0x24),
+            (0x1a, 0x44),
+            (0x19, 0x21),
+            (0x17, 0x31),
+            (0x119, 0x01),
+        ] {
             assert!(product_of(family, model).is_err(), "{family:#x} {model:#x}");
         }
         assert_eq!(parse_product("Turin").unwrap(), Product::Turin);

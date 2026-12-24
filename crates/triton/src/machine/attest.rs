@@ -1,19 +1,20 @@
 //! Checks a Trustee attestation token: an ES384 EAR JWT that the KBS signs after a guest attests.
 //! The `ear` crate checks the signature and the EAR schema; the checks below run on top of it.
-//! The claim names follow the Trustee v0.22.0 SNP verifier, as the Trustee attestation policy reads them.
+//! The claim names follow the Trustee v0.23.0 SNP verifier, as the KBS resource policy reads them.
 
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ear::{Ear, TrustTier};
+use ear::Ear;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use p384::ecdsa::VerifyingKey;
 use p384::pkcs8::DecodePublicKey as _;
 use serde::Serialize;
 use serde_json::Value;
-use triton_attest::Tcb;
+use triton_attest::tcb::guest_floor;
+use triton_attest::{Cpu, Product, Tcb};
 
 use super::kbs::MACHINE_KEY;
 
@@ -26,35 +27,6 @@ const SKEW_SECS: i64 = 60;
 pub fn measurement(vcpus: u32) -> Option<String> {
     let table: BTreeMap<String, String> = serde_json::from_str(MEASUREMENTS).ok()?;
     table.get(&vcpus.checked_add(1)?.to_string()).cloned()
-}
-
-/// The minimum of the Turin hosts, as the Trustee attestation policy sets it.
-/// The SNP claims carry no FMC version, so the minimum names none.
-pub const DEFAULT_MIN_TCB: Tcb = Tcb {
-    bootloader: 3,
-    tee: 2,
-    snp: 6,
-    microcode: 98,
-    fmc: None,
-};
-
-/// Parses `bl=3,tee=2,snp=6,ucode=98`; spaces also separate keys. Missing keys keep their default.
-pub fn parse_min_tcb(s: &str) -> Result<Tcb, String> {
-    let mut m = DEFAULT_MIN_TCB;
-    for kv in s.split([',', ' ']).filter(|kv| !kv.is_empty()) {
-        let (k, v) = kv
-            .split_once('=')
-            .ok_or_else(|| format!("{kv}: want key=value"))?;
-        let v: u8 = v.parse().map_err(|_| format!("{kv}: not a number 0-255"))?;
-        match k.trim() {
-            "bl" | "bootloader" => m.bootloader = v,
-            "tee" => m.tee = v,
-            "snp" => m.snp = v,
-            "ucode" | "microcode" => m.microcode = v,
-            k => return Err(format!("unknown TCB component {k}")),
-        }
-    }
-    Ok(m)
 }
 
 /// Public keys the broker signs tokens with, with their JWK `kid` if they have one.
@@ -93,9 +65,12 @@ impl BrokerKeys {
                     &URL_SAFE_NO_PAD.encode(y),
                 )
                 .ok()?;
-                jsonwebtoken::decode::<Ear>(jwt, &key, &validation)
-                    .ok()
-                    .map(|t| t.claims)
+                let mut claims = jsonwebtoken::decode::<Value>(jwt, &key, &validation)
+                    .ok()?
+                    .claims;
+                // `ear` compares `exp` with the system clock, without skew. [`verify`] checks `exp`.
+                claims.as_object_mut()?.remove("exp");
+                serde_json::from_str(&claims.to_string()).ok()
             })
     }
 }
@@ -180,7 +155,6 @@ pub struct Expect {
     pub machine_id: String,
     pub host_data: [u8; 32],
     pub measurement: String,
-    pub min_tcb: Tcb,
     /// Accepted CHIP_IDs as hex. Empty skips the check.
     pub chip_ids: Vec<String>,
     /// Unix seconds now, and the oldest `iat` accepted.
@@ -206,7 +180,6 @@ pub struct Check {
 /// Token fields worth printing. Empty when the token lacks them.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Summary {
-    pub status: String,
     pub chip_id: String,
     pub reported_tcb: String,
     pub measurement: String,
@@ -248,12 +221,51 @@ fn decode(jwt: &str) -> anyhow::Result<(Value, Value)> {
 }
 
 /// The CPU submodule. Trustee names it `cpu0`; any submodule with SNP claims is the fallback.
-fn cpu_submod(claims: &Value) -> Option<(&String, &Value)> {
+fn cpu_submod(claims: &Value) -> Option<&Value> {
     let subs = claims.get("submods")?.as_object()?;
-    subs.get_key_value("cpu0").or_else(|| {
-        subs.iter()
-            .find(|(_, s)| s["ear.veraison.annotated-evidence"].get("snp").is_some())
+    subs.get("cpu0").or_else(|| {
+        subs.values()
+            .find(|s| s["ear_attester_claims"]["tee"] == "snp")
     })
+}
+
+/// The `<kind>_tcb_*` claims as text, and as a TCB when all four are numbers in range.
+fn tcb_claims(snp: &Value, kind: &str) -> (Option<Tcb>, String) {
+    let got = ["bootloader", "tee", "snp", "microcode"]
+        .map(|part| snp[format!("{kind}_tcb_{part}")].as_u64());
+    let shown = got.map(|v| v.map_or("?".into(), |v| v.to_string()));
+    let shown = format!(
+        "bl={},tee={},snp={},ucode={}",
+        shown[0], shown[1], shown[2], shown[3]
+    );
+    let svn = |v: Option<u64>| v.and_then(|v| u8::try_from(v).ok());
+    let tcb = match got.map(svn) {
+        [Some(bootloader), Some(tee), Some(snp), Some(microcode)] => Some(Tcb {
+            bootloader,
+            tee,
+            snp,
+            microcode,
+            fmc: None,
+        }),
+        _ => None,
+    };
+    (tcb, shown)
+}
+
+/// The product of the CPU that the signed report names, or why the token gives none.
+fn product_claim(snp: &Value) -> Result<Product, String> {
+    let part = |claim: &str| {
+        let v = snp
+            .get(claim)
+            .ok_or_else(|| format!("the token has no {claim} claim"))?;
+        v.as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| format!("bad {claim} claim {v}"))
+    };
+    let (family, model) = (part("cpuid_fam_id")?, part("cpuid_mod_id")?);
+    Cpu { family, model }
+        .product()
+        .ok_or_else(|| format!("no minimum for CPU family {family:#x} model {model:#x}"))
 }
 
 /// Runs every check. Claims count only when the signature check passes.
@@ -302,22 +314,15 @@ pub fn verify(
         ),
     ));
 
-    let (submod, cpu) = match cpu_submod(&claims) {
-        Some((name, cpu)) => (name.as_str(), cpu.clone()),
-        None => ("", Value::Null),
-    };
-    let ev = &cpu["ear.veraison.annotated-evidence"];
-    let snp = &ev["snp"];
-    let status = cpu["ear.status"].as_str().unwrap_or_default();
-    // The verified EAR must agree with the raw claim that the checks read.
-    let ear_affirms = ear
-        .as_ref()
-        .and_then(|e| e.submods.get(submod))
-        .is_some_and(|a| a.status == TrustTier::Affirming);
+    let cpu = cpu_submod(&claims).unwrap_or(&Value::Null);
+    let attester = &cpu["ear_attester_claims"];
+    let init_data_claims = &cpu["ear_verifier_claims"]["init_data"];
+    let snp = &attester["claims"];
+
     checks.push(check(
-        "broker verdict",
-        status == "affirming" && ear_affirms,
-        format!("ear.status {status:?}, want \"affirming\""),
+        "tee",
+        attester["tee"] == "snp",
+        format!("tee {}, want \"snp\"", attester["tee"]),
     ));
 
     let measurement = snp["measurement"].as_str().unwrap_or_default();
@@ -327,7 +332,7 @@ pub fn verify(
         format!("{measurement}, want {}", want.measurement),
     ));
 
-    let init_data = ev["init_data"].as_str().unwrap_or_default();
+    let init_data = attester["init_data"].as_str().unwrap_or_default();
     let host_data = hex::encode(want.host_data);
     checks.push(check(
         "host data",
@@ -335,9 +340,7 @@ pub fn verify(
         format!("init_data {init_data}, want the local init-data sha256 {host_data}"),
     ));
 
-    let named = ev["init_data_claims"][MACHINE_KEY]
-        .as_str()
-        .unwrap_or_default();
+    let named = init_data_claims[MACHINE_KEY].as_str().unwrap_or_default();
     checks.push(check(
         "machine",
         named == want.machine_id,
@@ -359,34 +362,25 @@ pub fn verify(
         format!("policy_migrate_ma {}", snp["policy_migrate_ma"]),
     ));
 
-    let tcb = |k: &str| snp[format!("reported_tcb_{k}")].as_u64();
-    let m = want.min_tcb;
-    let got = [tcb("bootloader"), tcb("tee"), tcb("snp"), tcb("microcode")];
-    let svn = |v: Option<u64>| v.and_then(|v| u8::try_from(v).ok());
-    let reported = match got.map(svn) {
-        [Some(bootloader), Some(tee), Some(snp), Some(microcode)] => Some(Tcb {
-            bootloader,
-            tee,
-            snp,
-            microcode,
-            fmc: None,
-        }),
-        _ => None,
-    };
-    let tcb_ok = reported.is_some_and(|r| r.meets(&m));
-    let shown = |v: Option<u64>| v.map_or("?".into(), |v| v.to_string());
-    let reported = format!(
-        "bl={},tee={},snp={},ucode={}",
-        shown(got[0]),
-        shown(got[1]),
-        shown(got[2]),
-        shown(got[3])
-    );
-    checks.push(check(
-        "minimum tcb",
-        tcb_ok,
-        format!("{reported}, want at least {m}"),
-    ));
+    let (tcb, reported) = tcb_claims(snp, "reported");
+    let (launch, launched) = tcb_claims(snp, "launch");
+    let product = product_claim(snp);
+    for (name, tcb, shown) in [
+        ("minimum tcb", tcb, &reported),
+        ("minimum launch tcb", launch, &launched),
+    ] {
+        checks.push(match &product {
+            Ok(product) => {
+                let floor = guest_floor(*product);
+                check(
+                    name,
+                    tcb.is_some_and(|tcb| tcb.meets(&floor)),
+                    format!("{shown}, want at least {floor} ({product})"),
+                )
+            }
+            Err(why) => check(name, false, format!("{shown}, {why}")),
+        });
+    }
 
     let chip_id = snp["chip_id"].as_str().unwrap_or_default();
     checks.push(if want.chip_ids.is_empty() {
@@ -415,12 +409,11 @@ pub fn verify(
     }
 
     let summary = Summary {
-        status: status.into(),
         chip_id: chip_id.into(),
         reported_tcb: reported,
         measurement: measurement.into(),
         init_data: init_data.into(),
-        owner: ev["init_data_claims"]["triton.owner"]
+        owner: init_data_claims["triton.owner"]
             .as_str()
             .unwrap_or_default()
             .into(),
@@ -451,30 +444,45 @@ pub(crate) mod tests {
         k.verifying_key().to_public_key_pem(LineEnding::LF).unwrap()
     }
 
-    /// Claims shaped like a Trustee v0.22.0 EAR token for a good 2-vCPU machine.
+    /// Claims shaped like a Trustee v0.23.0 EAR token for a good 2-vCPU machine on Turin.
     pub fn claims() -> Value {
+        claims_on(Product::Turin, 0x1a, 0x02)
+    }
+
+    /// The same claims for a CPU at the guest floor of its product.
+    fn claims_on(product: Product, family: u8, model: u8) -> Value {
+        let f = guest_floor(product);
         json!({
-            "eat_profile": "tag:github.com,2023:veraison/ear",
-            "ear.verifier-id": {"build": "trustee v0.22.0", "developer": "confidential-containers"},
+            "eat_profile": "tag:github.com,2024:confidential-containers/Trustee",
+            "ear_verifier_id": {"build": "attestation-service 0.1.0", "developer": "https://confidentialcontainers.org"},
             "iat": NOW - 10,
             "exp": NOW + 290,
             "submods": {"cpu0": {
-                "ear.status": "affirming",
-                "ear.veraison.annotated-evidence": {
-                    "snp": {
+                "ear_status": "contraindicated",
+                "ear_attester_claims": {
+                    "tee": "snp",
+                    "claims": {
                         "measurement": measurement(2).unwrap(),
                         "chip_id": CHIP,
-                        "reported_tcb_bootloader": 3,
-                        "reported_tcb_tee": 2,
-                        "reported_tcb_snp": 6,
-                        "reported_tcb_microcode": 98,
+                        "cpuid_fam_id": family,
+                        "cpuid_mod_id": model,
+                        "reported_tcb_bootloader": f.bootloader,
+                        "reported_tcb_tee": f.tee,
+                        "reported_tcb_snp": f.snp,
+                        "reported_tcb_microcode": f.microcode,
+                        "launch_tcb_bootloader": f.bootloader,
+                        "launch_tcb_tee": f.tee,
+                        "launch_tcb_snp": f.snp,
+                        "launch_tcb_microcode": f.microcode,
                         "policy_debug_allowed": false,
                         "policy_migrate_ma": false
                     },
                     "init_data": hex::encode(HOST_DATA),
-                    "init_data_claims": {"triton.owner": "acct-1", "triton.machine": ID},
-                    "report_data": "00",
-                    "runtime_data_claims": {}
+                    "report_data": "00"
+                },
+                "ear_verifier_claims": {
+                    "init_data": {"triton.owner": "acct-1", "triton.machine": ID},
+                    "runtime_data": {}
                 }
             }}
         })
@@ -500,7 +508,6 @@ pub(crate) mod tests {
             machine_id: ID.into(),
             host_data: HOST_DATA,
             measurement: measurement(2).unwrap(),
-            min_tcb: DEFAULT_MIN_TCB,
             chip_ids: vec![],
             now: NOW,
             max_age_secs: 600,
@@ -530,10 +537,12 @@ pub(crate) mod tests {
         c
     }
 
-    const EV: [&str; 3] = ["submods", "cpu0", "ear.veraison.annotated-evidence"];
+    const SNP: [&str; 4] = ["submods", "cpu0", "ear_attester_claims", "claims"];
+    const INIT_DATA: [&str; 4] = ["submods", "cpu0", "ear_attester_claims", "init_data"];
+    const INIT_DATA_CLAIMS: [&str; 4] = ["submods", "cpu0", "ear_verifier_claims", "init_data"];
 
-    fn ev(rest: &[&'static str]) -> Vec<&'static str> {
-        EV.iter().copied().chain(rest.iter().copied()).collect()
+    fn snp(claim: &'static str) -> Vec<&'static str> {
+        SNP.into_iter().chain([claim]).collect()
     }
 
     #[test]
@@ -541,9 +550,49 @@ pub(crate) mod tests {
         let (checks, s) = verify(&token(&claims()), &keys(), &expect()).unwrap();
         assert!(passed(&checks), "{checks:?}");
         assert_eq!(s.owner, "acct-1");
-        assert_eq!(s.reported_tcb, "bl=3,tee=2,snp=6,ucode=98");
+        assert_eq!(s.reported_tcb, "bl=3,tee=2,snp=8,ucode=123");
         let chip = checks.iter().find(|c| c.name == "chip id").unwrap();
         assert_eq!(chip.outcome, Outcome::Skip);
+    }
+
+    /// The committed token, or the one that the KBS workflow issues and names in this variable.
+    #[test]
+    fn a_token_of_the_pinned_trustee_is_read() {
+        let read = |kind: &str| {
+            let path = std::env::var("TRITON_TRUSTEE_TOKEN").unwrap_or_else(|_| {
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../triton-attest/tests/data/trustee-snp-token"
+                )
+                .into()
+            });
+            std::fs::read_to_string(format!("{path}.{kind}")).unwrap()
+        };
+        let jwt = read("jwt");
+        let keys = BrokerKeys::parse(read("pem").as_bytes()).unwrap();
+        // The report of `evidence.json` in the pinned Trustee: no init-data, and old firmware.
+        let want = Expect {
+            machine_id: ID.into(),
+            host_data: [0; 32],
+            measurement: "6a6519d757e68c2e939c9dbbbc1828498e8de35d2766dd05f1a2cca5059d0cf4ae62a36d75c837974dd50b315506e73e".into(),
+            chip_ids: vec!["371c55d6d15cb50f16dc31d39a24e300caaabff4431e841111429b73ec45ad67ea6e687ffae7bf84b54a5d0e6d79b3ef6ff0bd8b4cff94c2163af5c5de8718e8".into()],
+            now: decode(&jwt).unwrap().1["iat"].as_i64().unwrap(),
+            max_age_secs: 600,
+        };
+        let (checks, s) = verify(&jwt, &keys, &want).unwrap();
+        let failed: Vec<_> = checks
+            .iter()
+            .filter(|c| c.outcome != Outcome::Pass)
+            .collect();
+        let names: Vec<_> = failed.iter().map(|c| c.name).collect();
+        assert_eq!(names, TCB_CHECKS, "{failed:?}");
+        for c in &failed {
+            let floor =
+                "bl=10,tee=0,snp=23,ucode=25, want at least bl=10 tee=0 snp=30 ucode=28 (Genoa)";
+            assert_eq!(c.detail, floor);
+        }
+        assert_eq!(s.reported_tcb, "bl=10,tee=0,snp=23,ucode=25");
+        assert_eq!(s.owner, "acct-1");
     }
 
     #[test]
@@ -640,8 +689,7 @@ pub(crate) mod tests {
         let good = token(&claims());
         let parts: Vec<&str> = good.split('.').collect();
         let other = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&patched(&ev(&["snp", "policy_debug_allowed"]), json!(true)))
-                .unwrap(),
+            serde_json::to_vec(&patched(&snp("policy_debug_allowed"), json!(true))).unwrap(),
         );
         let jwt = format!("{}.{other}.{}", parts[0], parts[2]);
         assert!(failed(&jwt, &keys(), &expect()).contains(&"signature"));
@@ -654,44 +702,164 @@ pub(crate) mod tests {
             (patched(&["iat"], json!(NOW - 3600)), "fresh"),
             (patched(&["iat"], json!(NOW + 3600)), "fresh"),
             (
-                patched(&["submods", "cpu0", "ear.status"], json!("warning")),
-                "broker verdict",
-            ),
-            (
-                patched(&ev(&["snp", "measurement"]), json!(measurement(3).unwrap())),
+                patched(&snp("measurement"), json!(measurement(3).unwrap())),
                 "measurement",
             ),
             (
-                patched(&ev(&["init_data"]), json!(hex::encode([0u8; 32]))),
+                patched(&INIT_DATA, json!(hex::encode([0u8; 32]))),
                 "host data",
             ),
-            (patched(&ev(&["init_data_claims"]), Value::Null), "machine"),
+            (patched(&INIT_DATA_CLAIMS, Value::Null), "machine"),
             (
                 patched(
-                    &ev(&["init_data_claims", "triton.machine"]),
+                    &[&INIT_DATA_CLAIMS[..], &["triton.machine"]].concat(),
                     json!("fedcba9876543210"),
                 ),
                 "machine",
             ),
             (
-                patched(&ev(&["snp", "policy_debug_allowed"]), json!(true)),
+                patched(&snp("policy_debug_allowed"), json!(true)),
                 "debug off",
             ),
             (
-                patched(&ev(&["snp", "policy_migrate_ma"]), json!(true)),
+                patched(&snp("policy_migrate_ma"), json!(true)),
                 "no migration agent",
             ),
             (
-                patched(&ev(&["snp", "reported_tcb_microcode"]), json!(97)),
+                patched(&snp("reported_tcb_bootloader"), json!(2)),
+                "minimum tcb",
+            ),
+            (patched(&snp("reported_tcb_tee"), json!(1)), "minimum tcb"),
+            (patched(&snp("reported_tcb_snp"), json!(7)), "minimum tcb"),
+            (
+                patched(&snp("reported_tcb_microcode"), json!(122)),
                 "minimum tcb",
             ),
             (
-                patched(&ev(&["snp", "reported_tcb_snp"]), Value::Null),
+                patched(&snp("reported_tcb_snp"), Value::Null),
                 "minimum tcb",
             ),
         ];
         for (c, name) in cases {
             assert_eq!(failed(&token(&c), &keys(), &expect()), [name], "{c}");
+        }
+    }
+
+    #[test]
+    fn the_token_is_for_an_snp_guest() {
+        const TEE: [&str; 4] = ["submods", "cpu0", "ear_attester_claims", "tee"];
+        for bad in [
+            json!("sample"),
+            json!("az-snp-vtpm"),
+            json!("SNP"),
+            json!(["snp"]),
+            Value::Null,
+        ] {
+            let c = patched(&TEE, bad);
+            assert_eq!(failed(&token(&c), &keys(), &expect()), ["tee"], "{c}");
+        }
+        let mut c = claims();
+        let attester = &mut c["submods"]["cpu0"]["ear_attester_claims"];
+        attester.as_object_mut().unwrap().remove("tee");
+        assert_eq!(failed(&token(&c), &keys(), &expect()), ["tee"]);
+    }
+
+    #[test]
+    fn the_firmware_at_launch_meets_the_minimum() {
+        // The reported TCB of these tokens is at the minimum.
+        for (claim, low) in [
+            ("launch_tcb_bootloader", 2),
+            ("launch_tcb_tee", 1),
+            ("launch_tcb_snp", 7),
+            ("launch_tcb_microcode", 122),
+        ] {
+            for bad in [json!(low), json!("255"), json!(256), Value::Null] {
+                let c = patched(&snp(claim), bad);
+                let f = failed(&token(&c), &keys(), &expect());
+                assert_eq!(f, ["minimum launch tcb"], "{claim}");
+            }
+        }
+    }
+
+    const TCB_CHECKS: [&str; 2] = ["minimum tcb", "minimum launch tcb"];
+
+    /// The details of the two TCB checks, which must be the only ones that fail.
+    fn tcb_failures(c: &Value) -> Vec<String> {
+        let jwt = token(c);
+        assert_eq!(failed(&jwt, &keys(), &expect()), TCB_CHECKS, "{c}");
+        let (checks, _) = verify(&jwt, &keys(), &expect()).unwrap();
+        let tcb = checks.into_iter().filter(|c| TCB_CHECKS.contains(&c.name));
+        tcb.map(|c| c.detail).collect()
+    }
+
+    #[test]
+    fn each_product_has_its_own_minimum() {
+        for (product, family, model) in [
+            (Product::Milan, 0x19, 0x01),
+            (Product::Genoa, 0x19, 0x11),
+            (Product::Genoa, 0x19, 0xa0),
+            (Product::Turin, 0x1a, 0x02),
+            (Product::Turin, 0x1a, 0x11),
+        ] {
+            let good = claims_on(product, family, model);
+            assert!(
+                failed(&token(&good), &keys(), &expect()).is_empty(),
+                "{product} {model:#x}"
+            );
+            for (kind, name) in ["reported", "launch"].into_iter().zip(TCB_CHECKS) {
+                for part in ["bootloader", "tee", "snp", "microcode"] {
+                    let mut c = good.clone();
+                    let svn = &mut c["submods"]["cpu0"]["ear_attester_claims"]["claims"]
+                        [format!("{kind}_tcb_{part}")];
+                    let Some(low) = svn.as_u64().unwrap().checked_sub(1) else {
+                        continue;
+                    };
+                    *svn = json!(low);
+                    assert_eq!(
+                        failed(&token(&c), &keys(), &expect()),
+                        [name],
+                        "{product} {kind} {part}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_cpu_has_no_minimum() {
+        for (family, model) in [(0x19, 0x21), (0x1a, 0x24), (0x17, 0x31), (0, 0)] {
+            let mut c = claims_on(Product::Milan, family, model);
+            for kind in ["reported", "launch"] {
+                for part in ["bootloader", "tee", "snp", "microcode"] {
+                    c["submods"]["cpu0"]["ear_attester_claims"]["claims"]
+                        [format!("{kind}_tcb_{part}")] = json!(255);
+                }
+            }
+            let why = format!("no minimum for CPU family {family:#x} model {model:#x}");
+            for detail in tcb_failures(&c) {
+                assert!(detail.ends_with(&why), "{detail}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_without_the_cpu_fails() {
+        for claim in ["cpuid_fam_id", "cpuid_mod_id"] {
+            let mut c = claims();
+            let named = &mut c["submods"]["cpu0"]["ear_attester_claims"]["claims"];
+            named.as_object_mut().unwrap().remove(claim);
+            for detail in tcb_failures(&c) {
+                let why = format!("the token has no {claim} claim");
+                assert!(detail.ends_with(&why), "{detail}");
+            }
+            for bad in [json!("25"), json!(256), json!(-1), Value::Null] {
+                for detail in tcb_failures(&patched(&snp(claim), bad.clone())) {
+                    assert!(
+                        detail.ends_with(&format!("bad {claim} claim {bad}")),
+                        "{detail}"
+                    );
+                }
+            }
         }
     }
 
@@ -778,27 +946,10 @@ pub(crate) mod tests {
     #[test]
     fn ear_schema_and_jwt_claims_are_enforced() {
         let mut no_vid = claims();
-        no_vid.as_object_mut().unwrap().remove("ear.verifier-id");
+        no_vid.as_object_mut().unwrap().remove("ear_verifier_id");
         assert!(failed(&token(&no_vid), &keys(), &expect()).contains(&"signature"));
         let mut aud = claims();
         aud["aud"] = json!("someone-else");
         assert!(failed(&token(&aud), &keys(), &expect()).contains(&"signature"));
-        let shouting = patched(&["submods", "cpu0", "ear.status"], json!("AFFIRMING"));
-        assert_eq!(
-            failed(&token(&shouting), &keys(), &expect()),
-            ["broker verdict"]
-        );
-    }
-
-    #[test]
-    fn min_tcb_parses() {
-        assert_eq!(parse_min_tcb("").unwrap(), DEFAULT_MIN_TCB);
-        let m = parse_min_tcb("ucode=100,bl=4").unwrap();
-        assert_eq!((m.microcode, m.bootloader, m.tee), (100, 4, 2));
-        assert!(parse_min_tcb("fmc=1").is_err() && parse_min_tcb("snp").is_err());
-        assert!(parse_min_tcb("snp=256").is_err());
-        // clap parses the displayed default back.
-        let shown = DEFAULT_MIN_TCB.to_string();
-        assert_eq!(parse_min_tcb(&shown).unwrap(), DEFAULT_MIN_TCB);
     }
 }

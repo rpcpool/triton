@@ -1,4 +1,4 @@
-verifier: add the launch TCB to the SNP claims
+verifier: add the launch TCB and the CPU to the SNP claims
 
 Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b).
 
@@ -10,11 +10,14 @@ needs the firmware at launch has nothing to check.
 `launch_tcb_snp` and `launch_tcb_microcode` from the signed report, next to
 the `reported_tcb_*` claims.
 
+`cpuid_fam_id` and `cpuid_mod_id` come from the same signed report. They name
+the CPU product, so a token reader can pick the TCB minimum of that product.
+
 diff --git a/deps/verifier/src/snp/mod.rs b/deps/verifier/src/snp/mod.rs
-index 5e67634..dc2b063 100644
+index 5e67634..f2f7b97 100644
 --- a/deps/verifier/src/snp/mod.rs
 +++ b/deps/verifier/src/snp/mod.rs
-@@ -648,6 +648,10 @@ pub(crate) fn parse_tee_evidence(report: &AttestationReport) -> TeeEvidenceParse
+@@ -648,6 +648,14 @@ pub(crate) fn parse_tee_evidence(report: &AttestationReport) -> TeeEvidenceParse
          "reported_tcb_tee": report.reported_tcb.tee,
          "reported_tcb_snp": report.reported_tcb.snp,
          "reported_tcb_microcode": report.reported_tcb.microcode,
@@ -22,10 +25,14 @@ index 5e67634..dc2b063 100644
 +        "launch_tcb_tee": report.launch_tcb.tee,
 +        "launch_tcb_snp": report.launch_tcb.snp,
 +        "launch_tcb_microcode": report.launch_tcb.microcode,
++
++        // CPU family and model
++        "cpuid_fam_id": report.cpuid_fam_id,
++        "cpuid_mod_id": report.cpuid_mod_id,
  
          // platform info
          "platform_tsme_enabled": report.plat_info.tsme_enabled(),
-@@ -1117,6 +1121,12 @@ mod tests {
+@@ -1117,6 +1125,12 @@ mod tests {
              "chip_id should only contain hex digits"
          );
  
@@ -38,3 +45,19 @@ index 5e67634..dc2b063 100644
          // Verify we can decode them back to bytes (confirms valid hex encoding)
          hex::decode(measurement).expect("measurement should be valid hex");
          hex::decode(report_data).expect("report_data should be valid hex");
+@@ -1124,6 +1138,15 @@ mod tests {
+         hex::decode(chip_id).expect("chip_id should be valid hex");
+     }
+ 
++    #[test]
++    fn test_cpu_in_parsed_claims() {
++        // A signed version 3 report of a Zen 4c CPU
++        let evidence: SnpEvidence = serde_json::from_slice(DYNAMIC_EVIDENCE).unwrap();
++        let claims = parse_tee_evidence(&evidence.attestation_report);
++        assert_eq!(claims.get("cpuid_fam_id"), Some(&json!(0x19)));
++        assert_eq!(claims.get("cpuid_mod_id"), Some(&json!(0xa0)));
++    }
++
+     #[test]
+     fn test_fetch_vcek_from_offline_store_fallback() {
+         use tempfile::TempDir;

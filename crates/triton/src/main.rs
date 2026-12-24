@@ -151,14 +151,11 @@ mod tests {
         assert!(Cli::try_parse_from(verify).is_ok());
         assert!(Cli::try_parse_from(verify.into_iter().chain(["--verbose"])).is_ok());
         assert!(
-            Cli::try_parse_from(verify.into_iter().chain([
-                "--verbose",
-                "--json",
-                "--series",
-                "a",
-                "--min-tcb",
-                "ucode=230",
-            ]))
+            Cli::try_parse_from(
+                verify
+                    .into_iter()
+                    .chain(["--verbose", "--json", "--series", "a",])
+            )
             .is_ok()
         );
     }
