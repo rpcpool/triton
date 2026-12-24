@@ -20,6 +20,7 @@ mod policy;
 mod push;
 pub(crate) mod registry;
 mod render;
+mod ssh;
 pub mod store;
 mod template;
 mod verify;

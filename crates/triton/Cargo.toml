@@ -79,6 +79,7 @@ aes-gcm = "0.10"
 ocicrypt-rs = { git = "https://github.com/confidential-containers/guest-components", rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a", default-features = false, features = ["async-io", "block-cipher-ring"] }
 
 [dev-dependencies]
+regorus = { version = "0.13", default-features = false, features = ["regex", "std"] }
 # Only the test that an ES256 token and a P-256 key are refused.
 p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 axum = "0.8"

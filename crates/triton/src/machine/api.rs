@@ -45,6 +45,7 @@ pub struct CreateRequest<'a> {
 /// The Pod template of the scheduler, and what goes in the place of each `${NAME}` in it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PodTemplate {
+    pub ssh_authorized_keys: Option<String>,
     pub template: String,
     pub placeholders: std::collections::BTreeMap<String, String>,
 }
@@ -407,7 +408,7 @@ pub(crate) mod mock {
                 get(move || async move {
                     s4.lock().unwrap().push(("pod-template".into(), Value::Null));
                     let served = crate::machine::template::tests::served_reformatted();
-                    Json(json!({"template": served.template, "placeholders": served.placeholders}))
+                    Json(json!({"template": served.template, "placeholders": served.placeholders, "ssh_authorized_keys": served.ssh_authorized_keys}))
                 }),
             )
             .route(

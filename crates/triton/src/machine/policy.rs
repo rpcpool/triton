@@ -19,6 +19,8 @@ pub struct Args {
     accept_pod: Option<String>,
     #[command(flatten)]
     kbs: kbs::KbsArgs,
+    #[command(flatten)]
+    ssh: super::ssh::SshArgs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -83,7 +85,8 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     }
     // `create` names the owner from the scheduler, so the record's owner rebuilds the same claim.
     let owner = (!m.owner.is_empty()).then_some(m.owner.as_str());
-    let base = kbs::initdata_toml(&m.id, owner, kbs.as_ref())?;
+    let ssh = args.ssh.load()?;
+    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, kbs.as_ref())?)?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
     let own = Reference::parse(&m.spec.image)
         .is_ok_and(|r| push::in_registry(&r, push::DEFAULT_REGISTRY));
@@ -96,7 +99,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     let auth = Resolver::new()?
         .for_genpolicy(&m.spec.image, fallback.as_ref(), &others)
         .await?;
-    let (pod, pod_template_sha384) = pod(client, &m, args.accept_pod.as_deref()).await?;
+    let (pod, pod_template_sha384) = pod(client, &m, args.accept_pod.as_deref(), &ssh).await?;
     let local = render::init_data(&pod, &base, auth.as_ref()).await?.init;
     let stored = std::fs::read_to_string(store::root()?.join(&m.id).join(store::HOST_DATA))
         .ok()
@@ -112,6 +115,7 @@ async fn pod(
     client: &Client,
     m: &super::api::Machine,
     pinned: Option<&str>,
+    ssh: &super::ssh::Keys,
 ) -> anyhow::Result<(String, String)> {
     let served = client
         .pod_template()
@@ -129,7 +133,7 @@ async fn pod(
         vcpus: m.spec.vcpus,
         memory_mb: m.spec.memory_mb,
     };
-    let pod = template.fill(&values)?;
+    let pod = ssh.pod(&served, template.fill(&values)?)?;
     Ok((pod, hash))
 }
 
@@ -440,7 +444,9 @@ mod tests {
             .unwrap()
             .sha384();
 
-        let (filled, hash) = pod(&client, &machine, Some(&served_hash)).await.unwrap();
+        let (filled, hash) = pod(&client, &machine, Some(&served_hash), &Default::default())
+            .await
+            .unwrap();
         assert_eq!(hash, served_hash);
         let filled: serde_json::Value = serde_json::from_str(&filled).unwrap();
         assert_eq!(
@@ -455,7 +461,9 @@ mod tests {
         assert_eq!(container["resources"]["requests"]["memory"], "6144Mi");
 
         let other = "0".repeat(96);
-        let err = pod(&client, &machine, Some(&other)).await.unwrap_err();
+        let err = pod(&client, &machine, Some(&other), &Default::default())
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("not the accepted one"), "{err}");
     }
 

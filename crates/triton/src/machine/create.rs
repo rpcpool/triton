@@ -34,6 +34,8 @@ pub struct Input {
     /// Memory in MiB.
     #[arg(long, default_value_t = 1024)]
     memory_mb: u32,
+    #[command(flatten)]
+    ssh: super::ssh::SshArgs,
 }
 
 #[derive(serde::Serialize)]
@@ -98,6 +100,7 @@ impl Site {
 }
 
 struct PreparedPod {
+    ssh: super::ssh::Keys,
     spec: Spec,
     pod: String,
     template_sha384: String,
@@ -111,6 +114,7 @@ async fn prepare_pod(
     resolver: &Resolver,
     pull: Option<&ApiCredential>,
 ) -> anyhow::Result<PreparedPod> {
+    let ssh = input.ssh.load()?;
     let (image, _) = resolver
         .resolve(&input.image, pull)
         .await
@@ -133,7 +137,8 @@ async fn prepare_pod(
     };
     let template = template::Template::new(&served)?;
     Ok(PreparedPod {
-        pod: template.fill(&values)?,
+        pod: ssh.pod(&served, template.fill(&values)?)?,
+        ssh,
         template_sha384: template.sha384(),
         spec,
     })
@@ -193,10 +198,12 @@ async fn run_in(
     let resolver = Resolver::new()?;
     // The scheduler renders the Pod from its template, so the customer accepts that Pod first.
     let PreparedPod {
+        ssh,
         spec,
         pod,
         template_sha384,
     } = prepare_pod(client, &args.input, &id, &owner, &resolver, pull.as_ref()).await?;
+    let base = ssh.init_data(base)?;
     let review = accept::Review {
         pod: &pod,
         template_sha384: &template_sha384,
@@ -354,6 +361,7 @@ mod tests {
         let plan = plan_in(
             &api,
             Input {
+                ssh: Default::default(),
                 image: image.clone(),
                 vcpus: 3,
                 memory_mb: 2048,
@@ -404,6 +412,7 @@ mod tests {
         let plan = plan_in(
             &api,
             Input {
+                ssh: Default::default(),
                 image: format!("{host}/example/app:latest"),
                 vcpus: 1,
                 memory_mb: 1024,
@@ -519,6 +528,27 @@ mod tests {
             seen.iter().all(|(what, _)| what != "kbs-ticket"),
             "{seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ssh_keys_reach_review_and_genpolicy_in_file_order() {
+        let mut term = Script {
+            interactive: true,
+            answer: "y\n",
+            ..Script::default()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let key = crate::machine::ssh::tests::KEY;
+        std::fs::write(file.path(), format!("{key} comment")).unwrap();
+        let (error, pods) = create_recording(
+            &["--ssh-public-key", file.path().to_str().unwrap()],
+            &mut term,
+        )
+        .await;
+        assert!(error.contains("stand-in"), "{error}");
+        assert_eq!(pods, term.shown);
+        let pod: serde_json::Value = serde_json::from_str(&pods[0]).unwrap();
+        assert_eq!(pod["spec"]["containers"][0]["env"][0]["value"], key);
     }
 
     #[tokio::test]

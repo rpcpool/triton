@@ -101,7 +101,7 @@ impl Tools {
             K3S_SETTINGS,
         )?;
         let rules = work.join(RULES_FILE);
-        std::fs::write(&rules, RULES)?;
+        std::fs::write(&rules, super::ssh::rules(RULES, initdata)?)?;
         std::fs::write(work.join(INITDATA_FILE), initdata)?;
         let command = child::command(&self.program, work, parent_env)?;
         let mut command = tokio::process::Command::from(command);
@@ -322,7 +322,7 @@ pub(crate) mod tests {
         let run = async |auth: Option<&GenpolicyAuth<'_>>| {
             let work = tempfile::tempdir().unwrap();
             // The stand-in exits 1, so the run fails after it recorded its environment.
-            let ran = tools.run_with_env(work.path(), "init", auth, env(&parent));
+            let ran = tools.run_with_env(work.path(), "[data]", auth, env(&parent));
             assert!(ran.await.is_err());
             let read = |name: &str| std::fs::read_to_string(work.path().join(name)).unwrap();
             let seen = (read("seen-dir"), read("seen-config"), read("seen-env"));
@@ -341,7 +341,7 @@ pub(crate) mod tests {
             assert_eq!(read("settings/genpolicy-settings.d/k3s.json"), K3S_SETTINGS);
             assert_eq!(
                 (read("initdata.toml"), read("seen-stdin")),
-                ("init".into(), "none\n".into())
+                ("[data]".into(), "none\n".into())
             );
             (seen, work)
         };

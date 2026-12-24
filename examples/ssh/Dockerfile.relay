@@ -1,0 +1,2 @@
+FROM triton-ssh:local
+COPY tunnel.conf tunnel.known_hosts tunnel.account tunnel.secret /etc/ssh/

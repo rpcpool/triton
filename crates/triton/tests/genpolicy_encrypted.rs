@@ -139,7 +139,11 @@ async fn an_encrypted_named_user_image_uses_the_scheduler_identity_in_policy() {
     settings["kata_config"]["oci_version"] = json!("1.3.0");
     settings["cluster_config"]["pause_container_image"] = json!(image);
     std::fs::write(work.join("settings.json"), settings.to_string()).unwrap();
-    std::fs::write(work.join("pod.yaml"), pod).unwrap();
+    let keys = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+    let mut pod: Value = serde_json::from_str(&pod).unwrap();
+    pod["spec"]["containers"][0]["env"] =
+        json!([{"name":"TRITON_SSH_AUTHORIZED_KEYS","value":keys}]);
+    std::fs::write(work.join("pod.yaml"), pod.to_string()).unwrap();
     let rules = include_str!("../src/machine/kata/rules.rego");
     std::fs::write(work.join("rules.rego"), rules).unwrap();
     let auth = json!({"auths": {host.clone(): {"auth": STANDARD.encode("acct:tok")}}});
@@ -174,6 +178,12 @@ async fn an_encrypted_named_user_image_uses_the_scheduler_identity_in_policy() {
     let (_, data) = rego.rsplit_once("\npolicy_data := ").unwrap();
     let data: Value = serde_json::from_str(data).unwrap();
     let process = &data["containers"][1]["OCI"]["Process"];
+    assert!(
+        process["Env"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("TRITON_SSH_AUTHORIZED_KEYS={keys}")))
+    );
     assert_eq!(process["Args"], json!(["/bin/app"]));
     assert_eq!(process["User"]["UID"], 0);
     assert_eq!(process["User"]["GID"], 0);
