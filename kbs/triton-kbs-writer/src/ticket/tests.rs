@@ -392,6 +392,57 @@ fn claims_are_checked() {
     }
 }
 
+/// A usage ticket names the fixed subject and no account, and an account's ticket has no usage
+/// scope.
+#[test]
+fn a_usage_ticket_names_no_account() {
+    let usage = |f: fn(&mut serde_json::Map<String, Value>)| {
+        let mut c = Claims::usage(IAT).to_value();
+        f(c.as_object_mut().unwrap());
+        verify(&testing::sign(
+            &testing::test_key(),
+            &testing::header(TEST_KID),
+            &c,
+        ))
+    };
+    let ticket = usage(|_| ()).unwrap();
+    assert_eq!(
+        (ticket.role, ticket.owner.as_str()),
+        (Role::Usage, USAGE_SUBJECT)
+    );
+    for (result, claim) in [
+        (
+            usage(|c| drop(c.insert("sub".into(), json!(TEST_OWNER)))),
+            "sub",
+        ),
+        (usage(|c| drop(c.remove("sub"))), "sub"),
+        (
+            usage(|c| drop(c.insert("account_id".into(), json!("triton-usage")))),
+            "account_id",
+        ),
+        (
+            usage(|c| drop(c.insert("account_id".into(), Value::Null))),
+            "account_id",
+        ),
+        (
+            usage(|c| drop(c.insert("scope".into(), json!("kbs:write")))),
+            "sub",
+        ),
+        (
+            usage(|c| drop(c.insert("aud".into(), json!("kbs-b.ontriton.io")))),
+            "aud",
+        ),
+        (
+            usage(|c| drop(c.insert("exp".into(), json!(IAT + 301)))),
+            "exp",
+        ),
+    ] {
+        assert_eq!(result, Err(TicketError::Claim(claim)));
+    }
+    let account = with(|c| drop(c.insert("scope".into(), json!("kbs:usage"))));
+    assert_eq!(verify(&account), Err(TicketError::Claim("sub")));
+}
+
 /// A ticket has the customer scope or the operator scope. Other scope values beside it are
 /// ignored, as they always were. A ticket with both scopes, or with a near name, is refused.
 #[test]
@@ -416,6 +467,10 @@ fn a_ticket_has_one_role() {
     }
     for value in [
         json!("kbs:write kbs:op:registry-auth"),
+        json!("kbs:write kbs:usage"),
+        json!("kbs:op:registry-auth kbs:usage"),
+        json!(["kbs:usage", "kbs:write", "kbs:op:registry-auth"]),
+        json!("kbs:usage2"),
         json!("kbs:op:registry-auth kbs:write"),
         json!(["kbs:write", "kbs:op:registry-auth"]),
         json!(["kbs:op:registry-auth", "x", "kbs:write"]),

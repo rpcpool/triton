@@ -1,4 +1,5 @@
-//! The client for Trustee's admin resource API on loopback. It writes, deletes and lists names.
+//! The client for Trustee's admin resource API on loopback. It writes, deletes, lists names and
+//! reads the usage of each owner.
 //! It has no call that reads a resource value: Trustee serves values only to attested guests.
 
 use std::collections::BTreeSet;
@@ -15,10 +16,13 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::admin::AdminKey;
-use crate::api::{List, MAX_LIST, Name, Resource};
+use crate::api::{Account, List, MAX_LIST, Name, Resource, Usage};
+use crate::ticket::owner_ok;
 
 /// The largest answer to a write or a delete. Trustee answers both with an empty body.
 const MAX_REPLY: usize = 64 * 1024;
+/// The time that Trustee gets for one usage count. The proxy waits 30 seconds for the answer.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(25);
 /// The longest stored name that can be a writer resource: owner, type and tag with two `/`.
 const MAX_NAME: usize = 36 + 1 + 63 + 1 + 63;
 // Entry sizes include a comma, so subtract the last comma from the envelope.
@@ -33,12 +37,34 @@ pub enum StoreError {
     Status(StatusCode),
     #[error("Trustee answered a bad name list")]
     BadList,
+    #[error("Trustee answered a bad usage")]
+    BadUsage,
+}
+
+/// One entry of Trustee's usage answer: the first path segment of the names, and their totals.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Total {
+    name: String,
+    keys: u64,
+    bytes: u64,
 }
 
 pub struct Trustee {
     addr: SocketAddr,
     admin: AdminKey,
     timeout: Duration,
+    usage_timeout: Duration,
+}
+
+/// What becomes of the body of an answer.
+enum Sink<'a> {
+    /// At most `MAX_REPLY` bytes, and dropped.
+    Drop,
+    /// A name list of any length, read through the filter.
+    Names(&'a mut NameFilter),
+    /// Kept whole, up to `MAX_LIST` bytes.
+    Whole(&'a mut Bytes),
 }
 
 impl Trustee {
@@ -47,6 +73,7 @@ impl Trustee {
             addr,
             admin,
             timeout: Duration::from_secs(10),
+            usage_timeout: USAGE_TIMEOUT,
         }
     }
 
@@ -54,14 +81,21 @@ impl Trustee {
     #[cfg(test)]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self.usage_timeout = timeout;
         self
     }
 
     /// Stores `value` under `resource`, replacing any stored value. Trustee answers after
     /// the value is on the disk.
     pub async fn put(&self, resource: &Resource, value: Bytes, now: i64) -> Result<(), StoreError> {
-        self.call(Method::POST, &resource.trustee_path(), value, now, None)
-            .await
+        self.call(
+            Method::POST,
+            &resource.trustee_path(),
+            value,
+            now,
+            Sink::Drop,
+        )
+        .await
     }
 
     /// Deletes `resource`. Trustee treats a missing resource as deleted.
@@ -71,7 +105,7 @@ impl Trustee {
             &resource.trustee_path(),
             Bytes::new(),
             now,
-            None,
+            Sink::Drop,
         )
         .await
     }
@@ -89,21 +123,60 @@ impl Trustee {
             "/kbs/v0/resource",
             Bytes::new(),
             now,
-            Some(&mut filter),
+            Sink::Names(&mut filter),
         )
         .await?;
         filter.finish()
     }
 
-    /// Sends one admin request. With `names` the answer goes through the filter; without, it
-    /// is at most `MAX_REPLY` bytes and dropped. The time limit bounds each wait for Trustee.
+    /// One page of at most `limit` owners after `after`. Trustee adds up the stored files in one
+    /// step, so this process sees no name and no value.
+    pub async fn usage(&self, after: &str, limit: usize, now: i64) -> Result<Usage, StoreError> {
+        // One entry more than the page tells if another page follows.
+        let path = format!("/kbs/v0/resource?usage={}&after={after}", limit + 1);
+        let mut body = Bytes::new();
+        self.call(
+            Method::GET,
+            &path,
+            Bytes::new(),
+            now,
+            Sink::Whole(&mut body),
+        )
+        .await?;
+        let mut totals: Vec<Total> =
+            serde_json::from_slice(&body).map_err(|_| StoreError::BadUsage)?;
+        let first = totals.first().is_none_or(|t| t.name.as_str() > after);
+        if !first || !totals.is_sorted_by(|a, b| a.name < b.name) {
+            return Err(StoreError::BadUsage);
+        }
+        let more = totals.len() > limit;
+        totals.truncate(limit);
+        // Any other first segment is no account, as `triton-op` for the operator's names.
+        let accounts: Vec<Account> = totals
+            .into_iter()
+            .filter(|t| owner_ok(&t.name))
+            .map(|t| Account {
+                owner: t.name,
+                keys: t.keys,
+                bytes: t.bytes,
+            })
+            .collect();
+        let next = accounts.last().map(|a| a.owner.clone()).filter(|_| more);
+        if more && next.is_none() {
+            return Err(StoreError::BadUsage);
+        }
+        Ok(Usage { accounts, next })
+    }
+
+    /// Sends one admin request and gives the answer to `sink`. The time limit bounds each wait for
+    /// Trustee, and the whole of a call that drops its answer.
     async fn call(
         &self,
         method: Method,
         path: &str,
         body: Bytes,
         now: i64,
-        names: Option<&mut NameFilter>,
+        sink: Sink<'_>,
     ) -> Result<(), StoreError> {
         let request = Request::builder()
             .method(method)
@@ -116,52 +189,52 @@ impl Trustee {
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .body(Body::from(body))
             .map_err(|e| StoreError::Unreachable(e.to_string()))?;
-        if names.is_some() {
-            return self.send(request, names).await;
+        match sink {
+            Sink::Drop => step(self.timeout, self.send(request, sink, self.timeout)).await?,
+            Sink::Names(_) => self.send(request, sink, self.timeout).await,
+            Sink::Whole(_) => {
+                let limit = self.usage_timeout;
+                step(limit, self.send(request, sink, limit)).await?
+            }
         }
-        self.step(self.send(request, None)).await?
-    }
-
-    /// Waits for `future` for at most the time limit.
-    async fn step<T>(&self, future: impl std::future::Future<Output = T>) -> Result<T, StoreError> {
-        timeout(self.timeout, future)
-            .await
-            .map_err(|_| StoreError::Unreachable("timeout".into()))
     }
 
     async fn send(
         &self,
         request: Request<Body>,
-        names: Option<&mut NameFilter>,
+        sink: Sink<'_>,
+        limit: Duration,
     ) -> Result<(), StoreError> {
         let err = |e: &dyn std::fmt::Display| StoreError::Unreachable(e.to_string());
-        let tcp = self
-            .step(TcpStream::connect(self.addr))
+        let tcp = step(limit, TcpStream::connect(self.addr))
             .await?
             .map_err(|e| err(&e))?;
-        let (mut sender, conn) = self
-            .step(hyper::client::conn::http1::handshake(TokioIo::new(tcp)))
-            .await?
-            .map_err(|e| err(&e))?;
+        let connecting = hyper::client::conn::http1::handshake(TokioIo::new(tcp));
+        let (mut sender, conn) = step(limit, connecting).await?.map_err(|e| err(&e))?;
         let conn = tokio::spawn(conn);
         let result = async {
-            let response = self
-                .step(sender.send_request(request))
+            let response = step(limit, sender.send_request(request))
                 .await?
                 .map_err(|e| err(&e))?;
             if response.status() != StatusCode::OK {
                 return Err(StoreError::Status(response.status()));
             }
             let mut body = response.into_body();
-            let Some(filter) = names else {
-                return to_bytes(Body::new(body), MAX_REPLY)
-                    .await
-                    .map(drop)
-                    .map_err(|e| err(&e));
+            let filter = match sink {
+                Sink::Names(filter) => filter,
+                Sink::Drop => {
+                    let read = to_bytes(Body::new(body), MAX_REPLY).await;
+                    return read.map(drop).map_err(|e| err(&e));
+                }
+                Sink::Whole(whole) => {
+                    *whole = to_bytes(Body::new(body), MAX_LIST)
+                        .await
+                        .map_err(|e| err(&e))?;
+                    return Ok(());
+                }
             };
-            while let Some(frame) = self
-                .step(poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)))
-                .await?
+            while let Some(frame) =
+                step(limit, poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))).await?
             {
                 if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
                     filter.feed(data)?;
@@ -173,6 +246,16 @@ impl Trustee {
         conn.abort();
         result
     }
+}
+
+/// Waits for `future` for at most `limit`.
+async fn step<T>(
+    limit: Duration,
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, StoreError> {
+    timeout(limit, future)
+        .await
+        .map_err(|_| StoreError::Unreachable("timeout".into()))
 }
 
 /// Reads a JSON array of stored names into a sorted page of valid names for the owner.

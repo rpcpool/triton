@@ -9,7 +9,7 @@ use triton_attest::handoff::{Offer, ReleaseTag, SuccessorEntry};
 use triton_attest::{GenesisRecord, GuestPolicy, Tcb, testing};
 use triton_kbs_front::handoff::*;
 
-use super::probe::{Client, lists_secret, put_secret, read_secret};
+use super::probe::{Client, change_secret, lists_secret, read_secret, usage};
 use crate::keys::DerivedKeys;
 use crate::{Error, Result};
 
@@ -108,6 +108,7 @@ pub async fn probe(
         return Err(bad("the sender does not serve"));
     }
 
+    let stored = usage(client).await?;
     let started = Instant::now();
     step(handoff, "POST", FREEZE_PATH, "", 204).await?;
     let took = started.elapsed();
@@ -121,17 +122,24 @@ pub async fn probe(
     }
     let back = started.elapsed();
     // Trustee runs again, so its storage and not its absence refuses the put.
-    let (listed, put) = (lists_secret(client).await?, put_secret(client).await?);
-    if frozen.phase != "frozen" || !listed || put != 502 {
+    let listed = lists_secret(client).await?;
+    let put = change_secret(client, "PUT", "probe").await?;
+    let delete = change_secret(client, "DELETE", "probe").await?;
+    let missing = change_secret(client, "DELETE", "missing").await?;
+    if frozen.phase != "frozen" || !listed || (put, delete, missing) != (503, 503, 503) {
         return Err(bad(format!(
-            "{}: a put got {put}, listed: {listed}",
+            "{}: a put got {put}, a delete {delete} and {missing}, listed: {listed}",
             frozen.phase
         )));
     }
     console!(
         "triton-kbs-keyd: test: handoff: frozen in {took:?}: a guest read its secret after \
-         {back:?}, the writer lists it and a put got 502"
+         {back:?}, the writer lists it and a put and a delete got 503"
     );
+    if usage(client).await? != stored {
+        return Err(bad("the usage changed with the freeze"));
+    }
+    console!("triton-kbs-keyd: test: handoff: the frozen sender answers the usage");
     let data = format!("{DATA_PATH}?snapshot={}&from=0", frozen.snapshot);
     let answer = client_bytes(handoff, &data).await?;
     if answer == 0 || frozen.pieces == 0 {
@@ -144,7 +152,7 @@ pub async fn probe(
     step(handoff, "POST", ABORT_PATH, "", 204).await?;
     let started = Instant::now();
     loop {
-        match put_secret(client).await {
+        match change_secret(client, "PUT", "probe").await {
             Ok(204) => break,
             other if started.elapsed() > READY => {
                 return Err(bad(format!("a put after the abort got {other:?}")));

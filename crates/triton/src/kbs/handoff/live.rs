@@ -554,6 +554,14 @@ async fn moves_to(next: Release) {
     println!("{} MiB: verified after {:?}", data_mib(), started.elapsed());
 
     s.reads_back().await;
+    // The receiver counts the same usage as the sender did.
+    let usage = |vm: &Vm| {
+        let log = vm.log();
+        let mut lines = log.lines().filter_map(|l| l.split_once("test: usage "));
+        lines.next().unwrap().1.trim_end().to_owned()
+    };
+    assert!(usage(&s.sender).contains(r#""keys":1,"bytes":11}"#));
+    assert_eq!(usage(&s.receiver), usage(&s.sender));
     let new = s.at_receiver();
     let checked = establish::run(&series_a(), &new, &s.ground, &mut |_| {})
         .await

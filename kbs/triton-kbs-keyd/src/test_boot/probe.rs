@@ -343,9 +343,11 @@ async fn secret(
         if r.status != 204 {
             return Err(failed("store the probe secret", &r));
         }
+        console!("triton-kbs-keyd: test: usage {}", usage(&client).await?);
         console!("triton-kbs-keyd: test: stored the probe secret");
         return Ok(());
     }
+    console!("triton-kbs-keyd: test: usage {}", usage(&client).await?);
     read_secret(&client, keys).await?;
     console!("triton-kbs-keyd: test: the probe secret of an earlier boot reached its owner");
     Ok(())
@@ -964,6 +966,24 @@ fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
     }
 }
 
+/// The usage that the writer answers. A writer that starts again answers after a moment.
+pub(super) async fn usage(client: &Client) -> Result<String> {
+    let started = Instant::now();
+    loop {
+        let ticket = bearer(&Claims {
+            aud: client.host.clone(),
+            ..Claims::usage(now())
+        });
+        let headers = [("authorization", ticket.as_str())];
+        match client.tls("GET", USAGE_PATH, &headers, "").await? {
+            r if r.status == 200 => return Ok(r.body),
+            r if started.elapsed() > READY_TIMEOUT => return Err(failed("the usage", &r)),
+            _ => sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+const USAGE_PATH: &str = "/triton/v1/usage";
 const PROBE_VALUE: &str = "probe value";
 /// The registry credential that the probe stores with the operator's ticket.
 const OPERATOR_VALUE: &str = "the registry credential of the operator probe";
@@ -972,6 +992,10 @@ const FIRST_VALUE: &str = "the first value of the probe secret";
 /// The list that the writer probes leave: the probe secret and a secret of the largest size.
 const STORED_LIST: &str =
     r#"{"resources":[{"type":"secret","tag":"full"},{"type":"secret","tag":"probe"}]}"#;
+
+/// The usage of [`STORED_LIST`]: 256 KiB and the 11 bytes of the probe value.
+const STORED_USAGE: &str =
+    r#"{"accounts":[{"owner":"00000000-0000-4000-8000-000000000001","keys":2,"bytes":262155}]}"#;
 
 /// Checks the writer through the TLS proxy with test tickets, and Trustee's admin ACL with the
 /// per-boot admin token. The disk keeps `secret/probe` and `secret/full` for the next boot.
@@ -1066,6 +1090,20 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         return Err(failed("writer list after writes", &r));
     }
     console!("triton-kbs-keyd: test: writer list after writes {}", r.body);
+    // The two values as they were sent: `{"auths":{}}` and the probe value.
+    let want = format!(r#"{{"accounts":[{{"owner":"{owner}","keys":2,"bytes":23}}]}}"#);
+    let got = usage(client).await?;
+    if got != want {
+        return Err(Error::Supervise(format!("test probe: the usage is {got}")));
+    }
+    for (what, auth, status) in [
+        ("usage without a ticket", None, 401),
+        ("usage with a customer ticket", Some(a.as_str()), 403),
+    ] {
+        let headers: Vec<_> = auth.map(|a| ("authorization", a)).into_iter().collect();
+        let r = client.tls("GET", USAGE_PATH, &headers, "").await?;
+        expect(what, &r, status)?;
+    }
 
     let other = bearer(&claims(client, writer_testing::OTHER_OWNER, now()));
     let r = client
@@ -1246,6 +1284,12 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     if r.status != 200 || r.body != STORED_LIST {
         return Err(failed("writer list after delete", &r));
     }
+    // The operator's credential is stored too, and it is in no total.
+    let got = usage(client).await?;
+    if got != STORED_USAGE {
+        return Err(Error::Supervise(format!("test probe: the usage is {got}")));
+    }
+    console!("triton-kbs-keyd: test: writer usage {got}");
     console!("triton-kbs-keyd: test: writer probes passed");
     Ok(())
 }
@@ -1296,13 +1340,13 @@ pub(super) async fn lists_secret(client: &Client) -> Result<bool> {
     Ok(answer.status == 200 && answer.body.contains(r#""tag":"probe""#))
 }
 
-/// The status of a put of the probe secret with its own value.
-pub(super) async fn put_secret(client: &Client) -> Result<u16> {
+/// The status of a put of the probe value under `tag`, or of a delete.
+pub(super) async fn change_secret(client: &Client, method: &str, tag: &str) -> Result<u16> {
     let owner = writer_testing::TEST_OWNER;
     let ticket = bearer(&claims(client, owner, now()));
-    let path = format!("/triton/v1/resource/{owner}/secret/probe");
+    let path = format!("/triton/v1/resource/{owner}/secret/{tag}");
     let headers = [("authorization", ticket.as_str())];
-    let answer = client.tls("PUT", &path, &headers, PROBE_VALUE).await?;
+    let answer = client.tls(method, &path, &headers, PROBE_VALUE).await?;
     Ok(answer.status)
 }
 

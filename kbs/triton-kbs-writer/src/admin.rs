@@ -70,7 +70,7 @@ mod tests {
         );
         assert!(toml.lines().any(|l| l == idp), "{idp}");
         let acl = format!(
-            "acls = [{{ role = \"{ROLE}\", allowed_endpoints = \"^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+)?$\" }}]"
+            "acls = [{{ role = \"{ROLE}\", allowed_endpoints = \"^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+|[?]usage=[0-9]+&after=[0-9a-f-]*)?$\" }}]"
         );
         assert!(toml.lines().any(|l| l == acl), "{acl}");
     }

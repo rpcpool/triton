@@ -14,8 +14,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use serde::Serialize;
 
-use crate::ticket::{Keys, Role, Ticket, TicketError, owner_ok};
-use crate::trustee::Trustee;
+use crate::ticket::{Keys, Role, Ticket, TicketError, USAGE_SUBJECT, owner_ok};
+use crate::trustee::{StoreError, Trustee};
 
 /// The largest request body, which is one resource value. It bounds the transport and no more.
 pub const MAX_VALUE: usize = 256 * 1024;
@@ -24,6 +24,9 @@ pub const MAX_VALUE: usize = 256 * 1024;
 pub const MAX_CHANGES: usize = 64;
 /// The largest list answer in bytes, which is the largest answer that the proxy passes.
 pub const MAX_LIST: usize = 1024 * 1024;
+
+/// The most accounts in one usage answer.
+pub const MAX_USAGE: usize = 4096;
 
 /// The first path segment of the names that the operator stores for owners.
 pub const OPERATOR_NAMESPACE: &str = "triton-op";
@@ -135,6 +138,22 @@ pub struct List {
     pub next: Option<String>,
 }
 
+/// What one account stores: its names, and the bytes of their values.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Account {
+    pub owner: String,
+    pub keys: u64,
+    pub bytes: u64,
+}
+
+/// One page of the usage. `next` is the cursor of the page after it.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Usage {
+    pub accounts: Vec<Account>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 pub struct App {
     pub keys: Keys,
     pub(crate) grants: crate::guest::Grants,
@@ -172,6 +191,7 @@ pub fn grant_router(app: Arc<App>) -> Router {
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/triton/v1/usage", get(usage))
         .route("/triton/v1/resource/{owner}", get(list))
         .route(
             "/triton/v1/resource/{owner}/{kind}/{tag}",
@@ -365,6 +385,43 @@ async fn list(
     }
 }
 
+/// The usage of every account, as Trustee counts it. Trustee runs one count at a time.
+async fn usage(
+    State(app): State<Arc<App>>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let ticket = match authorize(&app, &headers, USAGE_SUBJECT, Role::Usage) {
+        Ok(t) => t,
+        Err(denied) => return denied.respond("usage", "-", None),
+    };
+    let after = match query.as_deref().map(|q| q.strip_prefix("after=")) {
+        None => "",
+        Some(Some(after)) if owner_ok(after) => after,
+        Some(_) => {
+            let s = StatusCode::BAD_REQUEST;
+            audit("usage", "-", None, 0, &ticket.jti, None, s);
+            return s.into_response();
+        }
+    };
+    let after = after.to_owned();
+    to_the_end(None, async move {
+        match app.trustee.usage(&after, MAX_USAGE, (app.clock)()).await {
+            Ok(page) => {
+                let (n, s) = (page.accounts.len(), StatusCode::OK);
+                audit("usage", "-", None, n, &ticket.jti, None, s);
+                axum::Json(page).into_response()
+            }
+            Err(e) => {
+                let s = failed(&e);
+                audit("usage", "-", None, 0, &ticket.jti, Some(&e), s);
+                s.into_response()
+            }
+        }
+    })
+    .await
+}
+
 async fn store(
     State(app): State<Arc<App>>,
     names: Result<Path<(String, String, String)>, PathRejection>,
@@ -419,12 +476,12 @@ async fn store(
         return status.into_response();
     }
     let size = value.len();
-    to_the_end(permit, async move {
+    to_the_end(Some(permit), async move {
         // Trustee stores or replaces the value and answers after it is on the disk.
         let (status, error): (_, Option<Failure>) =
             match app.trustee.put(&resource, value, (app.clock)()).await {
                 Ok(()) => (StatusCode::NO_CONTENT, None),
-                Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+                Err(e) => (failed(&e), Some(Box::new(e))),
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
 
@@ -457,12 +514,12 @@ async fn remove(
     let Some(permit) = admit(&app) else {
         return busy(op, &resource, &ticket.jti);
     };
-    to_the_end(permit, async move {
+    to_the_end(Some(permit), async move {
         // Trustee answers a delete of a missing name as it answers one of a stored name.
         let (status, error): (_, Option<Failure>) =
             match app.trustee.delete(&resource, (app.clock)()).await {
                 Ok(()) => (StatusCode::NO_CONTENT, None),
-                Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+                Err(e) => (failed(&e), Some(Box::new(e))),
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
         let jti = &ticket.jti;
@@ -485,20 +542,29 @@ fn busy(op: &str, resource: &Resource, jti: &str) -> Response {
     s.into_response()
 }
 
-/// Runs the Trustee call of a put or a delete in its own task, so it ends and logs its line
-/// even when its client goes away. The task holds the permit until it ends.
+/// The answer to a call that failed. After a 503 the store did nothing: it is frozen or busy.
+/// After a 502 a change may still take effect.
+fn failed(e: &StoreError) -> StatusCode {
+    match e {
+        StoreError::Status(StatusCode::SERVICE_UNAVAILABLE) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// Runs the Trustee call of a request in its own task, so it ends and logs its line even when its
+/// client goes away. The task holds `permit` until it ends.
 async fn to_the_end(
-    permit: OwnedSemaphorePermit,
-    change: impl Future<Output = Response> + Send + 'static,
+    permit: Option<OwnedSemaphorePermit>,
+    call: impl Future<Output = Response> + Send + 'static,
 ) -> Response {
     let rid = REQUEST_ID
         .try_with(Clone::clone)
         .unwrap_or_else(|_| "-".into());
-    let change = async move {
+    let call = async move {
         let _permit = permit;
-        change.await
+        call.await
     };
-    tokio::spawn(REQUEST_ID.scope(rid, change))
+    tokio::spawn(REQUEST_ID.scope(rid, call))
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

@@ -1,0 +1,193 @@
+kbs, key-value-storage: answer 503 for a change that the store refused
+
+Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b), after
+local-fs-atomic-set.patch.
+
+A set and a delete of `LocalFs` wait at most 5 seconds for their turn, and
+prove the write access before they touch anything. If either fails, the
+error is `Unavailable`: nothing changed. The KBS answers that error with 503. A
+later failure can follow a change, so it keeps its 401, as every other error
+does. A set that keeps the stored value needs no write access.
+
+diff --git a/deps/key-value-storage/src/error.rs b/deps/key-value-storage/src/error.rs
+index 8d1459e..f95d408 100644
+--- a/deps/key-value-storage/src/error.rs
++++ b/deps/key-value-storage/src/error.rs
+@@ -35,6 +35,10 @@ pub enum KeyValueStorageError {
+         key: String,
+     },
+ 
++    /// The store does not serve this call now, and the call did nothing.
++    #[error("the store is unavailable: {reason}")]
++    Unavailable { reason: &'static str },
++
+     #[error("failed to initialize backend: {source}")]
+     InitializeBackendFailed {
+         #[source]
+diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
+index 66f29ae..8d36d62 100644
+--- a/deps/key-value-storage/src/local_fs/mod.rs
++++ b/deps/key-value-storage/src/local_fs/mod.rs
+@@ -15,7 +15,10 @@ use std::{
+ 
+ use async_trait::async_trait;
+ use serde::Deserialize;
+-use tokio::{io::AsyncWriteExt, sync::RwLock};
++use tokio::{
++    io::AsyncWriteExt,
++    sync::{RwLock, RwLockWriteGuard},
++};
+ use tracing::{debug, instrument};
+ 
+ use crate::{
+@@ -33,6 +36,9 @@ const EXPIRY_INDEX_TMP: &str = "#expiry.tmp";
+ /// next write replaces it.
+ const VALUE_TMP: &str = "#value.tmp";
+ 
++/// The longest wait of a change for its turn.
++const CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
++
+ /// Default directory path for the local file system.
+ const DEFAULT_DIR_PATH: &str = "/opt/confidential-containers/storage/local_fs";
+ 
+@@ -76,6 +82,26 @@ impl LocalFs {
+         self.dir_path.join(key.replace('/', "\\x2F"))
+     }
+ 
++    /// Waits for the turn of one change.
++    async fn turn(&self) -> Result<RwLockWriteGuard<'_, i32>> {
++        let turn = tokio::time::timeout(CHANGE_WAIT, self.lock.write()).await;
++        turn.map_err(|_| KeyValueStorageError::Unavailable { reason: "busy" })
++    }
++
++    /// Proves the write access before a change touches anything.
++    async fn prove_write(&self) -> Result<()> {
++        let tmp = self.dir_path.join(VALUE_TMP);
++        if let Err(e) = tokio::fs::File::create(&tmp).await
++            && e.kind() == ErrorKind::PermissionDenied
++        {
++            let reason = "no write access";
++            return Err(KeyValueStorageError::Unavailable { reason });
++        }
++        // Any other error comes back from the change itself.
++        let _ = remove_if_exists(&tmp).await;
++        Ok(())
++    }
++
+     async fn load_expiries(&self) -> anyhow::Result<HashMap<String, u64>> {
+         match tokio::fs::read(self.dir_path.join(EXPIRY_INDEX)).await {
+             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+@@ -166,7 +192,7 @@ impl KeyValueStorage for LocalFs {
+             key: key.to_string(),
+         };
+ 
+-        let _guard = self.lock.write().await;
++        let _guard = self.turn().await?;
+         let mut expiries = self.load_expiries().await.map_err(set_failed)?;
+         let now = now_millis();
+         let expired: Vec<String> = expiries
+@@ -174,6 +200,11 @@ impl KeyValueStorage for LocalFs {
+             .filter(|(_, at)| **at <= now)
+             .map(|(expired_key, _)| expired_key.clone())
+             .collect();
++        // This one changes nothing, so it needs no write access.
++        if !parameters.overwrite && expired.is_empty() && self.file_path(key).exists() {
++            return Ok(SetResult::AlreadyExists);
++        }
++        self.prove_write().await?;
+         for expired_key in &expired {
+             remove_if_exists(&self.file_path(expired_key))
+                 .await
+@@ -287,7 +318,8 @@ impl KeyValueStorage for LocalFs {
+             key: key.to_string(),
+         };
+ 
+-        let _guard = self.lock.write().await;
++        let _guard = self.turn().await?;
++        self.prove_write().await?;
+         let file_path = self.file_path(key);
+         let mut expiries = self.load_expiries().await.map_err(delete_failed)?;
+         let expires_at = expiries.remove(key);
+@@ -555,6 +587,53 @@ mod tests {
+         assert_eq!(local_fs.list().await.unwrap(), Vec::<String>::new());
+     }
+ 
++    #[tokio::test]
++    async fn test_local_fs_refuses_a_change_before_it_changes_anything() {
++        use std::os::unix::fs::PermissionsExt;
++
++        let work_dir = tempfile::tempdir().unwrap();
++        let local_fs = new_local_fs(&work_dir);
++        let no_ttl = || SetParameters {
++            overwrite: true,
++            ttl: None,
++        };
++        local_fs.set("key", b"value", no_ttl()).await.unwrap();
++        let refused = async |want: &str| {
++            for result in [
++                local_fs.set("key", b"new", no_ttl()).await.map(drop),
++                local_fs.delete("key").await.map(drop),
++                local_fs.delete("missing").await.map(drop),
++            ] {
++                match result {
++                    Err(KeyValueStorageError::Unavailable { reason }) => assert_eq!(reason, want),
++                    other => panic!("{want}: {other:?}"),
++                }
++            }
++        };
++
++        // A reader keeps its lock for longer than a change waits.
++        let reader = local_fs.lock.read().await;
++        tokio::time::pause();
++        refused("busy").await;
++        tokio::time::resume();
++        drop(reader);
++
++        let dir = &local_fs.dir_path;
++        fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
++        // A privileged user writes anyway.
++        if fs::write(dir.join("#probe"), b"").is_err() {
++            refused("no write access").await;
++            // A start sets each default policy that is not there yet.
++            let keep = SetParameters::default();
++            let kept = local_fs.set("key", b"new", keep).await.unwrap();
++            assert_eq!(kept, SetResult::AlreadyExists);
++        }
++        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
++        assert_eq!(local_fs.get("key").await.unwrap(), Some(b"value".to_vec()));
++        local_fs.delete("key").await.unwrap();
++        assert!(!dir.join(VALUE_TMP).exists());
++    }
++
+     #[tokio::test]
+     async fn test_local_fs_ignores_a_leftover_value_tmp() {
+         let work_dir = tempfile::tempdir().unwrap();
+diff --git a/kbs/src/error.rs b/kbs/src/error.rs
+index 6f64054..42d1b47 100644
+--- a/kbs/src/error.rs
++++ b/kbs/src/error.rs
+@@ -117,6 +117,13 @@ impl From<crate::plugins::PluginError> for Error {
+     }
+ }
+ 
++fn store_unavailable(source: &anyhow::Error) -> bool {
++    use key_value_storage::KeyValueStorageError::Unavailable;
++    source
++        .chain()
++        .any(|cause| matches!(cause.downcast_ref(), Some(Unavailable { .. })))
++}
++
+ impl ResponseError for Error {
+     fn error_response(&self) -> HttpResponse {
+         let mut detail = String::new();
+@@ -139,6 +146,10 @@ impl ResponseError for Error {
+             | Error::PluginNotFound { .. }
+             | Error::ResourceNotFound { .. } => HttpResponse::NotFound(),
+             Error::PolicyDeny => HttpResponse::Forbidden(),
++            // The store did nothing, and the caller can try again.
++            Error::PluginInternalError { source } if store_unavailable(source) => {
++                HttpResponse::ServiceUnavailable()
++            }
+             _ => HttpResponse::Unauthorized(),
+         };
+ 

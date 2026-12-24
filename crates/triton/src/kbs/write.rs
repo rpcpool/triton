@@ -375,7 +375,7 @@ impl std::fmt::Display for Unconfirmed {
 
 impl std::error::Error for Unconfirmed {}
 
-/// The KBS answered 503 to a change: it had too many changes in flight and did nothing.
+/// The KBS answered 503 to a change: it takes no change at this moment and did nothing.
 #[derive(Debug)]
 pub struct Busy(String);
 
