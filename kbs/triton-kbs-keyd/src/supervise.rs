@@ -309,12 +309,19 @@ mod output {
     }
 }
 
-/// The build-time services with their identities. See [`parse_commands`] for the format.
+/// The build-time services with their identities. See [`parse_commands`] for the format. One at
+/// most writes the data: a freeze waits for one process of each path.
 pub fn services(spec: Option<&str>) -> Result<Vec<Service>> {
-    parse_commands(spec)?
+    let services = parse_commands(spec)?
         .into_iter()
         .map(Service::new)
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if services.iter().filter(|s| s.writes).count() > 1 {
+        return Err(Error::Config(
+            "more than one service writes the data".into(),
+        ));
+    }
+    Ok(services)
 }
 
 /// The state of the services that write the data of the identity: open, or frozen for a handoff.
@@ -691,6 +698,16 @@ mod tests {
         }
         running.iter().for_each(|task| task.abort());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn one_service_at_most_writes_the_data() {
+        let kbs = confine::KBS_BINARY;
+        assert_eq!(services(Some(kbs)).unwrap().len(), 1);
+        let err = services(Some(&format!("{kbs}; {kbs} --other")))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("one service writes"), "{err}");
     }
 
     #[test]
