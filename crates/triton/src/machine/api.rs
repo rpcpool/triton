@@ -20,6 +20,9 @@ pub struct Spec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     pub id: String,
+    /// The hostname, which the other machines of the account resolve.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub owner: String,
     pub spec: Spec,
@@ -37,6 +40,8 @@ pub struct Machine {
 #[derive(Debug, Serialize)]
 pub struct CreateRequest<'a> {
     pub id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<&'a str>,
     #[serde(flatten)]
     pub spec: &'a Spec,
     pub init_data: &'a str,
@@ -274,6 +279,20 @@ impl Client {
 }
 
 /// Machine IDs are 16 lowercase hex characters, as the scheduler requires.
+/// A machine name: a DNS label that starts with a letter. The API also refuses a taken name.
+pub fn parse_name(name: &str) -> Result<String, String> {
+    let letters = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    let label = name.len() <= 63
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.bytes().all(letters)
+        && !name.ends_with('-');
+    let id = name.strip_prefix("m-").is_some_and(valid_id);
+    if label && !id && name != "localhost" {
+        return Ok(name.to_owned());
+    }
+    Err("a name is a lowercase letter, then at most 62 lowercase letters, digits or hyphens, and does not end with a hyphen; localhost and m-<machine ID> are reserved".into())
+}
+
 pub fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -589,6 +608,47 @@ mod tests {
         Client::new(base, Token::new("tok-1").unwrap()).unwrap()
     }
 
+    #[test]
+    fn names_are_dns_labels() {
+        let longest = "a".repeat(63);
+        for good in ["web", "a", "db-1", "m-1", "m-0123456789abcde", &longest] {
+            assert_eq!(parse_name(good).as_deref(), Ok(good));
+        }
+        let long = "a".repeat(64);
+        for bad in [
+            "",
+            "Web",
+            "1a",
+            "-a",
+            "a-",
+            "a.b",
+            "a_b",
+            "é",
+            "localhost",
+            "m-0123456789abcdef",
+            &long,
+        ] {
+            assert!(parse_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_name_sends_none() {
+        let spec = Spec {
+            image: "a".into(),
+            vcpus: 1,
+            memory_mb: 512,
+        };
+        let request = CreateRequest {
+            id: ID,
+            name: None,
+            spec: &spec,
+            init_data: "H4sI",
+        };
+        let body = serde_json::to_value(&request).unwrap();
+        assert_eq!(body.get("name"), None);
+    }
+
     #[tokio::test]
     async fn lifecycle_against_mock_server() {
         let (base, seen) = serve().await;
@@ -601,6 +661,7 @@ mod tests {
         let m = c
             .create(&CreateRequest {
                 id: ID,
+                name: Some("web"),
                 spec: &spec,
                 init_data: "H4sI",
             })
@@ -623,7 +684,7 @@ mod tests {
         assert_eq!((auth, owner), (&None, &None));
         assert_eq!(
             body,
-            &json!({"id": ID, "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI"})
+            &json!({"id": ID, "name": "web", "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI"})
         );
         assert_eq!(seen[1].0, "delete");
     }

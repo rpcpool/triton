@@ -9,12 +9,16 @@ use super::accept::{self, Terminal};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::apicred::ApiCredential;
 use super::registry::{Reference, Resolver};
-use super::{genpolicy, kbs, push, render, store, template};
+use super::{api, genpolicy, kbs, push, render, store, template};
 
 #[derive(clap::Args)]
 pub struct Args {
     #[command(flatten)]
     input: Input,
+    /// Hostname of the machine. Your other machines reach it by this name. Without it the name is
+    /// `m-<machine ID>`.
+    #[arg(long, value_parser = api::parse_name)]
+    name: Option<String>,
     /// Accept the pod without a prompt when the canonical JSON of the API template has this
     /// SHA-384. `triton machine plan` prints it.
     #[arg(long, value_name = "SHA384", value_parser = accept::parse_hash)]
@@ -216,6 +220,7 @@ async fn run_in(
     let machine = client
         .create(&CreateRequest {
             id: &id,
+            name: args.name.as_deref(),
             spec: &spec,
             init_data: &init.encoded,
         })
@@ -238,6 +243,12 @@ async fn run_in(
         bail!(
             "the scheduler made machine {id} for owner {}, but its init-data names {owner}; delete it",
             machine.owner
+        );
+    }
+    if let Some(name) = args.name.filter(|n| *n != machine.name) {
+        bail!(
+            "the scheduler made machine {id} with the name {:?}, want {name:?}; delete it",
+            machine.name
         );
     }
     Ok(Created {

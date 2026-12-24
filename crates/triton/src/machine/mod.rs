@@ -246,6 +246,7 @@ fn confirm(question: &str) -> anyhow::Result<bool> {
 fn table(ms: &[Machine]) -> String {
     let mut rows = vec![[
         "ID".to_owned(),
+        "NAME".to_owned(),
         "STATUS".to_owned(),
         "VCPUS".to_owned(),
         "MEMORY".to_owned(),
@@ -259,6 +260,7 @@ fn table(ms: &[Machine]) -> String {
         };
         rows.push([
             m.id.clone(),
+            m.name.clone(),
             status,
             m.spec.vcpus.to_string(),
             format!("{}Mi", m.spec.memory_mb),
@@ -266,7 +268,7 @@ fn table(ms: &[Machine]) -> String {
             m.spec.image.clone(),
         ]);
     }
-    let widths: Vec<usize> = (0..6)
+    let widths: Vec<usize> = (0..7)
         .map(|c| rows.iter().map(|r| r[c].len()).max().unwrap_or(0))
         .collect();
     let mut out = String::new();
@@ -338,6 +340,7 @@ mod tests {
     fn table_aligns_columns() {
         let m = Machine {
             id: "0123456789abcdef".into(),
+            name: "web".into(),
             owner: "acct-1".into(),
             spec: api::Spec {
                 image: "ghcr.io/a/b@sha256:00".into(),
@@ -353,8 +356,8 @@ mod tests {
         let t = table(&[m]);
         let lines: Vec<_> = t.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("ID                STATUS"));
-        assert!(lines[1].contains("pending (ErrImagePull)"));
+        assert!(lines[0].starts_with("ID                NAME  STATUS"));
+        assert!(lines[1].starts_with("0123456789abcdef  web   pending (ErrImagePull)"));
         assert_eq!(lines[0].find("VCPUS"), lines[1].find("2 "));
     }
 }
