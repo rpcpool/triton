@@ -304,7 +304,7 @@ pub(crate) mod tests {
         let template = serde_json::to_string_pretty(&pod).unwrap() + "\n";
         let placeholders = KNOWN.iter().map(|p| ((*p).to_owned(), "what".to_owned()));
         PodTemplate {
-            ssh_authorized_keys: Some("ed25519-v1".into()),
+            ssh_authorized_keys: Some("mldsa44-ed25519-v1".into()),
             template,
             placeholders: placeholders.collect(),
         }

@@ -6,7 +6,7 @@ cd /etc/ssh
 unset TRITON_SSH_AUTHORIZED_KEYS
 install -d -m 0755 /run/sshd
 rm -f /run/ssh-host /run/ssh-host.pub
-ssh-keygen -q -t ed25519 -N '' -f /run/ssh-host
+ssh-keygen -q -t mldsa44-ed25519 -N '' -f /run/ssh-host
 ssh-keygen -lf /run/ssh-host.pub >&2
 if [ ! -f tunnel.conf ]; then
     exec /usr/sbin/sshd -D -e

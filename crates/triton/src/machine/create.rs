@@ -538,7 +538,7 @@ mod tests {
             ..Script::default()
         };
         let file = tempfile::NamedTempFile::new().unwrap();
-        let key = crate::machine::ssh::tests::KEY;
+        let key = crate::machine::ssh::tests::key(1);
         std::fs::write(file.path(), format!("{key} comment")).unwrap();
         let (error, pods) = create_recording(
             &["--ssh-public-key", file.path().to_str().unwrap()],

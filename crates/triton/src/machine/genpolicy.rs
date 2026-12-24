@@ -101,7 +101,7 @@ impl Tools {
             K3S_SETTINGS,
         )?;
         let rules = work.join(RULES_FILE);
-        std::fs::write(&rules, super::ssh::rules(RULES, initdata)?)?;
+        std::fs::write(&rules, RULES)?;
         std::fs::write(work.join(INITDATA_FILE), initdata)?;
         let command = child::command(&self.program, work, parent_env)?;
         let mut command = tokio::process::Command::from(command);
@@ -134,7 +134,8 @@ impl Tools {
         let written =
             initdata::check(&annotation(&pod)?).context("genpolicy wrote bad init-data")?;
         // The canonical form gives the same bytes, and so the same HOST_DATA, for the same content.
-        let encoded = initdata::encode(&initdata::canonical(&written.toml)?);
+        let pinned = super::ssh::pin(initdata, &written.toml)?;
+        let encoded = initdata::encode(&initdata::canonical(&pinned)?);
         std::fs::write(&pod_path, set_annotation(&pod, &encoded)?)?;
         initdata::check(&encoded)
     }

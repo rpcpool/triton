@@ -139,7 +139,15 @@ async fn an_encrypted_named_user_image_uses_the_scheduler_identity_in_policy() {
     settings["kata_config"]["oci_version"] = json!("1.3.0");
     settings["cluster_config"]["pause_container_image"] = json!(image);
     std::fs::write(work.join("settings.json"), settings.to_string()).unwrap();
-    let keys = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g";
+    let keys = (0..16)
+        .map(|n| {
+            let mut wire = b"\0\0\0\x13ssh-mldsa44-ed25519\0\0\x05\x40".to_vec();
+            wire.extend([n; 1344]);
+            format!("ssh-mldsa44-ed25519 {}", STANDARD.encode(wire))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(keys.len(), 29583);
     let mut pod: Value = serde_json::from_str(&pod).unwrap();
     pod["spec"]["containers"][0]["env"] =
         json!([{"name":"TRITON_SSH_AUTHORIZED_KEYS","value":keys}]);

@@ -2,6 +2,8 @@
 # Send the guest public host key to a dedicated bastion account over the pinned connection.
 set -eu
 exec ssh -T -F ./tunnel.conf -i "$1" -o BatchMode=yes -o IdentitiesOnly=yes \
+    -o PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519 -o HostKeyAlgorithms=ssh-mldsa44-ed25519 \
+    -o KexAlgorithms=mlkem768x25519-sha256 \
     -o IdentityAgent=none -o ForwardAgent=no -o StrictHostKeyChecking=yes \
     -o HostKeyAlias=guest-relay -o UserKnownHostsFile=./tunnel.known_hosts \
     -o GlobalKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes \
