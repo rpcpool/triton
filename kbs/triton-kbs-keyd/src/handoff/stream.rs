@@ -294,16 +294,22 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    /// The inbox after a boot. It takes up a stream that an offer named, and drops any other.
-    pub fn open(dir: &Path) -> Result<Self> {
-        let mut inbox = Self {
+    fn empty(dir: &Path) -> Self {
+        Self {
             dir: dir.to_owned(),
             file: None,
             snapshot: [0; 16],
             next: 0,
             ended: false,
             hash: Sha384::new(),
-        };
+        }
+    }
+
+    /// The inbox after a boot. It takes up a stream that an offer named, and drops any other. It
+    /// removes the files that an interrupted run unpacked, so they take no room.
+    pub fn open(dir: &Path) -> Result<Self> {
+        remove_files(dir)?;
+        let mut inbox = Self::empty(dir);
         if !inbox.resume()? {
             clear(dir)?;
         }
@@ -364,6 +370,7 @@ impl Inbox {
             if index != 0 {
                 return bad("a new stream starts with its first piece");
             }
+            *self = Self::empty(&self.dir);
             clear(&self.dir)?;
             let path = self.dir.join(INCOMING);
             let file = OpenOptions::new()
@@ -373,8 +380,7 @@ impl Inbox {
                 .open(&path)
                 .map_err(at(&path))?;
             self.file = Some(file);
-            (self.snapshot, self.next, self.ended) = (*snapshot, 0, false);
-            self.hash = Sha384::new();
+            self.snapshot = *snapshot;
         }
         if index < self.next {
             return Ok(());
@@ -387,7 +393,8 @@ impl Inbox {
         };
         if let Err(e) = file.write_all(piece) {
             // A part of the piece may be there, so the stream starts over.
-            self.file = None;
+            *self = Self::empty(&self.dir);
+            let _ = clear(&self.dir);
             return Err(at(&self.dir.join(INCOMING))(e));
         }
         self.hash.update(piece);
@@ -420,12 +427,7 @@ impl Inbox {
     /// Decrypts the stream with `key` into the files of the data area. It first removes what an
     /// interrupted run left there. The files are durable when it returns.
     pub fn unpack(&self, key: &[u8; 32]) -> Result<()> {
-        remove(&self.dir.join(GENESIS_FILE))?;
-        let tree = self.dir.join(TREE);
-        match fs::remove_dir_all(&tree) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(at(&tree)(e)),
-            _ => crash_point()?,
-        }
+        remove_files(&self.dir)?;
         let path = self.dir.join(INCOMING);
         let mut file = File::open(&path).map_err(at(&path))?;
         let (mut piece, mut index) = (vec![0; PIECE], 0);
@@ -451,6 +453,16 @@ impl Inbox {
 pub fn clear(dir: &Path) -> Result<()> {
     remove(&dir.join(INCOMING_STATE))?;
     remove(&dir.join(INCOMING))
+}
+
+/// Removes the unpacked files of a receiver.
+fn remove_files(dir: &Path) -> Result<()> {
+    remove(&dir.join(GENESIS_FILE))?;
+    let tree = dir.join(TREE);
+    match fs::remove_dir_all(&tree) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(at(&tree)(e)),
+        _ => crash_point(),
+    }
 }
 
 fn remove(path: &Path) -> Result<()> {
