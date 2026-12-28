@@ -11,9 +11,9 @@ list route, so it needs the same admin token, and it gives no resource name.
 file holds the value and nothing else, so its length is the length of the
 value. The count opens no value file and takes no lock, so changes go on. A
 value that changes during the count counts as it was before or after the change.
-An error, or a count over 20 seconds, fails the whole answer. One count runs at
-a time, and another one fails at once. A count is over when its worker ends,
-also when its caller got an error before.
+An error fails the whole answer. The caller gets an answer in 20 seconds at
+most, and the worker can end later. One count runs at a time, and another one
+fails at once until that worker ends.
 
 diff --git a/deps/key-value-storage/src/lib.rs b/deps/key-value-storage/src/lib.rs
 index cc94926..1560bff 100644
@@ -53,7 +53,7 @@ index cc94926..1560bff 100644
  
  #[derive(Deserialize, Debug, Default, Clone, Copy, PartialEq)]
 diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
-index 0192d24..895f13d 100644
+index 0192d24..4565584 100644
 --- a/deps/key-value-storage/src/local_fs/mod.rs
 +++ b/deps/key-value-storage/src/local_fs/mod.rs
 @@ -7,20 +7,24 @@
@@ -102,11 +102,11 @@ index 0192d24..895f13d 100644
          })
      }
  
-@@ -143,6 +150,58 @@ impl LocalFs {
+@@ -143,6 +150,59 @@ impl LocalFs {
      }
  }
  
-+/// The time that one usage count may take.
++/// The time in which a usage count answers. Its worker can end later, in a slow system call.
 +const USAGE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 +
 +/// Adds up the directory entries and the file lengths. It opens no value file and takes no lock,
@@ -123,6 +123,7 @@ index 0192d24..895f13d 100644
 +        anyhow::ensure!(now < deadline, "the usage count takes too long");
 +        Ok(())
 +    };
++    in_time()?;
 +    for entry in fs::read_dir(dir)? {
 +        in_time()?;
 +        let entry = entry?;
@@ -161,7 +162,7 @@ index 0192d24..895f13d 100644
  async fn remove_if_exists(path: &Path) -> anyhow::Result<()> {
      match tokio::fs::remove_file(path).await {
          Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-@@ -293,6 +352,24 @@ impl KeyValueStorage for LocalFs {
+@@ -293,6 +353,24 @@ impl KeyValueStorage for LocalFs {
          Ok(keys)
      }
  
@@ -186,7 +187,7 @@ index 0192d24..895f13d 100644
      #[instrument(skip_all, name = "LocalFs::delete", fields(key = key))]
      async fn delete(&self, key: &str) -> Result<Option<Vec<u8>>> {
          if !is_valid_file_key(key) {
-@@ -649,6 +726,137 @@ mod tests {
+@@ -649,6 +727,141 @@ mod tests {
          assert_eq!(local_fs.get("key").await.unwrap(), Some(b"value".to_vec()));
      }
  
@@ -228,7 +229,8 @@ index 0192d24..895f13d 100644
 +        assert_eq!(usage("b", 1).await, []);
 +        // What a crash left does not count.
 +        fs::write(local_fs.dir_path.join(VALUE_TMP), b"half").unwrap();
-+        assert_eq!(usage("b", 9).await, []);
++        let left = [row("ab", 1, 5), row("b", 1, 256 * 1024)];
++        assert_eq!(usage("", 9).await, left);
 +    }
 +
 +    #[tokio::test]
@@ -253,6 +255,9 @@ index 0192d24..895f13d 100644
 +        assert!(local_fs.usage("", 9).await.is_err());
 +        fs::remove_dir_all(dir).unwrap();
 +        assert!(local_fs.usage("", 9).await.is_err());
++        // A count that starts past its time does not open the directory.
++        let late = count_usage(dir, "", 9, std::time::Instant::now()).unwrap_err();
++        assert!(late.to_string().contains("too long"), "{late}");
 +    }
 +
 +    #[test]

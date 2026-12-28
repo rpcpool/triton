@@ -132,8 +132,9 @@ impl Trustee {
     /// One page of at most `limit` owners after `after`. Trustee adds up the stored files, so this
     /// process sees no name and no value.
     pub async fn usage(&self, after: &str, limit: usize, now: i64) -> Result<Usage, StoreError> {
-        // One entry more than the page tells if another page follows.
-        let path = format!("/kbs/v0/resource?usage={}&after={after}", limit + 1);
+        // One entry more for `triton-op`, and one that tells if another page follows.
+        let asked = limit + 2;
+        let path = format!("/kbs/v0/resource?usage={asked}&after={after}");
         let mut body = Bytes::new();
         self.call(
             Method::GET,
@@ -143,16 +144,14 @@ impl Trustee {
             Sink::Whole(&mut body),
         )
         .await?;
-        let mut totals: Vec<Total> =
-            serde_json::from_slice(&body).map_err(|_| StoreError::BadUsage)?;
+        let totals: Vec<Total> = serde_json::from_slice(&body).map_err(|_| StoreError::BadUsage)?;
         let first = totals.first().is_none_or(|t| t.name.as_str() > after);
         if !first || !totals.is_sorted_by(|a, b| a.name < b.name) {
             return Err(StoreError::BadUsage);
         }
-        let more = totals.len() > limit;
-        totals.truncate(limit);
+        let cut = totals.len() >= asked;
         // Any other first segment is no account, as `triton-op` for the operator's names.
-        let accounts: Vec<Account> = totals
+        let mut accounts: Vec<Account> = totals
             .into_iter()
             .filter(|t| owner_ok(&t.name))
             .map(|t| Account {
@@ -161,10 +160,12 @@ impl Trustee {
                 bytes: t.bytes,
             })
             .collect();
-        let next = accounts.last().map(|a| a.owner.clone()).filter(|_| more);
-        if more && next.is_none() {
+        let more = accounts.len() > limit;
+        if cut && !more {
             return Err(StoreError::BadUsage);
         }
+        accounts.truncate(limit);
+        let next = accounts.last().map(|a| a.owner.clone()).filter(|_| more);
         Ok(Usage { accounts, next })
     }
 

@@ -21,7 +21,7 @@ let
     { name = "launch-tcb-claims.patch"; sha256 = "6b7bbfa0826e534b763dd525a7e9513ac835971afbb94c193961b34190d3ea9d"; }
     { name = "guest-write.patch"; sha256 = "5e602acc1c26ebb05ecc47c01b24b035204eabc645642d6c16fa7b97efc806d0"; }
     { name = "unavailable-503.patch"; sha256 = "b1a2d5bef72245b2d9e49e62ab7eb5970488dbfc615b9f06f409ab4d4631001c"; }
-    { name = "usage-totals.patch"; sha256 = "068ab68e0c3b6c83cc827de1287cb314e7700f5b7114edaf7e26e4ba559b10e6"; }
+    { name = "usage-totals.patch"; sha256 = "5b91ace9ab3b1ab7977e2d86f1ba94430c0686109600b054bfe3604b3dbc3ed2"; }
   ];
   file = patch: ./. + "/${patch.name}";
 

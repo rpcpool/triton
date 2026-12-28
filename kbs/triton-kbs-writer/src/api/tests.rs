@@ -1444,8 +1444,8 @@ async fn the_usage_comes_in_pages() {
     store.insert(format!("triton-op/{}/registry-auth", owner(0)), vec![1]);
     let h = harness_with(store, std::time::Duration::from_secs(10)).await;
     let (mut query, mut seen) = (String::new(), Vec::new());
-    // The operator's names sort after the last account, so an empty page ends this read.
-    for (rows, more) in [(MAX_USAGE, true), (MAX_USAGE, true), (0, false)] {
+    // The operator's names are no account, so no page follows for them.
+    for (rows, more) in [(MAX_USAGE, true), (MAX_USAGE, false)] {
         let a = usage_at(h.writer, &query).await;
         assert_eq!(a.status, 200);
         assert!(a.body.len() < 1024 * 1024, "the proxy passes 1 MiB");
