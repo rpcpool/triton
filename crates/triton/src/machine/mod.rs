@@ -16,6 +16,7 @@ mod imagekey;
 pub mod initdata;
 pub(crate) mod inspect;
 mod kbs;
+mod names;
 mod policy;
 mod push;
 pub(crate) mod registry;

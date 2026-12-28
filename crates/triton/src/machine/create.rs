@@ -9,14 +9,17 @@ use super::accept::{self, Terminal};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::apicred::ApiCredential;
 use super::registry::{Reference, Resolver};
-use super::{api, genpolicy, kbs, push, render, store, template};
+use super::{api, genpolicy, kbs, names, push, render, store, template};
+
+/// How many generated names a create tries before it fails.
+const NAME_TRIES: usize = 5;
 
 #[derive(clap::Args)]
 pub struct Args {
     #[command(flatten)]
     input: Input,
-    /// Hostname of the machine. Your other machines reach it by this name. Without it the name is
-    /// `m-<machine ID>`.
+    /// Hostname of the machine. Your other machines reach it by this name. Without it the CLI
+    /// generates a name such as `otter-jumps-42`.
     #[arg(long, value_parser = api::parse_name)]
     name: Option<String>,
     /// Accept the pod without a prompt when the canonical JSON of the API template has this
@@ -227,22 +230,36 @@ async fn run_in(
     let render::Rendered { init, pod_yaml } = rendered;
     let dir = store::save(machines, &id, &init, &pod_yaml)?;
 
-    let machine = client
-        .create(&CreateRequest {
+    let generated = args.name.is_none();
+    let mut tries = if generated { NAME_TRIES } else { 1 };
+    let (name, created) = loop {
+        let name = match &args.name {
+            Some(name) => name.clone(),
+            None => names::generate()?,
+        };
+        let request = CreateRequest {
             id: &id,
-            name: args.name.as_deref(),
+            name: &name,
             spec: &spec,
             init_data: &init.encoded,
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "create machine {id} (local files kept in {})",
-                dir.display()
-            )
-        })?;
+        };
+        let created = client.create(&request).await;
+        tries -= 1;
+        if tries == 0 || !created.as_ref().is_err_and(api::wants_another_name) {
+            break (name, created);
+        }
+    };
+    let machine = created.with_context(|| {
+        format!(
+            "create machine {id} (local files kept in {})",
+            dir.display()
+        )
+    })?;
     let host_data = init.host_data_hex();
-    check_answer(&machine, &id, args.name.as_deref(), &host_data, &owner)?;
+    // An API without machine names answers none. That fails only a create with --name.
+    let unnamed = generated && machine.name.is_empty();
+    let want = (!unnamed).then_some(name.as_str());
+    check_answer(&machine, &id, want, &host_data, &owner)?;
     Ok(Created {
         machine,
         host_data,
@@ -304,12 +321,12 @@ mod tests {
         }
     }
 
-    /// Runs a whole create against an API that answers with `name`, or without one.
-    /// Returns the result and the body that the API got.
+    /// Runs a whole create and returns each body that the API got. `answer` maps the request number
+    /// and name to the name in the answer, or to the `id_reusable` of a `name_taken` refusal.
     async fn create_answered(
         flags: &[&str],
-        name: Option<&'static str>,
-    ) -> (anyhow::Result<Created>, serde_json::Value) {
+        answer: fn(usize, &str) -> Result<Option<String>, bool>,
+    ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
         use axum::Json;
         use axum::routing::{get, post};
         use clap::Parser as _;
@@ -319,8 +336,22 @@ mod tests {
             #[command(flatten)]
             args: Args,
         }
-        let (send, mut bodies) = tokio::sync::mpsc::unbounded_channel();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
         let create = move |Json(body): Json<Value>| async move {
+            let number = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(body.clone());
+                seen.len()
+            };
+            let name = match answer(number, body["name"].as_str().unwrap()) {
+                Ok(name) => name,
+                Err(reusable) => {
+                    let body =
+                        json!({"error": "taken", "code": "name_taken", "id_reusable": reusable});
+                    return (axum::http::StatusCode::CONFLICT, Json(body));
+                }
+            };
             let init = body["init_data"].as_str().unwrap();
             let init = crate::machine::initdata::check(init).unwrap();
             let mut machine = json!({
@@ -331,8 +362,7 @@ mod tests {
             if let Some(name) = name {
                 machine["name"] = name.into();
             }
-            send.send(body).unwrap();
-            Json(machine)
+            (axum::http::StatusCode::CREATED, Json(machine))
         };
         let template = || async {
             let served = template::tests::served();
@@ -361,21 +391,68 @@ mod tests {
         let cli = Cli::try_parse_from([&args, flags].concat()).unwrap();
         let mut term = Script::default();
         let created = run_in(&client, cli.args, &mut term, &Fixed, &site, files.path()).await;
-        (created, bodies.try_recv().unwrap())
+        let bodies = bodies.lock().unwrap().clone();
+        (created, bodies)
     }
 
     #[tokio::test]
     async fn create_sends_the_name_and_checks_the_answer() {
-        let (created, body) = create_answered(&["--name", "web"], Some("web")).await;
+        let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
+        let (created, bodies) = create_answered(&["--name", "web"], same).await;
         assert_eq!(created.unwrap().machine.name, "web");
-        assert_eq!(body["name"], "web");
+        assert_eq!(bodies[0]["name"], "web");
 
-        for answered in [None, Some("db")] {
-            let (created, body) = create_answered(&["--name", "web"], answered).await;
-            let id = body["id"].as_str().unwrap();
+        for answer in [|_, _: &str| Ok(None), |_, _: &str| Ok(Some("db".into()))] {
+            let (created, bodies) = create_answered(&["--name", "web"], answer).await;
+            let id = bodies[0]["id"].as_str().unwrap();
             let err = created.err().expect("another name").to_string();
             assert!(err.contains(&format!("machine {id} ")), "{err}");
             assert!(err.ends_with("want \"web\"; delete it"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_without_a_name_sends_a_generated_one() {
+        let (created, bodies) = create_answered(&[], |_, name| Ok(Some(name.into()))).await;
+        let name = created.unwrap().machine.name;
+        assert_eq!(bodies[0]["name"], name.as_str());
+        assert_eq!(name.split('-').count(), 3, "{name}");
+
+        // An API without machine names.
+        let (created, _) = create_answered(&[], |_, _| Ok(None)).await;
+        assert_eq!(created.unwrap().machine.name, "");
+
+        let (created, _) = create_answered(&[], |_, _| Ok(Some("db".into()))).await;
+        let err = created.err().expect("another name").to_string();
+        assert!(err.ends_with("; delete it"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_taken_generated_name_is_replaced_for_the_same_machine() {
+        let second = |number: usize, name: &str| match number {
+            1 => Err(true),
+            _ => Ok(Some(name.to_owned())),
+        };
+        let (created, bodies) = create_answered(&[], second).await;
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[1]["name"], created.unwrap().machine.name.as_str());
+        assert_eq!(bodies[0]["id"], bodies[1]["id"]);
+        assert_eq!(bodies[0]["init_data"], bodies[1]["init_data"]);
+    }
+
+    #[tokio::test]
+    async fn a_create_with_a_taken_name_ends() {
+        let reusable = |_: usize, _: &str| Err(true);
+        let used = |_: usize, _: &str| Err(false);
+        for (flags, answer, requests) in [
+            (&[][..], reusable as fn(usize, &str) -> _, NAME_TRIES),
+            (&[], used, 1),
+            (&["--name", "web"], reusable, 1),
+        ] {
+            let (created, bodies) = create_answered(flags, answer).await;
+            assert_eq!(bodies.len(), requests);
+            let err = format!("{:#}", created.err().expect("a taken name"));
+            assert!(err.contains("taken; use another --name"), "{err}");
         }
     }
 
@@ -415,21 +492,12 @@ mod tests {
             };
             let request = CreateRequest {
                 id: "0123456789abcdef",
-                name: Some("web"),
+                name: "web",
                 spec: &spec,
                 init_data: "",
             };
             let err = client.create(&request).await.unwrap_err().to_string();
             assert!(err.ends_with(wanted), "{err}");
-        }
-    }
-
-    #[tokio::test]
-    async fn create_without_a_name_takes_the_name_of_the_api() {
-        for answered in [None, Some("m-0123456789abcdef")] {
-            let (created, body) = create_answered(&[], answered).await;
-            assert_eq!(created.unwrap().machine.name, answered.unwrap_or_default());
-            assert_eq!(body.get("name"), None);
         }
     }
 

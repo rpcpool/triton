@@ -40,8 +40,7 @@ pub struct Machine {
 #[derive(Debug, Serialize)]
 pub struct CreateRequest<'a> {
     pub id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<&'a str>,
+    pub name: &'a str,
     #[serde(flatten)]
     pub spec: &'a Spec,
     pub init_data: &'a str,
@@ -228,11 +227,14 @@ impl Client {
             #[derive(Deserialize)]
             struct Coded {
                 code: String,
+                #[serde(default)]
+                id_reusable: bool,
             }
-            let coded = serde_json::from_slice::<Coded>(&bytes);
+            let coded = serde_json::from_slice::<Coded>(&bytes).ok();
             return Err(Refused {
                 message: format!("{method} {path}: {}", api_error(status, &bytes)),
-                code: coded.ok().map(|c| c.code),
+                id_reusable: coded.as_ref().is_some_and(|c| c.id_reusable),
+                code: coded.map(|c| c.code),
             }
             .into());
         }
@@ -254,16 +256,17 @@ impl Client {
 
     pub async fn create(&self, req: &CreateRequest<'_>) -> anyhow::Result<Machine> {
         let created = self.must(Method::POST, "/v1/machines", Some(req)).await;
-        created.map_err(|err| {
-            let code = err
-                .downcast_ref::<Refused>()
-                .and_then(|r| r.code.as_deref());
-            let advice = match code {
-                Some("name_taken") => "use another --name, or delete the machine that has it",
-                Some("id_taken" | "conflict") => "run the command again, it makes a new machine ID",
-                _ => return err,
-            };
-            anyhow::anyhow!("{err}; {advice}")
+        created.map_err(|mut err| {
+            if let Some(refused) = err.downcast_mut::<Refused>() {
+                refused.message += match refused.code.as_deref() {
+                    Some("name_taken") => "; use another --name, or delete the machine that has it",
+                    Some("id_taken" | "conflict") => {
+                        "; run the command again, it makes a new machine ID"
+                    }
+                    _ => "",
+                };
+            }
+            err
         })
     }
 
@@ -296,6 +299,13 @@ impl Client {
             .await?;
         Ok(())
     }
+}
+
+/// Whether the API refused a create for its name only, so that the same machine ID and init-data
+/// can go with another name.
+pub fn wants_another_name(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Refused>()
+        .is_some_and(|r| r.id_reusable && r.code.as_deref() == Some("name_taken"))
 }
 
 /// A machine name: a DNS label that starts with a letter. The API also refuses a taken name.
@@ -346,6 +356,7 @@ const CHECK: &str = "Check the token; a new token can take a few minutes to beco
 struct Refused {
     message: String,
     code: Option<String>,
+    id_reusable: bool,
 }
 
 impl std::fmt::Display for Refused {
@@ -669,23 +680,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_request_without_a_name_sends_none() {
-        let spec = Spec {
-            image: "a".into(),
-            vcpus: 1,
-            memory_mb: 512,
-        };
-        let request = CreateRequest {
-            id: ID,
-            name: None,
-            spec: &spec,
-            init_data: "H4sI",
-        };
-        let body = serde_json::to_value(&request).unwrap();
-        assert_eq!(body.get("name"), None);
-    }
-
     #[tokio::test]
     async fn lifecycle_against_mock_server() {
         let (base, seen) = serve().await;
@@ -698,7 +692,7 @@ mod tests {
         let m = c
             .create(&CreateRequest {
                 id: ID,
-                name: Some("web"),
+                name: "web",
                 spec: &spec,
                 init_data: "H4sI",
             })
