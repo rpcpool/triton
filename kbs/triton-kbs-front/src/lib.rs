@@ -1,6 +1,6 @@
 //! The TLS 1.3 front of the Triton confidential KBS VM, on the listeners that the key holder binds.
-//! The public one serves the evidence and the genesis doc, and forwards to Trustee and the writer.
-//! The handoff routes are on the handoff listener alone. The front holds its own TLS leaf key and
+//! Both serve the evidence and the genesis doc. The public one also forwards to Trustee and the
+//! writer, and the handoff routes are on the handoff listener alone. The front holds its own TLS leaf key and
 //! nothing else: the key holder signs the leaf and makes every report.
 
 pub mod config;
@@ -57,10 +57,10 @@ pub fn prepare(keyd: Arc<keyd::Client>, upstreams: proxy::Upstreams) -> Result<F
     let leaf = keyd.issue_leaf(&key.public_sec1()?)?;
     let genesis = keyd.documents()?;
     let config = tls::server_config(&key, &leaf.leaf, &leaf.ca)?;
-    let handoff = handoff::sender(keyd.clone());
-    let public = evidence::router(keyd, &leaf.binding, config::MAX_REPORT_JOBS)?
-        .merge(genesis::router(genesis))
-        .merge(proxy::router(upstreams, proxy::Limits::default()));
+    let identity = evidence::router(keyd.clone(), &leaf.binding, config::MAX_REPORT_JOBS)?
+        .merge(genesis::router(genesis));
+    let handoff = handoff::sender(keyd).merge(identity.clone());
+    let public = identity.merge(proxy::router(upstreams, proxy::Limits::default()));
     Ok(Front {
         config,
         public: Some(public),
