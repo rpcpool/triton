@@ -634,7 +634,7 @@ mod tests {
         let script = |name: &str| {
             let data = dir.join("data").display().to_string();
             format!(
-                "while :; do (echo x >> {data}/{name}) 2>&-; \
+                "while :; do {{ echo x >> {data}/{name}; }} 2>&-; \
                  i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done; done"
             )
         };
@@ -696,7 +696,24 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
             assert_eq!((size("one"), size("two")), before);
         }
-        running.iter().for_each(|task| task.abort());
+        for task in running {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        // The end of a task kills its service and does not wait. Each service has `dir` in its
+        // command line, and a process that is gone has none.
+        let name = format!("{}/", dir.display());
+        let alive = || {
+            std::fs::read_dir("/proc").unwrap().flatten().any(|entry| {
+                std::fs::read(entry.path().join("cmdline"))
+                    .is_ok_and(|line| String::from_utf8_lossy(&line).contains(&name))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while alive() {
+            assert!(std::time::Instant::now() < deadline, "a service still runs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
