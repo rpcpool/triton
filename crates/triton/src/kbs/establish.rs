@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use anyhow::{Context as _, ensure};
 use triton_attest::release::Measurements;
 use triton_attest::trust::{ApprovalKey, Signed};
-use triton_attest::{GenesisDoc, Product, Roots, Tcb};
+use triton_attest::{Cpu, GenesisDoc, Product, Roots, Tcb};
 use triton_release::sigstore::TrustedRoot;
 
 use super::trust::Trusted;
@@ -71,7 +71,7 @@ impl Net for Live {
 /// What a verification stands on besides the flags: the compiled defaults and the config file.
 pub(super) struct Ground {
     pub roots: Roots,
-    pub floor: fn(Product) -> Tcb,
+    pub floor: fn(Product, Option<Cpu>) -> Tcb,
     /// The URL and the key of the trust document, and the time.
     pub trust_url: String,
     pub trust_key: ApprovalKey,
@@ -275,7 +275,7 @@ pub(super) mod tests {
     pub(crate) fn ground(dir: &Path) -> Ground {
         Ground {
             roots: testing::roots(),
-            floor: |_| testing::TCB,
+            floor: |_, _| testing::TCB,
             trust_url: URL.into(),
             trust_key: key(),
             now: NOW,

@@ -24,25 +24,31 @@ impl Cpu {
             _ => None,
         }
     }
+
+    /// Zen 4c EPYC. Its VCEK chains to the Genoa ASK, and its microcode SVNs count separately.
+    fn is_zen4c(self) -> bool {
+        self.family == 0x19 && (0xa0..=0xaf).contains(&self.model)
+    }
 }
 
-/// The lowest TCB of each product, for a KBS VM, a peer in a handoff and a machine alike.
-/// Turin: SEV FW 1.58.10, microcode 0x0b00217b. Genoa: SEV FW 1.58.04 (AMD-SB-3059).
-/// Genoa and Zen 4c share one row: 28 is the Zen 4c microcode SVN of the Genoa SVN 88.
+/// The lowest TCB for every KBS VM and machine. `true` marks Zen 4c. Genoa has microcode 0x0a101158
+/// or 0x0aa0021c with SEV FW 1.58.04 (AMD-SB-3059), Turin 0x0b00217b with SEV FW 1.58.10.
 #[rustfmt::skip]
-pub const FLOORS: [(Product, Tcb); 3] = [
-    //                                fmc        bootloader  tee      snp       microcode
-    (Product::Milan, Tcb { fmc: None,    bootloader: 4,  tee: 0, snp: 31, microcode: 222 }),
-    (Product::Genoa, Tcb { fmc: None,    bootloader: 10, tee: 0, snp: 30, microcode: 28 }),
-    (Product::Turin, Tcb { fmc: None,    bootloader: 3,  tee: 2, snp: 8,  microcode: 123 }),
+const FLOORS: [(Product, bool, Tcb); 4] = [
+    (Product::Milan, false, Tcb { fmc: None, bootloader: 4,  tee: 0, snp: 31, microcode: 222 }),
+    (Product::Genoa, false, Tcb { fmc: None, bootloader: 10, tee: 0, snp: 30, microcode: 88 }),
+    (Product::Genoa, true,  Tcb { fmc: None, bootloader: 10, tee: 0, snp: 30, microcode: 28 }),
+    (Product::Turin, false, Tcb { fmc: None, bootloader: 3,  tee: 2, snp: 8,  microcode: 123 }),
 ];
 
-/// The floor for `product`. Trustee's claims carry no FMC SVN, so no row has one.
-pub fn floor(product: Product) -> Tcb {
+/// The floor for `product` on the CPU that the signed report names, or the ordinary row without
+/// one. Trustee's claims carry no FMC SVN, so no row has one.
+pub fn floor(product: Product, cpu: Option<Cpu>) -> Tcb {
+    let zen4c = product == Product::Genoa && cpu.is_some_and(Cpu::is_zen4c);
     FLOORS
         .iter()
-        .find(|(p, _)| *p == product)
-        .map(|(_, tcb)| *tcb)
+        .find(|(p, z, _)| (*p, *z) == (product, zen4c))
+        .map(|(_, _, tcb)| *tcb)
         .expect("FLOORS has a row for every product")
 }
 
@@ -179,13 +185,28 @@ impl fmt::Display for Tcb {
 mod tests {
     #[test]
     fn the_floors_are_pinned() {
-        let row = |p| {
-            let t = floor(p);
+        let row = |p, model| {
+            let family = if p == Product::Turin { 0x1a } else { 0x19 };
+            let t = floor(p, model);
+            assert_eq!(t, floor(p, model.or(Some(Cpu { family, model: 0 }))));
             (t.fmc, t.bootloader, t.tee, t.snp, t.microcode)
         };
-        assert_eq!(row(Product::Milan), (None, 4, 0, 31, 222));
-        assert_eq!(row(Product::Genoa), (None, 10, 0, 30, 28));
-        assert_eq!(row(Product::Turin), (None, 3, 2, 8, 123));
+        assert_eq!(row(Product::Milan, None), (None, 4, 0, 31, 222));
+        assert_eq!(row(Product::Genoa, None), (None, 10, 0, 30, 88));
+        assert_eq!(row(Product::Turin, None), (None, 3, 2, 8, 123));
+        for (family, model, microcode) in [
+            (0x19, 0x11, 88),
+            (0x19, 0x9f, 88),
+            (0x19, 0xa0, 28),
+            (0x19, 0xaf, 28),
+            (0x19, 0xb0, 88),
+            (0x1a, 0xa0, 88),
+        ] {
+            let cpu = Some(Cpu { family, model });
+            let want = (None, 10, 0, 30, microcode);
+            assert_eq!(row(Product::Genoa, cpu), want, "{family:#x} {model:#x}");
+            assert_eq!(row(Product::Milan, cpu).4, 222);
+        }
     }
 
     #[test]

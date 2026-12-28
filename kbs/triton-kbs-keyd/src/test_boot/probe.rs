@@ -860,7 +860,7 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
         .and_then(|ids| ids.first())
         .zip(launches.values().next())
         .ok_or_else(|| Error::Config("no chip or measurement".into()))?;
-    let f = triton_attest::tcb::floor(triton_attest::Product::Genoa);
+    let f = triton_attest::tcb::floor(triton_attest::Product::Genoa, None);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

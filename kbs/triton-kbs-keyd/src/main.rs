@@ -142,7 +142,7 @@ fn serve(
     }
     let me = boot::identity(reports.as_ref())?;
     // The product comes from the VCEK that chains to a pinned ASK.
-    let min_tcb = triton_attest::tcb::floor(reports.product());
+    let min_tcb = triton_attest::tcb::floor(reports.product(), me.cpu);
     if matches!(header, Header::Blank) && mode != BootMode::Receive {
         boot::check_genesis_tag(config::RELEASE, mode == BootMode::GenesisPrerelease)?;
     }

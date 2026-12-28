@@ -25,7 +25,7 @@ index 8d1459e..872208d 100644
      InitializeBackendFailed {
          #[source]
 diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
-index 66f29ae..f1c9108 100644
+index 66f29ae..0192d24 100644
 --- a/deps/key-value-storage/src/local_fs/mod.rs
 +++ b/deps/key-value-storage/src/local_fs/mod.rs
 @@ -76,6 +76,23 @@ impl LocalFs {
@@ -52,15 +52,36 @@ index 66f29ae..f1c9108 100644
      async fn load_expiries(&self) -> anyhow::Result<HashMap<String, u64>> {
          match tokio::fs::read(self.dir_path.join(EXPIRY_INDEX)).await {
              Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-@@ -188,6 +205,7 @@ impl KeyValueStorage for LocalFs {
-             }
-             return Ok(SetResult::AlreadyExists);
-         }
+@@ -174,6 +191,13 @@ impl KeyValueStorage for LocalFs {
+             .filter(|(_, at)| **at <= now)
+             .map(|(expired_key, _)| expired_key.clone())
+             .collect();
++        let file_path = self.file_path(key);
++        let live = file_path.exists() && !expired.iter().any(|k| k == key);
++        if !parameters.overwrite && live {
++            return Ok(SetResult::AlreadyExists);
++        }
 +        self.prove_write().await?;
++
+         for expired_key in &expired {
+             remove_if_exists(&self.file_path(expired_key))
+                 .await
+@@ -181,14 +205,6 @@ impl KeyValueStorage for LocalFs {
+             expiries.remove(expired_key);
+         }
  
+-        let file_path = self.file_path(key);
+-        if !parameters.overwrite && file_path.exists() {
+-            if !expired.is_empty() {
+-                self.save_expiries(&expiries).await.map_err(set_failed)?;
+-            }
+-            return Ok(SetResult::AlreadyExists);
+-        }
+-
          if file_path.exists() {
              debug!(file_path =? file_path, "file already exists, overwriting");
-@@ -288,6 +306,7 @@ impl KeyValueStorage for LocalFs {
+         }
+@@ -288,6 +304,7 @@ impl KeyValueStorage for LocalFs {
          };
  
          let _guard = self.lock.write().await;
@@ -68,7 +89,7 @@ index 66f29ae..f1c9108 100644
          let file_path = self.file_path(key);
          let mut expiries = self.load_expiries().await.map_err(delete_failed)?;
          let expires_at = expiries.remove(key);
-@@ -555,6 +574,51 @@ mod tests {
+@@ -555,6 +572,54 @@ mod tests {
          assert_eq!(local_fs.list().await.unwrap(), Vec::<String>::new());
      }
  
@@ -83,6 +104,9 @@ index 66f29ae..f1c9108 100644
 +            ttl: None,
 +        };
 +        local_fs.set("key", b"value", no_ttl()).await.unwrap();
++        // The clean-up of an expired entry is a change too.
++        let expired = with_ttl(true, EXPIRED);
++        local_fs.set("gone", b"old", expired).await.unwrap();
 +        let refused = async || {
 +            for result in [
 +                local_fs.set("key", b"new", no_ttl()).await.map(drop),
