@@ -370,24 +370,3 @@ fn the_verified_tcb_is_the_lower_of_the_reported_and_the_launch_tcb() {
     });
     assert_eq!(verified(Some(mixed)).tcb, lower(|t| t.snp -= 1));
 }
-
-#[test]
-fn a_report_names_its_cpu_under_the_signature() {
-    let fields = testing::ReportFields::default();
-    let allow = allowlist(&hex::encode(fields.measurement), "0x30000");
-    let e = test_expect(&fields, testing::TCB, &allow);
-    let verify = |raw: &[u8]| verify_with_roots(raw, testing::VCEK_DER, &e, &testing::roots());
-    // A version 2 report names no CPU.
-    let mut raw = testing::signed_report(&fields);
-    assert_eq!(verify(&raw).unwrap().cpu, None);
-    raw[0] = 3;
-    raw[0x188..0x18b].copy_from_slice(&[0x19, 0x11, 0x01]);
-    testing::resign(&mut raw);
-    let cpu = |family, model| Some(triton_attest::Cpu { family, model });
-    assert_eq!(verify(&raw).unwrap().cpu, cpu(0x19, 0x11));
-    // Another model needs another signature.
-    raw[0x189] = 0xa0;
-    assert!(matches!(verify(&raw), Err(Error::BadSignature)));
-    testing::resign(&mut raw);
-    assert_eq!(verify(&raw).unwrap().cpu, cpu(0x19, 0xa0));
-}

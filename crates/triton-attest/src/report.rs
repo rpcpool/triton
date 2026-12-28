@@ -111,7 +111,7 @@ impl Report {
         &self.parsed.chip_id
     }
 
-    /// The CPU family and model, signed by the firmware. Version 2 reports carry none.
+    /// The CPU of a report from version 3 on.
     pub fn cpu(&self) -> Option<Cpu> {
         Some(Cpu {
             family: self.parsed.cpuid_fam_id?,

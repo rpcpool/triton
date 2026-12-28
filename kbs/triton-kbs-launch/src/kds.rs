@@ -18,14 +18,15 @@ use triton_attest::{Product, Tcb};
 
 use crate::{Error, Result, err, log};
 
-pub use triton_attest::genesis::KDS;
+/// The AMD Key Distribution Service.
+pub const KDS: &str = "https://kdsintf.amd.com";
 
 /// The largest response body the client reads. A VCEK or `cert_chain` is a few KiB.
 pub const MAX_BODY: usize = 64 * 1024;
 /// The time for one request: connect, TLS, headers and body.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The KDS VCEK URL, in the same form as `triton_attest::genesis::kds_vcek_urls`.
+/// The KDS VCEK URL.
 pub fn vcek_url(base: &str, product: Product, hw_id: &[u8], tcb: &Tcb) -> String {
     let mut url = format!(
         "{base}/vcek/v1/{product}/{}?blSPL={:02}&teeSPL={:02}&snpSPL={:02}&ucodeSPL={:02}",

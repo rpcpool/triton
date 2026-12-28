@@ -9,7 +9,7 @@ use crate::args::{Command, Common, Run};
 use crate::cache::{self, Want};
 use crate::kds::{self, Client};
 use crate::platform::{self, Platform};
-use crate::qemu::{self, Launch, Options, Role};
+use crate::qemu::{self, Launch, Options};
 use crate::supervise::{self, GRACE};
 use crate::watch::{Device, TcbWatch};
 use crate::{Result, err, log, shell_join};
@@ -52,21 +52,6 @@ pub fn image(dir: &Path) -> Result<Launch> {
     let sums = crate::image::verify(dir)?;
     log(format!("image {} matches SHA256SUMS {sums}", dir.display()));
     Launch::read(dir)
-}
-
-/// Checks the adoption of a role before QEMU starts, and says what a receiver is for.
-pub fn check_role(role: &Role) -> Result<()> {
-    match role {
-        Role::Hold {
-            disk,
-            adopt: Some(adopt),
-        } => qemu::check_adopt(adopt, disk),
-        Role::Hold { .. } => Ok(()),
-        Role::Receive => {
-            log("handoff receiver: no data disk; it powers off after it accepted an identity");
-            Ok(())
-        }
-    }
 }
 
 /// Reads the chip and TCB and returns them with a verified certificate table.
@@ -143,7 +128,6 @@ where
 
 async fn launch(run: Run) -> Result<u8> {
     let launch = image(&run.image)?;
-    check_role(&run.role)?;
     // Guest fetches can take minutes, so they run before the host TCB settles in `platform_certs`.
     let guest_vceks = cache::guest_vceks(
         &run.common.cache,

@@ -1,6 +1,6 @@
 //! Which KBS series a command talks to. The label comes from `--series`, then `kbs_series` in
 //! the config file, then the trust document. It only selects a host name of the compiled template:
-//! the label is bound in the genesis record, and the trust is the pin on the genesis hash.
+//! the label is bound in the genesis doc, and the trust is the pin on the genesis hash.
 
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ pub enum Source {
 }
 
 /// The KBS that a command talks to: the URL, and the series label if one was selected.
-/// With an explicit URL and no label the series is the one in the verified genesis record.
+/// With an explicit URL and no label the series is the one in the pinned genesis doc.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub url: String,
@@ -133,7 +133,7 @@ async fn hint(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
     hint_of(&body(client, url).await?).with_context(|| format!("GET {url}"))
 }
 
-/// Checks the verified genesis record against the target: the record names the selected
+/// Checks the pinned genesis doc against the target: the record names the selected
 /// series, and the host of the URL is the host of the record's series.
 pub fn check_target(target: &Target, record_series: &str) -> anyhow::Result<()> {
     if let Some((label, _)) = &target.series {

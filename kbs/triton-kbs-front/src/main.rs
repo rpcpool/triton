@@ -61,29 +61,11 @@ mod linux {
         unsafe { libc::_exit(1) }
     }
 
-    /// The leaf names the grant count before the grant. The key holder starts a new front.
-    fn after_grant() {
-        console!("triton-kbs-front: a handoff grant ends this leaf");
-        // SAFETY: _exit takes a status and does not return.
-        unsafe { libc::_exit(0) }
-    }
-
-    /// The receiver holds the transfer seal's answer. The key holder powers the VM off.
+    /// The disk holds the identity. The key holder powers the VM off.
     fn after_accept() {
         console!("triton-kbs-front: the accepted handoff ends this front");
         // SAFETY: _exit takes a status and does not return.
         unsafe { libc::_exit(0) }
-    }
-
-    /// The leaf names a grant count that a grant has passed. An answer in flight leaves first.
-    fn spent() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            std::thread::spawn(|| {
-                std::thread::sleep(triton_kbs_front::handoff::AFTER_GRANT);
-                after_grant();
-            });
-        });
     }
 
     pub fn run() -> Result<std::convert::Infallible> {
@@ -105,7 +87,7 @@ mod linux {
         // This is the one thread so far, and each later thread inherits the rules.
         sandbox::fence().map_err(Error::Sandbox)?;
 
-        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?.on_spent(spent));
+        let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?);
         let upstreams = proxy::Upstreams {
             trustee: config::TRUSTEE,
             writer: config::WRITER,
@@ -113,7 +95,7 @@ mod linux {
         let front = if receive {
             triton_kbs_front::prepare_receive(keyd, after_accept)?
         } else {
-            triton_kbs_front::prepare(keyd, upstreams, after_grant)?
+            triton_kbs_front::prepare(keyd, upstreams)?
         };
         let io = |e| Error::Io("listener".into(), e);
         let runtime = tokio::runtime::Runtime::new().map_err(|e| Error::Io("runtime".into(), e))?;
@@ -132,7 +114,11 @@ mod linux {
                 console!("triton-kbs-front: serving with a new leaf");
             }
             let limits = tls::Limits::default();
-            let handoff = tls::serve(handoff, front.config.clone(), front.handoff, limits);
+            let long = tls::Limits {
+                connection_timeout: triton_kbs_front::handoff::CONNECTION_TIMEOUT,
+                ..limits
+            };
+            let handoff = tls::serve(handoff, front.config.clone(), front.handoff, long);
             match public.zip(front.public) {
                 Some((listener, router)) => {
                     let public = tls::serve(listener, front.config, router, limits);

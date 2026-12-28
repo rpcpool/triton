@@ -13,7 +13,7 @@ use p384::ecdsa::VerifyingKey;
 use p384::pkcs8::DecodePublicKey as _;
 use serde::Serialize;
 use serde_json::Value;
-use triton_attest::tcb::guest_floor;
+use triton_attest::tcb::floor;
 use triton_attest::{Cpu, Product, Tcb};
 
 use super::kbs::MACHINE_KEY;
@@ -253,7 +253,7 @@ fn tcb_claims(snp: &Value, kind: &str) -> (Option<Tcb>, String) {
 }
 
 /// The product of the CPU that the signed report names, or why the token gives none.
-fn product_claim(snp: &Value) -> Result<Product, String> {
+fn product_claim(snp: &Value) -> Result<(Product, Cpu), String> {
     let part = |claim: &str| {
         let v = snp
             .get(claim)
@@ -263,8 +263,9 @@ fn product_claim(snp: &Value) -> Result<Product, String> {
             .ok_or_else(|| format!("bad {claim} claim {v}"))
     };
     let (family, model) = (part("cpuid_fam_id")?, part("cpuid_mod_id")?);
-    Cpu { family, model }
-        .product()
+    let cpu = Cpu { family, model };
+    cpu.product()
+        .map(|product| (product, cpu))
         .ok_or_else(|| format!("no minimum for CPU family {family:#x} model {model:#x}"))
 }
 
@@ -370,8 +371,8 @@ pub fn verify(
         ("minimum launch tcb", launch, &launched),
     ] {
         checks.push(match &product {
-            Ok(product) => {
-                let floor = guest_floor(*product);
+            Ok((product, cpu)) => {
+                let floor = floor(*product, Some(*cpu));
                 check(
                     name,
                     tcb.is_some_and(|tcb| tcb.meets(&floor)),
@@ -451,7 +452,7 @@ pub(crate) mod tests {
 
     /// The same claims for a CPU at the guest floor of its product.
     fn claims_on(product: Product, family: u8, model: u8) -> Value {
-        let f = guest_floor(product);
+        let f = floor(product, Some(Cpu { family, model }));
         json!({
             "eat_profile": "tag:github.com,2024:confidential-containers/Trustee",
             "ear_verifier_id": {"build": "attestation-service 0.1.0", "developer": "https://confidentialcontainers.org"},

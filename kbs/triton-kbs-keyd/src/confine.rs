@@ -42,6 +42,9 @@ pub const FRONT: User = User {
 /// The front's binary. The supervisor links this one service to the key holder.
 pub const FRONT_BINARY: &str = "/sbin/triton-kbs-front";
 
+/// The binary of Trustee's KBS.
+pub const KBS_BINARY: &str = "/sbin/kbs";
+
 /// The writer's binary.
 pub const WRITER_BINARY: &str = "/sbin/triton-kbs-writer";
 
@@ -49,7 +52,7 @@ pub const WRITER_BINARY: &str = "/sbin/triton-kbs-writer";
 /// not start.
 pub const SERVICES: [(&str, User); 4] = [
     ("/sbin/grpc-as", AS),
-    ("/sbin/kbs", KBS),
+    (KBS_BINARY, KBS),
     (WRITER_BINARY, WRITER),
     (FRONT_BINARY, FRONT),
 ];

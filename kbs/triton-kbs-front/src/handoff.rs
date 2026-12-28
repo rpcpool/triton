@@ -1,142 +1,176 @@
-//! `GET /.well-known/triton-kbs/handoff/nonce` and `POST /.well-known/triton-kbs/handoff/grant`.
-//! The front passes the bytes between the driver and the key holder. The key holder checks
-//! every field and decides; the front holds no state of a handoff.
+//! The routes of the handoff listener under `/.well-known/triton-kbs/handoff/`. A VM that holds an
+//! identity serves the steps of a sender, and a VM in receive mode those of a receiver. The front
+//! passes the bytes between the driver and the key holder. The key holder checks and decides.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, RawQuery, State};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Router, body::Bytes};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
-use triton_kbs_ipc::{Grant, NONCE_LEN};
+use triton_kbs_ipc::{self as ipc, Document, Granted, MAX_PIECE, Offer, Request, SNAPSHOT_LEN};
 
-use crate::keyd::{Granted, Keyd, NoGrant};
+use crate::keyd::{Keyd, NoGrant};
 
-pub const NONCE_PATH: &str = "/.well-known/triton-kbs/handoff/nonce";
+/// The routes of both sides.
+pub const STATUS_PATH: &str = "/.well-known/triton-kbs/handoff/status";
+/// A sender gives pieces of its data here with GET, and a receiver takes them with POST.
+pub const DATA_PATH: &str = "/.well-known/triton-kbs/handoff/data";
+/// The routes of a sender.
+pub const FREEZE_PATH: &str = "/.well-known/triton-kbs/handoff/freeze";
+pub const ABORT_PATH: &str = "/.well-known/triton-kbs/handoff/abort";
 pub const GRANT_PATH: &str = "/.well-known/triton-kbs/handoff/grant";
-/// The largest grant request: every field at its bound, as base64 in JSON.
-pub const MAX_BODY: usize = 16 * 1024;
-/// How long the front serves after a grant. Its leaf names the grant count before the grant,
-/// so the front stops and the next front gets a leaf with the new count.
-pub const AFTER_GRANT: Duration = Duration::from_secs(1);
+/// The routes of a receiver.
+pub const OFFER_PATH: &str = "/.well-known/triton-kbs/handoff/offer";
+pub const ACCEPT_PATH: &str = "/.well-known/triton-kbs/handoff/accept";
 
+/// The largest JSON request: every field at its bound, as base64.
+pub const MAX_BODY: usize = 40 * 1024;
+/// The most pieces in one data call.
+pub const MAX_PIECES: usize = 128;
+/// How long the front serves after an acceptance, so that the answer leaves.
+pub const AFTER_ACCEPT: Duration = Duration::from_secs(1);
+/// The lifetime of a connection: a receiver answers an accept after it wrote all of the data.
+pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// The answer of [`STATUS_PATH`]. See [`ipc::Status`].
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct NonceResponse {
-    /// 64 lowercase hex characters.
-    pub nonce: String,
+pub struct StatusResponse {
+    /// `serving`, `frozen`, `granted` or `receiving`.
+    pub phase: String,
+    /// 32 lowercase hex characters.
+    pub snapshot: String,
+    pub pieces: u64,
+    pub bytes: u64,
 }
 
-/// The grant request. Every field is unpadded base64url. The entry and the approval are absent
-/// or empty for a handoff to the sender's own build.
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct GrantRequest {
-    pub offer: String,
-    pub report: String,
-    pub vcek: String,
-    #[serde(default)]
-    pub entry: String,
-    #[serde(default)]
-    pub approval: String,
-}
-
-/// The grant. Every field is unpadded base64url.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct GrantResponse {
-    /// The canonical handoff record.
-    pub record: String,
-    /// The sender's raw report over the record, and the DER VCEK that signs it.
-    pub report: String,
-    pub vcek: String,
-    /// The HPKE encapsulated key, then the ciphertext.
-    pub sealed: String,
-}
-
-impl GrantRequest {
-    pub fn encode(grant: &Grant) -> Self {
-        let b64 = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
-        Self {
-            offer: b64(&grant.offer),
-            report: b64(&grant.report),
-            vcek: b64(&grant.vcek),
-            entry: b64(&grant.entry),
-            approval: b64(&grant.approval),
+/// Defines a JSON body whose fields are unpadded base64url, and its form in bytes.
+macro_rules! body {
+    ($(#[$doc:meta])* $name:ident { $($field:ident),+ }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            $(#[serde(default)] pub $field: String,)+
         }
-    }
 
-    /// The typed request, if every field decodes and is within its bound.
-    pub fn decode(&self) -> Option<Grant> {
-        let bytes = |text: &str| URL_SAFE_NO_PAD.decode(text).ok();
-        let grant = Grant {
-            offer: bytes(&self.offer)?,
-            report: bytes(&self.report)?,
-            vcek: bytes(&self.vcek)?,
-            entry: bytes(&self.entry)?,
-            approval: bytes(&self.approval)?,
-        };
-        grant.fits().then_some(grant)
-    }
-}
+        impl $name {
+            pub fn encode($($field: &[u8]),+) -> Self {
+                Self { $($field: URL_SAFE_NO_PAD.encode($field),)+ }
+            }
 
-impl GrantResponse {
-    pub fn encode(granted: &Granted) -> Self {
-        let b64 = |bytes: &[u8]| URL_SAFE_NO_PAD.encode(bytes);
-        Self {
-            record: b64(&granted.record),
-            report: b64(&granted.report),
-            vcek: b64(&granted.vcek),
-            sealed: b64(&granted.sealed),
+            /// Every field in bytes, in the order of the struct.
+            pub fn decode(&self) -> Option<Vec<Vec<u8>>> {
+                [$(&self.$field),+]
+                    .into_iter()
+                    .map(|text| URL_SAFE_NO_PAD.decode(text).ok())
+                    .collect()
+            }
         }
-    }
-
-    pub fn decode(&self) -> Option<Granted> {
-        let bytes = |text: &str| URL_SAFE_NO_PAD.decode(text).ok();
-        Some(Granted {
-            record: bytes(&self.record)?,
-            report: bytes(&self.report)?,
-            vcek: bytes(&self.vcek)?,
-            sealed: bytes(&self.sealed)?,
-        })
-    }
+    };
 }
 
-struct HandoffState {
+body!(
+    /// The answer of [`OFFER_PATH`]. See [`ipc::Offer`].
+    OfferResponse {
+        data,
+        key,
+        report,
+        vcek
+    }
+);
+body!(
+    /// The request of [`GRANT_PATH`]: an offer, and the signed trust document for an upgrade.
+    GrantRequest {
+        data,
+        key,
+        report,
+        vcek,
+        document,
+        signature
+    }
+);
+body!(
+    /// The answer of [`GRANT_PATH`]. See [`ipc::Granted`].
+    GrantResponse {
+        sealed,
+        report,
+        vcek
+    }
+);
+body!(
+    /// The request of [`ACCEPT_PATH`]: a grant, and the signed trust document for an upgrade.
+    AcceptRequest {
+        sealed,
+        report,
+        vcek,
+        document,
+        signature
+    }
+);
+
+struct Handoff {
     keyd: Arc<dyn Keyd>,
-    /// One handoff call waits on the key holder at a time. The rest get 429.
+    /// One step waits on the key holder at a time. The rest get 429.
     jobs: Arc<Semaphore>,
-    /// Called once the grant is on its way to the client. The binary stops the process.
-    after_grant: fn(),
 }
 
-/// The handoff router. `after_grant` runs [`AFTER_GRANT`] after each grant.
-pub fn router(keyd: Arc<dyn Keyd>, after_grant: fn()) -> Router {
-    let state = HandoffState {
+type Shared = State<Arc<Handoff>>;
+
+fn handoff(keyd: Arc<dyn Keyd>) -> Arc<Handoff> {
+    Arc::new(Handoff {
         keyd,
         jobs: Arc::new(Semaphore::new(1)),
-        after_grant,
-    };
-    Router::new()
-        // Another method gets the 404 of every other reserved path.
-        .route(NONCE_PATH, get(nonce).fallback(not_found))
-        .route(GRANT_PATH, post(grant).fallback(not_found))
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .with_state(Arc::new(state))
+    })
 }
 
-fn status(why: NoGrant) -> StatusCode {
-    match why {
-        NoGrant::Denied => StatusCode::FORBIDDEN,
-        NoGrant::Busy => StatusCode::TOO_MANY_REQUESTS,
-        NoGrant::Unsupported => StatusCode::NOT_FOUND,
-        NoGrant::Failed | NoGrant::Spent => StatusCode::INTERNAL_SERVER_ERROR,
+/// The routes of a VM that holds an identity.
+pub fn sender(keyd: Arc<dyn Keyd>) -> Router {
+    let route = |method: MethodRouter<Arc<Handoff>>| method.fallback(not_found);
+    Router::new()
+        // Another method gets the 404 of every other reserved path.
+        .route(STATUS_PATH, route(get(status)))
+        .route(FREEZE_PATH, route(post(freeze)))
+        .route(ABORT_PATH, route(post(abort)))
+        .route(DATA_PATH, route(get(read)))
+        .route(GRANT_PATH, route(post(grant)))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(handoff(keyd))
+}
+
+/// The routes of a VM in receive mode. `after_accept` runs [`AFTER_ACCEPT`] after an acceptance.
+pub fn receiver(keyd: Arc<dyn Keyd>, after_accept: fn()) -> Router {
+    let route = |method: MethodRouter<Arc<Handoff>>| method.fallback(not_found);
+    let data = route(post(write)).layer(DefaultBodyLimit::max(MAX_PIECES * MAX_PIECE));
+    Router::new()
+        .route(STATUS_PATH, route(get(status)))
+        .route(OFFER_PATH, route(get(offer)))
+        .route(
+            ACCEPT_PATH,
+            route(post(move |state: Shared, body: Bytes| {
+                accept(state, body, after_accept)
+            })),
+        )
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .route(DATA_PATH, data)
+        .with_state(handoff(keyd))
+}
+
+impl NoGrant {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::Denied => StatusCode::FORBIDDEN,
+            Self::Busy => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unsupported => StatusCode::NOT_FOUND,
+            Self::Failed => StatusCode::INTERNAL_SERVER_ERROR,
+        }
     }
 }
 
@@ -144,340 +178,196 @@ async fn not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
-async fn nonce(State(state): State<Arc<HandoffState>>) -> Response {
+fn bad_request(want: &'static str) -> Response {
+    (StatusCode::BAD_REQUEST, want).into_response()
+}
+
+/// Runs `job` on the key holder and answers with what `reply` makes of its result. The job runs to
+/// its end even if the client goes away, and it holds the permit until then.
+async fn run<T: Send + 'static>(
+    state: Arc<Handoff>,
+    job: impl FnOnce(&dyn Keyd) -> Result<T, NoGrant> + Send + 'static,
+    reply: impl FnOnce(T) -> Option<Response>,
+) -> Response {
     let Ok(permit) = state.jobs.clone().try_acquire_owned() else {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     };
-    let keyd = state.keyd.clone();
     let job = move || {
-        let nonce: Result<[u8; NONCE_LEN], NoGrant> = keyd.handoff_nonce();
-        drop(permit);
-        nonce
+        let _permit = permit;
+        job(state.keyd.as_ref())
     };
     match tokio::task::spawn_blocking(job).await {
-        Ok(Ok(nonce)) => Json(NonceResponse {
-            nonce: hex::encode(nonce),
-        })
-        .into_response(),
-        Ok(Err(why)) => status(why).into_response(),
+        Ok(Ok(value)) => {
+            reply(value).unwrap_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Ok(Err(why)) => why.status().into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 
-async fn grant(State(state): State<Arc<HandoffState>>, body: Bytes) -> Response {
+fn done(response: ipc::Response) -> Option<Response> {
+    matches!(response, ipc::Response::Done).then(|| StatusCode::NO_CONTENT.into_response())
+}
+
+async fn status(State(state): Shared) -> Response {
+    run(
+        state,
+        |keyd| keyd.step(Request::Status),
+        |response| {
+            let ipc::Response::Status(status) = response else {
+                return None;
+            };
+            let body = StatusResponse {
+                phase: status.phase.name().into(),
+                snapshot: hex::encode(status.snapshot),
+                pieces: status.pieces,
+                bytes: status.bytes,
+            };
+            Some(Json(body).into_response())
+        },
+    )
+    .await
+}
+
+async fn freeze(State(state): Shared) -> Response {
+    run(state, |keyd| keyd.step(Request::Freeze), done).await
+}
+
+async fn abort(State(state): Shared) -> Response {
+    run(state, |keyd| keyd.step(Request::Abort), done).await
+}
+
+fn lower_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let mut out = [0u8; N];
+    let lower = text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (lower && hex::decode_to_slice(text, &mut out).is_ok()).then_some(out)
+}
+
+const WANT_PIECES: &str = "want snapshot=<32 hex>&from=<piece>";
+
+/// Accepts exactly `snapshot=<32 lowercase hex>&from=<number>`.
+fn parse_pieces(query: Option<&str>) -> Option<([u8; SNAPSHOT_LEN], u64)> {
+    let (snapshot, from) = query?.strip_prefix("snapshot=")?.split_once("&from=")?;
+    let digits = from.bytes().all(|b| b.is_ascii_digit());
+    Some((lower_hex(snapshot)?, digits.then(|| from.parse().ok())??))
+}
+
+/// Up to [`MAX_PIECES`] pieces, one after the other. A piece shorter than [`MAX_PIECE`] is the last.
+async fn read(State(state): Shared, RawQuery(query): RawQuery) -> Response {
+    let Some((snapshot, from)) = parse_pieces(query.as_deref()) else {
+        return bad_request(WANT_PIECES);
+    };
+    let job = move |keyd: &dyn Keyd| {
+        let mut out: Vec<u8> = Vec::new();
+        for index in (from..).take(MAX_PIECES) {
+            match keyd.step(Request::ReadPiece { snapshot, index }) {
+                Ok(ipc::Response::Piece(piece)) => {
+                    out.extend_from_slice(&piece);
+                    if piece.len() < MAX_PIECE {
+                        break;
+                    }
+                }
+                Ok(_) => return Err(NoGrant::Failed),
+                // The end of a stream whose last piece is full.
+                Err(NoGrant::Denied) if !out.is_empty() => break,
+                Err(why) => return Err(why),
+            }
+        }
+        Ok(out)
+    };
+    let kind = [(header::CONTENT_TYPE, "application/octet-stream")];
+    run(state, job, |data| Some((kind, data).into_response())).await
+}
+
+async fn write(State(state): Shared, RawQuery(query): RawQuery, body: Bytes) -> Response {
+    let Some((snapshot, from)) = parse_pieces(query.as_deref()) else {
+        return bad_request(WANT_PIECES);
+    };
+    let job = move |keyd: &dyn Keyd| {
+        for (index, piece) in (from..).zip(body.chunks(MAX_PIECE)) {
+            keyd.step(Request::WritePiece {
+                snapshot,
+                index,
+                piece: piece.to_vec(),
+            })?;
+        }
+        Ok(ipc::Response::Done)
+    };
+    run(state, job, done).await
+}
+
+async fn grant(State(state): Shared, body: Bytes) -> Response {
     let request = serde_json::from_slice::<GrantRequest>(&body)
         .ok()
-        .and_then(|request| request.decode());
+        .and_then(|request| request.decode())
+        .and_then(|fields| <[Vec<u8>; 6]>::try_from(fields).ok())
+        .and_then(|[data, key, report, vcek, json, signature]| {
+            let offer = Offer {
+                data: data.try_into().ok()?,
+                key: key.try_into().ok()?,
+                report,
+                vcek,
+            };
+            let document = Document { json, signature };
+            Some(Request::Grant(Box::new((offer, document))))
+        })
+        .filter(Request::fits);
     let Some(request) = request else {
-        return (StatusCode::BAD_REQUEST, "not a grant request").into_response();
+        return bad_request("not a grant request");
     };
-    let Ok(permit) = state.jobs.clone().try_acquire_owned() else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    let job = |keyd: &dyn Keyd| keyd.step(request);
+    run(state, job, |response| {
+        let ipc::Response::Granted(granted) = response else {
+            return None;
+        };
+        let body = GrantResponse::encode(&granted.sealed, &granted.report, &granted.vcek);
+        Some(Json(body).into_response())
+    })
+    .await
+}
+
+async fn offer(State(state): Shared) -> Response {
+    let job = |keyd: &dyn Keyd| keyd.step(Request::Offer);
+    run(state, job, |response| {
+        let ipc::Response::Offer(offer) = response else {
+            return None;
+        };
+        let body = OfferResponse::encode(&offer.data, &offer.key, &offer.report, &offer.vcek);
+        Some(Json(body).into_response())
+    })
+    .await
+}
+
+async fn accept(State(state): Shared, body: Bytes, after_accept: fn()) -> Response {
+    let request = serde_json::from_slice::<AcceptRequest>(&body)
+        .ok()
+        .and_then(|request| request.decode())
+        .and_then(|fields| <[Vec<u8>; 5]>::try_from(fields).ok())
+        .map(|[sealed, report, vcek, json, signature]| {
+            let granted = Granted {
+                sealed,
+                report,
+                vcek,
+            };
+            let document = Document { json, signature };
+            Request::Accept(Box::new((granted, document)))
+        })
+        .filter(Request::fits);
+    let Some(request) = request else {
+        return bad_request("not an accept request");
     };
-    let keyd = state.keyd.clone();
-    let after_grant = state.after_grant;
     let runtime = tokio::runtime::Handle::current();
-    // The job runs to its end even if the client goes away: it holds the permit until the key
-    // holder answers, and it retires the front whenever the leaf is spent.
-    let job = move || {
-        let granted = keyd.grant(request);
-        drop(permit);
-        if matches!(granted, Ok(_) | Err(NoGrant::Spent)) {
-            runtime.spawn(async move {
-                tokio::time::sleep(AFTER_GRANT).await;
-                after_grant();
-            });
-        }
-        granted
+    let job = move |keyd: &dyn Keyd| {
+        let done = keyd.step(request)?;
+        // The disk holds the identity, also when the client is gone.
+        runtime.spawn(async move {
+            tokio::time::sleep(AFTER_ACCEPT).await;
+            after_accept();
+        });
+        Ok(done)
     };
-    match tokio::task::spawn_blocking(job).await {
-        Ok(Ok(granted)) => Json(GrantResponse::encode(&granted)).into_response(),
-        Ok(Err(why)) => status(why).into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    run(state, job, done).await
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use axum::body::Body;
-    use axum::http::Request;
-    use tower::ServiceExt as _;
-
-    use super::*;
-    use crate::keyd::{Evidence, Unavailable};
-
-    /// Stops after a grant, and stops in the tests that expect none.
-    static STOPPED: AtomicUsize = AtomicUsize::new(0);
-    static STRAY: AtomicUsize = AtomicUsize::new(0);
-
-    fn stopped() {
-        STOPPED.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn stray() {
-        STRAY.fetch_add(1, Ordering::SeqCst);
-    }
-
-    struct Fake {
-        answer: Mutex<Result<Granted, NoGrant>>,
-        seen: Mutex<Vec<Grant>>,
-    }
-
-    impl Keyd for Fake {
-        fn evidence(&self, _: &[u8; NONCE_LEN]) -> Result<Evidence, Unavailable> {
-            Err(Unavailable)
-        }
-
-        fn handoff_nonce(&self) -> Result<[u8; NONCE_LEN], NoGrant> {
-            self.answer.lock().unwrap().clone().map(|_| [0xab; 32])
-        }
-
-        fn grant(&self, request: Grant) -> Result<Granted, NoGrant> {
-            self.seen.lock().unwrap().push(request);
-            self.answer.lock().unwrap().clone()
-        }
-    }
-
-    fn granted() -> Granted {
-        Granted {
-            record: b"{\"v\":1}".to_vec(),
-            report: vec![1; 1184],
-            vcek: vec![2; 10],
-            sealed: vec![3; 200],
-        }
-    }
-
-    fn fake(answer: Result<Granted, NoGrant>) -> Arc<Fake> {
-        Arc::new(Fake {
-            answer: Mutex::new(answer),
-            seen: Mutex::new(Vec::new()),
-        })
-    }
-
-    async fn call(
-        keyd: Arc<Fake>,
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-    ) -> (StatusCode, Vec<u8>) {
-        // Only a grant answer has all four fields, so only it may stop the front.
-        let after: fn() = if keyd.answer.lock().unwrap().is_ok() && path == GRANT_PATH {
-            stopped
-        } else {
-            stray
-        };
-        call_with(keyd, after, method, path, body).await
-    }
-
-    async fn call_with(
-        keyd: Arc<Fake>,
-        after: fn(),
-        method: &str,
-        path: &str,
-        body: Vec<u8>,
-    ) -> (StatusCode, Vec<u8>) {
-        let request = Request::builder()
-            .method(method)
-            .uri(path)
-            .body(Body::from(body))
-            .unwrap();
-        let response = router(keyd, after).oneshot(request).await.unwrap();
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        (status, body.to_vec())
-    }
-
-    /// A key holder that answers a grant only when the test lets it.
-    struct Slow {
-        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl Keyd for Slow {
-        fn evidence(&self, _: &[u8; NONCE_LEN]) -> Result<Evidence, Unavailable> {
-            Err(Unavailable)
-        }
-
-        fn grant(&self, _: Grant) -> Result<Granted, NoGrant> {
-            self.entered
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap()
-                .send(())
-                .unwrap();
-            self.release.lock().unwrap().recv().unwrap();
-            Ok(granted())
-        }
-    }
-
-    static DROPPED: AtomicUsize = AtomicUsize::new(0);
-    static SPENT: AtomicUsize = AtomicUsize::new(0);
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_grant_retires_the_front_when_the_client_goes_away() {
-        let (entered, has_entered) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel();
-        let keyd = Arc::new(Slow {
-            entered: Mutex::new(Some(entered)),
-            release: Mutex::new(released),
-        });
-        let json = serde_json::to_vec(&GrantRequest::encode(&request())).unwrap();
-        let http = Request::builder()
-            .method("POST")
-            .uri(GRANT_PATH)
-            .body(Body::from(json))
-            .unwrap();
-        let routes = router(keyd, || {
-            DROPPED.fetch_add(1, Ordering::SeqCst);
-        });
-        let call = tokio::spawn(routes.oneshot(http));
-        tokio::task::spawn_blocking(move || has_entered.recv().unwrap())
-            .await
-            .unwrap();
-        // The connection ends while the key holder still works on the grant.
-        call.abort();
-        assert!(call.await.unwrap_err().is_cancelled());
-        release.send(()).unwrap();
-        tokio::time::sleep(AFTER_GRANT * 3).await;
-        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_spent_leaf_without_a_grant_retires_the_front() {
-        let json = serde_json::to_vec(&GrantRequest::encode(&request())).unwrap();
-        let after: fn() = || {
-            SPENT.fetch_add(1, Ordering::SeqCst);
-        };
-        let keyd = fake(Err(NoGrant::Spent));
-        let (status, body) = call_with(keyd, after, "POST", GRANT_PATH, json).await;
-        assert_eq!((status.as_u16(), body.len()), (500, 0));
-        tokio::time::sleep(AFTER_GRANT * 3).await;
-        assert_eq!(SPENT.load(Ordering::SeqCst), 1);
-    }
-
-    fn request() -> Grant {
-        Grant {
-            offer: b"{\"offer\":1}".to_vec(),
-            report: vec![7; 1184],
-            vcek: vec![8; 100],
-            ..Grant::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn the_nonce_route_passes_the_key_holders_answer() {
-        let (status, body) = call(fake(Ok(granted())), "GET", NONCE_PATH, vec![]).await;
-        assert_eq!(status, StatusCode::OK);
-        let parsed: NonceResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed.nonce, "ab".repeat(32));
-        for (why, want) in [
-            (NoGrant::Busy, 429),
-            (NoGrant::Unsupported, 404),
-            (NoGrant::Failed, 500),
-            (NoGrant::Denied, 403),
-        ] {
-            let (status, body) = call(fake(Err(why)), "GET", NONCE_PATH, vec![]).await;
-            assert_eq!((status.as_u16(), body.len()), (want, 0), "{why:?}");
-        }
-        let (status, _) = call(fake(Ok(granted())), "POST", NONCE_PATH, vec![]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn the_grant_route_passes_the_request_and_stops_the_front_after_a_grant() {
-        let keyd = fake(Ok(granted()));
-        let upgrade = Grant {
-            entry: b"{}".to_vec(),
-            approval: vec![9; 96],
-            ..request()
-        };
-        for sent in [request(), upgrade] {
-            let body = serde_json::to_vec(&GrantRequest::encode(&sent)).unwrap();
-            let (status, body) = call(keyd.clone(), "POST", GRANT_PATH, body).await;
-            assert_eq!(status, StatusCode::OK);
-            let parsed: GrantResponse = serde_json::from_slice(&body).unwrap();
-            assert_eq!(parsed.decode().unwrap(), granted());
-            assert_eq!(keyd.seen.lock().unwrap().last().unwrap(), &sent);
-        }
-        // The upgrade fields may be absent.
-        let short = format!(
-            r#"{{"offer":"{}","report":"{}","vcek":"{}"}}"#,
-            URL_SAFE_NO_PAD.encode(b"{\"offer\":1}"),
-            URL_SAFE_NO_PAD.encode([7; 1184]),
-            URL_SAFE_NO_PAD.encode([8; 100])
-        );
-        let (status, _) = call(keyd.clone(), "POST", GRANT_PATH, short.into_bytes()).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(keyd.seen.lock().unwrap().last().unwrap(), &request());
-        assert_eq!(STOPPED.load(Ordering::SeqCst), 0);
-        tokio::time::sleep(AFTER_GRANT * 2).await;
-        assert_eq!(STOPPED.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn a_refusal_or_a_bad_request_is_no_grant_and_the_front_serves_on() {
-        let body = serde_json::to_vec(&GrantRequest::encode(&request())).unwrap();
-        for (why, want) in [
-            (NoGrant::Denied, 403),
-            (NoGrant::Busy, 429),
-            (NoGrant::Unsupported, 404),
-            (NoGrant::Failed, 500),
-        ] {
-            let (status, answer) = call(fake(Err(why)), "POST", GRANT_PATH, body.clone()).await;
-            assert_eq!((status.as_u16(), answer.len()), (want, 0), "{why:?}");
-        }
-        let keyd = fake(Ok(granted()));
-        let oversize = Grant {
-            offer: vec![b'a'; triton_kbs_ipc::MAX_OFFER + 1],
-            ..request()
-        };
-        let padded = serde_json::to_string(&GrantRequest::encode(&request()))
-            .unwrap()
-            .replace("\"offer\":\"", "\"offer\":\"=");
-        for bad in [
-            Vec::new(),
-            b"{}".to_vec(),
-            b"[]".to_vec(),
-            br#"{"offer":"","report":"","vcek":"","x":""}"#.to_vec(),
-            serde_json::to_vec(&GrantRequest::encode(&oversize)).unwrap(),
-            padded.into_bytes(),
-        ] {
-            let (status, _) = call_with(keyd.clone(), stray, "POST", GRANT_PATH, bad).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-        }
-        let (status, _) = call_with(
-            keyd.clone(),
-            stray,
-            "POST",
-            GRANT_PATH,
-            vec![b' '; MAX_BODY + 1],
-        )
-        .await;
-        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
-        let (status, _) = call_with(keyd.clone(), stray, "GET", GRANT_PATH, vec![]).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert!(keyd.seen.lock().unwrap().is_empty());
-        tokio::time::sleep(AFTER_GRANT * 2).await;
-        assert_eq!(STRAY.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn the_largest_request_fits_the_body_limit() {
-        let largest = Grant {
-            offer: vec![0; triton_kbs_ipc::MAX_OFFER],
-            report: vec![0; triton_kbs_ipc::MAX_REPORT],
-            vcek: vec![0; triton_kbs_ipc::MAX_VCEK_DER],
-            entry: vec![0; triton_kbs_ipc::MAX_ENTRY],
-            approval: vec![0; triton_kbs_ipc::MAX_APPROVAL],
-        };
-        assert!(largest.fits());
-        let body = serde_json::to_vec(&GrantRequest::encode(&largest)).unwrap();
-        assert!(body.len() <= MAX_BODY, "{}", body.len());
-    }
-}
+mod tests;

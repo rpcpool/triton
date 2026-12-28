@@ -316,10 +316,11 @@ async fn send(
     request: Request,
     dispatched: &AtomicBool,
 ) -> Result<Response, StatusCode> {
+    // A service that does not listen restarts.
     let tcp = timeout(proxy.limits.connect_timeout, TcpStream::connect(upstream))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;

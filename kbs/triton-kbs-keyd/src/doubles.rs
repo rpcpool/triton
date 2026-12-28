@@ -94,9 +94,6 @@ pub struct FakeDisk {
     pub torn: std::cell::Cell<bool>,
     /// The next slot write lands in full and then fails, like a flush error after the write.
     pub unsynced: std::cell::Cell<bool>,
-    /// After the next read of this slot the host replaces it with these bytes.
-    pub replaced_after_read:
-        std::cell::Cell<Option<(crate::header::Slot, [u8; crate::header::SECTOR])>>,
     /// Every slot write, in order.
     pub writes: std::cell::RefCell<Vec<crate::header::Slot>>,
     /// A slot whose reads fail with an I/O error.
@@ -113,7 +110,6 @@ impl FakeDisk {
             slots: std::cell::RefCell::new([[0; crate::header::SECTOR]; 2]),
             torn: std::cell::Cell::new(false),
             unsynced: std::cell::Cell::new(false),
-            replaced_after_read: std::cell::Cell::new(None),
             writes: std::cell::RefCell::new(Vec::new()),
             unreadable: std::cell::Cell::new(None),
             dir,
@@ -131,12 +127,7 @@ impl crate::disk::Storage for FakeDisk {
                 std::io::Error::from_raw_os_error(5),
             ));
         }
-        let sector = self.slots.borrow()[slot as usize];
-        match self.replaced_after_read.take() {
-            Some((at, bytes)) if at == slot => self.slots.borrow_mut()[slot as usize] = bytes,
-            other => self.replaced_after_read.set(other),
-        }
-        Ok(sector)
+        Ok(self.slots.borrow()[slot as usize])
     }
 
     fn write_slot(
@@ -155,7 +146,7 @@ impl crate::disk::Storage for FakeDisk {
         if self.unsynced.replace(false) {
             return Err(Error::Disk("flush failed".into()));
         }
-        Ok(())
+        crate::boot::crash_point()
     }
 
     fn open(&self, key: &[u8; crate::keys::DISK_KEY_LEN], format: bool) -> Result<()> {

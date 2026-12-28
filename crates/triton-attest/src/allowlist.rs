@@ -86,7 +86,7 @@ pub fn check_release_tag(tag: &str) -> Result<()> {
     }
 }
 
-mod hex_48 {
+pub(crate) mod hex_48 {
     use serde::{Deserialize, Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(v: &[u8; 48], s: S) -> Result<S::Ok, S::Error> {

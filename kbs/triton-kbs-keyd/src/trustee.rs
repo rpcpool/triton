@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use triton_attest::{Product, Roots, Vcek, guestvceks, tcb};
+use triton_attest::{Cpu, Product, Roots, Tcb, Vcek, guestvceks, tcb};
 
 use crate::{Error, Result};
 
@@ -40,17 +40,14 @@ pub fn resource_policy() -> Result<String> {
             .into_iter()
             .find(|p| p.to_string().to_lowercase() == *generation)
             .ok_or_else(|| bad(format!("unknown generation {generation:?}")))?;
-        let f = tcb::guest_floor(product);
-        floors.insert(
-            generation,
-            serde_json::json!({"bootloader": f.bootloader, "tee": f.tee, "snp": f.snp, "microcode": f.microcode}),
-        );
+        floors.insert(generation.as_str(), svns(tcb::floor(product, None)));
         for id in ids {
             if !is_hex(id, 128) || by_chip.insert(id, generation).is_some() {
                 return Err(bad(format!("bad or repeated CHIP_ID {id:?}")));
             }
         }
     }
+    floors.insert("zen4c", svns(tcb::floor(Product::Genoa, Some(ZEN4C))));
     let mut launches = BTreeSet::new();
     for m in measurements.values() {
         if !is_hex(m, 96) || !launches.insert(m) {
@@ -71,6 +68,17 @@ pub fn resource_policy() -> Result<String> {
         set.concat()
     );
     Ok(policy)
+}
+
+/// A Zen 4c CPU: the policy takes the row `zen4c` for its models.
+const ZEN4C: Cpu = Cpu {
+    family: 0x19,
+    model: 0xa0,
+};
+
+/// A minimum as the policy reads it.
+fn svns(f: Tcb) -> serde_json::Value {
+    serde_json::json!({"bootloader": f.bootloader, "tee": f.tee, "snp": f.snp, "microcode": f.microcode})
 }
 
 /// A JSON value as a Rego literal. Maps of strings and numbers always serialize.
@@ -378,12 +386,12 @@ mod tests {
                 .to_owned()
         };
         let floors: serde_json::Value = serde_json::from_str(&line("min_tcb")).unwrap();
-        for (name, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
-            let f = tcb::guest_floor(product);
-            assert_eq!(
-                floors[name],
-                serde_json::json!({"bootloader": f.bootloader, "tee": f.tee, "snp": f.snp, "microcode": f.microcode})
-            );
+        for (name, product, cpu) in [
+            ("genoa", Product::Genoa, None),
+            ("zen4c", Product::Genoa, Some(ZEN4C)),
+            ("turin", Product::Turin, None),
+        ] {
+            assert_eq!(floors[name], svns(tcb::floor(product, cpu)), "{name}");
         }
         let by_chip: BTreeMap<String, String> = serde_json::from_str(&line("chips")).unwrap();
         assert_eq!(by_chip.len(), 2);

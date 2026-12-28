@@ -234,7 +234,7 @@ fn a_base_run_that_reaches_the_report_boots_again_and_with_the_b_command_line() 
         "run kata-kernel start launcher qemu=nix image=matrix cpu=EPYC-v4 measurement-key=ours/kata/e",
     );
     has("run release-blank start launcher qemu=nix image=release cpu=EPYC-v4 measurement-key=none");
-    has("run release-blank: no genesis record through the forwarded port");
+    has("run release-blank: no genesis doc through the forwarded port");
     has("run base console: Linux version 6.18");
     has("run base console: Run /sbin/tini as init process");
     has("run base debugcon 0 lines; key lines, then the last 200");

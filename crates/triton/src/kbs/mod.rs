@@ -2,11 +2,9 @@
 
 pub mod debug;
 mod domain;
-pub mod entry;
 mod establish;
 pub mod handoff;
 mod http;
-mod predecessors;
 pub mod release;
 pub mod series;
 mod transit;
@@ -45,23 +43,17 @@ Examples:
 
 #[derive(clap::Subcommand)]
 pub enum Command {
-    /// Verify the KBS genesis record, the live RA-TLS endpoint and a fresh evidence report,
-    /// and check the genesis pin of the signed trust document.
+    /// Verify the live KBS against the signed trust document: its genesis pin, its RA-TLS
+    /// certificate, a fresh evidence report and the signed files of its release.
     #[command(after_help = EXAMPLES)]
     Verify(verify::Args),
     /// Download a KBS release's measurements.json, check it against the release's signed
     /// SHA256SUMS, and save it for `verify` and `machine`.
     #[command(after_help = EXAMPLES)]
     FetchRelease(FetchArgs),
-    /// Write and check a successor entry: the approval of an upgrade handoff.
-    #[command(subcommand)]
-    Entry(entry::Command),
-    /// Move the identity of a KBS to a VM in receive mode.
+    /// Move the identity and the stored data of a KBS to a VM in receive mode.
     Handoff(Box<handoff::Args>),
-    /// Write and check the list of releases that may hand an identity over to the next KBS build.
-    #[command(subcommand)]
-    Predecessors(predecessors::Command),
-    /// Build, sign and check the signed trust document.
+    /// Build and sign the trust document.
     #[command(subcommand)]
     Trust(trust_tool::Command),
 }
@@ -81,9 +73,7 @@ pub struct FetchArgs {
 pub async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Verify(args) => verify::run(args).await,
-        Command::Entry(command) => entry::run(command).await,
         Command::Handoff(args) => handoff::run(*args).await,
-        Command::Predecessors(command) => predecessors::run(command).await,
         Command::Trust(command) => trust_tool::run(command).await,
         Command::FetchRelease(args) => {
             let dir = release::dir_or_default(args.measurements.as_deref())?;

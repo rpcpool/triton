@@ -294,7 +294,7 @@ fn release_items(cx: &mut Ctx<'_>) {
     };
     cx.item("item4-vcek-fw-cfg", pass, detail);
 
-    // item5-genesis and item6-evidence: the served record, leaf and evidence verify.
+    // item5-genesis and item6-evidence: the served doc, leaf and evidence verify.
     let nonce = std::fs::read_to_string(&rel.nonce).unwrap_or_default();
     let measurements = rel.image.join("measurements.json");
     let v = release::verify(&release::Inputs {
@@ -335,7 +335,7 @@ fn release_items(cx: &mut Ctx<'_>) {
         && served == logged
         && v.leaf;
     let detail = if pass {
-        format!("genesis on the scratch disk; record {served} verified with the live leaf")
+        format!("genesis on the scratch disk; {served} verified with the live leaf")
     } else {
         format!("served '{served}' logged '{logged}'")
     };

@@ -1,17 +1,15 @@
 //! AMD SEV-SNP attestation checks shared by the triton CLI and the confidential KBS.
 //! It parses reports with the virtee `sev` crate, checks the VCEK chain against pinned AMD
-//! roots, and checks TCB, guest policy, MEASUREMENT, the RA-TLS binding doc and the genesis record.
-//! It has no I/O, so the CLI and the KBS run the same checks on the same bytes.
+//! roots, and checks TCB, guest policy, MEASUREMENT, the RA-TLS binding doc, the genesis doc and
+//! the trust document. It has no I/O, so the CLI and the KBS run the same checks.
 
 pub mod allowlist;
-pub mod authority;
 pub mod binding;
 pub mod certtable;
 pub mod genesis;
 pub mod guestvceks;
 pub mod handoff;
 pub mod policy;
-pub mod predecessors;
 pub mod ratls;
 pub mod release;
 pub mod report;
@@ -20,13 +18,14 @@ pub mod series;
 pub mod tcb;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod trust;
 pub mod vcek;
 pub mod verify;
 
 pub use allowlist::{Allowlist, AllowlistEntry};
 pub use binding::{BindingDoc, evidence_report_data, spki_sha256};
 pub use certtable::CertTable;
-pub use genesis::{GenesisDoc, GenesisRecord, verify_leaf_for_genesis};
+pub use genesis::{GenesisDoc, verify_leaf_for_genesis};
 pub use policy::GuestPolicy;
 pub use ratls::{RaTlsEvidence, check_server_name, verify_evidence, verify_leaf};
 pub use report::Report;
@@ -68,15 +67,13 @@ pub enum Error {
     ReportData,
     #[error("binding doc: {0}")]
     Binding(String),
-    #[error("genesis record: {0}")]
+    #[error("genesis doc: {0}")]
     Genesis(String),
     #[error("series: {0}")]
     Series(String),
-    #[error("handoff authority: {0}")]
-    Authority(String),
-    #[error("handoff: {0}")]
-    Handoff(String),
-    #[error("release assets: {0}")]
+    #[error("trust document: {0}")]
+    Trust(String),
+    #[error("release: {0}")]
     Release(String),
     #[error("host certificate table: {0}")]
     CertTable(String),

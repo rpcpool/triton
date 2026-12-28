@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: triton-kbs-check measure --launch FILE --ovmf FILE --kernel FILE --initrd FILE --init LABEL
-           --trustee-tag TAG --trustee-commit REV --reference-tool NAME --predecessors FILE [/INITRD/PATH=FILE]...
+           --trustee-tag TAG --trustee-commit REV --reference-tool NAME [/INITRD/PATH=FILE]...
        triton-kbs-check launch-digest --launch FILE --ovmf FILE --kernel FILE --initrd FILE --cmdline FILE
        triton-kbs-check vm-image --vm TARBALL --image DIR --launcher DIR [--test-vm TARBALL]
        triton-kbs-check snp-check --release DIR --diag DIR --matrix DIR --kata DIR --launcher FILE --qemu FILE
@@ -24,7 +24,7 @@ const USAGE: &str = "usage: triton-kbs-check measure --launch FILE --ovmf FILE -
        triton-kbs-check verdict --input FILE
        triton-kbs-check verify --measurements FILE --genesis FILE --leaf FILE --evidence FILE --nonce HEX --host NAME";
 
-const MEASURE: [&str; 9] = [
+const MEASURE: [&str; 8] = [
     "launch",
     "ovmf",
     "kernel",
@@ -33,7 +33,6 @@ const MEASURE: [&str; 9] = [
     "trustee-tag",
     "trustee-commit",
     "reference-tool",
-    "predecessors",
 ];
 
 fn flags(args: &[String], names: &[&str]) -> Result<BTreeMap<String, String>, String> {
@@ -109,7 +108,6 @@ fn main() -> ExitCode {
                     trustee_tag: &f["trustee-tag"],
                     trustee_commit: &f["trustee-commit"],
                     reference_tool: &f["reference-tool"],
-                    predecessors: Path::new(&f["predecessors"]),
                     files: &files,
                 });
                 Ok(finish("measure", text.map(|t| print!("{t}"))))

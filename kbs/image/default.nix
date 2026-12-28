@@ -77,7 +77,6 @@ let
       ${check} measure --launch ${launchJson} --ovmf ${ovmf}/OVMF.fd --kernel ${kernel}/bzImage \
         --initrd ${initrd}/initrd.cpio --init ${label} --trustee-tag v${trustee.version} \
         --trustee-commit ${trustee.rev} --reference-tool ${lib.escapeShellArg referenceTool} \
-        --predecessors ${../handoff/predecessors.json} \
         /sbin/triton-kbs-keyd=${init} ${sharedFiles} > $out/measurements.json
     '';
 

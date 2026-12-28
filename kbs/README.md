@@ -9,7 +9,7 @@ nix build .#kbs-image
 cargo test -p triton-kbs-keyd -p triton-kbs-front -p triton-kbs-writer -p triton-kbs-launch -p triton-kbs-check
 ```
 
-The handoff test moves an identity between two VMs under QEMU without SEV-SNP:
+The handoff test moves an identity and its data between two VMs under QEMU without SEV-SNP:
 
 ```sh
 image=$(nix build --no-link --print-out-paths .#kbs-image)

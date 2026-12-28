@@ -28,7 +28,7 @@ pub struct Expectations<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
     pub product: Product,
-    /// The CPU in the report. It selects the TCB floor within a product.
+    /// The CPU that the report names.
     pub cpu: Option<Cpu>,
     pub release: String,
     pub measurement: [u8; 48],

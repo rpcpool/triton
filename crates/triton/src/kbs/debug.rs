@@ -183,8 +183,6 @@ impl Inspection {
                 println!("Reported TCB {}", evidence.reported_tcb);
                 println!("Launch TCB {}", evidence.launch_tcb);
                 println!("Claimed release {:?}", evidence.release);
-                println!("Generation {}", evidence.generation);
-                println!("Chain head {}", evidence.chain_head);
             }
             EmbeddedEvidence::Absent { reason } => println!("RA-TLS evidence absent. {reason}."),
             EmbeddedEvidence::Malformed { reason } => {
@@ -210,8 +208,6 @@ struct Evidence {
     reported_tcb: Tcb,
     launch_tcb: Tcb,
     release: String,
-    generation: u64,
-    chain_head: String,
 }
 
 impl Evidence {
@@ -229,8 +225,6 @@ impl Evidence {
             reported_tcb: report.reported_tcb()?,
             launch_tcb: report.launch_tcb()?,
             release: binding.release,
-            generation: binding.generation,
-            chain_head: binding.chain_head,
         })
     }
 }

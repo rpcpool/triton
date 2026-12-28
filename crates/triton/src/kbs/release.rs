@@ -7,17 +7,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use sha2::Digest as _;
 use triton_attest::allowlist::check_release_tag;
 use triton_attest::release::{Measurements, listed_measurements};
-use triton_attest::{Allowlist, AllowlistEntry};
 
 use triton_release::sigstore::{self, GITHUB_ACTIONS_ISSUER, Signer, TrustedRoot};
 
 /// The repository whose `kbs-release.yml` workflow signs KBS releases.
-pub const REPOSITORY: &str = triton_attest::authority::REPOSITORY;
+pub const REPOSITORY: &str = "rpcpool/triton";
 /// GitHub's numeric ID of [`REPOSITORY`].
-pub const REPOSITORY_ID: &str = triton_attest::authority::REPOSITORY_ID;
+pub const REPOSITORY_ID: &str = "1482033464";
 /// The release assets that `fetch-release` saves and every check reads.
 pub const ASSETS: [&str; 3] = [
     "SHA256SUMS",
@@ -68,41 +66,11 @@ pub fn verify_assets(
         .with_context(|| format!("the {tag} measurements.json and its signed SHA256SUMS"))
 }
 
-/// The verified signed files of one release.
-#[derive(Debug, Clone)]
-pub struct Loaded {
-    pub measurements: Measurements,
-    /// The hash of its `SHA256SUMS`.
-    pub sums_sha256: [u8; 32],
-    /// Its `measurements.json`.
-    pub json: Vec<u8>,
-}
-
-/// The allowlist of a run: every MEASUREMENT of each release in `loaded`, in order.
-pub fn allowlist(loaded: &[(String, Loaded)]) -> Allowlist {
-    let releases = loaded.iter().flat_map(|(tag, one)| {
-        let published = &one.measurements;
-        published.measurements.iter().map(|m| AllowlistEntry {
-            release: tag.clone(),
-            measurement: *m,
-            policy: published.policy,
-        })
-    });
-    Allowlist {
-        version: 1,
-        releases: releases.collect(),
-    }
-}
-
 /// Reads and verifies the assets of `tag` from `dir/<tag>/`. It never trusts an earlier check.
-pub fn load(dir: &Path, tag: &str, root: &TrustedRoot) -> anyhow::Result<Loaded> {
+pub fn load(dir: &Path, tag: &str, root: &TrustedRoot) -> anyhow::Result<Measurements> {
     check_release_tag(tag)?;
     let [sums, bundle, json] = read_assets(dir, tag)?;
-    Ok(Loaded {
-        measurements: verify_assets(tag, &sums, &bundle, &json, root)?,
-        sums_sha256: sha2::Sha256::digest(&sums).into(),
-        json,
-    })
+    verify_assets(tag, &sums, &bundle, &json, root)
 }
 
 /// Downloads the assets of `tag`, verifies them, and saves them to `dir/<tag>/`.
@@ -208,15 +176,6 @@ fn open_lock(path: &Path) -> anyhow::Result<File> {
         .with_context(|| format!("open {}", path.display()))
 }
 
-/// The verified MEASUREMENTs of `tag` from `dir/<tag>/`. A release that is not there is fetched first.
-pub async fn signed_or_fetch(dir: &Path, tag: &str) -> anyhow::Result<Measurements> {
-    if !complete(&dir.join(tag)) {
-        eprintln!("triton: fetching KBS release {tag} into {}", dir.display());
-        fetch(dir, tag).await?;
-    }
-    Ok(load(dir, tag, &sigstore::trusted_root()?)?.measurements)
-}
-
 /// Reads the assets of `dir/<tag>/` under a shared per-tag lock, so a repair by `save` is never seen half done.
 fn read_assets(dir: &Path, tag: &str) -> anyhow::Result<[Vec<u8>; 3]> {
     let path = lock_path(dir, tag);
@@ -267,7 +226,7 @@ mod tests {
     }
 
     use super::*;
-    use sha2::Sha256;
+    use sha2::{Digest as _, Sha256};
 
     pub(crate) const TAG: &str = "kbs-v0.1.0";
 
@@ -297,43 +256,6 @@ mod tests {
         assert_eq!(
             signer(TAG).san(),
             "https://github.com/rpcpool/triton/.github/workflows/kbs-release.yml@refs/tags/kbs-v0.1.0"
-        );
-    }
-
-    #[test]
-    fn the_handoff_authority_descriptor_names_this_release_policy() {
-        use triton_attest::authority::{self, Authority};
-        // The descriptor is recomputed here from the files and constants that the checks use.
-        let workflow = include_str!("../../../../.github/workflows/kbs-release.yml");
-        let pipeline = authority::pipeline();
-        assert_eq!(
-            pipeline.trusted_root_sha256,
-            hex::encode(sigstore::trusted_root_sha256())
-        );
-        assert!(workflow.contains(&format!("re='{}'\n", pipeline.tag_pattern)));
-        assert_eq!(pipeline.issuer, GITHUB_ACTIONS_ISSUER);
-        assert_eq!(pipeline.identity(TAG), signer(TAG).san());
-        assert_eq!(pipeline.repository_id, signer(TAG).repository_id);
-        assert_eq!(
-            pipeline.workflow,
-            format!(".github/workflows/{}", signer(TAG).workflow)
-        );
-        let descriptor = authority::descriptor();
-        assert_eq!(
-            descriptor.require[0],
-            Authority::SigstoreGithubRelease(pipeline)
-        );
-        // An approval key adds one entry. Without it the sender refuses every upgrade.
-        assert_eq!(
-            descriptor.require.len(),
-            1 + usize::from(authority::APPROVAL_KEY.is_some())
-        );
-        // The test genesis record carries the hash of this descriptor.
-        let record =
-            triton_attest::GenesisRecord::from_json(super::super::verify::tests::GENESIS).unwrap();
-        assert_eq!(
-            record.doc.handoff_authority,
-            hex::encode(descriptor.hash().unwrap())
         );
     }
 
@@ -453,17 +375,7 @@ mod tests {
         let root = sigstore::trusted_root().unwrap();
         assert!(complete(&dir.path().join("kbs-v0.2.2")));
         let loaded = load(dir.path(), "kbs-v0.2.2", &root).unwrap();
-        assert_eq!(loaded.measurements, measured);
-        let sums = std::fs::read(published().join(ASSETS[0])).unwrap();
-        assert_eq!(loaded.sums_sha256[..], Sha256::digest(&sums)[..]);
-        let allowed = allowlist(&[("kbs-v0.2.2".into(), loaded)]);
-        for m in &measured.measurements {
-            let entry = allowed.lookup(m).unwrap();
-            assert_eq!(
-                (entry.release.as_str(), entry.policy),
-                ("kbs-v0.2.2", measured.policy)
-            );
-        }
+        assert_eq!(loaded, measured);
     }
 
     #[test]

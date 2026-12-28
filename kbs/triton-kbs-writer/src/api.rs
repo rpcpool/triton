@@ -15,7 +15,7 @@ use axum::routing::{get, put};
 use serde::Serialize;
 
 use crate::ticket::{Keys, Role, Ticket, TicketError, owner_ok};
-use crate::trustee::Trustee;
+use crate::trustee::{StoreError, Trustee};
 
 /// The largest request body, which is one resource value. It bounds the transport and no more.
 pub const MAX_VALUE: usize = 256 * 1024;
@@ -424,7 +424,7 @@ async fn store(
         let (status, error): (_, Option<Failure>) =
             match app.trustee.put(&resource, value, (app.clock)()).await {
                 Ok(()) => (StatusCode::NO_CONTENT, None),
-                Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+                Err(e) => (failed(&e), Some(Box::new(e))),
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
 
@@ -462,7 +462,7 @@ async fn remove(
         let (status, error): (_, Option<Failure>) =
             match app.trustee.delete(&resource, (app.clock)()).await {
                 Ok(()) => (StatusCode::NO_CONTENT, None),
-                Err(e) => (StatusCode::BAD_GATEWAY, Some(Box::new(e))),
+                Err(e) => (failed(&e), Some(Box::new(e))),
             };
         let error = error.as_deref().map(|e| e as &dyn std::fmt::Display);
         let jti = &ticket.jti;
@@ -483,6 +483,15 @@ fn busy(op: &str, resource: &Resource, jti: &str) -> Response {
     let why: &dyn std::fmt::Display = &"too many changes";
     audit(op, &resource.owner, Some(resource), 0, jti, Some(why), s);
     s.into_response()
+}
+
+/// The answer to a change that failed. After a 503 the store did nothing: its data is frozen.
+/// After a 502 the change may still take effect.
+fn failed(e: &StoreError) -> StatusCode {
+    match e {
+        StoreError::Status(StatusCode::SERVICE_UNAVAILABLE) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_GATEWAY,
+    }
 }
 
 /// Runs the Trustee call of a put or a delete in its own task, so it ends and logs its line

@@ -20,7 +20,7 @@ fn measurement() -> String {
 
 /// Claims for a guest on `generation` at exactly its floor, as Trustee v0.23.0's AS issues them.
 fn claims(generation: &str, product: Product) -> Value {
-    let f = tcb::guest_floor(product);
+    let f = tcb::floor(product, None);
     json!({
         "eat_profile": "tag:github.com,2023:veraison/ear",
         "iat": 1_700_000_000,
@@ -333,10 +333,46 @@ fn a_tcb_below_the_generation_floor_is_denied() {
         }
     }
     // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
-    let turin = tcb::guest_floor(Product::Turin);
+    let turin = tcb::floor(Product::Turin, None);
     let mut c = genoa();
     snp(&mut c)["reported_tcb_bootloader"] = json!(turin.bootloader);
     assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+}
+
+/// Zen 4c counts its microcode SVNs separately, so its lower minimum holds for its models alone.
+#[test]
+fn zen4c_has_a_microcode_floor_of_its_own() {
+    let path = [OWNER, "registry", "auth"];
+    let on = |family: Value, model: Value, microcode: u8| {
+        let mut c = genoa();
+        let snp = snp(&mut c);
+        (snp["cpuid_fam_id"], snp["cpuid_mod_id"]) = (family, model);
+        for kind in ["reported", "launch"] {
+            snp[format!("{kind}_tcb_microcode")] = json!(microcode);
+        }
+        allow(&c, &path)
+    };
+    for model in [0xa0, 0xaf] {
+        assert!(on(json!(0x19), json!(model), 28), "{model:#x}");
+        assert!(!on(json!(0x19), json!(model), 27), "{model:#x}");
+    }
+    for (family, model) in [
+        (json!(0x19), json!(0x11)),
+        (json!(0x19), json!(0x9f)),
+        (json!(0x19), json!(0xb0)),
+        (json!(0x1a), json!(0xa0)),
+        (json!(0x19), json!(null)),
+        (json!(0x19), json!("160")),
+    ] {
+        assert!(!on(family.clone(), model.clone(), 87), "{family} {model}");
+        assert!(on(family.clone(), model.clone(), 88), "{family} {model}");
+    }
+    // Another product with the model number of Zen 4c keeps its own row.
+    let mut c = claims("turin", Product::Turin);
+    snp(&mut c)["cpuid_fam_id"] = json!(0x19);
+    snp(&mut c)["cpuid_mod_id"] = json!(0xa0);
+    snp(&mut c)["reported_tcb_microcode"] = json!(28);
+    assert!(!allow(&c, &path));
 }
 
 /// The firmware at launch meets the floor too. A guest that was launched below the floor is
@@ -388,7 +424,7 @@ fn a_launch_tcb_below_the_generation_floor_is_denied() {
         .retain(|k, _| !k.starts_with("launch_tcb_"));
     assert!(!allow(&c, &path));
     // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
-    let turin = tcb::guest_floor(Product::Turin);
+    let turin = tcb::floor(Product::Turin, None);
     let mut c = genoa();
     snp(&mut c)["launch_tcb_bootloader"] = json!(turin.bootloader);
     assert!(!allow(&c, &path));

@@ -4,7 +4,6 @@
 //! and the time rule: every validity window is checked against the bundle's signed time.
 
 use anyhow::{Context as _, ensure};
-use sha2::{Digest as _, Sha256};
 use sigstore_verify::VerificationResult;
 use sigstore_verify::crypto::FulcioCiClaims;
 pub use sigstore_verify::trust_root::TrustedRoot;
@@ -18,11 +17,6 @@ const TRUSTED_ROOT: &str = include_str!("sigstore/trusted_root.json");
 pub const GITHUB_ACTIONS_ISSUER: &str = "https://token.actions.githubusercontent.com";
 /// The largest bundle the parser reads.
 pub const MAX_BUNDLE_LEN: usize = 64 * 1024;
-
-/// SHA-256 of the pinned trusted root file.
-pub fn trusted_root_sha256() -> [u8; 32] {
-    Sha256::digest(TRUSTED_ROOT).into()
-}
 
 /// The pinned trusted root: Fulcio CAs, Rekor and CT log keys, and timestamp authorities.
 pub fn trusted_root() -> anyhow::Result<TrustedRoot> {
@@ -172,6 +166,8 @@ pub fn check_claims(claims: &FulcioCiClaims, signer: &Signer<'_>) -> anyhow::Res
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest as _, Sha256};
+
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;

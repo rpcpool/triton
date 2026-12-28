@@ -1,9 +1,6 @@
-//! A KBS domain: one name that holds a trust document, the key that signs it and the hosts of
-//! its series. This build knows [`OFFICIAL`]. No flag or file names another one.
+//! A KBS domain: one name that holds a trust document, and the hosts of its series. This build knows [`OFFICIAL`]. No flag or file names another one.
 
 use anyhow::ensure;
-
-use super::trust;
 
 /// The path of the trust document under the name of a domain.
 pub const TRUST_PATH: &str = "/.well-known/triton-kbs/v1.json";
@@ -11,16 +8,13 @@ pub const TRUST_PATH: &str = "/.well-known/triton-kbs/v1.json";
 pub struct Domain {
     /// The DNS name of the domain. The trust document is at [`TRUST_PATH`] under it.
     pub name: &'static str,
-    /// The key ID and the public key that signs the trust document. None: no signed part.
-    pub approval_key: Option<(&'static str, &'static str)>,
     /// The host of each series, with `{series}` for the label.
     pub host_template: &'static str,
 }
 
-/// The official domain. Its key is the approval key of this build's handoff authority.
+/// The official domain.
 pub const OFFICIAL: Domain = Domain {
     name: "kbs.ontriton.io",
-    approval_key: triton_attest::authority::APPROVAL_KEY,
     host_template: triton_attest::series::HOST_TEMPLATE,
 };
 
@@ -42,11 +36,6 @@ impl Domain {
             self.name
         );
         Ok(format!("https://{}{TRUST_PATH}", self.name))
-    }
-
-    /// The key that signs the trust document of the domain.
-    pub fn key(&self) -> anyhow::Result<Option<trust::Key>> {
-        trust::Key::of(self.approval_key)
     }
 }
 

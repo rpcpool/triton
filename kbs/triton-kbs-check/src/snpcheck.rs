@@ -636,7 +636,7 @@ impl<W: Write> Check<'_, W> {
     }
 
     /// One SNP launch through the launcher, which adds the fw_cfg certificate table from AMD KDS. A matrix
-    /// run gets its own image folder. The release run uses the release folder, and the check fetches its genesis record.
+    /// run gets its own image folder. The release run uses the release folder, and the check fetches its genesis doc.
     fn launch(&mut self, name: &str, spec: &Spec, mkey: &str, files: [&Path; 4]) -> Result<i32> {
         let cfg = self.cfg;
         let release = spec.image == "release";
@@ -706,10 +706,10 @@ impl<W: Write> Check<'_, W> {
         };
         if release {
             if self.release_client(&mut run) {
-                self.say(format!("run {name}: fetched the genesis record through the forwarded port; stopping the VM"));
+                self.say(format!("run {name}: fetched the genesis doc through the forwarded port; stopping the VM"));
             } else {
                 self.say(format!(
-                    "run {name}: no genesis record through the forwarded port"
+                    "run {name}: no genesis doc through the forwarded port"
                 ));
             }
             run.terminate();
@@ -717,8 +717,8 @@ impl<W: Write> Check<'_, W> {
         Ok(run.wait())
     }
 
-    /// While the launcher runs, fetches the genesis record, the live leaf and an evidence answer
-    /// for a fresh nonce through the forwarded port. Returns whether the record arrived.
+    /// While the launcher runs, fetches the genesis doc, the live leaf and an evidence answer
+    /// for a fresh nonce through the forwarded port. Returns whether the doc arrived.
     fn release_client(&mut self, run: &mut Running) -> bool {
         let cfg = self.cfg;
         let base = "/.well-known/triton-kbs";
@@ -839,7 +839,7 @@ impl<W: Write> Check<'_, W> {
         // base is the release OVMF and kernel with the diagnostic initrd. kata-kernel is Kata's kernel as a control.
         self.boot("base", &[])?;
         self.boot("kata-kernel", &words("kernel=kata cmd=e"))?;
-        // The release image on a scratch disk: genesis runs, and the check fetches the record.
+        // The release image on a scratch disk: genesis runs, and the check fetches the genesis doc.
         let scratch = self.cfg.text("scratch.img");
         host::truncate(Path::new(&scratch), 128 << 20).or_else(stop(&scratch))?;
         self.boot(

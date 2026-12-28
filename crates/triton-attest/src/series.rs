@@ -1,5 +1,5 @@
 //! The series label and the host name of a series. A series is one master key and everything
-//! descended from it. The label is bound in the genesis record, so the genesis hash covers it;
+//! descended from it. The label is bound in the genesis doc, so the genesis hash covers it;
 //! it is a name only, and every pin is on the genesis hash.
 
 use crate::{Error, Result};

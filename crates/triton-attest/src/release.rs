@@ -61,7 +61,7 @@ impl Measurements {
         })
     }
 
-    /// The one MEASUREMENT of the release. A successor entry names no release with more.
+    /// The one MEASUREMENT of the release. A trust document names no release with more.
     pub fn one(&self) -> Result<[u8; 48]> {
         match self.measurements[..] {
             [measurement] => Ok(measurement),

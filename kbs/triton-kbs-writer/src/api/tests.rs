@@ -59,6 +59,8 @@ struct Fake {
     /// Sends the name list in pieces of this size, with a short wait before each, as a large
     /// list arrives from Trustee.
     list_pieces: Option<usize>,
+    /// Refuses each change, as Trustee does without write access to its storage.
+    frozen: bool,
 }
 
 type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
@@ -179,6 +181,9 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
     let failed = (StatusCode::INTERNAL_SERVER_ERROR, Bytes::new());
     match (method, name) {
         (_, _) if !admin => (StatusCode::UNAUTHORIZED, Bytes::new()),
+        (Method::POST | Method::DELETE, Some(_)) if fake.frozen => {
+            (StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
         (Method::GET, None) if rest == Some("") && fake.list_fails => failed,
         (Method::GET, None) if rest == Some("") => {
             let mut names: Vec<&String> = fake.store.keys().collect();
@@ -1295,4 +1300,17 @@ async fn account_ticket_can_list_names_but_cannot_fetch_values_or_guest_keys() {
         assert!(matches!(result.status, 404 | 405));
         assert!(!result.body.contains("private-value"));
     }
+}
+
+/// While the data is frozen each change gets 503, and the list goes on.
+#[tokio::test]
+async fn frozen_data_gives_503_for_a_change_and_answers_the_list() {
+    let h = harness().await;
+    assert_eq!(h.put("a", b"123").await, 204);
+    h.fake().frozen = true;
+    assert_eq!(h.put("a", b"new").await, 503);
+    assert_eq!(h.delete("a").await, 503);
+    let p = format!("/triton/v1/resource/{TEST_OWNER}");
+    let list = call(h.writer, "GET", &p, Some(&bearer(TEST_OWNER)), b"").await;
+    assert_eq!(list.body, listed(&[("secret", "a")]));
 }
