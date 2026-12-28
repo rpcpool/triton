@@ -424,6 +424,7 @@ mod tests {
         let (client, _) = mock::serve_machine("registry.ontriton.io", None).await;
         let machine = super::super::api::Machine {
             id: mock::MACHINE.into(),
+            name: String::new(),
             owner: "machine-owner".into(),
             spec: super::super::api::Spec {
                 image: "registry.ontriton.io/team/image@sha256:0123".into(),
