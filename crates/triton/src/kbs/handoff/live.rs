@@ -338,8 +338,8 @@ impl Scene {
 
     /// A KBS of series b behind `--sender` ends the run before any VM changes.
     async fn refuses_another_sender(&mut self) {
-        let disk = self.lab.blank_disk("other.img");
-        let args = ["--series", "b", "--disk", &disk];
+        let (disk, serve) = (self.lab.blank_disk("other.img"), self.lab.mode("serve"));
+        let args = ["--series", "b", "--disk", &disk, "--test-item", &serve];
         let mut other = self.lab.boot("other", FIRST, Product::Milan, &args);
         other.wait_for("triton-kbs-front: serving").await;
         let right = std::mem::replace(&mut self.args.sender, other.handoff);
@@ -435,9 +435,9 @@ async fn a_new_receiver_takes_the_place_of_a_lost_one() {
     s.receiver = s.lab.receiver("second", FIRST);
     s.sender.wait_for("triton-kbs-front: serving").await;
     s.receiver.wait_for("triton-kbs-front: serving").await;
-    assert_eq!(s.phase().await, Phase::Granted);
     s.args.sender = s.sender.handoff;
     s.args.receiver = Some(s.receiver.handoff);
+    assert_eq!(s.phase().await, Phase::Granted);
     s.moves().await;
     s.sender.stop().await;
     s.receiver.stop().await;
