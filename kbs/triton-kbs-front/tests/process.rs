@@ -164,11 +164,16 @@ async fn the_front_process_serves_and_a_new_process_gets_a_new_leaf() {
 
     let mut first = start(&link);
     let old = verify(port, &ca, &doc).await;
-    // The handoff listener presents the same leaf and has none of the public routes.
+    // The handoff listener proves the same identity and forwards nothing.
     let evidence = format!("{}?nonce={}", evidence::PATH, "4e".repeat(32));
-    for path in [genesis::PATH, &evidence] {
+    for (path, want) in [
+        (genesis::PATH, 200),
+        (&evidence, 200),
+        ("/kbs/v0/resource/a/secret/b", 404),
+        ("/triton/v1/resource/a", 404),
+    ] {
         let (leaf, status, _) = get(handoff, &ca, path).await.unwrap();
-        assert_eq!((status, &leaf), (404, &old), "{path}");
+        assert_eq!((status, &leaf), (want, &old), "{path}");
     }
     first.kill().await.unwrap();
     // No front runs now. The key holder still holds the listeners, so the ports stay taken.

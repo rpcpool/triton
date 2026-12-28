@@ -35,7 +35,7 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     confine::apply_sysctls(std::path::Path::new(config::SYSCTL_DIR))?;
     console!("triton-kbs-keyd: ptrace scope 3, core dumps off");
     let mode = triton_kbs_keyd::boot::BootMode::read()?;
-    // Host input: a label for genesis, and a guard on every other boot.
+    // Host input: the label that genesis binds. No other boot uses it.
     let series = triton_kbs_keyd::boot::read_series()?;
     mounts::wait_for(device, &mounts::System)?;
     let n = &config::GUEST_NET;

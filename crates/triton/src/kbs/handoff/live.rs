@@ -252,7 +252,8 @@ impl Drop for Vm {
 struct Scene {
     args: Args,
     ground: Ground,
-    net: LiveNet,
+    /// The published trust document.
+    document: RefCell<Vec<u8>>,
     sender: Vm,
     receiver: Vm,
     lab: Lab,
@@ -289,14 +290,13 @@ async fn scene(next: Release) -> Scene {
         sender: sender.handoff,
         receiver: Some(receiver.handoff),
         receiver_public: Some(receiver.at),
-        public: Some(sender.at),
         grant: true,
         abort: false,
     };
     Scene {
         args,
         ground,
-        net,
+        document: net.document,
         sender,
         receiver,
         lab,
@@ -306,7 +306,7 @@ async fn scene(next: Release) -> Scene {
 
 impl Scene {
     fn from(&self) -> Listener {
-        Listener::new(self.sender.handoff).unwrap()
+        Listener::new(self.args.sender).unwrap()
     }
 
     fn to(&self) -> Listener {
@@ -315,19 +315,44 @@ impl Scene {
 
     /// The KBS at the public address of the receiver, as a client verifies it.
     async fn served(&self) -> anyhow::Result<Checked> {
-        let mut new = LiveNet::new(&self.lab.dir, self.receiver.at);
-        new.document = self.net.document.clone();
+        let new = self.net(self.receiver.at);
         establish::run(&series_a(), &new, &self.ground, &mut |_| {}).await
+    }
+
+    /// The KBS at `at`, with the published trust document.
+    fn net(&self, at: SocketAddr) -> LiveNet {
+        let mut net = LiveNet::new(&self.lab.dir, at);
+        net.document = self.document.clone();
+        net
     }
 
     async fn drive(&self, to: &impl Receives) -> anyhow::Result<String> {
         let served = async || self.served().await;
-        let (args, net) = (&self.args, &self.net);
-        drive(args, net, &self.ground, &self.from(), to, &served, PACE).await
+        let (args, net) = (&self.args, self.net(self.args.sender));
+        drive(args, &net, &self.ground, &self.from(), to, &served, PACE).await
     }
 
     async fn phase(&self) -> Phase {
         Sends::status(&self.from()).await.unwrap().phase
+    }
+
+    /// A KBS of series b behind `--sender` ends the run before any VM changes.
+    async fn refuses_another_sender(&mut self) {
+        let disk = self.lab.blank_disk("other.img");
+        let args = ["--series", "b", "--disk", &disk];
+        let mut other = self.lab.boot("other", FIRST, Product::Milan, &args);
+        other.wait_for("triton-kbs-front: serving").await;
+        let right = std::mem::replace(&mut self.args.sender, other.handoff);
+        let run = self.drive(&self.to()).await;
+        let there = Sends::status(&self.from()).await.unwrap().phase;
+        self.args.sender = right;
+        assert_eq!(
+            (self.phase().await, there),
+            (Phase::Serving, Phase::Serving)
+        );
+        let e = format!("{:#}", run.unwrap_err());
+        assert!(e.contains("verify the sender"), "{e}");
+        other.stop().await;
     }
 
     /// Runs the move to its end, and waits until the receiver serves the secret and all of the
@@ -383,6 +408,7 @@ async fn an_upgrade_moves_to_another_cpu_generation() {
     let refused = s.from().grant(&offer, &Document::default()).await;
     assert!(matches!(refused, Err(Failure::Refused(403))), "{refused:?}");
     assert_eq!(s.phase().await, Phase::Serving);
+    s.refuses_another_sender().await;
     s.moves().await;
     // The receiver counts the same usage as the sender did.
     let usage = |vm: &Vm| {
@@ -417,7 +443,6 @@ async fn a_new_receiver_takes_the_place_of_a_lost_one() {
     s.receiver = s.lab.receiver("second", FIRST);
     s.sender.wait_for("triton-kbs-front: serving").await;
     s.receiver.wait_for("triton-kbs-front: serving").await;
-    s.net.live = establish::Live::new(s.lab.path("releases"), Some(s.sender.at)).unwrap();
     assert_eq!(s.phase().await, Phase::Granted);
     s.args.sender = s.sender.handoff;
     s.args.receiver = Some(s.receiver.handoff);

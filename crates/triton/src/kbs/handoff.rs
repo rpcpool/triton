@@ -56,8 +56,8 @@ sure that the lost VM and its disk are gone: two VMs must never serve one identi
 pub struct Args {
     #[command(flatten)]
     trust: TrustArgs,
-    /// The handoff listener of the VM that serves the series. Its host opens it on 127.0.0.1
-    /// alone, so give the local end of a tunnel to that host.
+    /// The handoff listener of the VM that serves the series, where the command verifies it. Its
+    /// host opens it on 127.0.0.1 alone, so give the local end of a tunnel to that host.
     #[arg(long, value_name = "ADDR:PORT")]
     sender: SocketAddr,
     /// The handoff listener of the VM that `triton-kbs-launch run --receive` started. Its host
@@ -67,9 +67,6 @@ pub struct Args {
     /// The public address of the receiver, where the command verifies the new VM.
     #[arg(long, value_name = "ADDR:PORT", required_unless_present = "abort")]
     receiver_public: Option<SocketAddr>,
-    /// Verify the sender at this public address in place of the DNS address of the series.
-    #[arg(long, value_name = "ADDR:PORT")]
-    public: Option<SocketAddr>,
     /// Move the identity. The sender never takes writes again after its grant.
     #[arg(long)]
     grant: bool,
@@ -118,7 +115,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     };
     let dir = release::dir_or_default(args.trust.measurements.as_deref())?;
     let ground = Ground::compiled()?;
-    let net = establish::Live::new(dir.clone(), args.public)?;
+    // The VM that this run verifies is the one that it freezes.
+    let net = establish::Live::new(dir.clone(), Some(args.sender))?;
     let new = establish::Live::new(dir, Some(public))?;
     let receiver = Listener::new(receiver)?;
     let served = async || establish::run(&args.trust, &new, &ground, &mut |_| {}).await;
@@ -292,7 +290,7 @@ async fn wait_for(
             (Ok(_), Ok(new)) if new.leaves.iter().any(|leaf| sender.leaves.contains(leaf)) => {
                 bail!(
                     "the KBS at --receiver-public is the one that this run verified as the \
-                     sender. Check that address, and pass --public with the address of the sender"
+                     sender. Check that address"
                 )
             }
             (Ok(_), Ok(_)) => return Ok(()),
@@ -493,7 +491,6 @@ mod tests {
                 sender: at,
                 receiver: Some(at),
                 receiver_public: Some(at),
-                public: None,
                 grant,
                 abort: false,
             };
