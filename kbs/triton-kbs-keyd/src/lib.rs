@@ -20,6 +20,7 @@ pub mod front;
 pub mod handoff;
 pub mod header;
 pub mod keys;
+pub mod lines;
 pub mod mounts;
 #[cfg(target_os = "linux")]
 pub mod net;

@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use triton_kbs_keyd::boot::Origin;
+use triton_kbs_keyd::config::{GUEST_NET, RELEASE};
+use triton_kbs_keyd::lines;
+use triton_kbs_keyd::seal::{Contents, Role};
 
 use crate::logs::{self, Reached};
 use crate::release;
@@ -139,6 +143,13 @@ fn expected(matrix: &BTreeMap<String, String>, key: Option<&str>) -> String {
 
 /// Decides every item and the verdict.
 pub fn decide(input: &Input) -> Vec<Line> {
+    decide_with(input, release::verify)
+}
+
+/// Checks the files that the release run served: [`release::verify`] outside tests.
+type Verify = fn(&release::Inputs<'_>) -> release::Outcome;
+
+fn decide_with(input: &Input, verify: Verify) -> Vec<Line> {
     let mut cx = Ctx {
         input,
         logs: input
@@ -179,7 +190,7 @@ pub fn decide(input: &Input) -> Vec<Line> {
     }
 
     item1_measurement(&mut cx, p, &matrix);
-    release_items(&mut cx);
+    release_items(&mut cx, verify);
     item2_report(&mut cx, p);
     item3_derived_key(&mut cx, p);
 
@@ -234,7 +245,7 @@ fn item1_measurement(cx: &mut Ctx<'_>, p: Option<&Run>, matrix: &BTreeMap<String
     cx.item("item1-measurement", pass, detail);
 }
 
-fn release_items(cx: &mut Ctx<'_>) {
+fn release_items(cx: &mut Ctx<'_>, verify: Verify) {
     let rel = &cx.input.release;
     let run = cx.run(&rel.run);
     let console = cx.log(&rel.run).to_owned();
@@ -249,10 +260,7 @@ fn release_items(cx: &mut Ctx<'_>) {
     let pass = run.is_some()
         && logs::is_hex(&sums, 64)
         && logs::has_line(&launcher, &verified)
-        && logs::has_line(
-            &console,
-            "triton-kbs-keyd: network eth0 10.0.2.15/24 via 10.0.2.2",
-        );
+        && logs::has_line(&console, &lines::network(&GUEST_NET));
     cx.item(
         "item1-release-boot",
         pass,
@@ -297,7 +305,7 @@ fn release_items(cx: &mut Ctx<'_>) {
     // item5-genesis and item6-evidence: the served doc, leaf and evidence verify.
     let nonce = std::fs::read_to_string(&rel.nonce).unwrap_or_default();
     let measurements = rel.image.join("measurements.json");
-    let v = release::verify(&release::Inputs {
+    let v = verify(&release::Inputs {
         measurements: &measurements,
         genesis: &rel.genesis,
         leaf: &rel.leaf,
@@ -321,15 +329,14 @@ fn release_items(cx: &mut Ctx<'_>) {
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
         .is_ok()
         && &header == b"TKBSDISK";
-    let tmk = console.lines().map(str::trim_end).any(|l| {
-        l.strip_prefix("triton-kbs-keyd: ")
-            .and_then(|r| r.split_once(' '))
-            .is_some_and(|(release, rest)| !release.is_empty() && rest == "TMK: Genesis")
-    });
-    let pass = logs::has_line(
-        &console,
-        "triton-kbs-keyd: data disk header is blank: genesis",
-    ) && tmk
+    // The line shows the role and the origin alone, so any key gives the same line.
+    let holding = Contents {
+        disk: [0; 32].into(),
+        role: Role::Holding([0; 32].into()),
+    };
+    let opened = lines::opened(RELEASE, &holding, Origin::Genesis);
+    let pass = logs::has_line(&console, lines::GENESIS)
+        && logs::has_line(&console, &opened)
         && formatted
         && logs::is_hex(&served, 128)
         && served == logged
@@ -596,6 +603,69 @@ mod tests {
         ];
         let lines = decide(&input(&d, runs, Some("base")));
         assert_eq!(result(&lines, "item2-report"), "FAIL");
+    }
+
+    /// The console holds what the init of this tree prints, and the files come from its issuer.
+    #[test]
+    fn a_good_release_run_passes_its_items() {
+        use triton_attest::{GenesisDoc, Product, testing};
+        use triton_kbs_keyd::endorse::Source;
+
+        let d = Dir::new("release-good");
+        let image = d.0.join("release");
+        fs::create_dir_all(&image).unwrap();
+        fs::write(image.join("SHA256SUMS"), "x").unwrap();
+        let sums = sha256_file(&image.join("SHA256SUMS")).unwrap();
+        let svn = testing::TCB.microcode;
+        let files = release::tests::files(&d.0, svn, svn);
+        fs::copy(&files.measurements, image.join("measurements.json")).unwrap();
+        d.file("scratch.img", "TKBSDISK and the rest");
+        let doc = GenesisDoc::from_canonical_json(&fs::read(&files.genesis).unwrap()).unwrap();
+        let console = |role: Role, origin: Origin| {
+            let contents = Contents {
+                disk: [1; 32].into(),
+                role,
+            };
+            [
+                lines::network(&GUEST_NET),
+                lines::vcek(Source::FwCfg, Product::Genoa, &[7; 64], &testing::TCB),
+                lines::GENESIS.into(),
+                lines::opened(RELEASE, &contents, origin),
+                lines::genesis(&doc.hash().unwrap()),
+            ]
+            .join("\n")
+        };
+        let decide = |console: &str| {
+            let mut r = run(&d, "release-blank", None, console);
+            let launcher = format!(
+                "triton-kbs-launch: image {} matches SHA256SUMS {sums}\ntriton-kbs-launch: certificates from the cache /c\n",
+                image.display()
+            );
+            r.qemu = d.file("release-blank.qemu", &launcher);
+            let mut input = input(&d, vec![r], None);
+            input.host = files.host.clone();
+            decide_with(&input, release::tests::verify_test)
+        };
+        let lines = decide(&console(Role::Holding([2; 32].into()), Origin::Genesis));
+        for item in [
+            "item1-release-boot",
+            "item4-vcek-fw-cfg",
+            "item5-genesis",
+            "item6-evidence",
+        ] {
+            assert_eq!(result(&lines, item), "PASS", "{item}: {lines:?}");
+        }
+        // A disk that held an identity before, or that gave it away, ran no genesis.
+        let unsealed = Origin::Unsealed { resealed: false };
+        for (role, origin) in [
+            (Role::Holding([2; 32].into()), unsealed),
+            (Role::Granted([2; 32].into()), Origin::Genesis),
+        ] {
+            assert_eq!(
+                result(&decide(&console(role, origin)), "item5-genesis"),
+                "FAIL"
+            );
+        }
     }
 
     #[test]
