@@ -60,13 +60,10 @@ pub struct Args {
     /// host opens it on 127.0.0.1 alone, so give the local end of a tunnel to that host.
     #[arg(long, value_name = "ADDR:PORT")]
     sender: SocketAddr,
-    /// The handoff listener of the VM that `triton-kbs-launch run --receive` started. Its host
-    /// opens it on 127.0.0.1 alone too.
+    /// The handoff listener of the VM that `triton-kbs-launch run --receive` started, where the
+    /// command verifies the new holder. Its host opens it on 127.0.0.1 alone too.
     #[arg(long, value_name = "ADDR:PORT", required_unless_present = "abort")]
     receiver: Option<SocketAddr>,
-    /// The public address of the receiver, where the command verifies the new VM.
-    #[arg(long, value_name = "ADDR:PORT", required_unless_present = "abort")]
-    receiver_public: Option<SocketAddr>,
     /// Move the identity. The sender never takes writes again after its grant.
     #[arg(long)]
     grant: bool,
@@ -110,14 +107,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         println!("The sender takes writes again.");
         return Ok(());
     }
-    let (Some(receiver), Some(public)) = (args.receiver, args.receiver_public) else {
-        bail!("pass --receiver and --receiver-public");
-    };
+    let receiver = args.receiver.context("pass --receiver")?;
     let dir = release::dir_or_default(args.trust.measurements.as_deref())?;
     let ground = Ground::compiled()?;
     // The VM that this run verifies is the one that it freezes.
     let net = establish::Live::new(dir.clone(), Some(args.sender))?;
-    let new = establish::Live::new(dir, Some(public))?;
+    let new = establish::Live::new(dir, Some(receiver))?;
     let receiver = Listener::new(receiver)?;
     let served = async || establish::run(&args.trust, &new, &ground, &mut |_| {}).await;
     let text = drive(&args, &net, &ground, &sender, &receiver, &served, PACE).await?;
@@ -272,12 +267,11 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
     }
 }
 
-/// Waits until the receiver serves the identity at its public address. `sender` is the verified
-/// sender, whose leaves are not those of the new VM.
+/// Waits until the VM at `--receiver` serves the identity with the hash `genesis`.
 async fn wait_for(
     served: &impl AsyncFn() -> anyhow::Result<Checked>,
     to: &impl Receives,
-    sender: &Checked,
+    genesis: &str,
     pace: Pace,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
@@ -287,11 +281,12 @@ async fn wait_for(
                 "the receiver did not take the identity, and its console names the reason. Run \
                  the command again"
             ),
-            (Ok(_), Ok(new)) if new.leaves.iter().any(|leaf| sender.leaves.contains(leaf)) => {
-                bail!(
-                    "the KBS at --receiver-public is the one that this run verified as the \
-                     sender. Check that address"
-                )
+            // The sender stays in this phase for good.
+            (Ok(status), _) if status.phase == Phase::Granted => {
+                bail!("the VM at --receiver gave its identity away. Check that address")
+            }
+            (Ok(_), Ok(new)) if new.genesis != genesis => {
+                bail!("the VM at --receiver has another genesis. Check that address")
             }
             (Ok(_), Ok(_)) => return Ok(()),
             (Err(why), _) => why.at("the receiver", "give its status"),
@@ -372,7 +367,7 @@ async fn drive(
         Ok(_) => bail!("the VM at --receiver holds an identity: a handoff needs a blank disk"),
         Err(why) => return Err(why.at("the receiver", "give its status")),
     }
-    wait_for(served, to, &step.sender, pace).await?;
+    wait_for(served, to, &step.sender.genesis, pace).await?;
     out.push_str(NEXT_STEPS);
     Ok(out)
 }
@@ -426,6 +421,10 @@ mod tests {
         broken: Cell<Option<(&'static str, Break)>>,
         /// The receiver loses all its pieces at each batch after the first.
         forgets: Cell<bool>,
+        /// `--receiver` leads to the sender, which gave its grant.
+        looped: Cell<bool>,
+        /// The KBS at `--receiver` has another genesis.
+        stranger: Cell<bool>,
         calls: RefCell<Vec<&'static str>>,
     }
 
@@ -443,6 +442,8 @@ mod tests {
                 free: Cell::new(1 << 30),
                 broken: Cell::new(None),
                 forgets: Cell::new(false),
+                looped: Cell::new(false),
+                stranger: Cell::new(false),
                 calls: RefCell::default(),
             }
         }
@@ -490,7 +491,6 @@ mod tests {
                 trust: series_a(),
                 sender: at,
                 receiver: Some(at),
-                receiver_public: Some(at),
                 grant,
                 abort: false,
             };
@@ -501,8 +501,13 @@ mod tests {
             let ground = ground(self.dir.path());
             let served = async || {
                 let mut new = establish::run(&series_a(), &self.net, &ground, &mut |_| {}).await?;
-                ensure!(self.accepted.get(), "connection refused");
-                new.leaves = vec![vec![2]];
+                ensure!(
+                    self.accepted.get() || self.looped.get(),
+                    "connection refused"
+                );
+                if self.stranger.get() {
+                    new.genesis = "07".repeat(48);
+                }
                 Ok(new)
             };
             let (from, to) = (From(self), To(self));
@@ -579,6 +584,7 @@ mod tests {
             let held = self.0.held.borrow();
             Ok(Status {
                 phase: match self.0.accepted.get() {
+                    _ if self.0.looped.get() => self.0.phase.get(),
                     true => Phase::Serving,
                     false => Phase::Receiving,
                 },
@@ -695,6 +701,19 @@ mod tests {
         pair.key.set(2);
         pair.held.replace(("00".repeat(16), Vec::new()));
         pair.boot.set(2);
+        pair.moved(&pair.run(true).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn only_the_new_holder_of_the_same_identity_ends_a_move() {
+        let pair = Pair::new();
+        pair.stranger.set(true);
+        pair.fails("another genesis").await;
+        assert_eq!(pair.phase.get(), Phase::Granted);
+        pair.stranger.set(false);
+        pair.looped.set(true);
+        pair.fails("gave its identity away").await;
+        pair.looped.set(false);
         pair.moved(&pair.run(true).await.unwrap());
     }
 
