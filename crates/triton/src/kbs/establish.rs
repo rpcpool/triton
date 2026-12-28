@@ -176,7 +176,7 @@ async fn verify_target(
 }
 
 /// Checks that the release workflow signed files for the release that names this MEASUREMENT.
-async fn check_release(live: &verify::Live, net: &impl Net) -> anyhow::Result<()> {
+pub(super) async fn check_release(live: &verify::Live, net: &impl Net) -> anyhow::Result<()> {
     let tag = &live.release;
     let published = net.release(tag).await.with_context(|| {
         format!(

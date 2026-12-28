@@ -338,6 +338,9 @@ async fn drive(
     match to.status().await {
         Ok(target) if target.phase == Phase::Receiving => {
             let (_, vm) = step.receiver().await?;
+            establish::check_release(&vm, net)
+                .await
+                .context("verify the receiver")?;
             out.push_str(&plan(&step.sender, &vm, source.bytes));
             check_room(&source, &target)?;
             if !args.grant {
@@ -383,7 +386,7 @@ mod tests {
 
     use super::peers::Granted;
     use super::*;
-    use crate::kbs::establish::tests::{Fake, V1, fixture_genesis, ground, series_a};
+    use crate::kbs::establish::tests::{Fake, V1, fixture_genesis, ground, published, series_a};
     use crate::kbs::trust::tests::signed;
 
     const V2: &str = "kbs-v0.2.0";
@@ -719,7 +722,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_an_approved_newer_build_gets_an_offer_through() {
-        let pair = Pair::new();
+        let mut pair = Pair::new();
         pair.build.set(0x22);
         pair.fails("not in the allowlist").await;
         let genesis = fixture_genesis();
@@ -727,8 +730,27 @@ mod tests {
             .serve(&signed(&[(V1, 0x11), ("kbs-v0.0.9", 0x22)], "a", &genesis));
         pair.fails("not newer").await;
         assert_eq!(pair.phase.get(), Phase::Serving);
+        pair.net.releases.insert(V2.into(), published(0x22));
         pair.net
             .serve(&signed(&[(V1, 0x11), (V2, 0x22)], "a", &genesis));
+        pair.moved(&pair.run(true).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn no_write_stops_without_the_signed_files_of_the_receiver() {
+        let mut pair = Pair::new();
+        pair.build.set(0x22);
+        let releases = [(V1, 0x11), (V2, 0x22)];
+        pair.net.serve(&signed(&releases, "a", &fixture_genesis()));
+        for grant in [false, true] {
+            let e = format!("{:#}", pair.run(grant).await.unwrap_err());
+            assert!(e.contains("signed files of KBS release kbs-v0.2.0"), "{e}");
+        }
+        pair.net.releases.insert(V2.into(), published(0x33));
+        pair.fails("another MEASUREMENT or policy").await;
+        assert_eq!(pair.phase.get(), Phase::Serving);
+        assert_eq!(pair.calls.take(), ["offer"; 3]);
+        pair.net.releases.insert(V2.into(), published(0x22));
         pair.moved(&pair.run(true).await.unwrap());
     }
 
