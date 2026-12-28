@@ -8,7 +8,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use p384::SecretKey;
 use rand_core::{OsRng, RngCore as _};
 use triton_attest::trust::Release;
-use triton_attest::{GuestPolicy, Report, Tcb};
+use triton_attest::{Cpu, GuestPolicy, Report, Tcb};
 use zeroize::Zeroizing;
 
 use crate::snp::{DerivedKeySource, KeyRequest, ROOT_KEY_VCEK, SEAL_FIELDS};
@@ -113,6 +113,8 @@ pub struct Identity {
     pub committed_tcb: [u8; 8],
     /// Whether TCB values use the Turin layout.
     pub turin: bool,
+    /// The CPU that the report names.
+    pub cpu: Option<Cpu>,
 }
 
 impl Identity {
@@ -129,6 +131,7 @@ impl Identity {
             measurement: *report.measurement(),
             committed_tcb: report.committed_tcb_raw(),
             turin: report.turin_tcb_layout(),
+            cpu: report.cpu(),
         })
     }
 

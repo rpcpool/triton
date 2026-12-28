@@ -28,13 +28,21 @@ allow if {
 # A listed chip at its generation's floor now and at launch, a listed Kata launch, no debug
 # and no migration agent.
 platform_ok if {
-	floor := min_tcb[chips[snp.chip_id]]
+	floor := min_tcb[row]
 	tcb_ok(floor, snp.reported_tcb_bootloader, snp.reported_tcb_tee, snp.reported_tcb_snp, snp.reported_tcb_microcode)
 	tcb_ok(floor, snp.launch_tcb_bootloader, snp.launch_tcb_tee, snp.launch_tcb_snp, snp.launch_tcb_microcode)
 	snp.measurement in measurements
 	snp.policy_debug_allowed == false
 	snp.policy_migrate_ma == false
 }
+
+# The row of a chip in `min_tcb`. Zen 4c chips count as Genoa, with microcode numbers of their own.
+row := "zen4c" if {
+	chips[snp.chip_id] == "genoa"
+	snp.cpuid_fam_id == 25
+	snp.cpuid_mod_id >= 160
+	snp.cpuid_mod_id <= 175
+} else := chips[snp.chip_id]
 
 # Four numbers at the floor. A string or an absent claim fails.
 tcb_ok(floor, bootloader, tee, svn, microcode) if {

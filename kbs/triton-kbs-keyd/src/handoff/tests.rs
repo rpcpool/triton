@@ -78,7 +78,7 @@ impl Services for Vm {
     }
 }
 
-fn floor(product: Product) -> Tcb {
+fn floor(product: Product, _: Option<Cpu>) -> Tcb {
     match product {
         Product::Turin => turin::TCB,
         _ => testing::TCB,

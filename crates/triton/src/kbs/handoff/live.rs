@@ -266,7 +266,7 @@ async fn scene(next: Release) -> Scene {
     let lab = Lab::new(dir.path());
     let ground = Ground {
         roots: testing::roots().and(testing::turin::roots()),
-        floor: |product| match product {
+        floor: |product, _| match product {
             Product::Turin => testing::turin::TCB,
             _ => testing::TCB,
         },
@@ -289,7 +289,6 @@ async fn scene(next: Release) -> Scene {
         trust: series_a(),
         sender: sender.handoff,
         receiver: Some(receiver.handoff),
-        receiver_public: Some(receiver.at),
         grant: true,
         abort: false,
     };
@@ -313,9 +312,9 @@ impl Scene {
         Listener::new(self.receiver.handoff).unwrap()
     }
 
-    /// The KBS at the public address of the receiver, as a client verifies it.
+    /// The KBS at the receiver, as the driver verifies it.
     async fn served(&self) -> anyhow::Result<Checked> {
-        let new = self.net(self.receiver.at);
+        let new = self.net(self.receiver.handoff);
         establish::run(&series_a(), &new, &self.ground, &mut |_| {}).await
     }
 
@@ -411,6 +410,10 @@ async fn an_upgrade_moves_to_another_cpu_generation() {
     s.refuses_another_sender().await;
     s.moves().await;
     let new = s.served().await.unwrap();
+    // Clients reach the same VM at its public listener.
+    let public = s.net(s.receiver.at);
+    let public = establish::run(&series_a(), &public, &s.ground, &mut |_| {}).await;
+    assert_eq!(public.unwrap().leaves, new.leaves);
     assert_eq!(new.evidence.release, SECOND.0);
     s.sender.stop().await;
     s.receiver.stop().await;

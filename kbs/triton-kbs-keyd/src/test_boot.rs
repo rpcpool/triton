@@ -76,7 +76,7 @@ impl TestBuild {
 /// The handoff rules of a test build. The test chains are below every release floor.
 fn rules() -> Result<crate::handoff::Rules> {
     Ok(crate::handoff::Rules {
-        floor: |_| handoff::ZERO_TCB,
+        floor: |_, _| handoff::ZERO_TCB,
         ..crate::handoff::Rules::compiled(roots())?
     })
 }

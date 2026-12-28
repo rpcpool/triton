@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use p384::ecdsa::VerifyingKey;
 use triton_attest::handoff::{SEAL_INFO, grant_report_data, offer_report_data};
 use triton_attest::trust::{ApprovalKey, Release, check_move};
-use triton_attest::{Product, Report, Roots, Tcb, Vcek};
+use triton_attest::{Cpu, Product, Report, Roots, Tcb, Vcek};
 use triton_kbs_ipc::{Document, Granted, Offer, Phase, Status};
 
 use crate::boot::NoChange;
@@ -33,7 +33,7 @@ pub struct Rules {
     /// The key that signs the trust document.
     pub key: VerifyingKey,
     /// The lowest TCB of each product.
-    pub floor: fn(Product) -> Tcb,
+    pub floor: fn(Product, Option<Cpu>) -> Tcb,
 }
 
 impl Rules {
@@ -60,7 +60,7 @@ impl Rules {
         if report.report_data() != report_data {
             return bad("the report does not bind the message");
         }
-        let floor = (self.floor)(product);
+        let floor = (self.floor)(product, report.cpu());
         for (name, tcb) in [
             ("reported", report.reported_tcb()?),
             ("launch", report.launch_tcb()?),

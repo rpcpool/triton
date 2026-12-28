@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use triton_attest::genesis::{MAX_DOC_LEN, check_issued_by};
 use triton_attest::trust::{Release, Signed};
 use triton_attest::{
-    Allowlist, BindingDoc, Expectations, GenesisDoc, Product, Roots, Tcb, Verified,
+    Allowlist, BindingDoc, Cpu, Expectations, GenesisDoc, Product, Roots, Tcb, Verified,
     check_server_name, verify_evidence, verify_leaf_for_genesis, verify_with_roots,
 };
 use x509_cert::Certificate;
@@ -188,11 +188,11 @@ pub struct Policy {
     /// The approved releases of the signed trust document.
     pub releases: Allowlist,
     /// The TCB minimum of each product: `triton_attest::tcb::floor` outside tests.
-    pub floor: fn(Product) -> Tcb,
+    pub floor: fn(Product, Option<Cpu>) -> Tcb,
 }
 
 impl Policy {
-    pub(super) fn of(signed: &Signed, floor: fn(Product) -> Tcb) -> Self {
+    pub(super) fn of(signed: &Signed, floor: fn(Product, Option<Cpu>) -> Tcb) -> Self {
         let releases = signed.allowlist();
         Self {
             releases: Allowlist {
@@ -232,7 +232,7 @@ impl Policy {
     }
 
     fn check(&self, v: &Verified) -> anyhow::Result<()> {
-        let min = (self.floor)(v.product);
+        let min = (self.floor)(v.product, v.cpu);
         ensure!(
             v.tcb.meets(&min),
             "the {} TCB {} is below the minimum {min}",
@@ -810,7 +810,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn test_floor(_: Product) -> Tcb {
+    fn test_floor(_: Product, _: Option<Cpu>) -> Tcb {
         testing::TCB
     }
 
@@ -818,7 +818,11 @@ pub(crate) mod tests {
         GenesisDoc::from_canonical_json(GENESIS).unwrap()
     }
 
-    fn run_with(s: &Session, r: &Allowlist, floor: fn(Product) -> Tcb) -> anyhow::Result<Checked> {
+    fn run_with(
+        s: &Session,
+        r: &Allowlist,
+        floor: fn(Product, Option<Cpu>) -> Tcb,
+    ) -> anyhow::Result<Checked> {
         let policy = Policy {
             releases: r.clone(),
             floor,

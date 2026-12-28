@@ -8,7 +8,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use triton_attest::{
-    Allowlist, AllowlistEntry, Expectations, GenesisDoc, GuestPolicy, Product, Roots, Tcb,
+    Allowlist, AllowlistEntry, Cpu, Expectations, GenesisDoc, GuestPolicy, Product, Roots, Tcb,
     Verified, check_server_name, verify_evidence, verify_leaf_for_genesis,
 };
 use triton_kbs_front::evidence::EvidenceResponse;
@@ -94,7 +94,7 @@ pub fn verify(inputs: &Inputs<'_>) -> Outcome {
 }
 
 /// The minimum TCB of a product: [`triton_attest::tcb::floor`] outside tests.
-type Floor = fn(Product) -> Tcb;
+type Floor = fn(Product, Option<Cpu>) -> Tcb;
 
 fn verify_with(inputs: &Inputs<'_>, roots: &Roots, floor: Floor) -> Outcome {
     let mut out = Outcome::default();
@@ -107,7 +107,7 @@ fn verify_with(inputs: &Inputs<'_>, roots: &Roots, floor: Floor) -> Outcome {
 /// Requires the reported and launch TCB of the verified report `name` to meet the minimum of its
 /// product. [`Expectations`] precedes the product, so it holds no minimum.
 fn check_floor(name: &str, v: &Verified, floor: Floor) -> Result<(), String> {
-    let floor = floor(v.product);
+    let floor = floor(v.product, v.cpu);
     if v.tcb.meets(&floor) {
         return Ok(());
     }
@@ -288,7 +288,7 @@ mod tests {
                 host: &names.dns[0],
             },
             &roots,
-            |_| testing::TCB,
+            |_, _| testing::TCB,
         );
         std::fs::remove_dir_all(&dir).unwrap();
         out
