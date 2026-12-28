@@ -23,9 +23,8 @@ usage: triton-kbs-launch run --image DIR [--disk FILE] [options]
 run options:
   --image DIR          the kbs-image folder; every file must match its SHA256SUMS
   --disk FILE          the raw data disk; default $TRITON_KBS_DISK
-  --series LABEL       the series label, such as a; default $TRITON_KBS_SERIES. A blank disk
-                       needs it: genesis binds it for good. On a later boot it is only
-                       compared with the series of the disk.
+  --series LABEL       the series label, such as a; default $TRITON_KBS_SERIES. Genesis on
+                       a blank disk needs it and binds it for good. It has no other effect.
   --receive            format a blank disk for a handoff in place of genesis. The VM takes the
                        data and the identity of another one, then starts again and serves them.
                        It has no effect on a disk that holds an identity.

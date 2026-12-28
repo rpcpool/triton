@@ -1088,14 +1088,14 @@ jobs:
 
           echo '::group::Test initrd, reopen'
           # shellcheck disable=SC2046
-          boot $test $(disk data.img)
+          boot $test $(disk data.img) $(series b)
           grep -xE 'triton-kbs-keyd: test: VCEK from the host certificate table: Milan chip [0-9a-f]{128} tcb .*' console.log
           grep -Fx 'triton-kbs-keyd: data disk slot A generation 1' console.log
           grep -Fx 'triton-kbs-keyd: test: opened the data disk (Unsealed { resealed: false })' console.log
           grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 2' console.log
           grep -Fx 'triton-kbs-keyd: test: boot count 2' console.log
           grep -Fx 'triton-kbs-keyd: test: staged 0 guest VCEKs for Trustee' console.log
-          # A sealed disk keeps its genesis doc, and takes its series from the doc.
+          # A sealed disk keeps its genesis doc and its series, whatever label the host passes.
           test "$(genesis)" = "$first_genesis"
           grep -Fx 'triton-kbs-keyd: series a' console.log
           # The genesis boot tampered with the stored policy. The init restores it before Trustee starts.
@@ -1109,16 +1109,6 @@ jobs:
           if grep -E 'test: formatted|header is blank|ignored|unusable' console.log; then exit 1; fi
           test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
           test "$(uuid)" = "$first"
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, a host label for another series'
-          # The series of a sealed disk is in its genesis doc. Another label from the host stops the boot.
-          cp data.img relabelled.img
-          # shellcheck disable=SC2046
-          boot $test $(disk relabelled.img) $(series b)
-          fatal 'series: the host passed series b, and the genesis doc of this disk names series a'
-          if grep -E 'triton-kbs-keyd: series |test: boot count' console.log; then bad "a disk of series a booted as series b"; fi
-          no_trustee
           echo '::endgroup::'
 
           echo '::group::Release initrd, sealed disk'

@@ -33,7 +33,8 @@ pub fn check_genesis_tag(release: &str, prerelease_ok: bool) -> Result<()> {
     Ok(())
 }
 
-/// The fw_cfg file with the series label. Genesis needs it; a later boot only compares it.
+/// The fw_cfg file with the series label. Genesis needs it. Every other
+/// boot takes the series from the genesis doc.
 pub const FW_CFG_SERIES: &str = "/sys/firmware/qemu_fw_cfg/by_name/opt/one.triton/series/raw";
 
 /// Parses the label file: one label, with or without a line end.
@@ -50,18 +51,6 @@ pub fn parse_series(raw: Option<&[u8]>) -> Result<Option<String>> {
 /// Reads the label that the host passed, if any. A malformed label stops the boot.
 pub fn read_series() -> Result<Option<String>> {
     parse_series(crate::endorse::read_fw_cfg_bounded(FW_CFG_SERIES, 16)?.as_deref())
-}
-
-/// The series of this instance is the one in its genesis doc. A host label is a guard
-/// only: one that differs from the doc stops the boot.
-pub fn check_series(doc: &GenesisDoc, host: Option<&str>) -> Result<()> {
-    match host {
-        Some(label) if label != doc.series => Err(Error::Series(format!(
-            "the host passed series {label}, and the genesis doc of this disk names series {}",
-            doc.series
-        ))),
-        _ => Ok(()),
-    }
 }
 
 /// The fw_cfg file with the boot mode. The host picks the mode, and no mode gives it a key.

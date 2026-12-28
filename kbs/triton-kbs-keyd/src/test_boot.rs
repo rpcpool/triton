@@ -231,7 +231,6 @@ pub fn run(
                     key.clone(),
                     sealed,
                     reports,
-                    series.clone(),
                 )?;
                 let locked = crate::confine::lock_devices(Path::new("/dev"))?;
                 console!(
@@ -245,7 +244,7 @@ pub fn run(
             }
             Role::Holding(tmk) | Role::Granted(tmk) => tmk,
         };
-        let genesis = genesis(disk.as_ref(), tmk, series.as_deref())?;
+        let genesis = genesis(disk.as_ref(), tmk)?;
         let dir = disk.state_dir();
         if matches!(role, Role::Holding(_)) {
             crate::handoff::stream::clear(dir)?;
@@ -329,9 +328,8 @@ fn open(disk: &dyn Storage, me: &Identity, blank: boot::Blank<'_>) -> Result<Rol
 }
 
 /// The genesis doc of the disk, and the boot count.
-fn genesis(disk: &dyn Storage, tmk: &Tmk, series: Option<&str>) -> Result<GenesisDoc> {
+fn genesis(disk: &dyn Storage, tmk: &Tmk) -> Result<GenesisDoc> {
     let genesis = boot::load_genesis(disk.state_dir(), tmk)?;
-    boot::check_series(&genesis, series)?;
     console!("triton-kbs-keyd: genesis {}", hex::encode(genesis.hash()?));
     console!("triton-kbs-keyd: series {}", genesis.series);
     let path = disk.state_dir().join(COUNT_FILE);

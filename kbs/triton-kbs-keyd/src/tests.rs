@@ -2043,15 +2043,6 @@ fn genesis_without_a_series_label_is_refused() {
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
 
-/// After genesis the label comes from the doc. A host label is compared and never taken.
-#[test]
-fn a_host_label_that_differs_from_the_genesis_doc_stops_the_boot() {
-    let doc = boot::genesis_doc(&[9; 32], RELEASE, "a").unwrap();
-    boot::check_series(&doc, None).unwrap();
-    boot::check_series(&doc, Some("a")).unwrap();
-    assert!(boot::check_series(&doc, Some("b")).is_err());
-}
-
 /// The leaf of a series names the host of that series and nothing else.
 #[test]
 fn the_leaf_names_the_host_of_its_series_alone() {

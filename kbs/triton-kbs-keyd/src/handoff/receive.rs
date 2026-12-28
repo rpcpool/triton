@@ -32,18 +32,15 @@ pub struct Station {
     accepted: AtomicBool,
     /// A write failed and the sealed content is unknown. This boot accepts nothing more.
     unknown: AtomicBool,
-    /// The series label that the host passed, if any. It is a guard only.
-    series: Option<String>,
 }
 
 impl Station {
-    /// `key` is the HPKE key in the seal of the disk, and `series` the label that the host passed.
+    /// `key` is the HPKE key in the seal of the disk.
     pub fn start(
         rules: Rules,
         key: SecretKey,
         sealed: Arc<dyn Sealed>,
         reports: Arc<dyn ReportSource>,
-        series: Option<String>,
     ) -> Result<Self> {
         Ok(Self {
             me: Identity::from_report(&reports.report(&[0; 64])?.report)?.build(),
@@ -54,7 +51,6 @@ impl Station {
             reports,
             accepted: AtomicBool::new(false),
             unknown: AtomicBool::new(false),
-            series,
         })
     }
 
@@ -121,8 +117,7 @@ impl Station {
 
         let dir = self.sealed.dir();
         inbox.unpack(&data_key).map_err(deny)?;
-        let genesis = crate::boot::load_genesis(dir, &tmk).map_err(deny)?;
-        crate::boot::check_series(&genesis, self.series.as_deref()).map_err(deny)?;
+        crate::boot::load_genesis(dir, &tmk).map_err(deny)?;
         super::seal_role(
             self.sealed.as_ref(),
             &self.unknown,
