@@ -680,10 +680,9 @@ mod tests {
         let run = tokio::time::timeout(limit, pair.fails("copy the data"));
         run.await.expect("the copy has no end");
         // Each failure is the second batch after a first one.
-        let calls = pair.calls.borrow();
+        let calls = pair.calls.take();
         let taken = calls.iter().filter(|call| **call == "take").count();
         assert_eq!(taken as u32, 2 * TRIES);
-        drop(calls);
         // The next run ends the move.
         pair.forgets.set(false);
         pair.moved(&pair.run(true).await.unwrap());
