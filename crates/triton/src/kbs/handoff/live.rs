@@ -164,13 +164,13 @@ impl Lab {
     }
 
     /// Starts a receiver on `receiver.img`. After the handoff the same command serves the identity
-    /// and reads all of the data back.
+    /// and reads all of the data back. The series comes with the data, so the label has no effect.
     fn receiver(&self, name: &str, release: Release) -> Vm {
         let (disk, read) = (self.path("receiver.img"), self.mode("read"));
         let disk = disk.to_str().unwrap();
         let args = [
             "--series",
-            "a",
+            "b",
             "--disk",
             disk,
             "--receive",

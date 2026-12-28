@@ -148,19 +148,12 @@ impl Vm {
         Sender::start(rules(), &role, self.clone(), self.clone(), self.clone()).unwrap()
     }
 
-    /// The receiver of this disk after a boot. The host passed the label `series`.
-    fn station(self: &Arc<Self>, series: &str) -> Station {
+    /// The receiver of this disk after a boot.
+    fn station(self: &Arc<Self>) -> Station {
         let Role::Receiving(key) = self.boot(Blank::Receive) else {
             panic!("the disk does not wait for an identity");
         };
-        Station::start(
-            rules(),
-            key,
-            self.clone(),
-            self.clone(),
-            Some(series.into()),
-        )
-        .unwrap()
+        Station::start(rules(), key, self.clone(), self.clone()).unwrap()
     }
 
     fn tmk(&self) -> Tmk {
@@ -193,7 +186,7 @@ fn blank() -> (Arc<Vm>, Station) {
 
 fn receiver(fields: ReportFields) -> (Arc<Vm>, Station) {
     let vm = Vm::new(fields, false);
-    let station = vm.station("a");
+    let station = vm.station();
     (vm, station)
 }
 
@@ -291,10 +284,10 @@ fn the_same_build_takes_the_identity_and_its_data_without_a_document() {
 fn an_upgrade_moves_to_the_other_cpu_generation_and_on() {
     let (old, sender) = serving();
     let new = Vm::new(upgraded(), true);
-    hand_over(&sender, &new.station("a"), &both()).unwrap();
+    hand_over(&sender, &new.station(), &both()).unwrap();
     check_moved(&old, &new);
     let third = Vm::new(upgraded(), false);
-    hand_over(&new.sender(), &third.station("a"), &Document::default()).unwrap();
+    hand_over(&new.sender(), &third.station(), &Document::default()).unwrap();
     check_moved(&old, &third);
 }
 
@@ -443,10 +436,7 @@ fn both_sides_check_the_report_of_the_other() {
     forged.data[0] ^= 1;
     assert!(why(sender.grant(&forged, &none)).contains("does not bind"));
     let mut forged = offer.clone();
-    forged.key = Vm::station(&Vm::new(good(), false), "a")
-        .offer()
-        .unwrap()
-        .key;
+    forged.key = Vm::station(&Vm::new(good(), false)).offer().unwrap().key;
     assert!(why(sender.grant(&forged, &none)).contains("does not bind"));
     let mut forged = offer.clone();
     forged.report[0x90] ^= 1;
@@ -461,7 +451,7 @@ fn both_sides_check_the_report_of_the_other() {
 }
 
 #[test]
-fn a_grant_opens_for_its_receiver_its_data_and_its_series_alone() {
+fn a_grant_opens_for_its_receiver_and_its_data_alone() {
     let none = Document::default();
     let (_, sender) = serving();
     let (disk, station) = blank();
@@ -476,12 +466,9 @@ fn a_grant_opens_for_its_receiver_its_data_and_its_series_alone() {
     station.take(&[1; 16], 0, &[0; 32]).unwrap();
     station.accept(&granted, &none).unwrap_err();
     copy(&sender, &station);
-    // A host that expects another series.
     station.offer().unwrap();
-    let wrong = disk.station("b");
-    assert!(why(wrong.accept(&granted, &none)).contains("series"));
     // The right one still accepts, after a reboot.
-    disk.station("a").accept(&granted, &none).unwrap();
+    disk.station().accept(&granted, &none).unwrap();
 }
 
 #[test]
@@ -540,7 +527,7 @@ fn a_receiver_that_stops_at_any_write_accepts_again() {
         let answer = stopped(writes, || station.accept(&granted, &none));
         if matches!(new.boot(Blank::Receive), Role::Receiving(_)) {
             assert!(answer.is_err());
-            new.station("a").accept(&granted, &none).unwrap();
+            new.station().accept(&granted, &none).unwrap();
         }
         check_moved(&old, &new);
         if answer.is_ok() {

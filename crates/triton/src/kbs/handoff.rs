@@ -17,7 +17,7 @@ use super::release;
 use super::trust::Trusted;
 use super::verify::{Checked, Live, Policy, TrustArgs};
 
-/// The failed data calls in a row that end a run.
+/// The failed data calls that end a run when the copy never passes its furthest piece.
 const TRIES: u32 = 10;
 
 /// The waits of a run.
@@ -203,6 +203,7 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
             &target.map_err(|why| why.at("the receiver", "give its status"))?,
         )?;
         let mut failed = 0;
+        let mut furthest = 0;
         let mut next = self.position(&source).await;
         loop {
             let step = match &next {
@@ -213,7 +214,11 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
             if let (Ok(at), Ok(done)) = (&next, &step)
                 && *done > 0
             {
-                failed = 0;
+                // A receiver that lost its pieces takes them again, and that is no progress.
+                if at + done > furthest {
+                    furthest = at + done;
+                    failed = 0;
+                }
                 next = Ok(at + done);
                 continue;
             }
@@ -421,6 +426,8 @@ mod tests {
         accepted: Cell<bool>,
         free: Cell<u64>,
         broken: Cell<Option<(&'static str, Break)>>,
+        /// The receiver loses all its pieces at each batch after the first.
+        forgets: Cell<bool>,
         calls: RefCell<Vec<&'static str>>,
     }
 
@@ -437,6 +444,7 @@ mod tests {
                 accepted: Cell::new(false),
                 free: Cell::new(1 << 30),
                 broken: Cell::new(None),
+                forgets: Cell::new(false),
                 calls: RefCell::default(),
             }
         }
@@ -589,6 +597,10 @@ mod tests {
                 if held.0 != snapshot {
                     *held = (snapshot.to_owned(), Vec::new());
                 }
+                if self.0.forgets.get() && from > 0 {
+                    held.1.clear();
+                    return Err(lost());
+                }
                 if held.1.len() as u64 != from * PIECE_LEN as u64 {
                     return Err(Failure::Refused(403));
                 }
@@ -658,6 +670,23 @@ mod tests {
                 pair.moved(&text);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_never_passes_its_furthest_piece_ends() {
+        let pair = Pair::new();
+        pair.forgets.set(true);
+        let limit = Duration::from_secs(5);
+        let run = tokio::time::timeout(limit, pair.fails("copy the data"));
+        run.await.expect("the copy has no end");
+        // Each failure is the second batch after a first one.
+        let calls = pair.calls.borrow();
+        let taken = calls.iter().filter(|call| **call == "take").count();
+        assert_eq!(taken as u32, 2 * TRIES);
+        drop(calls);
+        // The next run ends the move.
+        pair.forgets.set(false);
+        pair.moved(&pair.run(true).await.unwrap());
     }
 
     #[tokio::test]

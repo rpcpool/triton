@@ -177,8 +177,7 @@ fn serve(
     let role = contents.role;
     let tmk = match &role {
         Role::Receiving(key) => {
-            let station =
-                handoff::receive::Station::start(rules, key.clone(), sealed, reports, series)?;
+            let station = handoff::receive::Station::start(rules, key.clone(), sealed, reports)?;
             confine::lock_dev(mounts::data_device(config::DATA_DEVICE)?)?;
             let names = config::receive_names()?;
             return Err(handoff::receive::serve(runtime, services, station, &names));
@@ -188,7 +187,6 @@ fn serve(
 
     let dir = disk.state_dir();
     let genesis = boot::load_genesis(dir, tmk)?;
-    boot::check_series(&genesis, series.as_deref())?;
     // The leaf names and the ticket audience come from the genesis doc, never from the host.
     let names = config::server_names(&genesis.series)?;
     let services = supervise::name_audience(services, names.audience()?);
