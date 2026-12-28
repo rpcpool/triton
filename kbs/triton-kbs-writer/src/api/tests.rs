@@ -1548,45 +1548,6 @@ async fn a_failed_count_gives_no_total() {
     assert_eq!(usage_at(h.writer, "").await.status, 502);
 }
 
-/// The writer has one count open at Trustee, also when the client of that count went away.
-#[tokio::test]
-async fn a_count_beside_another_one_never_reaches_trustee() {
-    let h = harness().await;
-    h.fake().usage_holds = true;
-    let writer = h.writer;
-    let first = tokio::spawn(async move { usage_at(writer, "").await });
-    let wait = || tokio::time::sleep(std::time::Duration::from_millis(200));
-    wait().await;
-    first.abort();
-    wait().await;
-    let limit = std::time::Duration::from_secs(5);
-    let second = tokio::time::timeout(limit, usage_at(writer, "")).await;
-    assert_eq!(second.expect("the second count waits").status, 503);
-    h.fake().usage_holds = false;
-    wait().await;
-    assert_eq!(h.fake().calls.len(), 1, "the second count reached Trustee");
-    assert_eq!(usage_at(writer, "").await.status, 200);
-}
-
-/// A count runs to its end and its audit line when the client goes away.
-#[tokio::test]
-async fn a_dropped_count_still_ends() {
-    let h = harness().await;
-    h.fake().usage_holds = true;
-    h.fake().drops_with_its_caller = true;
-    let writer = h.writer;
-    let client = tokio::spawn(async move { usage_at(writer, "").await });
-    let wait = || tokio::time::sleep(std::time::Duration::from_millis(200));
-    wait().await;
-    client.abort();
-    wait().await;
-    assert!(h.fake().calls.is_empty());
-    h.fake().usage_holds = false;
-    wait().await;
-    let count = (Method::GET, "/kbs/v0/resource".to_owned(), true);
-    assert_eq!(h.fake().calls, [count]);
-}
-
 /// While the data is frozen each change gets 503, and the reads go on.
 #[tokio::test]
 async fn frozen_data_gives_503_for_a_change_and_answers_reads() {

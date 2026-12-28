@@ -161,8 +161,6 @@ pub struct App {
     pub clock: fn() -> i64,
     /// One permit for each put or delete that runs.
     changes: Arc<Semaphore>,
-    /// The one usage count that runs holds its permit.
-    counts: Arc<Semaphore>,
 }
 
 impl App {
@@ -173,7 +171,6 @@ impl App {
             trustee,
             clock,
             changes: Arc::new(Semaphore::new(MAX_CHANGES)),
-            counts: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -388,7 +385,7 @@ async fn list(
     }
 }
 
-/// The usage of every account, as Trustee counts it. One count runs at a time.
+/// The usage of every account, as Trustee counts it. Trustee runs one count at a time.
 async fn usage(
     State(app): State<Arc<App>>,
     RawQuery(query): RawQuery,
@@ -407,28 +404,18 @@ async fn usage(
             return s.into_response();
         }
     };
-    let Ok(permit) = app.counts.clone().try_acquire_owned() else {
-        let s = StatusCode::SERVICE_UNAVAILABLE;
-        let why: &dyn std::fmt::Display = &"a usage count runs";
-        audit("usage", "-", None, 0, &ticket.jti, Some(why), s);
-        return s.into_response();
-    };
-    let after = after.to_owned();
-    to_the_end(permit, async move {
-        match app.trustee.usage(&after, MAX_USAGE, (app.clock)()).await {
-            Ok(page) => {
-                let (n, s) = (page.accounts.len(), StatusCode::OK);
-                audit("usage", "-", None, n, &ticket.jti, None, s);
-                axum::Json(page).into_response()
-            }
-            Err(e) => {
-                let s = failed(&e);
-                audit("usage", "-", None, 0, &ticket.jti, Some(&e), s);
-                s.into_response()
-            }
+    match app.trustee.usage(after, MAX_USAGE, (app.clock)()).await {
+        Ok(page) => {
+            let (n, s) = (page.accounts.len(), StatusCode::OK);
+            audit("usage", "-", None, n, &ticket.jti, None, s);
+            axum::Json(page).into_response()
         }
-    })
-    .await
+        Err(e) => {
+            let s = StatusCode::BAD_GATEWAY;
+            audit("usage", "-", None, 0, &ticket.jti, Some(&e), s);
+            s.into_response()
+        }
+    }
 }
 
 async fn store(
@@ -551,8 +538,8 @@ fn busy(op: &str, resource: &Resource, jti: &str) -> Response {
     s.into_response()
 }
 
-/// The answer to a call that failed. After a 503 the store did nothing: its data is frozen.
-/// After a 502 a change may still take effect.
+/// The answer to a change that failed. After a 503 the store did nothing: its data is frozen.
+/// After a 502 the change may still take effect.
 fn failed(e: &StoreError) -> StatusCode {
     match e {
         StoreError::Status(StatusCode::SERVICE_UNAVAILABLE) => StatusCode::SERVICE_UNAVAILABLE,
@@ -560,20 +547,20 @@ fn failed(e: &StoreError) -> StatusCode {
     }
 }
 
-/// Runs the Trustee call of a request in its own task, so it ends and logs its line even when its
-/// client goes away. The task holds `permit` until it ends.
+/// Runs the Trustee call of a put or a delete in its own task, so it ends and logs its line
+/// even when its client goes away. The task holds the permit until it ends.
 async fn to_the_end(
     permit: OwnedSemaphorePermit,
-    call: impl Future<Output = Response> + Send + 'static,
+    change: impl Future<Output = Response> + Send + 'static,
 ) -> Response {
     let rid = REQUEST_ID
         .try_with(Clone::clone)
         .unwrap_or_else(|_| "-".into());
-    let call = async move {
+    let change = async move {
         let _permit = permit;
-        call.await
+        change.await
     };
-    tokio::spawn(REQUEST_ID.scope(rid, call))
+    tokio::spawn(REQUEST_ID.scope(rid, change))
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
