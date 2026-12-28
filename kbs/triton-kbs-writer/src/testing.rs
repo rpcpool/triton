@@ -38,6 +38,8 @@ pub struct Claims {
     pub ttl: i64,
     pub jti: String,
     pub scope: Value,
+    /// A usage ticket names no account.
+    pub account_id: Option<String>,
 }
 
 impl Claims {
@@ -49,6 +51,16 @@ impl Claims {
             ttl: 300,
             jti: format!("{:016x}{:016x}", iat, 0x5eed),
             scope: json!("kbs:write"),
+            account_id: Some(owner.into()),
+        }
+    }
+
+    /// The claims of a ticket that reads the usage.
+    pub fn usage(iat: i64) -> Self {
+        Self {
+            scope: json!("kbs:usage"),
+            account_id: None,
+            ..Self::new("triton-usage", iat)
         }
     }
 
@@ -59,13 +71,15 @@ impl Claims {
         for (k, v) in [
             ("iss", json!(crate::ticket::ISSUER)),
             ("sub", json!(self.owner)),
-            ("account_id", json!(self.owner)),
             ("aud", json!(self.aud)),
             ("iat", json!(self.iat)),
             ("exp", json!(self.iat + self.ttl)),
             ("jti", json!(self.jti)),
         ] {
             claims.insert(k.into(), v);
+        }
+        if let Some(account) = &self.account_id {
+            claims.insert("account_id".into(), json!(account));
         }
         Value::Object(claims)
     }

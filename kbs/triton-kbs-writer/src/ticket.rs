@@ -17,6 +17,10 @@ pub const ISSUER: &str = "https://api.ontriton.io";
 pub const WRITE_SCOPE: &str = "kbs:write";
 /// The scope of the operator's ticket for an owner's registry credential.
 pub const OPERATOR_SCOPE: &str = "kbs:op:registry-auth";
+/// The scope of a ticket that reads the usage of every owner.
+pub const USAGE_SCOPE: &str = "kbs:usage";
+/// The `sub` of a usage ticket. It names no account.
+pub const USAGE_SUBJECT: &str = "triton-usage";
 /// The longest ticket lifetime, `exp - iat`, in seconds.
 pub const MAX_LIFETIME: i64 = 300;
 /// Clock skew allowed between the scheduler and this VM, in seconds.
@@ -50,12 +54,12 @@ pub enum TicketError {
 /// A verified ticket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
-    /// The account that may write: `sub`, equal to `account_id`.
+    /// `sub`: the account that may write, equal to `account_id`, or [`USAGE_SUBJECT`].
     pub owner: String,
     /// The ticket ID, for the audit log only.
     pub jti: String,
     pub kid: String,
-    /// The namespace that the ticket writes.
+    /// What the ticket is for.
     pub role: Role,
 }
 
@@ -66,6 +70,8 @@ pub enum Role {
     Customer,
     /// `kbs:op:registry-auth`: `triton-op/<owner>/registry-auth` alone.
     Operator,
+    /// `kbs:usage`: the usage totals alone, and no names.
+    Usage,
 }
 
 /// One entry of `ticket-keys.json`.
@@ -250,24 +256,29 @@ impl Keys {
         if !aud_ok {
             return Err(TicketError::Claim("aud"));
         }
-        let sub = text("sub")?;
-        if !owner_ok(sub) {
-            return Err(TicketError::Claim("sub"));
-        }
-        if text("account_id")? != sub {
-            return Err(TicketError::Claim("account_id"));
-        }
         let has = |scope: &str| match claims.get("scope") {
             Some(Value::String(s)) => s.split(' ').any(|s| s == scope),
             Some(Value::Array(a)) => a.iter().any(|v| v == scope),
             _ => false,
         };
         // One role for each ticket. Any other scope value beside it has no meaning here.
-        let role = match (has(WRITE_SCOPE), has(OPERATOR_SCOPE)) {
-            (true, false) => Role::Customer,
-            (false, true) => Role::Operator,
+        let role = match (has(WRITE_SCOPE), has(OPERATOR_SCOPE), has(USAGE_SCOPE)) {
+            (true, false, false) => Role::Customer,
+            (false, true, false) => Role::Operator,
+            (false, false, true) => Role::Usage,
             _ => return Err(TicketError::Claim("scope")),
         };
+        let sub = text("sub")?;
+        let (sub_ok, account_ok) = match role {
+            Role::Usage => (sub == USAGE_SUBJECT, !claims.contains_key("account_id")),
+            Role::Customer | Role::Operator => (owner_ok(sub), text("account_id") == Ok(sub)),
+        };
+        if !sub_ok {
+            return Err(TicketError::Claim("sub"));
+        }
+        if !account_ok {
+            return Err(TicketError::Claim("account_id"));
+        }
         let (iat, exp) = (int("iat")?, int("exp")?);
         // A lifetime that overflows is longer than any limit.
         if !matches!(exp.checked_sub(iat), Some(1..=MAX_LIFETIME)) {

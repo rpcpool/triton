@@ -9,7 +9,7 @@ use triton_attest::handoff::offer_report_data;
 use triton_attest::{Tcb, testing};
 use triton_kbs_front::handoff::*;
 
-use super::probe::{Client, change_secret, lists_secret, read_secret};
+use super::probe::{Client, change_secret, lists_secret, read_secret, usage};
 use crate::keys::DerivedKeys;
 use crate::{Error, Result};
 
@@ -83,6 +83,7 @@ pub async fn probe(client: &Client, handoff: &Client, keys: &DerivedKeys) -> Res
         return Err(bad("the sender does not serve"));
     }
 
+    let stored = usage(client).await?;
     let started = Instant::now();
     step(handoff, "POST", FREEZE_PATH, "", 204).await?;
     let took = started.elapsed();
@@ -109,6 +110,10 @@ pub async fn probe(client: &Client, handoff: &Client, keys: &DerivedKeys) -> Res
         "triton-kbs-keyd: test: handoff: frozen in {took:?}: a guest read its secret after \
          {back:?}, the writer lists it and a put and a delete got 503"
     );
+    if usage(client).await? != stored {
+        return Err(bad("the usage changed with the freeze"));
+    }
+    console!("triton-kbs-keyd: test: handoff: the frozen sender answers the usage");
     let data = format!("{DATA_PATH}?snapshot={}&from=0", frozen.snapshot);
     let answer = client_bytes(handoff, &data).await?;
     if answer == 0 || frozen.pieces == 0 {

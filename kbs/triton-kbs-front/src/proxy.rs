@@ -135,8 +135,14 @@ pub fn allowed(method: &Method, uri: &Uri) -> bool {
     false
 }
 
-/// Allows the writer list, put and delete paths. Only the list takes a cursor.
+/// The usage totals of every owner. The writer answers a usage ticket alone.
+const USAGE_PATH: &str = "/triton/v1/usage";
+
+/// Allows the writer list, put, delete and usage paths. The list and the usage take a cursor.
 pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
+    if uri.path() == USAGE_PATH {
+        return *method == Method::GET && uri.query().is_none_or(usage_query_allowed);
+    }
     let Some(rest) = uri.path().strip_prefix("/triton/v1/resource/") else {
         return false;
     };
@@ -149,6 +155,12 @@ pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
         3 => uri.query().is_none() && (*method == Method::PUT || *method == Method::DELETE),
         _ => false,
     }
+}
+
+/// A cursor of the usage: an owner, which the writer checks in full.
+fn usage_query_allowed(query: &str) -> bool {
+    let after = query.strip_prefix("after=");
+    after.is_some_and(|owner| owner.len() == 36 && segment_ok(owner))
 }
 
 fn list_query_allowed(query: &str) -> bool {
@@ -175,7 +187,7 @@ async fn forward(State(proxy): State<Arc<Proxy>>, request: Request) -> Response 
         return StatusCode::NOT_FOUND.into_response();
     }
     if writer_namespace(request.uri()) {
-        let op = writer_op(request.method());
+        let op = writer_op(request.method(), request.uri());
         let rid = format!(
             "{:x}",
             proxy.writer_requests.fetch_add(1, Ordering::Relaxed)
@@ -210,8 +222,9 @@ fn writer_namespace(uri: &Uri) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn writer_op(method: &Method) -> &'static str {
+fn writer_op(method: &Method, uri: &Uri) -> &'static str {
     match *method {
+        Method::GET if uri.path() == USAGE_PATH => "usage",
         Method::PUT => "put",
         Method::DELETE => "delete",
         Method::GET => "list",
@@ -406,6 +419,9 @@ mod tests {
             Method::DELETE,
             &format!("/triton/v1/resource/{OWNER}/registry/auth")
         ));
+        assert!(writer(Method::GET, "/triton/v1/usage"));
+        let after = format!("/triton/v1/usage?after={OWNER}");
+        assert!(writer(Method::GET, &after));
         // The operator's name for an owner has three segments, as every resource has.
         for method in [Method::PUT, Method::DELETE] {
             let uri = format!("/triton/v1/resource/triton-op/{OWNER}/registry-auth");
@@ -465,6 +481,19 @@ mod tests {
             (
                 Method::PUT,
                 format!("/triton/v1/resource/{OWNER}/secret/%2e%2e"),
+            ),
+            (Method::PUT, "/triton/v1/usage".into()),
+            (Method::POST, "/triton/v1/usage".into()),
+            (Method::DELETE, "/triton/v1/usage".into()),
+            (Method::GET, "/triton/v1/usage/".into()),
+            (Method::GET, format!("/triton/v1/usage/{OWNER}")),
+            (Method::GET, "/triton/v1/usage?".into()),
+            (Method::GET, "/triton/v1/usage?after=".into()),
+            (Method::GET, "/triton/v1/usage?after=a".into()),
+            (Method::GET, format!("/triton/v1/usage?after={OWNER}&x=1")),
+            (
+                Method::GET,
+                format!("/triton/v1/usage?usage=1&after={OWNER}"),
             ),
             (Method::GET, "/triton/v1/resource/".into()),
             (Method::GET, "/triton/v1/resource".into()),
@@ -533,13 +562,17 @@ mod tests {
 
     #[test]
     fn a_proxy_refusal_logs_the_writer_audit_line() {
+        let uri: Uri = format!("/triton/v1/resource/{OWNER}").parse().unwrap();
+        let op = |method: Method| writer_op(&method, &uri);
+        let usage: Uri = USAGE_PATH.parse().unwrap();
+        assert_eq!(writer_op(&Method::GET, &usage), "usage");
         assert_eq!(
-            writer_refusal(writer_op(&Method::PUT), "2a", StatusCode::PAYLOAD_TOO_LARGE),
+            writer_refusal(op(Method::PUT), "2a", StatusCode::PAYLOAD_TOO_LARGE),
             "triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- rid=2a status=413"
         );
-        assert_eq!(writer_op(&Method::DELETE), "delete");
-        assert_eq!(writer_op(&Method::GET), "list");
-        assert_eq!(writer_op(&Method::POST), "-");
+        assert_eq!(op(Method::DELETE), "delete");
+        assert_eq!(op(Method::GET), "list");
+        assert_eq!(op(Method::POST), "-");
         // A failure after dispatch is a proxy line, so the writer's own line stays the only audit line.
         let late = RelayError {
             status: StatusCode::BAD_GATEWAY,

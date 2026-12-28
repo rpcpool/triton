@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use serde::Serialize;
 
-use crate::ticket::{Keys, Role, Ticket, TicketError, owner_ok};
+use crate::ticket::{Keys, Role, Ticket, TicketError, USAGE_SUBJECT, owner_ok};
 use crate::trustee::{StoreError, Trustee};
 
 /// The largest request body, which is one resource value. It bounds the transport and no more.
@@ -24,6 +24,9 @@ pub const MAX_VALUE: usize = 256 * 1024;
 pub const MAX_CHANGES: usize = 64;
 /// The largest list answer in bytes, which is the largest answer that the proxy passes.
 pub const MAX_LIST: usize = 1024 * 1024;
+
+/// The most accounts in one usage answer.
+pub const MAX_USAGE: usize = 4096;
 
 /// The first path segment of the names that the operator stores for owners.
 pub const OPERATOR_NAMESPACE: &str = "triton-op";
@@ -135,6 +138,22 @@ pub struct List {
     pub next: Option<String>,
 }
 
+/// What one account stores: its names, and the bytes of their values.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Account {
+    pub owner: String,
+    pub keys: u64,
+    pub bytes: u64,
+}
+
+/// One page of the usage. `next` is the cursor of the page after it.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct Usage {
+    pub accounts: Vec<Account>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
 pub struct App {
     pub keys: Keys,
     pub(crate) grants: crate::guest::Grants,
@@ -172,6 +191,7 @@ pub fn grant_router(app: Arc<App>) -> Router {
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/triton/v1/usage", get(usage))
         .route("/triton/v1/resource/{owner}", get(list))
         .route(
             "/triton/v1/resource/{owner}/{kind}/{tag}",
@@ -360,6 +380,39 @@ async fn list(
         Err(e) => {
             let s = StatusCode::BAD_GATEWAY;
             audit("list", &owner, None, 0, &ticket.jti, Some(&e), s);
+            s.into_response()
+        }
+    }
+}
+
+/// The usage of every account, as Trustee counts it. Trustee runs one count at a time.
+async fn usage(
+    State(app): State<Arc<App>>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let ticket = match authorize(&app, &headers, USAGE_SUBJECT, Role::Usage) {
+        Ok(t) => t,
+        Err(denied) => return denied.respond("usage", "-", None),
+    };
+    let after = match query.as_deref().map(|q| q.strip_prefix("after=")) {
+        None => "",
+        Some(Some(after)) if owner_ok(after) => after,
+        Some(_) => {
+            let s = StatusCode::BAD_REQUEST;
+            audit("usage", "-", None, 0, &ticket.jti, None, s);
+            return s.into_response();
+        }
+    };
+    match app.trustee.usage(after, MAX_USAGE, (app.clock)()).await {
+        Ok(page) => {
+            let (n, s) = (page.accounts.len(), StatusCode::OK);
+            audit("usage", "-", None, n, &ticket.jti, None, s);
+            axum::Json(page).into_response()
+        }
+        Err(e) => {
+            let s = StatusCode::BAD_GATEWAY;
+            audit("usage", "-", None, 0, &ticket.jti, Some(&e), s);
             s.into_response()
         }
     }

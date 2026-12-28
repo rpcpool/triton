@@ -409,6 +409,14 @@ async fn an_upgrade_moves_to_another_cpu_generation() {
     assert_eq!(s.phase().await, Phase::Serving);
     s.refuses_another_sender().await;
     s.moves().await;
+    // The receiver counts the same usage as the sender did.
+    let usage = |vm: &Vm| {
+        let log = vm.log();
+        let mut lines = log.lines().filter_map(|l| l.split_once("test: usage "));
+        lines.next().unwrap().1.trim_end().to_owned()
+    };
+    assert!(usage(&s.sender).contains(r#""keys":1,"bytes":11}"#));
+    assert_eq!(usage(&s.receiver), usage(&s.sender));
     let new = s.served().await.unwrap();
     // Clients reach the same VM at its public listener.
     let public = s.net(s.receiver.at);
