@@ -253,9 +253,16 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
         Ok(count)
     }
 
-    /// Gets the grant for the data that the receiver holds, and gives it to the receiver.
-    async fn grant(&self) -> anyhow::Result<()> {
-        let (offer, _) = self.receiver().await?;
+    /// Gets the grant for the data that the receiver holds, and gives it to the receiver. It
+    /// must still run the build `checked`, whose signed files this run checked.
+    async fn grant(&self, checked: &Live) -> anyhow::Result<()> {
+        let (offer, vm) = self.receiver().await?;
+        ensure!(
+            vm.build == checked.build,
+            "the receiver runs {} now, and the checks ran on {}. It gets no grant",
+            vm.release,
+            checked.release
+        );
         let document = self.document();
         let granted = self.from.grant(&offer, &document).await;
         let granted = granted.map_err(|why| why.at("the sender", "give the grant"))?;
@@ -352,7 +359,7 @@ async fn drive(
             }
             let moved = async {
                 step.copy().await?;
-                step.grant().await
+                step.grant(&vm).await
             };
             moved.await.context(
                 "The writes of the sender may stay stopped. Run the same command again. If the \
@@ -426,6 +433,8 @@ mod tests {
         forgets: Cell<bool>,
         /// `--receiver` leads to the sender, which gave its grant.
         looped: Cell<bool>,
+        /// Another empty receiver of this build takes the place of the first at the freeze.
+        replaced: Cell<Option<u8>>,
         /// The KBS at `--receiver` has another genesis.
         stranger: Cell<bool>,
         calls: RefCell<Vec<&'static str>>,
@@ -446,6 +455,7 @@ mod tests {
                 broken: Cell::new(None),
                 forgets: Cell::new(false),
                 looped: Cell::new(false),
+                replaced: Cell::new(None),
                 stranger: Cell::new(false),
                 calls: RefCell::default(),
             }
@@ -547,6 +557,10 @@ mod tests {
             self.0.step("freeze", || {
                 if self.0.phase.get() == Phase::Serving {
                     self.0.phase.set(Phase::Frozen);
+                }
+                if let Some(build) = self.0.replaced.take() {
+                    self.0.build.set(build);
+                    self.0.key.set(2);
                 }
                 Ok(())
             })
@@ -750,6 +764,25 @@ mod tests {
         pair.fails("another MEASUREMENT or policy").await;
         assert_eq!(pair.phase.get(), Phase::Serving);
         assert_eq!(pair.calls.take(), ["offer"; 3]);
+        pair.net.releases.insert(V2.into(), published(0x22));
+        pair.moved(&pair.run(true).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_receiver_of_another_build_than_the_checked_one_gets_no_grant() {
+        let mut pair = Pair::new();
+        let releases = [(V1, 0x11), (V2, 0x22)];
+        pair.net.serve(&signed(&releases, "a", &fixture_genesis()));
+        pair.replaced.set(Some(0x22));
+        let e = format!("{:#}", pair.run(true).await.unwrap_err());
+        assert!(e.contains("runs kbs-v0.2.0 now"), "{e}");
+        assert!(e.contains("Run the same command again"), "{e}");
+        assert!(e.contains("--abort lets them go on"), "{e}");
+        assert!(!pair.calls.borrow().contains(&"grant"));
+        assert_eq!(pair.phase.get(), Phase::Frozen);
+        // The next run checks the new build before it gives the grant.
+        pair.fails("signed files of KBS release kbs-v0.2.0").await;
+        assert_eq!(pair.phase.get(), Phase::Frozen);
         pair.net.releases.insert(V2.into(), published(0x22));
         pair.moved(&pair.run(true).await.unwrap());
     }
