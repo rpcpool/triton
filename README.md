@@ -17,12 +17,6 @@ cargo test
 
 The user documentation is at [docs.triton.one](https://docs.triton.one).
 
-### SSH host keys
-
-On the first connection, `triton machine ssh` trusts the host key the guest presents. The CLI saves it locally for the API endpoint and machine ID. A change to the owner field in the API response leaves that key in place. While the key is saved, the CLI requires that key and uses its algorithm even if an OpenSSH upgrade adds support for another one.
-
-The [SSH example](examples/ssh) generates fresh host keys at each boot. When `triton machine start` observes a transition from `stopped` to `pending`, it clears the local pin. If the host key changes or the CLI asks for a reset, verify the new key through a trusted channel before running `triton machine ssh --reset-host-key NAME`. With `--stdio`, your own SSH client manages host keys.
-
 ## Security
 
 [SECURITY.md](SECURITY.md) describes how to report a vulnerability.

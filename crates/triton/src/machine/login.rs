@@ -1,7 +1,7 @@
 //! Native SSH and its binary WebSocket ProxyCommand.
 
 use std::ffi::OsString;
-use std::io::{self, Read as _};
+use std::io::{self, BufRead as _, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -73,28 +73,14 @@ fn hosts(root: &Path, endpoint: &str, m: &Machine) -> anyhow::Result<PathBuf> {
 }
 
 fn host_keys(file: &Path, id: &str, reset: bool, available: &str) -> anyhow::Result<String> {
-    let prefix = format!("{}-", file.file_name().unwrap().to_string_lossy());
-    for entry in std::fs::read_dir(file.parent().unwrap())? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .strip_prefix(&prefix)
-            .is_some_and(api::valid_account)
-        {
-            ensure!(
-                reset,
-                "found an account-specific SSH host key for {id}. Use --reset-host-key only if you trust the next connection"
-            );
-            forget(&entry.path(), id)?;
-        }
-    }
     if reset {
         return Ok(available.to_owned());
     }
-    let pin = match std::fs::read_to_string(file) {
-        Ok(pin) if pin.is_empty() => return Ok(available.to_owned()),
-        Ok(pin) => pin,
+    let pin = match std::fs::File::open(file)
+        .and_then(|f| io::BufReader::new(f).lines().next().transpose())
+    {
+        Ok(None) => return Ok(available.to_owned()),
+        Ok(Some(pin)) => pin,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(available.to_owned()),
         Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
     };
@@ -369,13 +355,23 @@ mod tests {
             assert_eq!(host_keys(&file, id, true, available).unwrap(), available);
             assert_eq!(fs::read_to_string(&file).unwrap(), pin);
         }
-        let old = dir
-            .path()
-            .join("known_hosts-site-12345678-1234-1234-1234-123456789abc");
-        fs::rename(&file, &old).unwrap();
+    }
+
+    #[test]
+    fn only_the_first_pin_selects_the_host_key_algorithm() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_hosts-site");
+        let id = "0123456789abcdef";
+        let available = "ssh-mldsa44-ed25519,ssh-ed25519";
+        let pin = format!(
+            "{id} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+        );
+        fs::write(&file, format!("{pin}\n{pin}\n")).unwrap();
+        assert_eq!(
+            host_keys(&file, id, false, available).unwrap(),
+            "ssh-ed25519"
+        );
+        fs::write(&file, format!("invalid\n{pin}\n")).unwrap();
         assert!(host_keys(&file, id, false, available).is_err());
-        assert!(old.exists());
-        assert_eq!(host_keys(&file, id, true, available).unwrap(), available);
-        assert!(!old.exists());
     }
 }
