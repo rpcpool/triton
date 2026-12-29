@@ -1,0 +1,15 @@
+HostKey /run/ssh-host-mldsa44-ed25519
+HostKey /run/ssh-host-ed25519
+AuthorizedKeysFile /etc/ssh/guest.keys
+AllowUsers guest
+PermitRootLogin no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+PubkeyAcceptedAlgorithms ssh-mldsa44-ed25519,ssh-ed25519
+HostKeyAlgorithms ssh-mldsa44-ed25519,ssh-ed25519
+KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+DisableForwarding yes
+Subsystem sftp internal-sftp
