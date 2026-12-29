@@ -41,7 +41,7 @@ impl SshArgs {
     }
 }
 
-fn canonical(text: &str) -> anyhow::Result<String> {
+pub(super) fn canonical(text: &str) -> anyhow::Result<String> {
     ensure!(
         text.len() <= 4096 && text.lines().count() == 1 && !text.contains('\0'),
         "expected one public key line up to 4096 bytes"

@@ -11,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::tungstenite::{Error, Message, protocol::frame::coding::CloseCode};
 use tokio_tungstenite::{Connector, WebSocketStream, connect_async_tls_with_config};
 
 use super::{
@@ -69,9 +69,48 @@ fn hosts(root: &Path, endpoint: &str, m: &Machine) -> anyhow::Result<PathBuf> {
         "invalid machine or account ID"
     );
     let site = hex::encode(Sha256::digest(endpoint));
-    Ok(root
-        .join(&m.id)
-        .join(format!("known_hosts-{site}-{}", m.owner)))
+    Ok(root.join(&m.id).join(format!("known_hosts-{site}")))
+}
+
+fn host_keys(file: &Path, id: &str, reset: bool, available: &str) -> anyhow::Result<String> {
+    let prefix = format!("{}-", file.file_name().unwrap().to_string_lossy());
+    for entry in std::fs::read_dir(file.parent().unwrap())? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .is_some_and(api::valid_account)
+        {
+            ensure!(
+                reset,
+                "found an account-specific SSH host key for {id}. Use --reset-host-key only if you trust the next connection"
+            );
+            forget(&entry.path(), id)?;
+        }
+    }
+    if reset {
+        return Ok(available.to_owned());
+    }
+    let pin = match std::fs::read_to_string(file) {
+        Ok(pin) if pin.is_empty() => return Ok(available.to_owned()),
+        Ok(pin) => pin,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(available.to_owned()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    let key = pin
+        .strip_prefix(id)
+        .and_then(|s| s.strip_prefix(' '))
+        .context("unexpected SSH host key alias")?;
+    let canonical = super::ssh::canonical(key).context("invalid pinned SSH host key")?;
+    let (kind, _) = canonical
+        .split_once(' ')
+        .context("missing SSH host key type")?;
+    ensure!(
+        available.split(',').any(|k| k == kind),
+        "OpenSSH lacks the pinned host key algorithm {kind}"
+    );
+    Ok(kind.to_owned())
 }
 
 fn forget(file: &Path, id: &str) -> anyhow::Result<()> {
@@ -168,6 +207,7 @@ fn native(client: &Client, id: &str, hosts: &Path, args: &Args) -> anyhow::Resul
         ],
     )?;
     let keys = supported("key", &["ssh-mldsa44-ed25519", "ssh-ed25519"])?;
+    let host = host_keys(hosts, id, args.reset_host_key, &keys)?;
     let mut cmd = Command::new("ssh");
     // OpenSSH runs the proxy through a shell on Unix. Keep paths and API settings out of it.
     cmd.env("TRITON_API", client.endpoint())
@@ -188,12 +228,14 @@ fn native(client: &Client, id: &str, hosts: &Path, args: &Args) -> anyhow::Resul
         .arg("-oUpdateHostKeys=no")
         .arg("-oPreferredAuthentications=publickey")
         .arg(format!("-oKexAlgorithms={kex}"))
-        .arg(format!("-oHostKeyAlgorithms={keys}"))
+        .arg(format!("-oHostKeyAlgorithms={host}"))
         .arg(format!("-oPubkeyAcceptedAlgorithms={keys}"));
     if let Some(identity) = &args.identity {
         cmd.arg("-oIdentitiesOnly=yes").arg("-i").arg(identity);
     }
-    cmd.arg(format!("{id}.triton")).args(&args.command);
+    cmd.arg("--")
+        .arg(format!("{id}.triton"))
+        .args(&args.command);
     Ok(cmd)
 }
 
@@ -273,7 +315,18 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
                 Message::Binary(bytes) => tx.send(bytes).await.context("write SSH output")?,
                 // Tungstenite writes the queued pong on the next read.
                 Message::Ping(_) | Message::Pong(_) => {}
-                Message::Close(_) => break,
+                Message::Close(frame) => {
+                    if let Some(frame) = frame
+                        && frame.code != CloseCode::Normal
+                    {
+                        eprintln!(
+                            "triton: SSH connection closed ({}): {:?}",
+                            frame.code,
+                            frame.reason.as_str()
+                        );
+                    }
+                    break;
+                }
                 _ => bail!("expected a binary SSH message"),
             }
         }
@@ -290,5 +343,39 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
     tokio::select! {
         done = send => done,
         done = async { tokio::try_join!(receive, write) } => done.map(|_| ()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_keys;
+    use std::fs;
+
+    #[test]
+    fn invalid_or_unsupported_pins_require_a_deliberate_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known_hosts-site");
+        let id = "0123456789abcdef";
+        let available = "ssh-mldsa44-ed25519";
+        let plain =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+        for pin in [
+            "invalid".to_owned(),
+            format!("{id} ssh-mldsa44-ed25519 invalid"),
+            format!("{id} {plain}"),
+        ] {
+            fs::write(&file, &pin).unwrap();
+            assert!(host_keys(&file, id, false, available).is_err());
+            assert_eq!(host_keys(&file, id, true, available).unwrap(), available);
+            assert_eq!(fs::read_to_string(&file).unwrap(), pin);
+        }
+        let old = dir
+            .path()
+            .join("known_hosts-site-12345678-1234-1234-1234-123456789abc");
+        fs::rename(&file, &old).unwrap();
+        assert!(host_keys(&file, id, false, available).is_err());
+        assert!(old.exists());
+        assert_eq!(host_keys(&file, id, true, available).unwrap(), available);
+        assert!(!old.exists());
     }
 }
