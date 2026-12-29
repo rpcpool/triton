@@ -1441,6 +1441,8 @@ async fn a_boot_storm_waits_and_is_not_refused() {
     use rustix::process::{Resource, getrlimit, setrlimit};
     let mut files = getrlimit(Resource::Nofile);
     files.current = files.maximum;
+    let enough = files.current.is_none_or(|n| n >= 4096);
+    assert!(enough, "this test needs 4096 open files: {files:?}");
     setrlimit(Resource::Nofile, files).unwrap();
 
     let reports = FakeReports::new(ReportFields::default());

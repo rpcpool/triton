@@ -246,7 +246,7 @@ fn a_base_run_that_reaches_the_report_boots_again_and_with_the_b_command_line() 
     assert_eq!(lines.last().unwrap(), "VERDICT FAIL");
     let work = f.cfg.work.display();
     let argv = format!(
-        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --series a --cache {work}/kds-cache --memory 2048 --host-port 1 --handoff-port 18444 --bind 127.0.0.1 --qemu {} ",
+        "run base argv {} run --image {work}/base.image --disk {work}/base.disk --series a --cache {work}/kds-cache --host-port 1 --handoff-port 18444 --bind 127.0.0.1 --qemu {} ",
         f.cfg.launcher.display(),
         f.cfg.qemu.display()
     );
