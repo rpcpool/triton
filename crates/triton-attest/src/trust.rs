@@ -296,16 +296,17 @@ mod tests {
     #[test]
     fn an_oversize_document_never_serializes() {
         let mut big = signed();
-        for i in 0..200u8 {
+        for i in 0..600u16 {
             big.releases.insert(
                 format!("kbs-v1.0.{i}"),
                 Release {
-                    measurement: [i.wrapping_add(0x30); 48],
+                    measurement: std::array::from_fn(|at| i.to_le_bytes()[at % 2]),
                     policy: GuestPolicy(0x30000),
                 },
             );
         }
-        assert!(big.canonical_json().is_err());
+        let err = big.canonical_json().unwrap_err().to_string();
+        assert!(err.contains(&format!("more than {MAX_LEN}")), "{err}");
     }
 
     #[test]
