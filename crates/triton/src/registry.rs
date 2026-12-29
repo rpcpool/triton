@@ -43,7 +43,7 @@ Examples:
   triton machine image push app:v1
 
   # Print a pull token for CI
-  triton registry token --scope pull --ttl 7d
+  triton registry token --scope pull --ttl 12h
 
   # Show stored size and this month's activity
   triton registry usage";
@@ -74,7 +74,7 @@ pub struct TokenArgs {
     /// What the token allows.
     #[arg(long, value_enum, default_value = "push")]
     scope: RegistryScope,
-    /// Token lifetime, such as 30m, 12h or 7d. At most 12h for push and 30d for pull.
+    /// Token lifetime, such as 30m or 12h. At most 12h for push and pull.
     #[arg(long, value_parser = parse_ttl)]
     ttl: Option<u64>,
 }
@@ -293,7 +293,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parses `30m`, `12h`, `7d` or plain seconds into whole seconds.
+/// Parses `30m`, `12h` or plain seconds into whole seconds.
 fn parse_ttl(s: &str) -> Result<u64, String> {
     let secs = match s.parse::<u64>() {
         Ok(n) => n,
@@ -314,7 +314,7 @@ fn parse_ttl(s: &str) -> Result<u64, String> {
 fn check_ttl(scope: RegistryScope, ttl: u64) -> anyhow::Result<()> {
     let (max, name) = match scope {
         RegistryScope::Push => (MAX_PUSH_TTL, "12h maximum for push"),
-        RegistryScope::Pull => (MAX_PULL_TTL, "30d maximum for pull"),
+        RegistryScope::Pull => (MAX_PULL_TTL, "12h maximum for pull"),
     };
     if ttl > max {
         bail!(
@@ -953,7 +953,7 @@ mod tests {
             .to_string();
         assert!(err.contains("12h maximum for push"), "{err}");
         assert!(check_ttl(RegistryScope::Pull, MAX_PULL_TTL + 1).is_err());
-        assert!(check_ttl(RegistryScope::Pull, 7 * 86400).is_ok());
+        assert!(check_ttl(RegistryScope::Pull, 7 * 86400).is_err());
     }
 
     #[tokio::test]

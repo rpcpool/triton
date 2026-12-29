@@ -93,8 +93,8 @@ impl std::fmt::Debug for KbsTicket {
     }
 }
 
-/// The longest pull token the API issues: 30 days.
-pub const MAX_PULL_TTL_SECONDS: u64 = 30 * 24 * 3600;
+/// The longest pull token the API issues: 12 hours.
+pub const MAX_PULL_TTL_SECONDS: u64 = 12 * 3600;
 /// The longest push token the API issues: 12 hours.
 pub const MAX_PUSH_TTL_SECONDS: u64 = 12 * 3600;
 
@@ -732,7 +732,7 @@ mod tests {
         assert_eq!(seen[0].0, "account");
         assert_eq!(seen[1].0, "registry-token");
         assert_eq!(seen[1].4, json!({"scope": "push"}));
-        assert_eq!(seen[2].4, json!({"scope": "pull", "ttl_seconds": 2592000}));
+        assert_eq!(seen[2].4, json!({"scope": "pull", "ttl_seconds": 43200}));
         for (what, tok, auth, owner, _) in seen.iter() {
             assert_eq!(tok.as_deref(), Some("tok-1"), "{what}");
             assert_eq!((auth, owner), (&None, &None), "{what}");
