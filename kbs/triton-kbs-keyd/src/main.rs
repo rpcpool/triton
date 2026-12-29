@@ -40,13 +40,7 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     mounts::wait_for(device, &mounts::System)?;
     let n = &config::GUEST_NET;
     net::configure(n)?;
-    console!(
-        "triton-kbs-keyd: network {} {}/{} via {}",
-        n.interface,
-        n.address,
-        n.prefix,
-        n.gateway
-    );
+    console!("{}", triton_kbs_keyd::lines::network(n));
     let services = supervise::services(config::CHILD_COMMAND)?;
 
     if cfg!(feature = "insecure-test-boot") {
@@ -107,7 +101,7 @@ fn serve(
     use triton_kbs_keyd::seal::Role;
     use triton_kbs_keyd::sev_guest::SevGuest;
     use triton_kbs_keyd::{
-        Error, admin, config, confine, fatal, front, handoff, keys, mounts, ratls, sandbox,
+        Error, admin, config, confine, fatal, front, handoff, keys, lines, mounts, ratls, sandbox,
         supervise, token, trustee,
     };
 
@@ -120,12 +114,10 @@ fn serve(
     let reports = Arc::new(Endorsed::new(guest.clone(), &roots, &|| {
         endorse::read_fw_cfg(endorse::FW_CFG_CERTS)
     })?);
+    let vcek = reports.vcek();
     console!(
-        "triton-kbs-keyd: VCEK from {}: {} chip {} tcb {}",
-        reports.source,
-        reports.product(),
-        hex::encode(reports.vcek().hw_id()),
-        reports.vcek().tcb()
+        "{}",
+        lines::vcek(reports.source, reports.product(), vcek.hw_id(), &vcek.tcb())
     );
     // Host input, checked before the disk opens: each guest VCEK must chain to its product ASK.
     let raw = endorse::read_fw_cfg_bounded(
@@ -150,9 +142,7 @@ fn serve(
         BootMode::Receive => Blank::Receive,
         BootMode::Serve | BootMode::GenesisPrerelease => Blank::Genesis(series.as_deref()),
     };
-    let boot::Booted {
-        contents, origin, ..
-    } = boot::start(
+    let contents = boot::start(
         disk.as_ref(),
         &header,
         guest.as_ref(),
@@ -160,11 +150,8 @@ fn serve(
         config::RELEASE,
         &min_tcb,
         blank,
-    )?;
-    console!(
-        "triton-kbs-keyd: {} {contents:?}: {origin:?}",
-        config::RELEASE
-    );
+    )?
+    .contents;
     let rules = handoff::Rules::compiled(roots.clone())?;
     // Each change of the role unseals the contents again. No part of the key holder keeps a copy of TMK.
     let sealed = Arc::new(handoff::OnDisk {
@@ -190,7 +177,7 @@ fn serve(
     // The leaf names and the ticket audience come from the genesis doc, never from the host.
     let names = config::server_names(&genesis.series)?;
     let services = supervise::name_audience(services, names.audience()?);
-    console!("triton-kbs-keyd: genesis {}", hex::encode(genesis.hash()?));
+    console!("{}", lines::genesis(&genesis.hash()?));
     console!("triton-kbs-keyd: series {}", genesis.series);
     if matches!(role, Role::Holding(_)) {
         // What an accepted handoff left behind.

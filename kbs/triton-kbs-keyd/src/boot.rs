@@ -13,6 +13,7 @@ use triton_attest::{GenesisDoc, Tcb};
 use crate::disk::Storage;
 use crate::header::{self, Slot};
 use crate::keys::{DerivedKeys, disk_key, generate_secret};
+use crate::lines;
 use crate::ratls::{random_key, spki_b64};
 use crate::seal::{self, Contents, Identity, Role};
 use crate::snp::{DerivedKeySource, ReportSource};
@@ -164,8 +165,26 @@ pub enum Blank<'a> {
     Receive,
 }
 
-/// Opens the disk with `header`: [`boot`], or for a blank header what `blank` says.
+/// Opens the disk with `header`: [`boot`], or for a blank header what `blank` says. It prints what
+/// the disk is.
 pub fn start(
+    disk: &dyn Storage,
+    header: &Header,
+    psp: &dyn DerivedKeySource,
+    me: &Identity,
+    release: &str,
+    min_tcb: &Tcb,
+    blank: Blank<'_>,
+) -> Result<Booted> {
+    let booted = open(disk, header, psp, me, release, min_tcb, blank)?;
+    console!(
+        "{}",
+        lines::opened(release, &booted.contents, booted.origin)
+    );
+    Ok(booted)
+}
+
+fn open(
     disk: &dyn Storage,
     header: &Header,
     psp: &dyn DerivedKeySource,
@@ -183,7 +202,7 @@ pub fn start(
             ));
         }
         (Header::Blank, Blank::Genesis(Some(series))) => {
-            console!("triton-kbs-keyd: data disk header is blank: genesis");
+            console!("{}", lines::GENESIS);
             let contents = genesis(disk, psp, me, release, min_tcb, series)?;
             (contents, Origin::Genesis)
         }
