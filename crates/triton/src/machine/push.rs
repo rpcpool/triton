@@ -17,7 +17,7 @@ use tokio_util::io::ReaderStream;
 use triton_machine_image::encrypt::{ATOMIC_PUBLISH, EncryptError, Kek, KeyId, encrypt_image};
 use triton_machine_image::{Digest, Verifier};
 
-use super::api::Client;
+use super::api::{Client, MAX_PUSH_TTL_SECONDS, RegistryScope};
 use super::apicred::{ApiCredential, same_host};
 use super::imagekey::{self, KeyArgs};
 use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, read_capped};
@@ -111,7 +111,10 @@ pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
 
 /// A scheduler-minted push token for `registry`. Docker credentials still win when they exist.
 async fn registry_creds(client: &Client, registry: &str) -> Option<ApiCredential> {
-    match client.registry_push_token().await {
+    match client
+        .registry_token(RegistryScope::Push, Some(MAX_PUSH_TTL_SECONDS))
+        .await
+    {
         Ok(t) if same_host(&t.registry, registry.trim_end_matches('/')) => {
             let bound = ApiCredential::new(&t.registry, &t.username, &t.token);
             bound
@@ -1670,11 +1673,17 @@ mod tests {
     async fn the_registry_token_goes_only_to_its_registry() {
         let app = axum::Router::new().route(
             "/v1/registry/token",
-            axum::routing::post(|| async {
-                axum::Json(serde_json::json!({
-                    "registry": "registry.ontriton.io", "username": "acct", "token": "jwt-1",
-                }))
-            }),
+            axum::routing::post(
+                |axum::Json(request): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        request,
+                        serde_json::json!({"scope": "push", "ttl_seconds": 43200})
+                    );
+                    axum::Json(serde_json::json!({
+                        "registry": "registry.ontriton.io", "username": "acct", "token": "jwt-1",
+                    }))
+                },
+            ),
         );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
