@@ -12,7 +12,7 @@ pub use channel::Channel;
 /// The protocol version in every frame.
 pub const VERSION: u8 = 2;
 /// The largest frame in either direction.
-pub const MAX_FRAME: usize = 40 * 1024;
+pub const MAX_FRAME: usize = 96 * 1024;
 /// The frame head: version, kind and id.
 pub const HEAD_LEN: usize = 6;
 
@@ -31,7 +31,7 @@ pub const MAX_GENESIS: usize = 16 * 1024;
 /// Bounds on the byte strings of a handoff.
 pub const MAX_VCEK_DER: usize = 4 * 1024;
 pub const MAX_SEALED: usize = 1024;
-pub const MAX_DOCUMENT: usize = 16 * 1024;
+pub const MAX_DOCUMENT: usize = 64 * 1024;
 pub const MAX_SIGNATURE: usize = 96;
 /// The digest of the encrypted data: SHA-384.
 pub const DIGEST_LEN: usize = 48;

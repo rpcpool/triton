@@ -11,7 +11,7 @@ use triton_attest::series::{check_host, check_label, host_name};
 use super::domain::OFFICIAL;
 
 /// The largest trust document that the CLI reads.
-pub(super) const MAX_TRUST_LEN: usize = 64 * 1024;
+pub(super) const MAX_TRUST_LEN: usize = 256 * 1024;
 const TRUST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Where the series label of a command came from.
@@ -310,6 +310,7 @@ mod tests {
         let err = hint(&c, &format!("{base}/redirect")).await.unwrap_err();
         assert!(format!("{err:#}").contains("302"), "{err:#}");
         let err = hint(&c, &format!("{base}/big")).await.unwrap_err();
-        assert!(format!("{err:#}").contains("more than 65536"), "{err:#}");
+        let limit = format!("more than {MAX_TRUST_LEN}");
+        assert!(format!("{err:#}").contains(&limit), "{err:#}");
     }
 }

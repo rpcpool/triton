@@ -9,4 +9,4 @@ pub const TRUSTEE: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCAL
 pub const WRITER: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8081));
 
 /// Evidence requests that may wait on the key holder at once. The rest get 503.
-pub const MAX_REPORT_JOBS: usize = 4;
+pub const MAX_REPORT_JOBS: usize = 256;

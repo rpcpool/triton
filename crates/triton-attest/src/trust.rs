@@ -19,7 +19,7 @@ use crate::{Error, GuestPolicy, Result};
 /// The prefix of the signed bytes.
 pub const DOMAIN: &[u8] = b"triton-kbs/v1 trust-document";
 /// The longest signed part. A request to the key holder carries it in one frame.
-pub const MAX_LEN: usize = 16 * 1024;
+pub const MAX_LEN: usize = 64 * 1024;
 /// The length of the signature: raw `R || S` of ECDSA P-384.
 pub const SIGNATURE_LEN: usize = 96;
 const VERSION: u64 = 3;

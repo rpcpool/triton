@@ -246,8 +246,12 @@ fn last() -> io::Error {
     io::Error::last_os_error()
 }
 
+/// The open files of a service. The front holds one for a connection and one for a request.
+pub const MAX_FILES: libc::rlim_t = 4096;
+
 /// Turns this process into `user` for good: no groups, no capabilities, `no_new_privs`, no core
-/// dumps and umask 077. It runs between fork and exec, so it makes only direct system calls.
+/// dumps, [`MAX_FILES`] and umask 077. It runs between fork and exec, so it makes only direct
+/// system calls.
 #[cfg(target_os = "linux")]
 pub fn drop_to(user: User) -> io::Result<()> {
     let id = user.id;
@@ -258,9 +262,15 @@ pub fn drop_to(user: User) -> io::Result<()> {
         rlim_cur: 0,
         rlim_max: 0,
     };
+    let files = libc::rlimit {
+        rlim_cur: MAX_FILES,
+        rlim_max: MAX_FILES,
+    };
     // SAFETY: each call takes plain integers or a pointer to a live local, and none allocates.
     unsafe {
-        if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0 {
+        if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0
+            || libc::setrlimit(libc::RLIMIT_NOFILE, &files) != 0
+        {
             return Err(last());
         }
         libc::umask(0o077);
