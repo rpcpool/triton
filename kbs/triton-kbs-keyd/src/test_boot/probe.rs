@@ -326,13 +326,18 @@ async fn secret(
         if r.status != 204 {
             return Err(failed("store the probe secret", &r));
         }
-        console!("triton-kbs-keyd: test: usage {}", usage(&client).await?);
+        console!(
+            "triton-kbs-keyd: test: usage {}",
+            WriterState::Ready.usage(&client).await?
+        );
         // The runner may stop this VM at once.
         rustix::fs::sync();
         console!("triton-kbs-keyd: test: stored the probe secret");
         return Ok(());
     }
-    console!("triton-kbs-keyd: test: usage {}", usage(&client).await?);
+    // Trustee answered auth, but the receiver's writer may still be starting.
+    let stored = WriterState::Starting.usage(&client).await?;
+    console!("triton-kbs-keyd: test: usage {stored}");
     read_secret(&client, keys).await?;
     console!("triton-kbs-keyd: test: the probe secret of an earlier boot reached its owner");
     Ok(())
@@ -951,19 +956,35 @@ fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
     }
 }
 
-/// The usage that the writer answers. A writer that starts again answers after a moment.
-pub(super) async fn usage(client: &Client) -> Result<String> {
-    let started = Instant::now();
-    loop {
-        let ticket = bearer(&Claims {
-            aud: client.host.clone(),
-            ..Claims::usage(now())
-        });
-        let headers = [("authorization", ticket.as_str())];
-        match client.tls("GET", USAGE_PATH, &headers, "").await? {
-            r if r.status == 200 => return Ok(r.body),
-            r if started.elapsed() > READY_TIMEOUT => return Err(failed("the usage", &r)),
-            _ => sleep(Duration::from_millis(200)).await,
+pub(super) enum WriterState {
+    Starting,
+    Ready,
+}
+
+impl WriterState {
+    pub(super) async fn usage(&self, client: &Client) -> Result<String> {
+        self.probe(async || {
+            let ticket = bearer(&Claims {
+                aud: client.host.clone(),
+                ..Claims::usage(now())
+            });
+            let headers = [("authorization", ticket.as_str())];
+            client.tls("GET", USAGE_PATH, &headers, "").await
+        })
+        .await
+    }
+
+    async fn probe(&self, mut request: impl AsyncFnMut() -> Result<Response>) -> Result<String> {
+        let started = Instant::now();
+        loop {
+            let response = request().await?;
+            if response.status == 200 {
+                return Ok(response.body);
+            }
+            if matches!(self, Self::Ready) || started.elapsed() > READY_TIMEOUT {
+                return Err(failed("the usage", &response));
+            }
+            sleep(Duration::from_millis(200)).await;
         }
     }
 }
@@ -1077,7 +1098,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     console!("triton-kbs-keyd: test: writer list after writes {}", r.body);
     // The two values as they were sent: `{"auths":{}}` and the probe value.
     let want = format!(r#"{{"accounts":[{{"owner":"{owner}","keys":2,"bytes":23}}]}}"#);
-    let got = usage(client).await?;
+    let got = WriterState::Ready.usage(client).await?;
     if got != want {
         return Err(Error::Supervise(format!("test probe: the usage is {got}")));
     }
@@ -1270,7 +1291,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         return Err(failed("writer list after delete", &r));
     }
     // The operator's credential is stored too, and it is in no total.
-    let got = usage(client).await?;
+    let got = WriterState::Ready.usage(client).await?;
     if got != STORED_USAGE {
         return Err(Error::Supervise(format!("test probe: the usage is {got}")));
     }
@@ -1609,6 +1630,32 @@ mod tests {
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use p256::ecdsa::signature::Signer as _;
     use p256::elliptic_curve::sec1::ToSec1Point as _;
+
+    #[tokio::test]
+    async fn only_a_starting_writer_gets_a_second_usage_request() {
+        use super::{Response, WriterState};
+
+        for state in [WriterState::Ready, WriterState::Starting] {
+            let mut statuses = [500, 200].into_iter();
+            let result = state
+                .probe(async || {
+                    Ok(Response {
+                        status: statuses.next().unwrap(),
+                        head: String::new(),
+                        body: "totals".into(),
+                        leaf: Vec::new(),
+                    })
+                })
+                .await;
+            match state {
+                WriterState::Ready => {
+                    assert!(result.unwrap_err().to_string().contains("status 500"));
+                    assert_eq!(statuses.next(), Some(200));
+                }
+                WriterState::Starting => assert_eq!(result.unwrap(), "totals"),
+            }
+        }
+    }
 
     /// The boot smoke's P-256 token: a valid ES256 JWT with the AS's header shape, from a P-256
     /// key with its own token certificate. Write it after a format change:
