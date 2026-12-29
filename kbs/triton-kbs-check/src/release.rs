@@ -192,7 +192,9 @@ fn check_series_host(label: &str, host: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::path::PathBuf;
+
     use triton_attest::{evidence_report_data, testing};
     use triton_kbs_keyd::boot::genesis_doc;
     use triton_kbs_keyd::keys::DerivedKeys;
@@ -239,8 +241,23 @@ mod tests {
         }
     }
 
-    /// Verifies a release run whose leaf and evidence reports have these launch SVNs.
-    fn run(name: &str, leaf: u8, evidence: u8) -> Outcome {
+    /// The files that the check fetches from a release run.
+    pub(crate) struct Files {
+        pub measurements: PathBuf,
+        pub genesis: PathBuf,
+        pub leaf: PathBuf,
+        pub evidence: PathBuf,
+        pub nonce: PathBuf,
+        pub host: String,
+    }
+
+    /// [`verify`] under the test AMD root and its TCB.
+    pub(crate) fn verify_test(inputs: &Inputs<'_>) -> Outcome {
+        verify_with(inputs, &testing::roots(), |_, _| testing::TCB)
+    }
+
+    /// Writes the files of a release run whose leaf and evidence reports have these launch SVNs.
+    pub(crate) fn files(dir: &Path, leaf: u8, evidence: u8) -> Files {
         let measurement = [0x11; 48];
         let reports = |launch| Reports {
             measurement,
@@ -271,25 +288,34 @@ mod tests {
             "launch": {"policy": "0x30000"},
         });
 
-        let dir = std::env::temp_dir().join(format!("kbs-check-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let file = |name: &str, bytes: &[u8]| {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
             path
         };
-        let out = verify_with(
-            &Inputs {
-                measurements: &file("measurements.json", measurements.to_string().as_bytes()),
-                genesis: &file("genesis.json", &doc.canonical_json().unwrap()),
-                leaf: &file("leaf.der", &issued.leaf_der),
-                evidence: &file("evidence.json", answer.to_string().as_bytes()),
-                nonce: &hex::encode(nonce),
-                host: &names.dns[0],
-            },
-            &roots,
-            |_, _| testing::TCB,
-        );
+        Files {
+            measurements: file("measurements.json", measurements.to_string().as_bytes()),
+            genesis: file("genesis.json", &doc.canonical_json().unwrap()),
+            leaf: file("leaf.der", &issued.leaf_der),
+            evidence: file("evidence.json", answer.to_string().as_bytes()),
+            nonce: file("nonce", hex::encode(nonce).as_bytes()),
+            host: names.dns[0].clone(),
+        }
+    }
+
+    /// Verifies a release run whose leaf and evidence reports have these launch SVNs.
+    fn run(name: &str, leaf: u8, evidence: u8) -> Outcome {
+        let dir = std::env::temp_dir().join(format!("kbs-check-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = files(&dir, leaf, evidence);
+        let out = verify_test(&Inputs {
+            measurements: &f.measurements,
+            genesis: &f.genesis,
+            leaf: &f.leaf,
+            evidence: &f.evidence,
+            nonce: &std::fs::read_to_string(&f.nonce).unwrap(),
+            host: &f.host,
+        });
         std::fs::remove_dir_all(&dir).unwrap();
         out
     }

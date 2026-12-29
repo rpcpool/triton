@@ -330,7 +330,7 @@ fn open(disk: &dyn Storage, me: &Identity, blank: boot::Blank<'_>) -> Result<Rol
 /// The genesis doc of the disk, and the boot count.
 fn genesis(disk: &dyn Storage, tmk: &Tmk) -> Result<GenesisDoc> {
     let genesis = boot::load_genesis(disk.state_dir(), tmk)?;
-    console!("triton-kbs-keyd: genesis {}", hex::encode(genesis.hash()?));
+    console!("{}", crate::lines::genesis(&genesis.hash()?));
     console!("triton-kbs-keyd: series {}", genesis.series);
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
