@@ -354,8 +354,8 @@ pub(crate) mod tests {
         served_with(|_| {})
     }
 
-    pub fn scratch_pod(size: u32, edit: impl FnOnce(&mut Value)) -> anyhow::Result<String> {
-        let served = served_with(|pod| {
+    pub fn served_scratch(size: u32, edit: impl FnOnce(&mut Value)) -> PodTemplate {
+        served_with(|pod| {
             pod["metadata"]["annotations"]["io.containerd.cri.runtime-handler"] =
                 json!("kata-qemu-snp");
             let spec = &mut pod["spec"];
@@ -370,8 +370,11 @@ pub(crate) mod tests {
                     json!(format!("{}Gi", size + 1));
             }
             edit(spec);
-        });
-        Template::new(&served)?.fill(&Values {
+        })
+    }
+
+    pub fn scratch_pod(size: u32, edit: impl FnOnce(&mut Value)) -> anyhow::Result<String> {
+        Template::new(&served_scratch(size, edit))?.fill(&Values {
             scratch_gib: size,
             ..values()
         })
