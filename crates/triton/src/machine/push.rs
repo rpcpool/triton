@@ -9,13 +9,15 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
-use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
+use tokio::io::AsyncReadExt as _;
+use tokio_util::io::ReaderStream;
 use triton_machine_image::encrypt::{ATOMIC_PUBLISH, EncryptError, Kek, KeyId, encrypt_image};
 use triton_machine_image::{Digest, Verifier};
 
-use super::api::Client;
+use super::api::{Client, MAX_PUSH_TTL_SECONDS, RegistryScope};
 use super::apicred::{ApiCredential, same_host};
 use super::imagekey::{self, KeyArgs};
 use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, read_capped};
@@ -23,9 +25,10 @@ use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, r
 /// The Triton Machines registry. The scheduler's `--owner-registry` names the same host.
 pub const DEFAULT_REGISTRY: &str = "registry.ontriton.io";
 
+const MAX_CHUNK: u64 = 32 * 1024 * 1024;
 /// A blob upload fails when the registry takes no data and sends no answer for this long.
 const UPLOAD_IDLE: Duration = Duration::from_secs(300);
-/// The longest time for one blob upload. Every other request keeps the client's 60 seconds.
+/// The longest time for one upload request.
 const UPLOAD_LIMIT: Duration = Duration::from_secs(24 * 3600);
 /// The time to read a registry error answer. An upload request has no shorter deadline.
 const ERROR_READ: Duration = Duration::from_secs(30);
@@ -108,7 +111,10 @@ pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
 
 /// A scheduler-minted push token for `registry`. Docker credentials still win when they exist.
 async fn registry_creds(client: &Client, registry: &str) -> Option<ApiCredential> {
-    match client.registry_push_token().await {
+    match client
+        .registry_token(RegistryScope::Push, Some(MAX_PUSH_TTL_SECONDS))
+        .await
+    {
         Ok(t) if same_host(&t.registry, registry.trim_end_matches('/')) => {
             let bound = ApiCredential::new(&t.registry, &t.username, &t.token);
             bound
@@ -706,7 +712,27 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// A monolithic upload: POST opens the session, one PUT sends the blob and its digest.
+    fn upload_location(&self, resp: &reqwest::Response) -> anyhow::Result<reqwest::Url> {
+        let loc = resp
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .context("the registry sent no upload location")?;
+        let url = resp.url().join(loc)?;
+        if resp.url().origin() != self.base.origin()
+            || url.origin() != self.base.origin()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            bail!(
+                "the registry sent an upload location outside the registry: {}",
+                url.origin().ascii_serialization()
+            );
+        }
+        Ok(url)
+    }
+
+    /// Send small blobs directly. For multipart uploads the final PUT only commits the digest.
     async fn upload_blob(&self, path: &Path, d: &Descriptor) -> anyhow::Result<()> {
         let resp = self
             .req(Method::POST, self.url("blobs/uploads/")?)?
@@ -715,28 +741,45 @@ impl<'a> Session<'a> {
         if resp.status() != StatusCode::ACCEPTED {
             bail!("start upload of {}: {}", d.digest, reg_error(resp).await);
         }
-        let loc = resp
-            .headers()
-            .get(LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .context("the registry sent no upload location")?;
-        let mut url = self.base.join(loc)?;
-        if url.origin() != self.base.origin() {
-            bail!(
-                "the registry sent an upload location on another host: {}",
-                url.origin().ascii_serialization()
-            );
+        let mut url = self.upload_location(&resp)?;
+        let file = tokio::fs::File::open(path).await?;
+        if d.size > MAX_CHUNK {
+            let chunk = chunk_size(d.size);
+            let mut offset = 0;
+            while offset < d.size {
+                let len = chunk.min(d.size - offset);
+                let end = offset + len - 1;
+                let req = self
+                    .req(Method::PATCH, url)?
+                    .header(CONTENT_RANGE, format!("{offset}-{end}"));
+                let resp = send_file(req, file.try_clone().await?, len, UPLOAD_IDLE)
+                    .await
+                    .with_context(|| format!("upload {} at byte {offset}", d.digest))?;
+                if resp.status() != StatusCode::ACCEPTED {
+                    bail!(
+                        "upload {} at byte {offset}: {}",
+                        d.digest,
+                        reg_error(resp).await
+                    );
+                }
+                check_range(&resp, end)?;
+                url = self.upload_location(&resp)?;
+                offset += len;
+            }
         }
         url.query_pairs_mut()
             .append_pair("digest", &d.digest.to_string());
-        let file = tokio::fs::File::open(path).await?;
-        let req = self
-            .req(Method::PUT, url)?
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header(CONTENT_LENGTH, d.size);
-        let resp = send_file(req, file, UPLOAD_IDLE)
-            .await
-            .with_context(|| format!("upload {}", d.digest))?;
+        let req = self.req(Method::PUT, url)?;
+        let resp = if d.size > MAX_CHUNK {
+            req.header(CONTENT_LENGTH, 0)
+                .timeout(UPLOAD_IDLE)
+                .send()
+                .await
+                .map_err(anyhow::Error::from)
+        } else {
+            send_file(req, file, d.size, UPLOAD_IDLE).await
+        }
+        .with_context(|| format!("upload {}", d.digest))?;
         if resp.status() != StatusCode::CREATED {
             bail!("upload {}: {}", d.digest, reg_error(resp).await);
         }
@@ -785,21 +828,44 @@ impl<'a> Session<'a> {
     }
 }
 
+// Balance equal-sized parts to avoid a one-byte final range.
+fn chunk_size(size: u64) -> u64 {
+    size.div_ceil(size.div_ceil(MAX_CHUNK).max(1))
+}
+
+fn check_range(resp: &reqwest::Response, end: u64) -> anyhow::Result<()> {
+    let range = resp
+        .headers()
+        .get(RANGE)
+        .and_then(|v| v.to_str().ok())
+        .context("the registry sent no upload range")?;
+    if range.strip_prefix("bytes=").unwrap_or(range) != format!("0-{end}") {
+        bail!("expected the registry to acknowledge bytes 0-{end}");
+    }
+    Ok(())
+}
+
 /// Sends `file` as the body of `req`, with [`UPLOAD_LIMIT`] in place of the client's deadline.
 /// It fails when the file position stands still for `idle` and no answer comes.
 async fn send_file(
     req: reqwest::RequestBuilder,
     file: tokio::fs::File,
+    len: u64,
     idle: Duration,
 ) -> anyhow::Result<reqwest::Response> {
     // The clone shares the file position with the body that reqwest reads.
     let mut probe = file.try_clone().await?.into_std().await;
     let send = req
         .timeout(UPLOAD_LIMIT)
-        .body(reqwest::Body::from(file))
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .header(CONTENT_LENGTH, len)
+        .body(reqwest::Body::wrap_stream(ReaderStream::with_capacity(
+            file.take(len),
+            64 * 1024,
+        )))
         .send();
     tokio::pin!(send);
-    let (mut at, mut since) = (0, Instant::now());
+    let (mut at, mut since) = (probe.stream_position()?, Instant::now());
     loop {
         tokio::select! {
             resp = &mut send => return Ok(resp?),
@@ -893,6 +959,10 @@ mod tests {
         blobs: HashMap<String, Vec<u8>>,
         manifests: HashMap<String, Vec<u8>>,
         uploads: usize,
+        parts: Vec<usize>,
+        pending: Vec<u8>,
+        reject_part: Option<&'static str>,
+        commits: usize,
         /// Serve this instead of the stored manifest on GET.
         tampered: Option<Vec<u8>>,
         /// Refuse a manifest with a layer that is not encrypted, as the Triton registry does.
@@ -926,7 +996,7 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let file = upload_file(dir.path(), 4096).await;
-        let resp = send_file(http.put(&url), file, Duration::from_secs(30)).await;
+        let resp = send_file(http.put(&url), file, 4096, Duration::from_secs(30)).await;
         assert_eq!(resp.unwrap().text().await.unwrap(), "4096");
         // A control request on the same client still has its deadline.
         assert!(http.put(&url).send().await.unwrap_err().is_timeout());
@@ -951,7 +1021,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = upload_file(dir.path(), 16).await;
         let idle = Duration::from_secs(30);
-        let resp = send_file(reqwest::Client::new().put(&url), file, idle).await;
+        let resp = send_file(reqwest::Client::new().put(&url), file, 16, idle).await;
         let shown = reg_error_within(resp.unwrap(), Duration::from_millis(300));
         let shown = tokio::time::timeout(Duration::from_secs(10), shown).await;
         assert_eq!(
@@ -976,7 +1046,7 @@ mod tests {
         for len in [64 * 1024 * 1024, 1024] {
             let file = upload_file(dir.path(), len).await;
             let req = reqwest::Client::new().put(&url);
-            let sent = send_file(req, file, Duration::from_millis(400));
+            let sent = send_file(req, file, len as u64, Duration::from_millis(400));
             let sent = tokio::time::timeout(Duration::from_secs(20), sent).await;
             let err = sent.expect("the upload must give up").unwrap_err();
             assert!(err.to_string().contains("took no data"), "{len}: {err}");
@@ -985,10 +1055,12 @@ mod tests {
 
     /// A registry with Basic auth for `acct:tok` that hashes everything it stores itself.
     async fn registry(store: Shared) -> String {
-        let app = axum::Router::new().fallback(move |m: M, uri: Uri, h: HeaderMap, body: Bytes| {
-            let store = store.clone();
-            async move { handle(&store, m, uri, h, body) }
-        });
+        let app = axum::Router::new()
+            .fallback(move |m: M, uri: Uri, h: HeaderMap, body: Bytes| {
+                let store = store.clone();
+                async move { handle(&store, m, uri, h, body) }
+            })
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_CHUNK as usize));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -1036,8 +1108,45 @@ mod tests {
                     .insert("location", HeaderValue::from_str(&loc).unwrap());
                 r
             }
+            (M::PATCH, Some(("blobs", _))) => {
+                let start = s.pending.len();
+                let end = start + body.len() - 1;
+                let state = if start == 0 {
+                    "state=x".to_owned()
+                } else {
+                    format!("state={start}")
+                };
+                assert_eq!(uri.query(), Some(state.as_str()));
+                assert_eq!(h[CONTENT_LENGTH], body.len().to_string());
+                assert_eq!(h[CONTENT_RANGE], format!("{start}-{end}"));
+                assert_eq!(h[CONTENT_TYPE], "application/octet-stream");
+                s.parts.push(body.len());
+                s.pending.extend_from_slice(&body);
+                let mut location = format!("?state={}", end + 1);
+                let mut range = format!("0-{end}");
+                match s.reject_part {
+                    Some("status") => return S::RANGE_NOT_SATISFIABLE.into_response(),
+                    Some("redirect") => {
+                        return (S::TEMPORARY_REDIRECT, [(LOCATION, "?state=redirect")])
+                            .into_response();
+                    }
+                    Some("offset") => range = format!("0-{start}"),
+                    Some("origin") => location = "https://other.invalid/upload".into(),
+                    _ => {}
+                }
+                (S::ACCEPTED, [(LOCATION, location), (RANGE, range)]).into_response()
+            }
             (M::PUT, Some(("blobs", _))) => {
+                s.commits += 1;
                 let q = uri.query().unwrap_or_default();
+                let body = if s.pending.is_empty() {
+                    body.to_vec()
+                } else {
+                    assert!(body.is_empty());
+                    assert_eq!(h[CONTENT_LENGTH], "0");
+                    assert!(q.starts_with(&format!("state={}&digest=", s.pending.len())));
+                    std::mem::take(&mut s.pending)
+                };
                 let d = q
                     .split('&')
                     .find_map(|kv| kv.strip_prefix("digest="))
@@ -1047,7 +1156,7 @@ mod tests {
                 if actual.to_string() != d {
                     return S::BAD_REQUEST.into_response();
                 }
-                s.blobs.insert(d, body.to_vec());
+                s.blobs.insert(d, body);
                 with_digest(S::CREATED, &actual)
             }
             (M::PUT, Some(("manifests", tag))) => {
@@ -1207,6 +1316,79 @@ mod tests {
             assert_eq!(Digest::of(&s.manifests["v1"]), md);
             assert_eq!(p.digest, md.to_string());
             assert_eq!(s.blobs.len(), 2);
+        }
+    }
+
+    #[test]
+    fn chunks_end_on_a_complete_or_shorter_part() {
+        for size in [2 * MAX_CHUNK, 2 * MAX_CHUNK + 1, 3 * MAX_CHUNK - 1] {
+            let chunk = chunk_size(size);
+            let last = (size - 1) % chunk + 1;
+            assert!((5 * 1024 * 1024..=MAX_CHUNK).contains(&chunk));
+            assert!((2..=chunk).contains(&last));
+            assert_eq!(size.div_ceil(chunk), size.div_ceil(MAX_CHUNK));
+        }
+    }
+
+    #[tokio::test]
+    async fn large_layer_tracks_each_location_and_commits_the_complete_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Shared::default();
+        let host = registry(store.clone()).await;
+        let mut layer = vec![0; 105 * 1024 * 1024 + 1];
+        for (i, block) in layer.chunks_mut(1024 * 1024).enumerate() {
+            block.fill(i as u8);
+        }
+        let (_, digest) = layout_with_content(
+            dir.path(),
+            false,
+            "application/vnd.oci.image.layer.v1.tar",
+            br#"{"architecture":"amd64","os":"linux"}"#,
+            &layer,
+        );
+        let size = layer.len();
+        drop(layer);
+        push_as(&args(dir.path(), &host), "acct", Some(&creds(&host)), None)
+            .await
+            .unwrap();
+        let s = store.lock().unwrap();
+        let part = size.div_ceil(4);
+        assert_eq!(s.parts, [part, part, part, size - 3 * part]);
+        assert_eq!(s.blobs[&digest.to_string()].len(), size);
+        assert_eq!(s.commits, 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_patch_answers_stop_before_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = MAX_CHUNK as usize + 1;
+        let file = upload_file(dir.path(), size).await;
+        drop(file);
+        let blob: Descriptor =
+            serde_json::from_value(desc("layer", &Digest::of(&[]), size)).unwrap();
+        for (failure, expected) in [
+            ("status", "416"),
+            ("redirect", "307"),
+            ("offset", "acknowledge"),
+            ("origin", "outside the registry"),
+        ] {
+            let store = Shared::default();
+            store.lock().unwrap().reject_part = Some(failure);
+            let host = registry(store.clone()).await;
+            let dest = Reference::parse(&format!("{host}/acct/app:v1")).unwrap();
+            let resolver = resolver();
+            let auth = creds(&host);
+            let session = Session::connect(&resolver, &dest, true, Some(&auth))
+                .await
+                .unwrap();
+            let err = session
+                .upload_blob(&dir.path().join("blob"), &blob)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
+            let s = store.lock().unwrap();
+            assert_eq!(s.parts.len(), 1);
+            assert_eq!(s.commits, 0);
         }
     }
 
@@ -1491,11 +1673,17 @@ mod tests {
     async fn the_registry_token_goes_only_to_its_registry() {
         let app = axum::Router::new().route(
             "/v1/registry/token",
-            axum::routing::post(|| async {
-                axum::Json(serde_json::json!({
-                    "registry": "registry.ontriton.io", "username": "acct", "token": "jwt-1",
-                }))
-            }),
+            axum::routing::post(
+                |axum::Json(request): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(
+                        request,
+                        serde_json::json!({"scope": "push", "ttl_seconds": 43200})
+                    );
+                    axum::Json(serde_json::json!({
+                        "registry": "registry.ontriton.io", "username": "acct", "token": "jwt-1",
+                    }))
+                },
+            ),
         );
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
