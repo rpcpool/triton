@@ -1,0 +1,36 @@
+token: leave the agent policy out of the init-data claims
+
+Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b).
+
+The token carries the parsed init-data, with the agent policy or its
+`policy_data`. The policy holds the command and the environment of each
+container, so the token grows with them. A guest sends the token in a request
+header, and the KBS takes a request head below 128 KiB.
+
+`verifier_claims` drops `policy.rego` and `agent_policy_claims`. The AS policy
+still reads them. The digest of the whole init-data stays in the attester
+claims, and the verifier checks it against HOST_DATA.
+
+diff --git a/attestation-service/src/ear_token/claims.rs b/attestation-service/src/ear_token/claims.rs
+index 2b9d92a..e93f17b 100644
+--- a/attestation-service/src/ear_token/claims.rs
++++ b/attestation-service/src/ear_token/claims.rs
+@@ -194,9 +194,17 @@ impl TransformedClaims {
+     }
+ 
+     /// Verifier-authority claims for `appraisal.verifier_claims`.
++    ///
++    /// The agent policy stays out. It can be larger than a request header may be, and the
++    /// `init_data` digest in the attester claims covers it.
+     pub fn verifier_claims(&self) -> VerifierClaims {
++        let mut init_data = self.init_data_claims.clone();
++        if let Some(Value::Object(claims)) = &mut init_data {
++            claims.remove("policy.rego");
++            claims.remove("agent_policy_claims");
++        }
+         VerifierClaims {
+-            init_data: self.init_data_claims.clone(),
++            init_data,
+             runtime_data: self.runtime_data_claims.clone(),
+         }
+     }

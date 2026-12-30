@@ -836,7 +836,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
             )));
         }
     }
-    // Real tokens hold the policy data of the Machine, so each hop must take a long header.
+    // Each hop takes a token up to the head limit of Trustee.
     for size in [20_000, MAX_TOKEN] {
         let mut claims = ear(owner)?;
         let verified = &mut claims["submods"]["cpu0"]["ear_verifier_claims"];
@@ -876,6 +876,37 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
         )));
     }
     console!("triton-kbs-keyd: test: a stored secret of {cap} bytes reached its owner whole");
+    guest_write(client, owner, &guest, &bearer).await
+}
+
+/// An attested guest stores a secret as `triton secret put --attested` does, and reads it back.
+/// Trustee asks the writer for the key, in an image without system CA certificates.
+async fn guest_write(client: &Client, owner: &str, guest: &Guest, bearer: &str) -> Result<()> {
+    let grant = format!("/kbs/v0/resource/triton-guest/{owner}/from-guest");
+    let granted = client
+        .tls("GET", &grant, &[("authorization", bearer)], "")
+        .await?;
+    if granted.status != 200 {
+        return Err(failed("guest write key", &granted));
+    }
+    let key = String::from_utf8(guest.open(&granted.body)?)
+        .map_err(|_| Error::Supervise("test probe: the guest write key is not text".into()))?;
+    let proof = writer_testing::guest_proof(&key, PROBE_VALUE.as_bytes());
+    let path = format!("/triton/v1/resource/{owner}/secret/from-guest");
+    let put = client
+        .tls("PUT", &path, &[("authorization", &proof)], PROBE_VALUE)
+        .await?;
+    if put.status != 204 {
+        return Err(failed("guest write", &put));
+    }
+    let stored = format!("/kbs/v0/resource/{owner}/secret/from-guest");
+    let read = client
+        .tls("GET", &stored, &[("authorization", bearer)], "")
+        .await?;
+    if read.status != 200 || guest.open(&read.body)? != PROBE_VALUE.as_bytes() {
+        return Err(failed("the secret that the guest wrote", &read));
+    }
+    console!("triton-kbs-keyd: test: an attested guest stored a secret and read it back");
     Ok(())
 }
 

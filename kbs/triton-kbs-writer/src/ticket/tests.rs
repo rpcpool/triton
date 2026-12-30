@@ -554,9 +554,9 @@ fn times_are_checked_against_the_vm_clock() {
     assert!(k.verify(&t, IAT + 300 + LEEWAY - 1).is_ok());
     assert_eq!(k.verify(&t, IAT + 300 + LEEWAY), Err(TicketError::Expired));
     assert_eq!(k.verify(&t, IAT + 86_400), Err(TicketError::Expired));
-    assert!(k.verify(&t, IAT - LEEWAY).is_ok());
+    assert!(k.verify(&t, IAT - CLOCK_LAG).is_ok());
     assert_eq!(
-        k.verify(&t, IAT - LEEWAY - 1),
+        k.verify(&t, IAT - CLOCK_LAG - 1),
         Err(TicketError::NotYetValid)
     );
 }

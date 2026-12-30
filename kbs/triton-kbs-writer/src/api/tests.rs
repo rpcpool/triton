@@ -1253,8 +1253,6 @@ fn admin_tokens_verify_with_the_admin_key() {
 
 #[tokio::test]
 async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
     let h = harness().await;
     let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
     assert_eq!(
@@ -1268,13 +1266,7 @@ async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
     let key = issued.body;
     assert_eq!(key.len(), 64);
     let value = b"\0\xff\n";
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
-    mac.update(value);
-    let auth = format!(
-        "Triton-Guest {}.{}",
-        &key[..16],
-        hex::encode(mac.finalize().into_bytes())
-    );
+    let auth = testing::guest_proof(&key, value);
     let p = path(TEST_OWNER, "secret", "db");
     for target in [
         path(OTHER_OWNER, "secret", "db"),
@@ -1410,15 +1402,11 @@ async fn the_usage_follows_each_change_of_its_account() {
 /// A guest stores under the name of its owner, so its values count for that account.
 #[tokio::test]
 async fn a_guest_write_counts_for_its_owner() {
-    use hmac::Mac as _;
     let h = harness().await;
     let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
     let key = call(h.internal, "POST", "/internal/guest", None, &body).await;
     assert_eq!(key.status, 200);
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.body.as_bytes()).unwrap();
-    mac.update(b"from the guest");
-    let tag = hex::encode(mac.finalize().into_bytes());
-    let proof = format!("Triton-Guest {}.{tag}", &key.body[..16]);
+    let proof = testing::guest_proof(&key.body, b"from the guest");
     let p = path(TEST_OWNER, "secret", "db");
     let put = call(h.writer, "PUT", &p, Some(&proof), b"from the guest").await;
     assert_eq!(put.status, 204);
