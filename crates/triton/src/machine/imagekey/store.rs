@@ -1055,4 +1055,20 @@ pub(super) mod tests {
             "{e}"
         );
     }
+
+    /// Needs an unlocked login keychain, which CI has.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_keychain_keeps_a_key() {
+        let (store, tag) = (KeyringStore::os(), format!("test-{}", std::process::id()));
+        assert!(store.get(A, &tag).unwrap().is_none());
+        let kek = kek(7);
+        store.put(A, &tag, &kek, None).unwrap();
+        let back = store.get(A, &tag);
+        store
+            .call(A, &tag, None, |e| e.delete_credential())
+            .unwrap();
+        assert_eq!(back.unwrap().unwrap().as_bytes(), kek.as_bytes());
+        assert!(store.get(A, &tag).unwrap().is_none());
+    }
 }
