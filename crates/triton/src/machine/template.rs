@@ -354,6 +354,73 @@ pub(crate) mod tests {
         served_with(|_| {})
     }
 
+    pub fn scratch_pod(size: u32, edit: impl FnOnce(&mut Value)) -> anyhow::Result<String> {
+        let served = served_with(|pod| {
+            pod["metadata"]["annotations"]["io.containerd.cri.runtime-handler"] =
+                json!("kata-qemu-snp");
+            let spec = &mut pod["spec"];
+            spec["runtimeClassName"] = json!("kata-qemu-snp");
+            spec["nodeSelector"] = json!({"machine-scratch":"true"});
+            spec["volumes"] =
+                json!([{"name":"scratch","emptyDir":{"sizeLimit":format!("{size}Gi")}}]);
+            let container = &mut spec["containers"][0];
+            container["volumeMounts"] = json!([{"name":"scratch","mountPath":"/scratch"}]);
+            for part in ["requests", "limits"] {
+                container["resources"][part]["ephemeral-storage"] =
+                    json!(format!("{}Gi", size + 1));
+            }
+            edit(spec);
+        });
+        Template::new(&served)?.fill(&Values {
+            scratch_gib: size,
+            ..values()
+        })
+    }
+
+    #[test]
+    fn scratch_size_must_be_in_range() {
+        for size in [1, 16] {
+            scratch_pod(size, |_| {}).unwrap();
+        }
+        assert!(scratch_pod(17, |_| {}).is_err());
+        let unexpected = served_with(|pod| {
+            pod["spec"]["volumes"] = json!([{"name":"extra","emptyDir":{}}]);
+        });
+        assert!(Template::new(&unexpected).unwrap().fill(&values()).is_err());
+    }
+
+    #[test]
+    fn scratch_requires_one_disk_at_the_requested_path_and_size() {
+        scratch_pod(8, |_| {}).unwrap();
+        let invalid: &[fn(&mut Value)] = &[
+            |s| {
+                s["containers"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("volumeMounts");
+            },
+            |s| s["containers"][0]["volumeMounts"][0]["mountPath"] = json!("/tmp"),
+            |s| {
+                s["volumes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":"extra","emptyDir":{}}))
+            },
+            |s| s["volumes"][0]["emptyDir"]["sizeLimit"] = json!("7Gi"),
+            |s| s["volumes"][0]["emptyDir"]["medium"] = json!("Memory"),
+            |s| s["nodeSelector"]["machine-scratch"] = json!("false"),
+        ];
+        for (i, edit) in invalid.iter().enumerate() {
+            assert!(scratch_pod(8, edit).is_err(), "accepted mutation {i}");
+        }
+        for part in ["requests", "limits"] {
+            let result = scratch_pod(8, |s| {
+                s["containers"][0]["resources"][part]["ephemeral-storage"] = json!("8Gi");
+            });
+            assert!(result.is_err(), "accepted wrong {part} budget");
+        }
+    }
+
     pub fn served_reformatted() -> PodTemplate {
         let mut served = served();
         let fields: Map<String, Value> = serde_json::from_str(&served.template).unwrap();
