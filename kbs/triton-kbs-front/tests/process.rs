@@ -93,6 +93,15 @@ async fn get(port: u16, ca: &[u8], path: &str) -> std::io::Result<(Vec<u8>, u16,
     let text = String::from_utf8_lossy(&raw).into_owned();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
     let status = head.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+    if path.starts_with(evidence::PATH) && status == Some(200) {
+        let policies: Vec<_> = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("triton-resource-policy"))
+            .map(|(_, value)| value.trim())
+            .collect();
+        assert_eq!(policies, ["listed-v1"]);
+    }
     Ok((leaf, status.unwrap_or(0), body.to_owned()))
 }
 

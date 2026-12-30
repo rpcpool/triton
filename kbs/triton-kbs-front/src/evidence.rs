@@ -81,12 +81,13 @@ async fn evidence(State(state): State<Arc<EvidenceState>>, RawQuery(query): RawQ
         Ok(Ok(evidence)) => evidence,
         _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    Json(EvidenceResponse {
+    let answer = Json(EvidenceResponse {
         report: STANDARD.encode(&evidence.report),
         vcek_pem: evidence.vcek_pem,
         binding: state.binding_json.clone(),
-    })
-    .into_response()
+    });
+    // The attested front advertises the resource policy built into the same VM.
+    ([("triton-resource-policy", "listed-v1")], answer).into_response()
 }
 
 #[cfg(test)]

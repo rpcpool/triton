@@ -70,7 +70,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let mut kbs = args.kbs.resolve().await?;
+    let mut kbs = args.kbs.resolve(kbs::Purpose::RebuildPolicy).await?;
     let m = client.get(&args.id).await?;
     let encoded = m
         .init_data

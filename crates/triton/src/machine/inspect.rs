@@ -270,7 +270,10 @@ pub async fn image_keys(
     .await
     .context("read the image keys from the image manifest")?;
     let layers = report.manifest.into_iter().flat_map(|m| m.layers);
-    let keys = layers.flat_map(|l| l.kbs_keys).filter(|k| k.owner == owner);
+    let keys = layers
+        .filter(|layer| layer.encrypted)
+        .flat_map(|layer| layer.kbs_keys)
+        .filter(|key| key.owner == owner);
     Ok(keys.map(|k| k.resource_name).collect())
 }
 
@@ -735,9 +738,13 @@ mod tests {
         let other = "87654321-1234-1234-1234-123456789abc";
         let sealed = manifest(&[LAYER_TAR_ENCRYPTED, LAYER_TAR_ENCRYPTED]);
         let clear = manifest(&[CLEAR]);
+        let mut stale: Value =
+            serde_json::from_slice(&manifest(&[LAYER_TAR_GZIP_ENCRYPTED])).unwrap();
+        stale["layers"][0]["mediaType"] = json!(CLEAR);
         let entries = [
             ("v1".into(), index(&sealed, "amd64")),
             ("clear".into(), clear),
+            ("stale".into(), serde_json::to_vec(&stale).unwrap()),
         ];
         let sealed = [(Digest::of(&sealed).to_string(), sealed)];
         let (host, _) = serve(entries.into_iter().chain(sealed).collect(), true).await;
@@ -746,6 +753,7 @@ mod tests {
             ("v1", owner, &["demo.aabb112233445566"; 2][..]),
             ("v1", other, &[]),
             ("clear", owner, &[]),
+            ("stale", owner, &[]),
         ] {
             let image = format!("{host}/acct/app:{tag}");
             let keys = image_keys(&resolver, &image, owner, None).await.unwrap();
