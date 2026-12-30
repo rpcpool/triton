@@ -8,6 +8,8 @@ use crate::trustee::{GUEST_CHIPS, GUEST_MEASUREMENTS, RESOURCE_POLICY};
 
 const OWNER: &str = "0b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
 
+const RESOURCES: &str = "registry/auth,secret/db,image-key/default";
+
 fn chip(generation: &str) -> String {
     let chips: Value = serde_json::from_str(GUEST_CHIPS).unwrap();
     chips[generation][0].as_str().unwrap().to_owned()
@@ -59,7 +61,7 @@ fn claims(generation: &str, product: Product) -> Value {
                     }
                 },
                 "ear_verifier_claims": {
-                    "init_data": {"triton.owner": OWNER, "policy.rego": "package agent_policy"},
+                    "init_data": {"triton.owner": OWNER, "triton.resources": RESOURCES, "policy.rego": "package agent_policy"},
                     "runtime_data": {"tee-pubkey": {"kty": "EC", "crv": "P-256", "alg": "ECDH-ES", "x": "x", "y": "y"}}
                 }
             }
@@ -73,6 +75,17 @@ fn genoa() -> Value {
 
 fn snp(c: &mut Value) -> &mut Value {
     &mut c["submods"]["cpu0"]["ear_attester_claims"]["claims"]
+}
+
+/// Claims whose init-data lists `resources`. Null leaves the list out.
+fn listing(resources: Value) -> Value {
+    let mut c = genoa();
+    let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+    match resources.is_null() {
+        true => drop(init.as_object_mut().unwrap().remove("triton.resources")),
+        false => init["triton.resources"] = resources,
+    }
+    c
 }
 
 /// Evaluates `data.policy.allow` as Trustee's KBS does: request data as `data`, claims as `input`.
@@ -99,27 +112,81 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
     for (generation, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
         let c = claims(generation, product);
         assert!(allow(&c, &[OWNER, "registry", "auth"]), "{generation}");
-        assert!(
-            allow(&c, &[OWNER, "secret", "db.password-2_x"]),
-            "{generation}"
-        );
-        assert!(
-            allow(&c, &[OWNER, "secret", &"a".repeat(63)]),
-            "{generation}"
-        );
+        assert!(allow(&c, &[OWNER, "secret", "db"]), "{generation}");
         assert!(allow(&c, &[OWNER, "image-key", "default"]), "{generation}");
-        assert!(allow(&c, &[OWNER, "image-key", "v2"]), "{generation}");
-        // Any type of the name grammar is released to its owner, with a client's key name too.
-        let key = "default.aaaaaaaaaaaaaaaa";
-        assert!(allow(&c, &[OWNER, "image-key", key]), "{generation}");
-        assert!(allow(&c, &[OWNER, "any-type.0_x", "0"]), "{generation}");
-        assert!(allow(&c, &[OWNER, &"a".repeat(63), "k"]), "{generation}");
+    }
+    // Any type and name of the grammar, with a client's key name too.
+    let long = "a".repeat(63);
+    for (kind, tag) in [
+        ("secret", "db.password-2_x"),
+        ("secret", long.as_str()),
+        ("image-key", "default.aaaaaaaaaaaaaaaa"),
+        ("any-type.0_x", "0"),
+        (long.as_str(), "k"),
+    ] {
+        let c = listing(json!(format!("{kind}/{tag}")));
+        assert!(allow(&c, &[OWNER, kind, tag]), "{kind}/{tag}");
     }
     let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
     for launch in m.as_object().unwrap().values() {
         let mut c = genoa();
         snp(&mut c)["measurement"] = launch.clone();
         assert!(allow(&c, &[OWNER, "registry", "auth"]));
+    }
+}
+
+#[test]
+fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
+    let c = listing(json!(
+        "image-key/default.aabb112233445566,secret/api,secret/db"
+    ));
+    for path in [
+        &[OWNER, "secret", "db"][..],
+        &[OWNER, "secret", "api"],
+        &[OWNER, "image-key", "default.aabb112233445566"],
+        &["triton-guest", OWNER, "db"],
+        &["triton-op", OWNER, "registry-auth"],
+    ] {
+        assert!(allow(&c, path), "{path:?}");
+    }
+    let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
+    for path in [
+        &[OWNER, "secret", "other"][..],
+        &[OWNER, "secret", "d"],
+        &[OWNER, "secret", "db2"],
+        &[OWNER, "image-key", "default"],
+        &[OWNER, "image-key", "db"],
+        &[OWNER, "secret", "default.aabb112233445566"],
+        &[OWNER, "registry", "auth"],
+        &[other, "secret", "db"],
+        &["triton-guest", OWNER, "other"],
+        &["triton-guest", OWNER, "default.aabb112233445566"],
+        &["triton-guest", other, "db"],
+    ] {
+        assert!(!allow(&c, path), "{path:?}");
+    }
+    // Without a list, or with one of another form, the guest gets only the registry credential.
+    for bad in [
+        json!(null),
+        json!(""),
+        json!("*"),
+        json!("db"),
+        json!("secret"),
+        json!("secret/*"),
+        json!("secret/db "),
+        json!("secret/db;secret/api"),
+        json!("Secret/db"),
+        json!(format!("{OWNER}/secret/db")),
+        json!(["secret/db"]),
+        json!({"secret/db": true}),
+        json!({"secret": ["db"]}),
+        json!(true),
+        json!(1),
+    ] {
+        let c = listing(bad.clone());
+        assert!(!allow(&c, &[OWNER, "secret", "db"]), "{bad}");
+        assert!(!allow(&c, &["triton-guest", OWNER, "db"]), "{bad}");
+        assert!(allow(&c, &["triton-op", OWNER, "registry-auth"]), "{bad}");
     }
 }
 
@@ -133,7 +200,9 @@ fn the_policy_accepts_the_claims_of_a_real_token() {
         .decode(payload)
         .unwrap();
     let mut c: Value = serde_json::from_slice(&raw).unwrap();
-    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = json!(OWNER);
+    let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+    init["triton.owner"] = json!(OWNER);
+    init["triton.resources"] = json!(RESOURCES);
     let good = genoa();
     for claim in ["chip_id", "measurement"] {
         snp(&mut c)[claim] = snp(&mut good.clone())[claim].clone();
@@ -265,7 +334,8 @@ fn missing_or_bad_init_data_is_denied() {
         .remove("init_data");
     assert!(!allow(&c, &path));
     let mut c = genoa();
-    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"] = json!({"policy.rego": "x"});
+    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"] =
+        json!({"triton.resources": RESOURCES, "policy.rego": "x"});
     assert!(!allow(&c, &path));
     for bad in [
         json!(OWNER.to_uppercase()),
@@ -441,7 +511,6 @@ fn an_unknown_measurement_is_denied() {
 
 #[test]
 fn bad_paths_are_denied() {
-    let c = genoa();
     let long = "a".repeat(64);
     for path in [
         &[OWNER, "Image-key", "k1"][..],
@@ -466,8 +535,11 @@ fn bad_paths_are_denied() {
         &[OWNER],
         &[],
     ] {
+        // A list with the name does not make it valid.
+        let c = listing(json!(path.get(1..).unwrap_or_default().join("/")));
         assert!(!allow(&c, path), "{path:?}");
     }
+    let c = genoa();
     assert!(!allow_path(&c, "other", &[OWNER, "registry", "auth"]));
     let mut c = genoa();
     c["submods"]["cpu0"]["ear_attester_claims"]["tee"] = json!("sample");
@@ -485,11 +557,13 @@ fn empty_claims_are_denied() {
 
 #[test]
 fn attested_guest_can_request_write_keys_for_its_own_secret_names() {
-    let c = genoa();
+    let listed = |name: &str| listing(json!(format!("secret/{name}")));
     for name in ["db", "a.b_c-2", &"a".repeat(63)] {
-        assert!(allow(&c, &["triton-guest", OWNER, name]));
+        assert!(allow(&listed(name), &["triton-guest", OWNER, name]));
     }
+    let c = genoa();
     for name in ["", "Bad", ".hidden", "a/b", &"a".repeat(64)] {
+        let c = listed(name);
         assert!(!allow(&c, &["triton-guest", OWNER, name]));
     }
     assert!(!allow(

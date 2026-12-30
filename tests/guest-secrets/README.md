@@ -1,6 +1,6 @@
 # Guest secret smoke test
 
-Writes and reads a random secret from the host and from an attested guest, then removes it. Use a disposable account.
+Writes and reads the secret `smoke-test` from the host and from an attested guest, then removes it. Use a disposable account, and create the guest with `--secret smoke-test`.
 
 ```bash
 GUEST_RUNNER=<program> tests/guest-secrets/run.sh --run <series> <account ID>

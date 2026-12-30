@@ -738,6 +738,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let owner = writer_testing::TEST_OWNER;
     let stored = format!("/kbs/v0/resource/{owner}/secret/probe");
     let missing = format!("/kbs/v0/resource/{owner}/secret/absent");
+    let unlisted = format!("/kbs/v0/resource/{owner}/secret/unlisted");
     let trusted = token::certificate(keys)?;
     let forged_key = crate::ratls::random_key()?;
     let forged = token::self_signed(&forged_key)?;
@@ -760,6 +761,14 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
             owner,
             &missing,
             404,
+        ),
+        (
+            "its owner, a name outside its list",
+            &keys.token,
+            &trusted,
+            owner,
+            &unlisted,
+            403,
         ),
         (
             "a foreign signer",
@@ -979,7 +988,10 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
                 "cpuid_fam_id": 0x19,
                 "cpuid_mod_id": 0x11,
             }},
-            "ear_verifier_claims": {"init_data": {"triton.owner": owner}},
+            "ear_verifier_claims": {"init_data": {
+                "triton.owner": owner,
+                "triton.resources": "secret/probe,secret/absent,secret/full,secret/from-guest",
+            }},
         }},
     }))
 }
