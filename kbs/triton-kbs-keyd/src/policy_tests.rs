@@ -138,12 +138,12 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
 #[test]
 fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
     let c = listing(json!(
-        "image-key/default.aabb112233445566,secret/api,secret/db"
+        "image-key/default.aaaaaaaaaaaaaaaa,secret/api,secret/db"
     ));
     for path in [
         &[OWNER, "secret", "db"][..],
         &[OWNER, "secret", "api"],
-        &[OWNER, "image-key", "default.aabb112233445566"],
+        &[OWNER, "image-key", "default.aaaaaaaaaaaaaaaa"],
         &["triton-guest", OWNER, "db"],
         &["triton-op", OWNER, "registry-auth"],
     ] {
@@ -156,11 +156,11 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
         &[OWNER, "secret", "db2"],
         &[OWNER, "image-key", "default"],
         &[OWNER, "image-key", "db"],
-        &[OWNER, "secret", "default.aabb112233445566"],
+        &[OWNER, "secret", "default.aaaaaaaaaaaaaaaa"],
         &[OWNER, "registry", "auth"],
         &[other, "secret", "db"],
         &["triton-guest", OWNER, "other"],
-        &["triton-guest", OWNER, "default.aabb112233445566"],
+        &["triton-guest", OWNER, "default.aaaaaaaaaaaaaaaa"],
         &["triton-guest", other, "db"],
     ] {
         assert!(!allow(&c, path), "{path:?}");
