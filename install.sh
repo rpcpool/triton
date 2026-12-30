@@ -15,9 +15,8 @@ download() {
 # Digests from https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign_checksums.txt
 bootstrap_cosign() {
     case "$platform" in
-        linux-amd64)  expected=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe ;;
-        linux-arm64)  expected=c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977 ;;
-        darwin-amd64) expected=95e7b4de8ede9874d7e3550e80ba792341490fa6ad33b8dd704dec9fa86943b6 ;;
+        linux-amd64) expected=51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe ;;
+        linux-arm64) expected=c84ae4e7cf6e53144927a255cc74f160d737d916332d2e78eec681ec33b90977 ;;
         darwin-arm64) expected=b631fe3891235e5359c0564b789b958862b36cb16ef476954caac7e57c150522 ;;
         *) fail "Unsupported Cosign platform" ;;
     esac
@@ -33,12 +32,20 @@ bootstrap_cosign() {
 }
 
 install_triton() {
+    machine=$(uname -m)
     case $(uname -s) in
         Linux) os=linux ;;
-        Darwin) os=darwin ;;
+        Darwin)
+            os=darwin
+            # A shell under Rosetta reports x86_64 on Apple silicon.
+            if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then machine=arm64; fi
+            [ "$machine" = arm64 ] || fail "Triton requires a Mac with Apple silicon"
+            macos=$(sw_vers -productVersion)
+            [ "${macos%%.*}" -ge 15 ] || fail "Triton requires macOS 15 or later"
+            ;;
         *) fail "Triton requires Linux or macOS" ;;
     esac
-    case $(uname -m) in
+    case $machine in
         x86_64|amd64) arch=amd64 ;;
         aarch64|arm64) arch=arm64 ;;
         *) fail "Triton requires x86-64 or ARM64" ;;

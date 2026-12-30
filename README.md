@@ -4,7 +4,7 @@ The Triton Machines client and the confidential key broker (KBS). Triton Machine
 
 ## Install the CLI
 
-On Linux (glibc 2.28 or later) or macOS 11 or later, run this command on x86-64 or ARM64.
+Run this command on Linux (x86-64 or ARM64, glibc 2.28 or later) or macOS 15 or later on Apple silicon.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/rpcpool/triton/main/install.sh | sh

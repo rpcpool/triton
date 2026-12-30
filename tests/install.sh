@@ -18,6 +18,16 @@ case "$1" in
 esac
 SH
 
+cat > "$root/bin/sysctl" <<'SH'
+#!/bin/sh
+[ "$*" = '-n hw.optional.arm64' ] && [ -n "${SILICON:-}" ] && echo "$SILICON"
+SH
+
+cat > "$root/bin/sw_vers" <<'SH'
+#!/bin/sh
+[ "$*" = -productVersion ] && echo "${MACOS:-15.0}"
+SH
+
 cat > "$root/bin/curl" <<'SH'
 #!/bin/sh
 set -eu
@@ -69,7 +79,7 @@ run_installer() {
     sh < install.sh > "$root/out" 2>&1
 }
 
-for spec in Linux:x86_64:linux-amd64 Linux:aarch64:linux-arm64 Darwin:x86_64:darwin-amd64 Darwin:arm64:darwin-arm64; do
+for spec in Linux:x86_64:linux-amd64 Linux:aarch64:linux-arm64 Darwin:arm64:darwin-arm64; do
     OS=${spec%%:*}
     rest=${spec#*:}
     CPU=${rest%%:*}
@@ -81,6 +91,10 @@ for spec in Linux:x86_64:linux-amd64 Linux:aarch64:linux-arm64 Darwin:x86_64:dar
     if grep -q 'sigstore/cosign/releases' "$LOG"; then exit 1; fi
 done
 
+# A shell under Rosetta on Apple silicon gets the ARM64 binary.
+CPU=x86_64 SILICON=1 MACOS=26.1 run_installer
+grep -q 'triton-darwin-arm64$' "$LOG"
+
 must_fail() {
     echo previous > "$target"
     if run_installer; then echo 'Unexpected success' >&2; exit 1; fi
@@ -91,7 +105,12 @@ must_fail() {
 TAG=kbs-v1.2.3 must_fail
 TAG=v1.2.3-rc.1 must_fail
 OS=FreeBSD must_fail
-CPU=i686 must_fail
+OS=Linux CPU=i686 must_fail
+CPU=x86_64 must_fail
+grep -q 'Mac with Apple silicon' "$root/out"
+MACOS=14.7.1 must_fail
+grep -q 'macOS 15 or later' "$root/out"
+[ ! -s "$LOG" ]
 FAULT=bundle must_fail
 FAULT=signature must_fail
 if grep -q executed "$LOG"; then exit 1; fi
