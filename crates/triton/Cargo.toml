@@ -67,6 +67,11 @@ env_logger = "0.10"
 # genpolicy of Kata 4.2.0, by the commit of that tag. `src/machine/kata/` holds its data files.
 genpolicy = { git = "https://github.com/kata-containers/kata-containers", rev = "c7351e797efff8bfc6bd73da0eb1909be12e2cfe" }
 
+# cmw, a dependency of ear, builds reqwest with native-tls for its build script. This feature makes
+# that OpenSSL build from source too, as genpolicy does, so no build needs the system's headers.
+[target.'cfg(unix)'.build-dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 axum = { version = "0.8", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
