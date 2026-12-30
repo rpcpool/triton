@@ -49,6 +49,7 @@ pub struct CreateRequest<'a> {
 /// The Pod template of the scheduler, and what goes in the place of each `${NAME}` in it.
 #[derive(Debug, Clone, Deserialize)]
 pub struct PodTemplate {
+    pub ssh_authorized_keys: Option<String>,
     pub template: String,
     pub placeholders: std::collections::BTreeMap<String, String>,
 }
@@ -195,6 +196,34 @@ impl Client {
         Ok(t)
     }
 
+    fn token_header(&self) -> anyhow::Result<reqwest::header::HeaderValue> {
+        let mut value = reqwest::header::HeaderValue::from_str(self.token.expose())
+            .context("token is not a valid header value")?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+
+    pub(super) fn endpoint(&self) -> &str {
+        &self.base
+    }
+
+    pub(super) fn ssh_request(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+        let mut url = reqwest::Url::parse(&format!("{}{}/ssh", self.base, machine_path(id)?))?;
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        url.set_scheme(scheme)
+            .map_err(|_| anyhow::anyhow!("invalid SSH endpoint"))?;
+        let mut request = url.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert(TOKEN_HEADER, self.token_header()?);
+        Ok(request)
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -202,13 +231,10 @@ impl Client {
         body: Option<&impl Serialize>,
     ) -> anyhow::Result<Option<T>> {
         let url = format!("{}{path}", self.base);
-        let mut v = reqwest::header::HeaderValue::from_str(self.token.expose())
-            .context("token is not a valid header value")?;
-        v.set_sensitive(true);
         let mut req = self
             .http
             .request(method.clone(), &url)
-            .header(TOKEN_HEADER, v);
+            .header(TOKEN_HEADER, self.token_header()?);
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -473,7 +499,7 @@ pub(crate) mod mock {
                 get(move || async move {
                     s4.lock().unwrap().push(("pod-template".into(), Value::Null));
                     let served = crate::machine::template::tests::served_reformatted();
-                    Json(json!({"template": served.template, "placeholders": served.placeholders}))
+                    Json(json!({"template": served.template, "placeholders": served.placeholders, "ssh_authorized_keys": served.ssh_authorized_keys}))
                 }),
             )
             .route(

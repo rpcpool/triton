@@ -1,0 +1,34 @@
+#!/bin/bash
+# The Pod proxy sends HTTP headers, then carries SSH on the same socket.
+set -eu
+export LC_ALL=C
+shopt -s nocasematch
+reject() {
+    printf 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n'
+    exit 1
+}
+
+# Bound the time and size of the upgrade without timing out the SSH session.
+SECONDS=0
+remaining=16384
+read_header() {
+    local wait=$((10 - SECONDS))
+    (( wait > 0 && remaining > 0 )) || reject
+    IFS= read -r -n "$remaining" -t "$wait" line || reject
+    remaining=$((remaining - ${#line} - 1))
+    [[ $remaining -ge 0 && $line == *$'\r' ]] || reject
+    line=${line%$'\r'}
+}
+
+read_header
+[[ $line =~ ^GET[[:blank:]]/[^[:space:]]*[[:blank:]]HTTP/1\.1$ ]] || reject
+connection=no
+upgrade=no
+while read_header; do
+    [[ -n $line ]] || break
+    if [[ $line =~ ^Connection:[[:blank:]]*Upgrade[[:blank:]]*$ ]]; then connection=yes; fi
+    if [[ $line =~ ^Upgrade:[[:blank:]]*ssh[[:blank:]]*$ ]]; then upgrade=yes; fi
+done
+[[ $connection == yes && $upgrade == yes ]] || reject
+printf 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ssh\r\n\r\n'
+exec /usr/sbin/sshd -i -e

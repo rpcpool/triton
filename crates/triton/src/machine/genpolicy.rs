@@ -134,7 +134,8 @@ impl Tools {
         let written =
             initdata::check(&annotation(&pod)?).context("genpolicy wrote bad init-data")?;
         // The canonical form gives the same bytes, and so the same HOST_DATA, for the same content.
-        let encoded = initdata::encode(&initdata::canonical(&written.toml)?);
+        let pinned = super::ssh::pin(initdata, &written.toml)?;
+        let encoded = initdata::encode(&initdata::canonical(&pinned)?);
         std::fs::write(&pod_path, set_annotation(&pod, &encoded)?)?;
         initdata::check(&encoded)
     }
@@ -322,7 +323,7 @@ pub(crate) mod tests {
         let run = async |auth: Option<&GenpolicyAuth<'_>>| {
             let work = tempfile::tempdir().unwrap();
             // The stand-in exits 1, so the run fails after it recorded its environment.
-            let ran = tools.run_with_env(work.path(), "init", auth, env(&parent));
+            let ran = tools.run_with_env(work.path(), "[data]", auth, env(&parent));
             assert!(ran.await.is_err());
             let read = |name: &str| std::fs::read_to_string(work.path().join(name)).unwrap();
             let seen = (read("seen-dir"), read("seen-config"), read("seen-env"));
@@ -341,7 +342,7 @@ pub(crate) mod tests {
             assert_eq!(read("settings/genpolicy-settings.d/k3s.json"), K3S_SETTINGS);
             assert_eq!(
                 (read("initdata.toml"), read("seen-stdin")),
-                ("init".into(), "none\n".into())
+                ("[data]".into(), "none\n".into())
             );
             (seen, work)
         };

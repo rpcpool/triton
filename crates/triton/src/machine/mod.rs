@@ -16,11 +16,13 @@ mod imagekey;
 pub mod initdata;
 pub(crate) mod inspect;
 mod kbs;
+mod login;
 mod names;
 mod policy;
 mod push;
 pub(crate) mod registry;
 mod render;
+mod ssh;
 pub mod store;
 mod template;
 mod verify;
@@ -57,6 +59,8 @@ pub enum Command {
     ///
     /// `triton machine create --accept-pod <hash>` takes the SHA-384 that this prints.
     Plan(create::Input),
+    /// Open an SSH session to a machine with the local OpenSSH client.
+    Ssh(login::Args),
     /// List your machines.
     List,
     /// Show one machine.
@@ -117,7 +121,7 @@ pub fn client(opts: &Opts) -> anyhow::Result<Client> {
     Client::new(&config::api(opts.api.clone(), &file), token)
 }
 
-pub async fn run(args: Args) -> anyhow::Result<()> {
+pub async fn run(args: Args) -> anyhow::Result<std::process::ExitCode> {
     let client = client(&args.opts)?;
     let json = args.opts.json;
     match args.command {
@@ -161,7 +165,8 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
         }
         Command::Get(Id { id }) => show(json, &client.get(&id).await?)?,
-        Command::Start(Id { id }) => show(json, &client.start(&id).await?)?,
+        Command::Ssh(args) => return login::run(&client, args).await,
+        Command::Start(Id { id }) => show(json, &login::start(&client, &id).await?)?,
         Command::Stop(Id { id }) => show(json, &client.stop(&id).await?)?,
         Command::Image(ImageCommand::Push(a)) => {
             let p = push::run(a, &client).await?;
@@ -218,7 +223,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
 fn show(json: bool, m: &Machine) -> anyhow::Result<()> {
