@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+umask 077
+cd /etc/ssh
+/usr/local/bin/seed-keys
+unset TRITON_SSH_AUTHORIZED_KEYS
+install -d -m 0755 /run/sshd
+for type in mldsa44-ed25519 ed25519; do
+    key=/run/ssh-host-$type
+    rm -f "$key" "$key.pub"
+    ssh-keygen -q -t "$type" -N '' -f "$key"
+done
+/usr/sbin/sshd -t
+exec socat TCP4-LISTEN:2222,reuseaddr,fork,max-children=8 EXEC:/usr/local/bin/upgrade,nofork

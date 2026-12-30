@@ -26,7 +26,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            evidence_burst: 32,
+            evidence_burst: 64,
             evidence_per_second: 8,
         }
     }

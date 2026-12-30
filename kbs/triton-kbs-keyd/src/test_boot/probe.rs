@@ -415,8 +415,10 @@ async fn probe(
         .ok_or_else(|| Error::Supervise("test probe: kbs auth set no cookie".into()))?
         .to_owned();
 
+    // The body of a real Machine holds its init-data, so a long one must reach Trustee.
+    let long = format!("{{}}{}", " ".repeat(500_000));
     let attest = client
-        .tls("POST", "/kbs/v0/attest", &[("cookie", &cookie)], "{}")
+        .tls("POST", "/kbs/v0/attest", &[("cookie", &cookie)], &long)
         .await?;
     if attest.status != 401 {
         return Err(failed("kbs attest without evidence", &attest));
@@ -834,6 +836,30 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
             )));
         }
     }
+    // Real tokens hold the policy data of the Machine, so each hop must take a long header.
+    for size in [20_000, MAX_TOKEN] {
+        let mut claims = ear(owner)?;
+        let verified = &mut claims["submods"]["cpu0"]["ear_verifier_claims"];
+        verified["runtime_data"] = runtime_data.clone();
+        let bare = mint(&keys.token, &trusted, &claims, "ES384")?.len();
+        let policy = "x".repeat(size.saturating_sub(bare) * 3 / 4);
+        claims["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["agent_policy_claims"] =
+            policy.into();
+        let bearer = format!("Bearer {}", mint(&keys.token, &trusted, &claims, "ES384")?);
+        let answer = client
+            .tls("GET", &credential, &[("authorization", &bearer)], "")
+            .await?;
+        console!(
+            "triton-kbs-keyd: test: operator registry credential with a token of {size} bytes: {}",
+            answer.status
+        );
+        if answer.status != 200 || guest.open(&answer.body)? != OPERATOR_VALUE.as_bytes() {
+            return Err(Error::Supervise(format!(
+                "test probe: a token of {size} bytes: status {}",
+                answer.status
+            )));
+        }
+    }
     // A value of the largest size comes out whole: the JWE holds every byte of it.
     let mut claims = ear(owner)?;
     claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = runtime_data.clone();
@@ -852,6 +878,9 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     console!("triton-kbs-keyd: test: a stored secret of {cap} bytes reached its owner whole");
     Ok(())
 }
+
+/// About the largest token that Trustee's HTTP server takes. Its limit is 128 KiB for the head.
+const MAX_TOKEN: usize = 130_000;
 
 /// EAR claims as Trustee v0.23.0's AS issues them, for a listed chip at its floor.
 fn ear(owner: &str) -> Result<serde_json::Value> {

@@ -580,6 +580,13 @@ fn child(name: &str, args: &[String]) -> i32 {
     {
         fail("RLIMIT_CORE is not 0".into());
     }
+    let mut files = core;
+    // SAFETY: getrlimit writes one rlimit into the live local.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut files) } != 0
+        || files.rlim_cur != confine::MAX_FILES
+    {
+        fail(format!("RLIMIT_NOFILE is {}", files.rlim_cur));
+    }
 
     // The key devices and every dm node: no read and no write.
     let mut devices = confine::key_devices(config::DATA_DEVICE.unwrap_or("/dev/vda"));

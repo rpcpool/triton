@@ -28,7 +28,7 @@ run options:
   --receive            format a blank disk for a handoff in place of genesis. The VM takes the
                        data and the identity of another one, then starts again and serves them.
                        It has no effect on a disk that holds an identity.
-  --memory MIB         guest memory; default 2048
+  --memory MIB         guest memory; default 4096
   --host-port PORT     the host port forwarded to the public listener; default 443
   --bind ADDR          the IPv4 address for --host-port; default all
   --handoff-port PORT  the port on 127.0.0.1 forwarded to the handoff listener; default 444.
@@ -374,7 +374,7 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
                 image: f.required("image")?.into(),
                 role: role(&f)?,
                 series: series(&f)?,
-                memory: f.number("memory", 2048)?,
+                memory: f.number("memory", 4096)?,
                 host_port: f.number("host-port", 443)?,
                 handoff_port: f.number("handoff-port", 444)?,
                 bind: f.bind()?,
@@ -404,7 +404,7 @@ mod tests {
         };
         assert_eq!(r.image, PathBuf::from("/i"));
         assert_eq!(r.role, hold("/d"));
-        assert_eq!((r.memory, r.host_port, r.bind), (2048, 443, None));
+        assert_eq!((r.memory, r.host_port, r.bind), (4096, 443, None));
         assert_eq!(r.handoff_port, 444);
         assert_eq!(r.tcb_interval, Duration::from_secs(300));
         assert_eq!(r.common.product, Some(Product::Milan));

@@ -561,7 +561,7 @@ async fn a_put_after_a_delete_that_landed_and_failed_stores_the_value() {
 /// One more gets 503 and reaches Trustee with nothing. The list has no part in the bound.
 #[tokio::test]
 async fn a_change_over_the_bound_gets_503() {
-    let h = Arc::new(harness().await);
+    let h = Arc::new(harness_with(BTreeMap::new(), std::time::Duration::from_secs(60)).await);
     assert_eq!(h.put("old", b"v").await, 204);
     h.fake().holds = true;
     let auth = bearer(TEST_OWNER);
@@ -612,7 +612,7 @@ async fn a_change_over_the_bound_gets_503() {
     assert_eq!(h.put("over", b"v").await, 204);
     assert_eq!(h.delete("old").await, 204);
     assert_eq!(h.stored().len(), MAX_CHANGES / 2 + 1);
-    assert_eq!(MAX_CHANGES, 64);
+    assert_eq!(MAX_CHANGES, 256);
     h.check_calls();
 }
 

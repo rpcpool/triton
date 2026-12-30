@@ -79,7 +79,10 @@ async fn main() -> ExitCode {
         Command::Shreds(Shreds::Receive(args)) => receive::run(args).await,
         #[cfg(feature = "shreds")]
         Command::Shreds(Shreds::Status(args)) => status::run(args).await,
-        Command::Machine(args) => machine::run(args).await,
+        Command::Machine(args) => match machine::run(args).await {
+            Ok(code) => return code,
+            Err(err) => Err(err),
+        },
         Command::Image(command) => machine::inspect::run(command).await,
         Command::Kbs(command) => kbs::run(command).await,
         Command::Debug(DebugCommand::Kbs(command)) => kbs::debug::run(command).await,

@@ -934,6 +934,10 @@ jobs:
             for line in 'its owner: 200' 'another owner: 403' 'a guest without an owner: 403' 'its owner, another operator name: 403'; do
               grep -Fx "triton-kbs-keyd: test: operator registry credential for $line" console.log
             done
+            # Real tokens hold the policy data of the Machine. Trustee takes heads below 128 KiB.
+            for line in '20000 bytes: 200' '130000 bytes: 200'; do
+              grep -Fx "triton-kbs-keyd: test: operator registry credential with a token of $line" console.log
+            done
             grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=45 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log
             grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=0 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=403$' console.log
             # The second put of the probe secret replaced the first, and the guest decrypts that value.
