@@ -253,6 +253,14 @@ fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
     serde_json::to_string_pretty(&pod).context("serialize the checked pod")
 }
 
+/// `pod` with the machine name as its hostname, which the scheduler sets too. The policy pins it.
+pub fn with_hostname(pod: &str, name: &str) -> anyhow::Result<String> {
+    let mut pod: Value = serde_json::from_str(pod).context("read the filled pod")?;
+    let spec = pod["spec"].as_object_mut().context("the pod has no spec")?;
+    spec.insert("hostname".to_owned(), name.into());
+    serde_json::to_string_pretty(&pod).context("serialize the pod")
+}
+
 /// A random machine ID from the OS secure random source: 16 lowercase hex characters.
 pub fn new_id() -> anyhow::Result<String> {
     let mut b = [0u8; 8];

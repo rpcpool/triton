@@ -134,6 +134,7 @@ async fn pod(
         memory_mb: m.spec.memory_mb,
     };
     let pod = ssh.pod(&served, template.fill(&values)?)?;
+    let pod = template::with_hostname(&pod, &m.name)?;
     Ok((pod, hash))
 }
 
@@ -428,7 +429,7 @@ mod tests {
         let (client, _) = mock::serve_machine("registry.ontriton.io", None).await;
         let machine = super::super::api::Machine {
             id: mock::MACHINE.into(),
-            name: String::new(),
+            name: "web".into(),
             owner: "machine-owner".into(),
             spec: super::super::api::Spec {
                 image: "registry.ontriton.io/team/image@sha256:0123".into(),
@@ -454,6 +455,7 @@ mod tests {
             filled["metadata"]["labels"]["example/owner"],
             "machine-owner"
         );
+        assert_eq!(filled["spec"]["hostname"], "web");
         let container = &filled["spec"]["containers"][0];
         assert_eq!(container["image"], machine.spec.image);
         assert_eq!(container["resources"]["limits"]["cpu"], "7");

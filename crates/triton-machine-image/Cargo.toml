@@ -32,7 +32,7 @@ zeroize = { version = "1", optional = true }
 [target.'cfg(unix)'.dependencies]
 aes-gcm = { version = "0.10", optional = true }
 base64 = { version = "0.22", optional = true }
-# The layer cipher of the Confidential Containers guest, at the revision that Kata Containers 4.2.0 ships.
+# The layer cipher of the Confidential Containers guest.
 ocicrypt-rs = { git = "https://github.com/confidential-containers/guest-components", rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a", default-features = false, features = ["block-cipher-ring"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 

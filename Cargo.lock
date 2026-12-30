@@ -2277,7 +2277,7 @@ dependencies = [
 [[package]]
 name = "genpolicy"
 version = "0.1.0"
-source = "git+https://github.com/kata-containers/kata-containers?rev=c7351e797efff8bfc6bd73da0eb1909be12e2cfe#c7351e797efff8bfc6bd73da0eb1909be12e2cfe"
+source = "git+https://github.com/kata-containers/kata-containers?rev=9320643bebdd1a668e3924dca2763521047f418c#9320643bebdd1a668e3924dca2763521047f418c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3337,7 +3337,7 @@ dependencies = [
 [[package]]
 name = "kata-types"
 version = "0.1.0"
-source = "git+https://github.com/kata-containers/kata-containers?rev=c7351e797efff8bfc6bd73da0eb1909be12e2cfe#c7351e797efff8bfc6bd73da0eb1909be12e2cfe"
+source = "git+https://github.com/kata-containers/kata-containers?rev=9320643bebdd1a668e3924dca2763521047f418c#9320643bebdd1a668e3924dca2763521047f418c"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3491,9 +3491,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libgit2-sys"
@@ -3684,9 +3684,9 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.2.3"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b18443e9c262bfe8fa82f51666e2642c53393f7e5c27b3e1aeab922cff5b9d8"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
  "libc",
  "wasi",
@@ -4890,7 +4890,7 @@ dependencies = [
 [[package]]
 name = "protocols"
 version = "0.1.0"
-source = "git+https://github.com/kata-containers/kata-containers?rev=c7351e797efff8bfc6bd73da0eb1909be12e2cfe#c7351e797efff8bfc6bd73da0eb1909be12e2cfe"
+source = "git+https://github.com/kata-containers/kata-containers?rev=9320643bebdd1a668e3924dca2763521047f418c#9320643bebdd1a668e3924dca2763521047f418c"
 dependencies = [
  "async-trait",
  "oci-spec 0.10.0",
@@ -5689,9 +5689,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.158"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "32677bed4724cf5acfc0a6e253be59bdf934239bd35e0e5f7c67966db69bf39a"
 dependencies = [
  "itoa",
  "memchr",
@@ -6585,9 +6585,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.53.1"
+version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "202caea871b69668250d242070849eb495be178ed697a3e98aebce5bc81a0bed"
+checksum = "a24fcb985fb3225094813ef0a31bf46ac93c9cae3c875f0930cf111b55c347ec"
 dependencies = [
  "bytes",
  "libc",
@@ -6596,7 +6596,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2 0.6.5",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]

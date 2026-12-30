@@ -221,6 +221,11 @@ async fn run_in(
         template_sha384,
     } = prepare_pod(client, &args.input, &id, &owner, &resolver, pull.as_ref()).await?;
     let base = ssh.init_data(base)?;
+    let mut name = match &args.name {
+        Some(name) => name.clone(),
+        None => names::generate()?,
+    };
+    let mut pod = template::with_hostname(&pod, &name)?;
     let review = accept::Review {
         pod: &pod,
         template_sha384: &template_sha384,
@@ -232,18 +237,13 @@ async fn run_in(
     let auth = resolver
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
-    // The Pod that genpolicy pins is the string that the customer accepted.
-    let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
-    let render::Rendered { init, pod_yaml } = rendered;
-    let dir = store::save(machines, &id, &init, &pod_yaml)?;
-
     let generated = args.name.is_none();
     let mut tries = if generated { NAME_TRIES } else { 1 };
-    let (name, created) = loop {
-        let name = match &args.name {
-            Some(name) => name.clone(),
-            None => names::generate()?,
-        };
+    let (init, dir, created) = loop {
+        // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
+        let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
+        let render::Rendered { init, pod_yaml } = rendered;
+        let dir = store::save(machines, &id, &init, &pod_yaml)?;
         let request = CreateRequest {
             id: &id,
             name: &name,
@@ -253,8 +253,10 @@ async fn run_in(
         let created = client.create(&request).await;
         tries -= 1;
         if tries == 0 || !created.as_ref().is_err_and(api::wants_another_name) {
-            break (name, created);
+            break (init, dir, created);
         }
+        name = names::generate()?;
+        pod = template::with_hostname(&pod, &name)?;
     };
     let machine = created.with_context(|| {
         format!(
@@ -310,7 +312,7 @@ mod tests {
     use crate::machine::accept::tests::Script;
     use crate::machine::api::mock;
 
-    /// A stand-in for genpolicy that returns small init-data.
+    /// A stand-in for genpolicy that returns the Pod as the policy.
     struct Fixed;
 
     impl render::Render for Fixed {
@@ -320,7 +322,12 @@ mod tests {
             base: &str,
             _: Option<&crate::machine::registry::GenpolicyAuth<'_>>,
         ) -> anyhow::Result<render::Rendered> {
-            let encoded = crate::machine::initdata::encode(base);
+            let mut doc: toml::Table = base.parse()?;
+            doc["data"]
+                .as_table_mut()
+                .context("no data")?
+                .insert("policy.rego".into(), pod.into());
+            let encoded = crate::machine::initdata::encode(&toml::to_string(&doc)?);
             Ok(render::Rendered {
                 init: crate::machine::initdata::check(&encoded)?,
                 pod_yaml: pod.to_owned(),
@@ -444,7 +451,15 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[1]["name"], created.unwrap().machine.name.as_str());
         assert_eq!(bodies[0]["id"], bodies[1]["id"]);
-        assert_eq!(bodies[0]["init_data"], bodies[1]["init_data"]);
+        // The policy of each request is made for the name in it.
+        for body in bodies {
+            let init = body["init_data"].as_str().unwrap();
+            let init = crate::machine::initdata::check(init).unwrap();
+            let doc: toml::Table = init.toml.parse().unwrap();
+            let pod = doc["data"]["policy.rego"].as_str().unwrap();
+            let pod: serde_json::Value = serde_json::from_str(pod).unwrap();
+            assert_eq!(pod["spec"]["hostname"], body["name"]);
+        }
     }
 
     #[tokio::test]

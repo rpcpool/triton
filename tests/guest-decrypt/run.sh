@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Pulls images encrypted by the push engine through the Confidential Data Hub that Kata 4.2.0 ships.
+# Pulls images encrypted by the push engine through the Confidential Data Hub that Kata 4.5.0 ships.
 # Usage: run.sh [work-dir]. Set CDH_BIN and CDH_TOOL to skip the CDH build.
 set -euo pipefail
 
 GC_REPO=https://github.com/confidential-containers/guest-components
-GC_REV=eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a
+GC_REV=095f5c040377b7bce2c42a7d133e27c869010dee
 REGISTRY_VERSION=3.1.4
 REGISTRY_SHA256=e8bca42afb26203cab3c82dff2fafdc043d8d7e58e01171fa1726162a4f7d24e
 PORT=${PORT:-5000}
@@ -46,7 +46,7 @@ build_cdh() {
   [ "$head" = "$GC_REV" ] || { echo "guest-components is at $head, want $GC_REV" >&2; exit 1; }
   # The features of the shipped binary: guest-components confidential-data-hub/Makefile with LIBC=gnu.
   (cd "$src/confidential-data-hub/hub" && CARGO_TARGET_DIR=$WORK/target-cdh cargo build --release --locked \
-    --no-default-features --features bin,ttrpc,kbs,aliyun --bin ttrpc-cdh --bin ttrpc-cdh-tool) >"$LOG/build-cdh.log" 2>&1 \
+    --no-default-features --features bin,ttrpc,kbs --bin ttrpc-cdh --bin ttrpc-cdh-tool) >"$LOG/build-cdh.log" 2>&1 \
     || { tail -50 "$LOG/build-cdh.log"; exit 1; }
   CDH_BIN=$WORK/target-cdh/release/ttrpc-cdh
   CDH_TOOL=$WORK/target-cdh/release/ttrpc-cdh-tool

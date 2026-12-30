@@ -145,7 +145,7 @@
       vendor = pkgs.rustPlatform.importCargoLock {
         lockFile = ./Cargo.lock;
         # nixpkgs keys git hashes by commit, so one entry covers every crate of each git source.
-        outputHashes."genpolicy-0.1.0" = "sha256-afEm5lcXD4qC2Ezhx7wyZXD5pj4uLPoSnJrvFJL+7qU=";
+        outputHashes."genpolicy-0.1.0" = "sha256-l/CPjZ5MoHQApnSienBuGBC5rXcTZsa5RQNUZ9Xacp0=";
         outputHashes."ocicrypt-rs-0.1.0" = "sha256-SHp3Tu9Kh3OD5aPRuRBX5aGstOJZOVW1Uv302eo5b/8=";
         outputHashes."sigstore-verify-0.18.0" = "sha256-ZjjwH1220onrvah9+Dp0tVvkPW+0U46h7lts9t6eaxg=";
       };
@@ -197,9 +197,9 @@
           replace-with = "vendored-sources"
           [source.vendored-sources]
           directory = "${vendor}"
-          [source."git+https://github.com/kata-containers/kata-containers?rev=c7351e797efff8bfc6bd73da0eb1909be12e2cfe"]
+          [source."git+https://github.com/kata-containers/kata-containers?rev=9320643bebdd1a668e3924dca2763521047f418c"]
           git = "https://github.com/kata-containers/kata-containers"
-          rev = "c7351e797efff8bfc6bd73da0eb1909be12e2cfe"
+          rev = "9320643bebdd1a668e3924dca2763521047f418c"
           replace-with = "vendored-sources"
           [source."git+https://github.com/confidential-containers/guest-components?rev=eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"]
           git = "https://github.com/confidential-containers/guest-components"

@@ -17,7 +17,7 @@ pub use child::invoked_as_child;
 
 /// The Kata release of the genpolicy crate in `Cargo.toml` and of the files in `kata/`.
 #[cfg(unix)]
-pub const KATA_VERSION: &str = "4.2.0";
+pub const KATA_VERSION: &str = "4.5.0";
 pub(super) const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
 const INITDATA_FILE: &str = "initdata.toml";
 const RULES_FILE: &str = "rules.rego";
@@ -230,13 +230,13 @@ pub(crate) mod tests {
         let sha384 = |text: &str| hex::encode(Sha384::digest(text.as_bytes()));
         assert_eq!(
             sha384(RULES),
-            "b7589ec709de58cc0d489f06018f98e53918b67a8ddba1f416279bcfab24f32e\
-             9142448e8cf8a10ae71e06d7c8f9bcc1"
+            "1037e683083f10cad9639809caa1c4506e1f324c376a7fd200464801e9651150\
+             af40463d99b323064ada0cd36020354c"
         );
         assert_eq!(
             sha384(SETTINGS),
-            "0999b5f0580d5452d0217d81462ec4c53527fa3633531f4d49f1a147ccd6b723\
-             4b8d9719dc287f1dc925de752de23bfc"
+            "9686228f13928c3407d2b6eafc407d82279bfe5df03b5bd79a30fd3ac884de8a\
+             658c8115cf43885760cb94b3443e0ae8"
         );
     }
 
@@ -512,9 +512,9 @@ pub(crate) mod tests {
         assert_eq!(init.toml, other.toml);
     }
 
-    /// The Kata 4.2.0 tools tarball of the upstream release, by its SHA-384.
-    const UPSTREAM_TARBALL_SHA384: &str = "1be7c04279d3947259d36c355819965f1156d49e3dda2a63c517e415b809de5f\
-                                           7af3b0117b6d8ebdcaba8e2e4eafcc21";
+    /// The Kata 4.5.0 tools tarball of the upstream release, by its SHA-384.
+    const UPSTREAM_TARBALL_SHA384: &str = "9fb05dbe682d68a7df91269b7bcebae9ae236a1bb33ebb3b0f7c1eb387ff9486\
+                                           11006c65eb4ababc2158c14c7e4060d1";
 
     /// Unpacks the upstream genpolicy binary from the tarball at `tarball` into `dir`, and
     /// checks that the tarball's rules and settings are the compiled-in ones.

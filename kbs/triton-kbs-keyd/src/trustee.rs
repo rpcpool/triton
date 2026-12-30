@@ -15,8 +15,8 @@ use crate::{Error, Result};
 pub const POLICY_RULES: &str = include_str!("../../trustee/resource-policy.rego");
 /// CHIP_IDs as the SNP claims carry them (128 hex characters), by generation.
 pub const GUEST_CHIPS: &str = include_str!("../../trustee/guest-chips.json");
-/// Kata 4.2.0 SNP launch MEASUREMENTs by vCPU count.
-pub const GUEST_MEASUREMENTS: &str = include_str!("../../trustee/snp-measurements-kata-4.2.0.json");
+/// Kata 4.5.0 SNP launch MEASUREMENTs by vCPU count.
+pub const GUEST_MEASUREMENTS: &str = include_str!("../../trustee/snp-measurements-kata-4.5.0.json");
 
 /// The KBS resource policy from the image. Trustee keeps a stored policy and never replaces it.
 pub static RESOURCE_POLICY: LazyLock<String> =
