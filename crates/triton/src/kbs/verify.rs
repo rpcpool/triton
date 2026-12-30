@@ -248,7 +248,6 @@ impl Policy {
 pub struct Session {
     pub genesis: Vec<u8>,
     pub evidence: Vec<u8>,
-    listed_resources: bool,
     pub nonce: [u8; 32],
     /// Every leaf the server presented, and the other certificates it sent.
     pub leaves: Vec<Vec<u8>>,
@@ -305,9 +304,6 @@ pub struct Checked {
     /// The fresh nonce, and the report that answered it.
     pub nonce: String,
     pub evidence: Live,
-    /// The verified TLS endpoint advertises enforcement of the Machine's resource list.
-    #[serde(skip)]
-    pub listed_resources: bool,
     /// The genesis CA certificate, PEM. Its key is the genesis `ca_pub`.
     pub ca_certificate: String,
     /// The ID of the approval key of this triton build, which signs the trust document.
@@ -382,7 +378,6 @@ pub(super) fn check(
         live,
         nonce: hex::encode(session.nonce),
         evidence: Live::of(evidence),
-        listed_resources: session.listed_resources,
         ca_certificate,
         approval_key: String::new(),
         leaves: session.leaves.clone(),
@@ -572,32 +567,17 @@ pub(super) async fn fetch(url: &str, at: Option<SocketAddr>) -> anyhow::Result<S
     let mut nonce = [0u8; 32];
     getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random nonce: {e}"))?;
     let target = format!("{base}{EVIDENCE_PATH}?nonce={}", hex::encode(nonce));
-    let response = http::send_retry(&client, &target)
-        .await
-        .context("fetch the evidence")?;
-    ensure!(
-        response.status().is_success(),
-        "fetch the evidence: {}",
-        response.status()
-    );
-    let listed_resources = lists_resources(response.headers());
-    let evidence = http::read_bounded(response, MAX_EVIDENCE_LEN)
+    let evidence = http::get_bounded(&client, &target, MAX_EVIDENCE_LEN)
         .await
         .context("fetch the evidence")?;
     let (leaves, chain) = capture.take();
     Ok(Session {
         genesis,
         evidence,
-        listed_resources,
         nonce,
         leaves,
         chain,
     })
-}
-
-fn lists_resources(headers: &reqwest::header::HeaderMap) -> bool {
-    let mut values = headers.get_all("triton-resource-policy").iter();
-    values.next().is_some_and(|v| v == "listed-v1") && values.next().is_none()
 }
 
 /// The only handshake signature the KBS makes: ECDSA P-384 with SHA-384.
@@ -811,7 +791,6 @@ pub(crate) mod tests {
         Session {
             genesis: genesis.to_vec(),
             evidence: evidence(LEAF, NONCE),
-            listed_resources: false,
             nonce: NONCE,
             leaves: leaves.iter().map(|l| l.to_vec()).collect(),
             chain: vec![CA.to_vec()],
@@ -853,18 +832,6 @@ pub(crate) mod tests {
 
     fn run_check(leaves: &[&[u8]], r: &Allowlist) -> anyhow::Result<Checked> {
         run_with(&session(GENESIS, leaves), r, test_floor)
-    }
-
-    pub(crate) fn verified_kbs(policies: &[&str]) -> Checked {
-        let mut headers = reqwest::header::HeaderMap::new();
-        for value in policies {
-            headers.append("triton-resource-policy", value.parse().unwrap());
-        }
-        let mut s = session(GENESIS, &[LEAF]);
-        s.listed_resources = lists_resources(&headers);
-        let mut checked = run_with(&s, &good_releases(), test_floor).unwrap();
-        checked.url = "https://kbs-a.ontriton.io".into();
-        checked
     }
 
     #[test]

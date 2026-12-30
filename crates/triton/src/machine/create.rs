@@ -207,7 +207,7 @@ async fn run_in(
     site: &Site,
     machines: &Path,
 ) -> anyhow::Result<Created> {
-    let mut kbs = args.kbs.resolve(kbs::Purpose::Create).await?;
+    let mut kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = site.owner(client, &args.input.image).await?;
     let id = template::new_id()?;

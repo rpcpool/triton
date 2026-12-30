@@ -67,34 +67,18 @@ pub struct Kbs {
     resources: BTreeSet<String>,
 }
 
-pub enum Purpose {
-    Create,
-    RebuildPolicy,
-}
-
 impl KbsArgs {
     /// Resolves the series once, runs every `triton kbs verify` check and returns the KBS with
     /// its genesis CA. None with `--no-kbs`.
-    pub async fn resolve(&self, purpose: Purpose) -> anyhow::Result<Option<Kbs>> {
+    pub async fn resolve(&self) -> anyhow::Result<Option<Kbs>> {
         if self.no_kbs {
             return Ok(None);
         }
         let checked = verify::establish(&self.trust).await?;
-        self.verified_config(checked, purpose).map(Some)
-    }
-
-    fn verified_config(&self, checked: verify::Checked, purpose: Purpose) -> anyhow::Result<Kbs> {
-        if matches!(purpose, Purpose::Create) && !checked.listed_resources {
-            bail!(
-                "KBS series {} ({}) does not confirm per-machine resource limits. Upgrade the KBS before creating a machine.",
-                checked.series,
-                checked.evidence.release
-            );
-        }
         let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
         kbs.series = checked.series;
         kbs.allow(Kind::Secret, &self.secrets);
-        Ok(kbs)
+        Ok(Some(kbs))
     }
 }
 
@@ -234,14 +218,6 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser as _;
-    use verify::tests::verified_kbs;
-
-    #[derive(clap::Parser)]
-    struct Cli {
-        #[command(flatten)]
-        kbs: KbsArgs,
-    }
 
     const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
     const ID: &str = "0123456789abcdef";
@@ -340,6 +316,12 @@ mod tests {
 
     #[test]
     fn the_kbs_flags_name_no_series_and_no_url_by_default() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            kbs: KbsArgs,
+        }
         let cli = Cli::try_parse_from(["t"]).unwrap();
         if std::env::var_os("TRITON_KBS_URL").is_none() {
             assert_eq!(cli.kbs.trust.url, None);
@@ -370,35 +352,19 @@ mod tests {
         assert!(Cli::try_parse_from(["t", "--tofu"]).is_err());
     }
 
-    #[test]
-    fn create_requires_resource_limits_even_without_secrets() {
-        for flags in [&["t"][..], &["t", "--secret", "db"]] {
-            let args = Cli::try_parse_from(flags).unwrap().kbs;
-            for policies in [
-                &[][..],
-                &["unknown"],
-                &["listed-v1", "listed-v1"],
-                &["listed-v1", "unknown"],
-            ] {
-                let err = args
-                    .verified_config(verified_kbs(policies), Purpose::Create)
-                    .unwrap_err();
-                assert!(err.to_string().contains("resource limits"));
-            }
-            args.verified_config(verified_kbs(&["listed-v1"]), Purpose::Create)
-                .unwrap();
-            args.verified_config(verified_kbs(&[]), Purpose::RebuildPolicy)
-                .unwrap();
-        }
-    }
-
     #[tokio::test]
     async fn no_kbs_skips_the_checks() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            kbs: KbsArgs,
+        }
         let cli = Cli::try_parse_from(["t", "--no-kbs"]).unwrap();
-        assert!(cli.kbs.resolve(Purpose::Create).await.unwrap().is_none());
+        assert!(cli.kbs.resolve().await.unwrap().is_none());
         // Without --no-kbs the checks run. A URL without TLS stops them before any request.
         let cli = Cli::try_parse_from(["t", "--kbs-url", "http://kbs-a.ontriton.io"]).unwrap();
-        let err = cli.kbs.resolve(Purpose::Create).await.err().unwrap();
+        let err = cli.kbs.resolve().await.err().unwrap();
         assert!(err.to_string().contains("https://"), "{err}");
     }
 

@@ -1,5 +1,6 @@
 //! `triton secret`: store, list and delete your secrets in the confidential KBS. A machine reads a
-//! secret at `kbs:///<owner>/secret/<name>` when its create named it with `--secret`. Values travel over TLS that ends inside the KBS VM.
+//! secret at `kbs:///<owner>/secret/<name>` when its create named it with `--secret`. Values
+//! travel over TLS that ends inside the KBS VM.
 
 mod guest;
 
