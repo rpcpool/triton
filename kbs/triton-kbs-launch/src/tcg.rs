@@ -1,5 +1,5 @@
 //! INSECURE TEST LAUNCHER, feature `insecure-tcg` only: boots the image under QEMU TCG with no
-//! SEV-SNP and a given certificate table, for the VM image smoke. The release never enables it.
+//! SEV-SNP and a given certificate table, for the handoff test. The release never enables it.
 
 use std::path::PathBuf;
 

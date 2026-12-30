@@ -327,6 +327,19 @@ fn open(disk: &dyn Storage, me: &Identity, blank: boot::Blank<'_>) -> Result<Rol
     Ok(booted.contents.role)
 }
 
+/// How many test boots this disk had, 0 for a new one.
+fn boot_count(state_dir: &Path) -> Result<u32> {
+    let path = state_dir.join(COUNT_FILE);
+    match fs::read_to_string(&path) {
+        Ok(text) => text
+            .trim()
+            .parse()
+            .map_err(|_| Error::Disk("bad test boot count".into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(Error::Io(path.display().to_string(), e)),
+    }
+}
+
 /// The genesis doc of the disk, and the boot count.
 fn genesis(disk: &dyn Storage, tmk: &Tmk) -> Result<GenesisDoc> {
     let genesis = boot::load_genesis(disk.state_dir(), tmk)?;
@@ -334,15 +347,7 @@ fn genesis(disk: &dyn Storage, tmk: &Tmk) -> Result<GenesisDoc> {
     console!("triton-kbs-keyd: series {}", genesis.series);
     let path = disk.state_dir().join(COUNT_FILE);
     let io = |e| Error::Io(path.display().to_string(), e);
-    let count: u32 = match fs::read_to_string(&path) {
-        Ok(text) => text
-            .trim()
-            .parse()
-            .map_err(|_| Error::Disk("bad test boot count".into()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(io(e)),
-    };
-    let count = count.saturating_add(1);
+    let count = boot_count(disk.state_dir())?.saturating_add(1);
     let mut file = fs::File::create(&path).map_err(io)?;
     writeln!(file, "{count}").map_err(io)?;
     file.sync_all().map_err(io)?;

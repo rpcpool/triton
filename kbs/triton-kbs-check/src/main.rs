@@ -17,7 +17,7 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: triton-kbs-check measure --launch FILE --ovmf FILE --kernel FILE --initrd FILE --init LABEL
            --trustee-tag TAG --trustee-commit REV --reference-tool NAME [/INITRD/PATH=FILE]...
        triton-kbs-check launch-digest --launch FILE --ovmf FILE --kernel FILE --initrd FILE --cmdline FILE
-       triton-kbs-check vm-image --vm TARBALL --image DIR --launcher DIR [--test-vm TARBALL]
+       triton-kbs-check vm-image --vm TARBALL --image DIR --launcher DIR
        triton-kbs-check snp-check --release DIR --diag DIR --matrix DIR --kata DIR --launcher FILE --qemu FILE
            --kata-qemu FILE --host NAME --series LABEL
        triton-kbs-check classify --log FILE --dbg FILE --serial FILE
@@ -130,25 +130,17 @@ fn main() -> ExitCode {
                 finish("launch-digest", digest.map(|d| println!("{d}")))
             })
         }
-        "vm-image" => {
-            // --test-vm is optional and comes last.
-            let (named, test_vm) = match rest {
-                [named @ .., flag, value] if flag == "--test-vm" => (named, Some(Path::new(value))),
-                _ => (rest, None),
-            };
-            flags(named, &["vm", "image", "launcher"]).map(|f| {
-                let mut lines = Vec::new();
-                let result = vmimage::check(
-                    Path::new(&f["vm"]),
-                    Path::new(&f["image"]),
-                    Path::new(&f["launcher"]),
-                    test_vm,
-                    &mut lines,
-                );
-                lines.iter().for_each(|l| println!("{l}"));
-                finish("vm-image", result)
-            })
-        }
+        "vm-image" => flags(rest, &["vm", "image", "launcher"]).map(|f| {
+            let mut lines = Vec::new();
+            let result = vmimage::check(
+                Path::new(&f["vm"]),
+                Path::new(&f["image"]),
+                Path::new(&f["launcher"]),
+                &mut lines,
+            );
+            lines.iter().for_each(|l| println!("{l}"));
+            finish("vm-image", result)
+        }),
         "snp-check" => flags(
             rest,
             &[

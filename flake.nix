@@ -88,11 +88,10 @@
         inherit (image) image diagImage diagMatrix;
       };
 
-      # The KBS VM image: the launcher, QEMU and the kbs-image files. `test` is the TCG smoke variant.
+      # The KBS VM image: the launcher, QEMU and the kbs-image files.
       vm = import ./kbs/image/vm.nix {
         inherit pkgs qemu;
         launcher = kbs-launcher;
-        testLauncher = kbs-launcher-test;
         inherit (image) image;
       };
 
@@ -212,7 +211,7 @@
         test = true;
         packages = "--workspace";
       };
-      # The INSECURE test init for the boot smoke only. It is never released or measured.
+      # The INSECURE test init for the boot test only. It is never released or measured.
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
         features = [ "triton-kbs-keyd/insecure-test-boot" ];
@@ -237,15 +236,6 @@
         only = "triton-kbs-launch";
         noRefs = true;
       };
-      # The INSECURE TCG test launcher for the VM image smoke. Only kbs-vm-test holds it.
-      kbs-launcher-test = mkKbs {
-        pname = "triton-kbs-launch-test";
-        packages = "-p triton-kbs-launch";
-        features = [ "triton-kbs-launch/insecure-tcg" ];
-        release = false;
-        only = "triton-kbs-launch-test";
-        noRefs = true;
-      };
     in
     {
       packages.${system} = {
@@ -260,6 +250,7 @@
         kbs-dmsetup = dmsetup;
         kbs-mke2fs = mke2fs.bin;
         kbs-trustee = trustee;
+        kbs-trustee-src = trustee.patched;
         inherit kbs-test;
         kbs-test-initrd = image.testInitrd;
         inherit kbs-diag;
@@ -271,9 +262,8 @@
         kbs-snp-check-runner = snpCheck.runner;
         kbs-snp-check-oci = snpCheck.oci;
         inherit kbs-check;
-        inherit kbs-launcher kbs-launcher-test;
-        kbs-vm = vm.release;
-        kbs-vm-test = vm.test;
+        inherit kbs-launcher;
+        kbs-vm = vm;
         kbs-measurements-check = image.measurementsCheck;
         inherit (image) sev-snp-measure;
         default = kbs;

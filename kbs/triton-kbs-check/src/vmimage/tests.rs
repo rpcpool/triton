@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
-const TEST_ENTRY: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-triton-kbs-launch-test-0.0.0/bin/triton-kbs-launch-test";
 const INITRD: &str = "cpio triton-kbs-writer: listening; triton-kbs-front: serving with a new leaf";
 
 /// One path of a layer.
@@ -188,7 +187,6 @@ impl Fixture {
             &self.tarball("vm.tar.gz"),
             &self.image,
             &self.launcher,
-            None,
             &mut lines,
         );
         (result, lines)
@@ -197,29 +195,6 @@ impl Fixture {
     /// The error of the check, which must refuse the image.
     fn refusal(&self) -> String {
         self.check().0.expect_err("the check passed")
-    }
-
-    /// The same image with the test launcher as its entrypoint.
-    fn test_image(&self, launcher: &str) -> Self {
-        let mut test = Self::new();
-        test.image = self.image.clone();
-        test.qemu = self.qemu.clone();
-        test.entrypoint = self.entrypoint.clone();
-        test.entrypoint[0] = TEST_ENTRY.into();
-        test.layers = vec![
-            vec![
-                file(&self.qemu, 0o555, "host"),
-                file("/etc/ssl/ca-bundle.crt", 0o444, "certs"),
-            ],
-            vec![file(TEST_ENTRY, 0o555, launcher)],
-        ];
-        test.layers[1].extend(
-            self.layers[1]
-                .iter()
-                .skip(1)
-                .map(|i| file(&i.path, i.mode, &i.data)),
-        );
-        test
     }
 }
 
@@ -273,22 +248,6 @@ fn the_entrypoint_must_be_the_launcher_with_this_image_and_a_qemu() {
     assert!(
         f.refusal()
             .ends_with("qemu-system-x86_64 in the image differs from the host file")
-    );
-    let f = Fixture::new();
-    let mut test = f.test_image("INSECURE TEST LAUNCHER");
-    test.layers[0][0].data = b"other qemu".to_vec();
-    let vm = f.tarball("vm.tar.gz");
-    let refusal = check(
-        &vm,
-        &f.image,
-        &f.launcher,
-        Some(&test.tarball("test.tar.gz")),
-        &mut Vec::new(),
-    )
-    .unwrap_err();
-    assert!(
-        refusal.ends_with("in the image differs from the host file"),
-        "{refusal}"
     );
     // The image holds the launcher, and it is executable.
     let mut f = Fixture::new();
@@ -623,53 +582,9 @@ fn the_tarball_must_be_one_image_without_whiteouts() {
             &f.dir.join("missing.tar.gz"),
             &f.image,
             &f.launcher,
-            None,
             &mut Vec::new()
         )
         .is_err()
-    );
-}
-
-#[test]
-fn a_test_image_needs_the_test_launcher_with_its_marker() {
-    let _serial = crate::serial();
-    let f = Fixture::new();
-    let vm = f.tarball("vm.tar.gz");
-    let run = |test: &Fixture| {
-        let mut lines = Vec::new();
-        let result = check(
-            &vm,
-            &f.image,
-            &f.launcher,
-            Some(&test.tarball("test.tar.gz")),
-            &mut lines,
-        );
-        (result, lines)
-    };
-    let (result, lines) = run(&f.test_image("INSECURE TEST LAUNCHER"));
-    result.unwrap();
-    assert_eq!(
-        lines.last().unwrap(),
-        "VM test image: test launcher with its marker"
-    );
-    assert_eq!(
-        run(&f.test_image("launcher")).0.unwrap_err(),
-        "the test launcher lacks its marker"
-    );
-    // The release image is no test image.
-    assert!(
-        run(&f)
-            .0
-            .unwrap_err()
-            .contains("the test image entrypoint is")
-    );
-    let mut other = f.test_image("INSECURE TEST LAUNCHER");
-    other.layers[1][1].data = b"other ovmf".to_vec();
-    assert!(
-        run(&other)
-            .0
-            .unwrap_err()
-            .contains("the image files differ")
     );
 }
 

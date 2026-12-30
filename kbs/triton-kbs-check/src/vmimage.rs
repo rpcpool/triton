@@ -25,7 +25,6 @@ const NEEDLES: [&str; 5] = [
 ];
 /// The first three needles mark a test or diagnostic build.
 const MARKERS: usize = 3;
-const TEST_LAUNCHER: usize = 0;
 const WRITER: usize = 3;
 const FRONT: usize = 4;
 
@@ -532,13 +531,7 @@ fn store_references(dir: &Path, own: &str, out: &mut BTreeSet<String>) -> Result
 }
 
 /// Checks the release VM image, and the test VM image when given. Returns the lines to print.
-pub fn check(
-    vm: &Path,
-    image: &Path,
-    launcher: &Path,
-    test_vm: Option<&Path>,
-    lines: &mut Vec<String>,
-) -> Result<()> {
+pub fn check(vm: &Path, image: &Path, launcher: &Path, lines: &mut Vec<String>) -> Result<()> {
     let binary = launcher.join("bin/triton-kbs-launch");
     let img = unpack(vm)?;
     common(
@@ -627,22 +620,6 @@ pub fn check(
         "VM image: static release launcher, no test or diagnostic marker, no shell or interpreter"
             .into(),
     );
-
-    if let Some(test_vm) = test_vm {
-        let test = unpack(test_vm)?;
-        let entry = test.config.entrypoint.first().cloned().unwrap_or_default();
-        let store_name = entry
-            .strip_prefix("/nix/store/")
-            .and_then(|e| e.strip_suffix("/bin/triton-kbs-launch-test"));
-        if !store_name.is_some_and(|n| !n.contains('/') && n.contains("-triton-kbs-launch-test-")) {
-            return Err(format!("the test image entrypoint is {entry}"));
-        }
-        common(&test, &entry, image, lines)?;
-        if !test.holds(&entry, TEST_LAUNCHER) {
-            return Err("the test launcher lacks its marker".into());
-        }
-        lines.push("VM test image: test launcher with its marker".into());
-    }
     Ok(())
 }
 
