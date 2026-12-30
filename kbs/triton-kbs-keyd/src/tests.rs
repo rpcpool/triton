@@ -22,7 +22,7 @@ use crate::seal::{self, Contents, Identity, Role, Tmk};
 use crate::snp::{Evidence, ReportSource};
 use crate::{Error, front, header};
 use triton_kbs_front::evidence::{self, EvidenceResponse};
-use triton_kbs_front::{genesis, keyd, proxy, tls};
+use triton_kbs_front::{config, genesis, keyd, proxy, tls};
 
 const CHIP: [u8; 32] = [0x5a; 32];
 const RELEASE: &str = "kbs-v0.1.0";
@@ -1271,13 +1271,15 @@ async fn start_proxy(
     upstream: std::net::SocketAddr,
     limits: proxy::Limits,
 ) -> (u16, tokio::task::JoinHandle<triton_kbs_front::Result<()>>) {
-    let router = inst.evidence_router(4).merge(proxy::router(
-        proxy::Upstreams {
-            trustee: upstream,
-            writer: upstream,
-        },
-        limits,
-    ));
+    let router = inst
+        .evidence_router(config::MAX_REPORT_JOBS)
+        .merge(proxy::router(
+            proxy::Upstreams {
+                trustee: upstream,
+                writer: upstream,
+            },
+            limits,
+        ));
     let config = inst.server_config();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1426,6 +1428,70 @@ async fn the_proxy_bounds_bodies_and_time_and_fails_closed() {
     let (port, server) = start_proxy(&inst, addr, proxy::Limits::default()).await;
     let down = send_raw(port, &inst.ca_der, &post("/kbs/v0/attest", "", "{}")).await;
     assert!(down.starts_with("HTTP/1.1 503"), "{down}");
+    server.abort();
+}
+
+/// The connections of a boot storm. Each Machine pulls up to three layers at once.
+const STORM: usize = 330;
+
+/// Every client of a storm waits for its answer, and none is refused. The upstream answers a
+/// round when all of its requests are in, so they are all in flight at the same time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_boot_storm_waits_and_is_not_refused() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let mut files = getrlimit(Resource::Nofile);
+    files.current = files.maximum;
+    let enough = files.current.is_none_or(|n| n >= 4096);
+    assert!(enough, "this test needs 4096 open files: {files:?}");
+    setrlimit(Resource::Nofile, files).unwrap();
+
+    let reports = FakeReports::new(ReportFields::default());
+    let inst = Arc::new(instance(&reports, &[3; 32]));
+    let all = Arc::new(tokio::sync::Barrier::new(STORM));
+    let gather = move |body: String| {
+        let all = all.clone();
+        async move {
+            all.wait().await;
+            body.len().to_string()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(gather);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let (port, server) = start_proxy(&inst, upstream, proxy::Limits::default()).await;
+
+    // The sizes of a real Machine: the attestation carries its init-data, and the token too.
+    let attest = Arc::new(post("/kbs/v0/attest", "", &"x".repeat(100_000)));
+    let read = Arc::new(format!(
+        "GET /kbs/v0/resource/repo/type/tag HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+         Authorization: Bearer {}\r\n\r\n",
+        "x".repeat(20_000)
+    ));
+    let mut clients = tokio::task::JoinSet::new();
+    for _ in 0..STORM {
+        let (inst, attest, read) = (inst.clone(), attest.clone(), read.clone());
+        clients.spawn(async move {
+            let attested = send_raw(port, &inst.ca_der, &attest).await;
+            assert!(attested.starts_with("HTTP/1.1 200"), "{attested}");
+            assert!(attested.ends_with("100000"), "{attested}");
+            let resource = send_raw(port, &inst.ca_der, &read).await;
+            assert!(resource.starts_with("HTTP/1.1 200"), "{resource}");
+        });
+    }
+    while let Some(client) = clients.join_next().await {
+        client.unwrap();
+    }
+    for _ in 0..config::MAX_REPORT_JOBS {
+        let inst = inst.clone();
+        clients.spawn(async move {
+            let (_, answer) = fetch(port, &inst.ca_der, kbs_name(), &evidence_path()).await;
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        });
+    }
+    while let Some(client) = clients.join_next().await {
+        client.unwrap();
+    }
     server.abort();
 }
 

@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::api::{App, Resource};
 
-const LIMIT: usize = 1024;
+const LIMIT: usize = 4096;
 const TTL: Duration = Duration::from_secs(60);
 
 struct Grant {

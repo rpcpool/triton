@@ -21,7 +21,7 @@ use crate::trustee::{StoreError, Trustee};
 pub const MAX_VALUE: usize = 256 * 1024;
 
 /// The most puts and deletes that run at a time. One more gets 503.
-pub const MAX_CHANGES: usize = 64;
+pub const MAX_CHANGES: usize = 256;
 /// The largest list answer in bytes, which is the largest answer that the proxy passes.
 pub const MAX_LIST: usize = 1024 * 1024;
 

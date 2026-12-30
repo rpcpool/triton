@@ -19,7 +19,7 @@ use crate::{Error, GuestPolicy, Result};
 /// The prefix of the signed bytes.
 pub const DOMAIN: &[u8] = b"triton-kbs/v1 trust-document";
 /// The longest signed part. A request to the key holder carries it in one frame.
-pub const MAX_LEN: usize = 16 * 1024;
+pub const MAX_LEN: usize = 64 * 1024;
 /// The length of the signature: raw `R || S` of ECDSA P-384.
 pub const SIGNATURE_LEN: usize = 96;
 const VERSION: u64 = 3;
@@ -296,16 +296,17 @@ mod tests {
     #[test]
     fn an_oversize_document_never_serializes() {
         let mut big = signed();
-        for i in 0..200u8 {
+        for i in 0..600u16 {
             big.releases.insert(
                 format!("kbs-v1.0.{i}"),
                 Release {
-                    measurement: [i.wrapping_add(0x30); 48],
+                    measurement: std::array::from_fn(|at| i.to_le_bytes()[at % 2]),
                     policy: GuestPolicy(0x30000),
                 },
             );
         }
-        assert!(big.canonical_json().is_err());
+        let err = big.canonical_json().unwrap_err().to_string();
+        assert!(err.contains(&format!("more than {MAX_LEN}")), "{err}");
     }
 
     #[test]

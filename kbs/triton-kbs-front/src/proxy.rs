@@ -60,11 +60,11 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_request_body: 256 * 1024,
+            max_request_body: 512 * 1024,
             max_writer_body: 256 * 1024,
             max_response_body: 1024 * 1024,
-            max_in_flight: 64,
-            body_timeout: Duration::from_secs(5),
+            max_in_flight: 512,
+            body_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(2),
             response_timeout: Duration::from_secs(30),
         }

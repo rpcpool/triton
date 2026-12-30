@@ -31,7 +31,7 @@ pub const OFFER_PATH: &str = "/.well-known/triton-kbs/handoff/offer";
 pub const ACCEPT_PATH: &str = "/.well-known/triton-kbs/handoff/accept";
 
 /// The largest JSON request: every field at its bound, as base64.
-pub const MAX_BODY: usize = 40 * 1024;
+pub const MAX_BODY: usize = 128 * 1024;
 /// The most pieces in one data call.
 pub const MAX_PIECES: usize = 128;
 /// How long the front serves after an acceptance, so that the answer leaves.

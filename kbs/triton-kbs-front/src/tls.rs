@@ -109,7 +109,8 @@ pub struct Limits {
     pub handshake_timeout: Duration,
     /// Time to receive a full request head. It also ends an idle keep-alive connection.
     pub header_timeout: Duration,
-    /// The largest request head and read buffer.
+    /// The largest request head and read buffer. A guest sends its token in a header, and the
+    /// token holds the policy data of its Machine. Trustee's server stops at 128 KiB.
     pub max_head: usize,
     /// Lifetime of a connection after the handshake.
     pub connection_timeout: Duration,
@@ -118,11 +119,11 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_connections: 256,
-            handshake_timeout: Duration::from_secs(10),
-            header_timeout: Duration::from_secs(5),
-            max_head: 16 * 1024,
-            connection_timeout: Duration::from_secs(60),
+            max_connections: 1024,
+            handshake_timeout: Duration::from_secs(30),
+            header_timeout: Duration::from_secs(30),
+            max_head: 1024 * 1024,
+            connection_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -224,7 +225,11 @@ pub async fn serve<I: Incoming>(
                 return;
             };
             let conn = http.serve_connection(TokioIo::new(tls), service);
-            let _ = timeout(limits.connection_timeout, conn).await;
+            if let Ok(Err(e)) = timeout(limits.connection_timeout, conn).await
+                && e.is_parse_too_large()
+            {
+                console!("triton-kbs-front: request head refused: {e}");
+            }
         });
     }
 }

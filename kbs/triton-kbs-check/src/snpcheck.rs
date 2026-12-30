@@ -671,7 +671,7 @@ impl<W: Write> Check<'_, W> {
             "--cache".to_owned(),
             cfg.cert_cache.display().to_string(),
         ]);
-        argv.extend(["--memory", "2048", "--host-port"].map(str::to_owned));
+        argv.push("--host-port".into());
         argv.extend([
             cfg.port.to_string(),
             "--handoff-port".into(),
