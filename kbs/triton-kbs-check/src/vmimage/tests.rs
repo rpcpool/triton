@@ -215,7 +215,7 @@ fn a_release_image_passes() {
     assert_eq!(lines[2], format!("image files: {}", f.image.display()));
     assert_eq!(
         lines[3],
-        "VM image: static release launcher, no test or diagnostic marker, no shell or interpreter"
+        "VM image: static release launcher, no test marker, no shell or interpreter"
     );
 }
 
@@ -387,23 +387,16 @@ fn the_image_files_must_equal_the_build() {
 }
 
 #[test]
-fn a_test_or_diagnostic_marker_is_refused() {
+fn a_test_marker_is_refused() {
     let _serial = crate::serial();
-    for marker in [
-        "INSECURE TEST LAUNCHER",
-        "INSECURE TEST BUILD",
-        "SNP DIAGNOSTIC BUILD",
-    ] {
+    for marker in ["INSECURE TEST LAUNCHER", "INSECURE TEST BUILD"] {
         let mut f = Fixture::new();
         // The marker crosses the border of two reads.
         let mut data = vec![b'x'; (1 << 16) - 5];
         data.extend_from_slice(marker.as_bytes());
         f.layers[0].push(file("/opt/tool", 0o555, data));
         let (result, lines) = f.check();
-        assert_eq!(
-            result.unwrap_err(),
-            "the VM image holds a test or diagnostic marker"
-        );
+        assert_eq!(result.unwrap_err(), "the VM image holds a test marker");
         assert_eq!(lines.last().unwrap(), "/opt/tool");
     }
 }
@@ -586,6 +579,22 @@ fn the_tarball_must_be_one_image_without_whiteouts() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_checksum_list_has_one_record_for_each_file() {
+    let hash = "0".repeat(64);
+    assert_eq!(sums(&format!("{hash}  a\n")).unwrap()["a"], hash);
+    for list in [
+        String::new(),
+        format!("{}  a\n", &hash[1..]),
+        format!("{}  a\n", "A".repeat(64)),
+        format!("{hash}  ../a\n"),
+        format!("{hash}  ..\n"),
+        format!("{hash}  a\n{hash}  a\n"),
+    ] {
+        assert!(sums(&list).is_err(), "{list:?}");
+    }
 }
 
 fn folder(path: &str) -> Item {

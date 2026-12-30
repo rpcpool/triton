@@ -1,28 +1,16 @@
-//! `triton-kbs-check`: the KBS build and hardware checks. It is never part of the measured image.
-//! `measure` and `launch-digest` compute launch MEASUREMENTs, and `vm-image` checks a VM image tarball.
-//! `snp-check` runs the SNP hardware check; `classify`, `verdict` and `verify` decide its items.
+//! `triton-kbs-check`: the KBS build checks. It is never part of the measured image.
+//! `measure` computes launch MEASUREMENTs, and `vm-image` checks a VM image tarball.
 
-mod fetch;
-mod logs;
 mod measure;
-mod release;
-mod snpcheck;
-mod verdict;
 mod vmimage;
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: triton-kbs-check measure --launch FILE --ovmf FILE --kernel FILE --initrd FILE --init LABEL
            --trustee-tag TAG --trustee-commit REV --reference-tool NAME [/INITRD/PATH=FILE]...
-       triton-kbs-check launch-digest --launch FILE --ovmf FILE --kernel FILE --initrd FILE --cmdline FILE
-       triton-kbs-check vm-image --vm TARBALL --image DIR --launcher DIR
-       triton-kbs-check snp-check --release DIR --diag DIR --matrix DIR --kata DIR --launcher FILE --qemu FILE
-           --kata-qemu FILE --host NAME --series LABEL
-       triton-kbs-check classify --log FILE --dbg FILE --serial FILE
-       triton-kbs-check verdict --input FILE
-       triton-kbs-check verify --measurements FILE --genesis FILE --leaf FILE --evidence FILE --nonce HEX --host NAME";
+       triton-kbs-check vm-image --vm TARBALL --image DIR --launcher DIR";
 
 const MEASURE: [&str; 8] = [
     "launch",
@@ -54,10 +42,6 @@ fn flags(args: &[String], names: &[&str]) -> Result<BTreeMap<String, String>, St
         }
     }
     Ok(out)
-}
-
-fn print(line: &impl serde::Serialize) {
-    println!("{}", serde_json::to_string(line).expect("JSON"));
 }
 
 /// Tests that write a program and start it hold this lock: a concurrent fork keeps the new file
@@ -113,23 +97,6 @@ fn main() -> ExitCode {
                 Ok(finish("measure", text.map(|t| print!("{t}"))))
             })
         }
-        "launch-digest" => {
-            flags(rest, &["launch", "ovmf", "kernel", "initrd", "cmdline"]).map(|f| {
-                let digest =
-                    measure::read_launch(Path::new(&f["launch"])).and_then(|(config, _)| {
-                        let cmdline = std::fs::read_to_string(&f["cmdline"])
-                            .map_err(|e| format!("read {}: {e}", f["cmdline"]))?;
-                        measure::digest(
-                            &config,
-                            &cmdline,
-                            Path::new(&f["ovmf"]),
-                            Path::new(&f["kernel"]),
-                            Path::new(&f["initrd"]),
-                        )
-                    });
-                finish("launch-digest", digest.map(|d| println!("{d}")))
-            })
-        }
         "vm-image" => flags(rest, &["vm", "image", "launcher"]).map(|f| {
             let mut lines = Vec::new();
             let result = vmimage::check(
@@ -140,92 +107,6 @@ fn main() -> ExitCode {
             );
             lines.iter().for_each(|l| println!("{l}"));
             finish("vm-image", result)
-        }),
-        "snp-check" => flags(
-            rest,
-            &[
-                "release",
-                "diag",
-                "matrix",
-                "kata",
-                "launcher",
-                "qemu",
-                "kata-qemu",
-                "host",
-                "series",
-            ],
-        )
-        .and_then(|f| {
-            let cfg = snpcheck::Config::new(&f, |name| std::env::var(name).ok())?;
-            Ok(match snpcheck::run(&cfg, std::io::stdout()) {
-                Ok(true) => ExitCode::SUCCESS,
-                Ok(false) => ExitCode::FAILURE,
-                Err(snpcheck::Stop(code, _)) => ExitCode::from(code),
-            })
-        }),
-        "classify" => flags(rest, &["log", "dbg", "serial"]).map(|f| {
-            let log = logs::text(Path::new(&f["log"]));
-            let reached = logs::classify(&log, Path::new(&f["dbg"]), Path::new(&f["serial"]));
-            print(&serde_json::json!({ "reached": reached }));
-            ExitCode::SUCCESS
-        }),
-        "verdict" => flags(rest, &["input"]).and_then(|f| {
-            let raw =
-                std::fs::read(&f["input"]).map_err(|e| format!("read {}: {e}", f["input"]))?;
-            let input: verdict::Input =
-                serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", f["input"]))?;
-            let lines = verdict::decide(&input);
-            lines.iter().for_each(print);
-            let pass = matches!(
-                lines.last(),
-                Some(verdict::Line::Verdict { verdict: "PASS" })
-            );
-            Ok(if pass {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            })
-        }),
-        "verify" => flags(
-            rest,
-            &[
-                "measurements",
-                "genesis",
-                "leaf",
-                "evidence",
-                "nonce",
-                "host",
-            ],
-        )
-        .map(|f| {
-            let path = |k: &str| PathBuf::from(&f[k]);
-            let (m, g, l, e) = (
-                path("measurements"),
-                path("genesis"),
-                path("leaf"),
-                path("evidence"),
-            );
-            let out = release::verify(&release::Inputs {
-                measurements: &m,
-                genesis: &g,
-                leaf: &l,
-                evidence: &e,
-                nonce: &f["nonce"],
-                host: &f["host"],
-            });
-            for line in &out.lines {
-                println!("triton-kbs-check: {line}");
-            }
-            match out.error {
-                None if out.evidence => {
-                    println!("triton-kbs-check: PASS");
-                    ExitCode::SUCCESS
-                }
-                e => {
-                    println!("triton-kbs-check: FAIL {}", e.unwrap_or_default());
-                    ExitCode::FAILURE
-                }
-            }
         }),
         _ => Err(format!("unknown command {cmd}")),
     };

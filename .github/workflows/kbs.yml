@@ -55,9 +55,9 @@ jobs:
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
 
-      - name: Lint and test the test and diagnostic builds
+      - name: Lint and test the test builds
         run: |
-          for feature in triton-kbs-keyd/insecure-test-boot triton-kbs-keyd/snp-diag triton-kbs-writer/insecure-test-keys triton-kbs-launch/insecure-tcg; do
+          for feature in triton-kbs-keyd/insecure-test-boot triton-kbs-writer/insecure-test-keys triton-kbs-launch/insecure-tcg; do
             cargo clippy --locked -p "${feature%/*}" --features "$feature" --all-targets -- -D warnings
             cargo test --locked -p "${feature%/*}" --features "$feature"
           done
@@ -126,7 +126,7 @@ jobs:
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
       - name: Build the images
-        run: nix build -L --no-update-lock-file --no-link .#kbs-image .#kbs-test-initrd .#kbs-vm .#kbs-launcher .#kbs-check
+        run: nix build -L --no-update-lock-file --no-link .#kbs-image .#kbs-test-initrd .#kbs-vm .#kbs-launcher .#kbs-check .#kbs-measurements-check
 
       - name: Check the VM image
         # It holds the release launcher and the files of kbs-image, no test build, and no shell or interpreter.

@@ -19,11 +19,6 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     fatal::watch(runtime.handle(), signals, |name| {
         fatal::power_off(&Error::Shutdown(name))
     });
-    if cfg!(feature = "snp-diag") {
-        // The diagnostic needs only /dev/sev-guest; it never touches the data disk.
-        mounts::apply(&mounts::kernel_plan(), &mounts::System)?;
-        return diag();
-    }
     let device = mounts::data_device(config::DATA_DEVICE)?;
     let disk = std::sync::Arc::new(disk::Dm::new(
         device,
@@ -72,18 +67,6 @@ fn test_boot(
     _: Option<String>,
 ) -> triton_kbs_keyd::Result<std::convert::Infallible> {
     Err(triton_kbs_keyd::Error::Config("not a test build".into()))
-}
-
-#[cfg(all(target_os = "linux", feature = "snp-diag"))]
-fn diag() -> triton_kbs_keyd::Result<std::convert::Infallible> {
-    Err(triton_kbs_keyd::diag::run())
-}
-
-#[cfg(all(target_os = "linux", not(feature = "snp-diag")))]
-fn diag() -> triton_kbs_keyd::Result<std::convert::Infallible> {
-    Err(triton_kbs_keyd::Error::Config(
-        "not a diagnostic build".into(),
-    ))
 }
 
 #[cfg(target_os = "linux")]
