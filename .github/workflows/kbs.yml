@@ -17,6 +17,7 @@ on:
       - flake.nix
       - .goreleaser.kbs.yaml
       - kbs/**
+      - rust-toolchain.toml
   pull_request:
     branches: [main]
     paths:
@@ -29,6 +30,7 @@ on:
       - flake.nix
       - .goreleaser.kbs.yaml
       - kbs/**
+      - rust-toolchain.toml
 
 permissions:
   contents: read
