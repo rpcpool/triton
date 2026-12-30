@@ -23,11 +23,8 @@ pub const USAGE_SCOPE: &str = "kbs:usage";
 pub const USAGE_SUBJECT: &str = "triton-usage";
 /// The longest ticket lifetime, `exp - iat`, in seconds.
 pub const MAX_LIFETIME: i64 = 300;
-/// The seconds after `exp` in which a ticket still counts.
+/// Clock skew allowed between the scheduler and this VM, in seconds.
 pub const LEEWAY: i64 = 30;
-/// The seconds that the VM clock may be behind the scheduler. Nothing sets that clock after boot,
-/// so it drifts.
-pub const CLOCK_LAG: i64 = 300;
 /// The longest ticket this verifier parses.
 pub const MAX_TICKET_LEN: usize = 4096;
 
@@ -290,7 +287,7 @@ impl Keys {
         if now >= exp.saturating_add(LEEWAY) {
             return Err(TicketError::Expired);
         }
-        if iat > now.saturating_add(CLOCK_LAG) {
+        if iat > now.saturating_add(LEEWAY) {
             return Err(TicketError::NotYetValid);
         }
         let jti = text("jti")?;

@@ -944,6 +944,7 @@ jobs:
             grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner, who decrypts the value of the last put' console.log
             grep -Fx 'triton-kbs-keyd: test: a stored secret of 262144 bytes reached its owner whole' console.log
             grep -Fx 'triton-kbs-keyd: test: an attested guest stored a secret and read it back' console.log
+            grep -Fx 'triton-kbs-keyd: test: the clock follows a small offset and refuses a jump' console.log
             # Each service runs under its own identity, and none opens a key device, another
             # identity's files or another process's memory.
             grep -xE 'triton-kbs-keyd: locked [0-9]+ device nodes for root alone' console.log

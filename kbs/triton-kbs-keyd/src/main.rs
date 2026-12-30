@@ -8,7 +8,7 @@ use triton_kbs_sandbox::console;
 
 #[cfg(target_os = "linux")]
 fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::convert::Infallible> {
-    use triton_kbs_keyd::{Error, config, confine, disk, fatal, mounts, net, supervise};
+    use triton_kbs_keyd::{Error, clock, config, confine, disk, fatal, mounts, net, supervise};
 
     fatal::harden()?;
     // The watcher runs on a worker thread, so a signal powers off even if boot below stalls.
@@ -34,6 +34,7 @@ fn run(runtime: &tokio::runtime::Runtime) -> triton_kbs_keyd::Result<std::conver
     // Before any other process exists: no ptrace attach and no core dump for the life of the VM.
     confine::apply_sysctls(std::path::Path::new(config::SYSCTL_DIR))?;
     console!("triton-kbs-keyd: ptrace scope 3, core dumps off");
+    clock::start().map_err(|e| Error::Io("clock thread".into(), e))?;
     let mode = triton_kbs_keyd::boot::BootMode::read()?;
     // Host input: the label that genesis binds. No other boot uses it.
     let series = triton_kbs_keyd::boot::read_series()?;

@@ -876,7 +876,34 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
         )));
     }
     console!("triton-kbs-keyd: test: a stored secret of {cap} bytes reached its owner whole");
+    clock().await?;
     guest_write(client, owner, &guest, &bearer).await
+}
+
+/// The clock follows a reference 5 ms ahead and refuses one an hour ahead. The test VM has no KVM
+/// clock device, so CLOCK_MONOTONIC_RAW, which no slew changes, stands in for the host.
+async fn clock() -> Result<()> {
+    use crate::clock::{Step, follow, read};
+    let io = |e| Error::Io("test probe: clock".into(), e);
+    let real = || read(libc::CLOCK_REALTIME).map_err(io);
+    let raw = || read(libc::CLOCK_MONOTONIC_RAW).map_err(io);
+    let start = real()? - raw()?;
+    let away = || Ok::<_, Error>(real()? - raw()? - start);
+    let host = |ahead: i64| move || Ok(read(libc::CLOCK_MONOTONIC_RAW)? + start + ahead);
+    let jump = follow(host(3_600_000_000)).map_err(io)?;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let kept = away()?;
+    let small = follow(host(5_000)).map_err(io)?;
+    tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+    let moved = away()?;
+    console!("triton-kbs-keyd: test: clock: {jump:?} moved {kept} us, {small:?} moved {moved} us");
+    let refused = matches!(jump, Step::Refused(_)) && kept.abs() < 1_000;
+    let slewed = matches!(small, Step::Slewed(_)) && (4_000..6_000).contains(&moved);
+    if !refused || !slewed {
+        return Err(Error::Supervise("test probe: the clock".into()));
+    }
+    console!("triton-kbs-keyd: test: the clock follows a small offset and refuses a jump");
+    Ok(())
 }
 
 /// An attested guest stores a secret as `triton secret put --attested` does, and reads it back.
