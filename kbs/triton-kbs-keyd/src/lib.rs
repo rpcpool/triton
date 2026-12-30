@@ -6,6 +6,8 @@
 #[cfg(unix)]
 pub mod admin;
 pub mod boot;
+#[cfg(target_os = "linux")]
+pub mod clock;
 pub mod config;
 #[cfg(unix)]
 pub mod confine;

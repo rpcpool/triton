@@ -94,6 +94,15 @@ pub fn sign(key: &SigningKey, header: &Value, claims: &Value) -> String {
     format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
 }
 
+/// The `Authorization` header of a guest that writes `value` with the key that Trustee gave it.
+pub fn guest_proof(key: &str, value: &[u8]) -> String {
+    use hmac::Mac as _;
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).expect("any length");
+    mac.update(value);
+    let tag = hex::encode(mac.finalize().into_bytes());
+    format!("Triton-Guest {}.{tag}", &key[..16])
+}
+
 /// The scheduler's header for `kid`.
 pub fn header(kid: &str) -> Value {
     json!({ "alg": "ES384", "typ": "JWT", "kid": kid })

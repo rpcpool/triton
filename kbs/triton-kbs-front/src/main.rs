@@ -115,6 +115,7 @@ mod linux {
             }
             let limits = tls::Limits::default();
             let long = tls::Limits {
+                max_connections: 16,
                 connection_timeout: triton_kbs_front::handoff::CONNECTION_TIMEOUT,
                 ..limits
             };
