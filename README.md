@@ -2,6 +2,16 @@
 
 The Triton Machines client and the confidential key broker (KBS). Triton Machines runs OCI images as AMD SEV-SNP guests, and the KBS holds their secrets and image keys.
 
+## Install the CLI
+
+Run this command on Linux (x86-64 or ARM64, glibc 2.28 or later) or macOS 15 or later on Apple silicon.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rpcpool/triton/main/install.sh | sh
+```
+
+The installer verifies the latest stable CLI release with Cosign 3 before replacing `~/.local/bin/triton`. If Cosign 3 is unavailable, the installer downloads a temporary copy of [Cosign v3.1.7](https://github.com/sigstore/cosign/releases/tag/v3.1.7) and checks its pinned SHA-256 digest. Add `~/.local/bin` to your `PATH` and run `triton --version`. Run the installer again to update.
+
 ## Build
 
 rustup installs the pinned toolchain. The build needs `protoc` on the `PATH`.

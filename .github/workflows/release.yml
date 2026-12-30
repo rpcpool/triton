@@ -175,20 +175,15 @@ jobs:
           retention-days: 1
 
   build-macos:
-    name: Build for macOS ${{ matrix.arch }}
+    name: Build for macOS
     needs: validate
-    strategy:
-      matrix:
-        include:
-          - { arch: arm64, runner: macos-15 }
-          - { arch: amd64, runner: macos-15-intel }
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15
     timeout-minutes: 90
     permissions:
       contents: read
     env:
       # The oldest macOS that runs the binary.
-      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -211,19 +206,17 @@ jobs:
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
       - name: Build
-        env:
-          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           cargo build --release --locked --package=triton --bin=triton
           mkdir out
-          cp target/release/triton "out/triton-darwin-$ARCH"
+          cp target/release/triton out/triton-darwin-arm64
           # An ad-hoc signature: macOS on arm64 runs no binary without one.
-          codesign --force --sign - --identifier triton "out/triton-darwin-$ARCH"
+          codesign --force --sign - --identifier triton out/triton-darwin-arm64
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: bin-darwin-${{ matrix.arch }}
+          name: bin-darwin
           path: out/
           if-no-files-found: error
           retention-days: 1
@@ -244,9 +237,9 @@ jobs:
         working-directory: release/assets
         run: |
           set -euo pipefail
-          sha256sum triton-darwin-amd64 triton-darwin-arm64 triton-linux-amd64 triton-linux-arm64 > triton-checksums.txt
+          sha256sum triton-darwin-arm64 triton-linux-amd64 triton-linux-arm64 > triton-checksums.txt
           cat triton-checksums.txt
-          test "$(ls | wc -l)" = 5
+          test "$(ls | wc -l)" = 4
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -264,7 +257,6 @@ jobs:
           - { binary: triton-linux-amd64, runner: ubuntu-22.04 }
           - { binary: triton-linux-arm64, runner: ubuntu-22.04-arm }
           - { binary: triton-darwin-arm64, runner: macos-15 }
-          - { binary: triton-darwin-amd64, runner: macos-15-intel }
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -346,7 +338,7 @@ jobs:
         with:
           subject-path: |
             release/assets/triton-linux-a*64
-            release/assets/triton-darwin-a*64
+            release/assets/triton-darwin-arm64
             release/assets/triton-checksums.txt
 
       - name: Add the provenance bundle
