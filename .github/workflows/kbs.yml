@@ -1115,7 +1115,7 @@ jobs:
           # The resource that the genesis boot wrote is still on the encrypted disk.
           grep -Fx 'triton-kbs-keyd: test: writer resource from an earlier boot survived the restart' console.log
           # A put replaces a value of the genesis boot.
-          for tag in probe full; do
+          for tag in probe full from-guest; do
             grep -Fx "triton-kbs-keyd: test: writer secret/$tag of an earlier boot: put 204, delete 204" console.log
           done
           if grep -E 'test: formatted|header is blank|ignored|unusable' console.log; then exit 1; fi

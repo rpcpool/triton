@@ -1101,7 +1101,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     // A put replaces the value of a name from an earlier boot, and a delete removes the name.
     let a = auth();
     let h = [("authorization", a.as_str())];
-    for tag in ["probe", "full"] {
+    for tag in ["probe", "full", "from-guest"] {
         if listed
             .body
             .contains(&format!(r#"{{"type":"secret","tag":"{tag}"}}"#))
