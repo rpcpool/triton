@@ -55,20 +55,40 @@ mod snp_token {
             )
             .await
             .unwrap();
-        let tee_claims = claims
-            .into_iter()
-            .map(|(claims, tee_class)| TeeClaims {
-                tee: Tee::Snp,
-                tee_class,
-                claims,
-                runtime_data_claims: json!({"tee-pubkey": {"kty": "EC"}}),
-                init_data_claims: json!({"triton.machine": "0123456789abcdef", "triton.owner": "acct-1"}),
-            })
-            .collect();
-        let token = broker
-            .issue(tee_claims, vec!["default".into()], Some(rvps))
-            .await
-            .unwrap();
+        // An environment of 100 KB. With SSH keys the CLI adds a rule, and the policy data is no JSON.
+        let env = (0..1000)
+            .map(|i| format!("\"VAR_{i}={}\"", "x".repeat(100)))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let plain = format!("policy_data := {{\"Env\": [\n{env}\n]}}");
+        let ssh = format!(
+            "policy_data := {{\"Env\": [\n{env},\ntriton_ssh_keys\n]}}\ntriton_ssh_keys := \"key\"\n"
+        );
+        let mut token = String::new();
+        for (policy, claim) in [(plain, "agent_policy_claims"), (ssh, "policy.rego")] {
+            let toml = format!(
+                "version = \"0.1.0\"\nalgorithm = \"sha256\"\n[data]\n\"policy.rego\" = '''\n{policy}'''\n\
+                 \"triton.machine\" = \"0123456789abcdef\"\n\"triton.owner\" = \"acct-1\"\n"
+            );
+            let (_, init_data_claims) =
+                crate::parse_init_data(Some(crate::InitDataInput::Toml(toml))).unwrap();
+            assert!(init_data_claims[claim].to_string().len() > 100_000);
+            let tee_claims = claims
+                .iter()
+                .map(|(claims, tee_class)| TeeClaims {
+                    tee: Tee::Snp,
+                    tee_class: tee_class.clone(),
+                    claims: claims.clone(),
+                    runtime_data_claims: json!({"tee-pubkey": {"kty": "EC"}}),
+                    init_data_claims: init_data_claims.clone(),
+                })
+                .collect();
+            token = broker
+                .issue(tee_claims, vec!["default".into()], Some(rvps.clone()))
+                .await
+                .unwrap();
+            assert!(token.len() < 16_384, "a token of {} bytes", token.len());
+        }
         std::fs::write(format!("{out}.jwt"), token).unwrap();
         std::fs::write(format!("{out}.pem"), key.public_key_to_pem().unwrap()).unwrap();
     }

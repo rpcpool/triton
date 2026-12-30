@@ -836,7 +836,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
             )));
         }
     }
-    // Real tokens hold the policy data of the Machine, so each hop must take a long header.
+    // Each hop takes a token up to the head limit of Trustee.
     for size in [20_000, MAX_TOKEN] {
         let mut claims = ear(owner)?;
         let verified = &mut claims["submods"]["cpu0"]["ear_verifier_claims"];
@@ -876,6 +876,64 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
         )));
     }
     console!("triton-kbs-keyd: test: a stored secret of {cap} bytes reached its owner whole");
+    clock().await?;
+    guest_write(client, owner, &guest, &bearer).await
+}
+
+/// The clock follows a reference 5 ms ahead and refuses one an hour ahead. The test VM has no KVM
+/// clock device, so CLOCK_MONOTONIC_RAW, which no slew changes, stands in for the host.
+async fn clock() -> Result<()> {
+    use crate::clock::{Step, follow, read};
+    let io = |e| Error::Io("test probe: clock".into(), e);
+    let real = || read(libc::CLOCK_REALTIME).map_err(io);
+    let raw = || read(libc::CLOCK_MONOTONIC_RAW).map_err(io);
+    let start = real()? - raw()?;
+    let away = || Ok::<_, Error>(real()? - raw()? - start);
+    let host = |ahead: i64| move || Ok(read(libc::CLOCK_MONOTONIC_RAW)? + start + ahead);
+    let jump = follow(host(3_600_000_000)).map_err(io)?;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let kept = away()?;
+    let small = follow(host(5_000)).map_err(io)?;
+    tokio::time::sleep(std::time::Duration::from_secs(14)).await;
+    let moved = away()?;
+    console!("triton-kbs-keyd: test: clock: {jump:?} moved {kept} us, {small:?} moved {moved} us");
+    let refused = matches!(jump, Step::Refused(_)) && kept.abs() < 1_000;
+    let slewed = matches!(small, Step::Slewed(_)) && (4_000..6_000).contains(&moved);
+    if !refused || !slewed {
+        return Err(Error::Supervise("test probe: the clock".into()));
+    }
+    console!("triton-kbs-keyd: test: the clock follows a small offset and refuses a jump");
+    Ok(())
+}
+
+/// An attested guest stores a secret as `triton secret put --attested` does, and reads it back.
+/// Trustee asks the writer for the key, in an image without system CA certificates.
+async fn guest_write(client: &Client, owner: &str, guest: &Guest, bearer: &str) -> Result<()> {
+    let grant = format!("/kbs/v0/resource/triton-guest/{owner}/from-guest");
+    let granted = client
+        .tls("GET", &grant, &[("authorization", bearer)], "")
+        .await?;
+    if granted.status != 200 {
+        return Err(failed("guest write key", &granted));
+    }
+    let key = String::from_utf8(guest.open(&granted.body)?)
+        .map_err(|_| Error::Supervise("test probe: the guest write key is not text".into()))?;
+    let proof = writer_testing::guest_proof(&key, PROBE_VALUE.as_bytes());
+    let path = format!("/triton/v1/resource/{owner}/secret/from-guest");
+    let put = client
+        .tls("PUT", &path, &[("authorization", &proof)], PROBE_VALUE)
+        .await?;
+    if put.status != 204 {
+        return Err(failed("guest write", &put));
+    }
+    let stored = format!("/kbs/v0/resource/{owner}/secret/from-guest");
+    let read = client
+        .tls("GET", &stored, &[("authorization", bearer)], "")
+        .await?;
+    if read.status != 200 || guest.open(&read.body)? != PROBE_VALUE.as_bytes() {
+        return Err(failed("the secret that the guest wrote", &read));
+    }
+    console!("triton-kbs-keyd: test: an attested guest stored a secret and read it back");
     Ok(())
 }
 
@@ -1070,7 +1128,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     // A put replaces the value of a name from an earlier boot, and a delete removes the name.
     let a = auth();
     let h = [("authorization", a.as_str())];
-    for tag in ["probe", "full"] {
+    for tag in ["probe", "full", "from-guest"] {
         if listed
             .body
             .contains(&format!(r#"{{"type":"secret","tag":"{tag}"}}"#))

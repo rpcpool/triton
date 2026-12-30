@@ -55,6 +55,10 @@ fn diagnose() -> crate::Result<()> {
     let raw = guest.report(&report_data)?.report;
     print_report(&raw, &report_data)?;
     check_vcek(&raw);
+    match crate::clock::host_offset() {
+        Ok(us) => say(format_args!("clock: the host is {us} us ahead")),
+        Err(e) => say(format_args!("clock: no host time: {e}")),
+    }
 
     let committed: [u8; 8] = raw[0x1e0..0x1e8].try_into().expect("8 bytes");
     let turin = Report::from_bytes(&raw)
