@@ -81,8 +81,9 @@ impl Tools {
         work: &Path,
         initdata: &str,
         auth: Option<&GenpolicyAuth<'_>>,
+        scratch: bool,
     ) -> anyhow::Result<InitData> {
-        self.run_with_env(work, initdata, auth, std::env::vars_os())
+        self.run_with_env(work, initdata, auth, scratch, std::env::vars_os())
             .await
     }
 
@@ -91,6 +92,7 @@ impl Tools {
         work: &Path,
         initdata: &str,
         auth: Option<&GenpolicyAuth<'_>>,
+        scratch: bool,
         parent_env: impl Iterator<Item = (OsString, OsString)>,
     ) -> anyhow::Result<InitData> {
         let settings = work.join("settings");
@@ -101,7 +103,26 @@ impl Tools {
             K3S_SETTINGS,
         )?;
         let rules = work.join(RULES_FILE);
-        std::fs::write(&rules, RULES)?;
+        if scratch {
+            // Kata checks incoming mounts against the allowed set. Require the scratch mount too.
+            let anchor = r#"    i_cri_type == "container""#;
+            if RULES.matches(anchor).count() != 1 {
+                bail!("expected one Kata workload rule");
+            }
+            let guard = r#"
+    count([m | m := i_oci.Mounts[_]; m.destination == "/scratch"]) == 1
+    some scratch_mount in i_oci.Mounts
+    scratch_mount.destination == "/scratch"
+    scratch_mount.type_ == "bind"
+    some scratch_disk in input.storages
+    scratch_disk.mount_point == scratch_mount.source
+    scratch_disk.driver in {"blk", "scsi"}
+    scratch_disk.driver_options == ["encryption_key=ephemeral", "create_filesystem"]
+    scratch_disk.fstype == "ext4""#;
+            std::fs::write(&rules, RULES.replace(anchor, &format!("{anchor}{guard}")))?;
+        } else {
+            std::fs::write(&rules, RULES)?;
+        }
         std::fs::write(work.join(INITDATA_FILE), initdata)?;
         let command = child::command(&self.program, work, parent_env)?;
         let mut command = tokio::process::Command::from(command);
@@ -323,7 +344,7 @@ pub(crate) mod tests {
         let run = async |auth: Option<&GenpolicyAuth<'_>>| {
             let work = tempfile::tempdir().unwrap();
             // The stand-in exits 1, so the run fails after it recorded its environment.
-            let ran = tools.run_with_env(work.path(), "[data]", auth, env(&parent));
+            let ran = tools.run_with_env(work.path(), "[data]", auth, false, env(&parent));
             assert!(ran.await.is_err());
             let read = |name: &str| std::fs::read_to_string(work.path().join(name)).unwrap();
             let seen = (read("seen-dir"), read("seen-config"), read("seen-env"));
@@ -398,7 +419,7 @@ pub(crate) mod tests {
     pub(crate) async fn run_in_temp(tools: &Tools, base: &str) -> (InitData, String) {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("pod.yaml"), "kind: Pod\n").unwrap();
-        let init = tools.run(work.path(), base, None).await.unwrap();
+        let init = tools.run(work.path(), base, None, false).await.unwrap();
         let pod = std::fs::read_to_string(work.path().join("pod.yaml")).unwrap();
         (init, pod)
     }
@@ -484,7 +505,7 @@ pub(crate) mod tests {
     async fn run_real(tools: &Tools, (base, pod): &(String, String)) -> InitData {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("pod.yaml"), pod).unwrap();
-        let init = tools.run(work.path(), base, None).await.unwrap();
+        let init = tools.run(work.path(), base, None, false).await.unwrap();
         let out = std::fs::read_to_string(work.path().join("pod.yaml")).unwrap();
         assert!(out.contains("m-0123456789abcdef") && !out.contains("${INIT_DATA}"));
         init

@@ -47,7 +47,10 @@ pub async fn init_data(
     let work = tempfile::tempdir()?;
     std::fs::write(work.path().join(store::POD), pod)?;
     eprintln!("running genpolicy");
-    let init = Tools::own()?.run(work.path(), base, auth).await?;
+    // The validated machine Pod only has volumes when scratch was requested.
+    let spec: serde_json::Value = serde_json::from_str(pod)?;
+    let scratch = !spec["spec"]["volumes"].is_null();
+    let init = Tools::own()?.run(work.path(), base, auth, scratch).await?;
     let pod_yaml = std::fs::read_to_string(work.path().join(store::POD))
         .context("read the Pod genpolicy wrote")?;
     Ok(Rendered { init, pod_yaml })

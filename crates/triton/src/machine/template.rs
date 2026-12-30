@@ -26,6 +26,7 @@ pub struct Values<'a> {
     pub image: &'a str,
     pub vcpus: u32,
     pub memory_mb: u32,
+    pub scratch_gib: u32,
 }
 
 /// Every `${NAME}` in the template, in order of first use.
@@ -243,6 +244,7 @@ fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
             v.image
         );
     }
+    check_scratch(&pod, container, v.scratch_gib)?;
     let (cpu, memory) = (v.vcpus.to_string(), format!("{}Mi", v.memory_mb));
     for part in ["limits", "requests"] {
         let got = &container["resources"][part];
@@ -251,6 +253,43 @@ fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
         }
     }
     serde_json::to_string_pretty(&pod).context("serialize the checked pod")
+}
+
+fn check_scratch(pod: &Value, container: &Value, size: u32) -> anyhow::Result<()> {
+    use serde_json::json;
+    let spec = &pod["spec"];
+    let volumes = &spec["volumes"];
+    let mounts = &container["volumeMounts"];
+    if size > 16 || !container["volumeDevices"].is_null() {
+        bail!("invalid scratch size or unexpected block device in pod template");
+    }
+    if size == 0 {
+        if !volumes.is_null() || !mounts.is_null() {
+            bail!("unexpected volumes in a pod without scratch storage");
+        }
+    } else if spec["runtimeClassName"] != "kata-qemu-snp"
+        || pod["metadata"]["annotations"]["io.containerd.cri.runtime-handler"] != "kata-qemu-snp"
+        || !spec["automountServiceAccountToken"].is_null()
+        || spec["nodeSelector"] != json!({"machine-scratch":"true"})
+        || *volumes != json!([{"name":"scratch","emptyDir":{"sizeLimit":format!("{size}Gi")}}])
+        || *mounts != json!([{"name":"scratch","mountPath":"/scratch"}])
+    {
+        bail!(
+            "expected a single {size} GiB disk emptyDir mounted at /scratch on a scratch-enabled Kata node"
+        );
+    }
+    for part in ["requests", "limits"] {
+        let storage = &container["resources"][part]["ephemeral-storage"];
+        let expected = if size == 0 {
+            Value::Null
+        } else {
+            json!(format!("{}Gi", size + 1))
+        };
+        if *storage != expected {
+            bail!("unexpected ephemeral-storage in pod {part}");
+        }
+    }
+    Ok(())
 }
 
 /// A random machine ID from the OS secure random source: 16 lowercase hex characters.
@@ -275,6 +314,7 @@ pub(crate) mod tests {
             image: IMAGE_REF,
             vcpus: 2,
             memory_mb: 1024,
+            scratch_gib: 0,
         }
     }
 

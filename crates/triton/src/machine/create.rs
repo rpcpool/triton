@@ -41,6 +41,10 @@ pub struct Input {
     /// Memory in MiB.
     #[arg(long, default_value_t = 1024)]
     memory_mb: u32,
+    /// Encrypted /scratch request in GiB (0 disables it, maximum 16). Data is lost on stop.
+    /// Exceeding the requested size can cause eviction.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=16))]
+    scratch_gib: u32,
     #[command(flatten)]
     ssh: super::ssh::SshArgs,
 }
@@ -127,13 +131,14 @@ async fn prepare_pod(
         .await
         .context("resolve the image digest")?;
     let served = client
-        .pod_template()
+        .pod_template(input.scratch_gib)
         .await
         .context("read the pod template")?;
     let spec = Spec {
         image,
         vcpus: input.vcpus,
         memory_mb: input.memory_mb,
+        scratch_gib: input.scratch_gib,
     };
     let values = template::Values {
         id,
@@ -141,6 +146,7 @@ async fn prepare_pod(
         image: &spec.image,
         vcpus: spec.vcpus,
         memory_mb: spec.memory_mb,
+        scratch_gib: spec.scratch_gib,
     };
     let template = template::Template::new(&served)?;
     Ok(PreparedPod {
@@ -267,6 +273,9 @@ async fn run_in(
     let unnamed = generated && machine.name.is_empty();
     let want = (!unnamed).then_some(name.as_str());
     check_answer(&machine, &id, want, &host_data, &owner)?;
+    if machine.spec.scratch_gib != spec.scratch_gib {
+        bail!("the API returned a different scratch size for machine {id}");
+    }
     Ok(Created {
         machine,
         host_data,
@@ -496,6 +505,7 @@ mod tests {
                 image: "i".into(),
                 vcpus: 1,
                 memory_mb: 512,
+                scratch_gib: 0,
             };
             let request = CreateRequest {
                 id: "0123456789abcdef",
@@ -627,6 +637,7 @@ mod tests {
                 image: image.clone(),
                 vcpus: 3,
                 memory_mb: 2048,
+                scratch_gib: 0,
             },
             &site,
         )
@@ -678,6 +689,7 @@ mod tests {
                 image: format!("{host}/example/app:latest"),
                 vcpus: 1,
                 memory_mb: 1024,
+                scratch_gib: 0,
             },
             &Site {
                 registry: push::DEFAULT_REGISTRY.to_owned(),
