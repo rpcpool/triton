@@ -240,7 +240,6 @@
     {
       packages.${system} = {
         inherit kbs kbs-tests;
-        kbs-src = src;
         kbs-tini = tini;
         kbs-image = image.image;
         kbs-ovmf = image.ovmf;
