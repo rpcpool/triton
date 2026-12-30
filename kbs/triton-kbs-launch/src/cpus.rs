@@ -8,9 +8,9 @@ use crate::{Result, err};
 /// Parses a CPU list such as `4-7,12`.
 pub fn parse(list: &str) -> Result<BTreeSet<usize>> {
     let number = |s: &str| {
-        s.parse::<usize>()
-            .ok()
-            .filter(|&n| n < libc::CPU_SETSIZE as usize && s.bytes().all(|b| b.is_ascii_digit()))
+        s.parse::<usize>().ok().filter(|&n| {
+            n < 8 * size_of::<libc::cpu_set_t>() && s.bytes().all(|b| b.is_ascii_digit())
+        })
     };
     let mut cpus = BTreeSet::new();
     for part in list.split(',') {
@@ -69,6 +69,7 @@ mod tests {
     fn a_list_holds_cpus_and_ranges() {
         assert_eq!(parse("3").unwrap(), BTreeSet::from([3]));
         assert_eq!(parse("4-6,12").unwrap(), BTreeSet::from([4, 5, 6, 12]));
+        assert_eq!(parse("200,1023").unwrap(), BTreeSet::from([200, 1023]));
         for bad in [
             "", ",", "1,", "a", "-1", "+1", "1-", "6-4", "1-2-3", " 1", "1024", "0-1024",
         ] {
