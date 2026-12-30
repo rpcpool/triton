@@ -2,8 +2,8 @@
 
 use std::process::ExitCode;
 
-use triton_kbs_launch::args::{self, USAGE, Usage};
-use triton_kbs_launch::{app, log};
+use triton_kbs_launch::args::{self, Command, USAGE, Usage};
+use triton_kbs_launch::{app, cpus, log};
 
 fn main() -> ExitCode {
     let argv: Vec<String> = match std::env::args_os()
@@ -29,6 +29,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Before any other thread starts, so each one inherits it.
+    if let Command::Run(run) = &cmd
+        && let Some(list) = &run.cpus
+        && let Err(e) = cpus::pin(list)
+    {
+        log(format!("fatal: {e}"));
+        return ExitCode::FAILURE;
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
