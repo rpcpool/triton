@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 # Builds the triton CLI for Linux on amd64 and arm64 with cargo-zigbuild.
-# .github/workflows/release.yml signs the checksum file and attests every binary.
+# .github/workflows/release.yml builds macOS, writes the checksums, and signs and attests every file.
 version: 2
 
 project_name: triton
@@ -27,8 +27,7 @@ archives:
     name_template: "triton-{{ .Os }}-{{ .Arch }}"
 
 checksum:
-  name_template: triton-checksums.txt
-  algorithm: sha256
+  disable: true
 
 changelog:
   sort: asc

@@ -83,3 +83,32 @@ jobs:
           cargo clippy --locked -p triton -p triton-shreds -p triton-shreds-common --features triton/shreds --all-targets -- -D warnings
           cargo clippy --locked -p triton-shreds-ebpf --target bpfel-unknown-none -Z build-std=core --release -- -D warnings
           cargo test --locked -p triton-shreds -p triton-shreds-common
+
+  test-macos:
+    name: Test on macOS
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Install protoc
+        # GitHub lists this archive with the SHA-256 5c605763...eb8169. Keep it in sync with release.yml.
+        env:
+          PROTOC_VERSION: "34.1"
+          PROTOC_SHA384: 6121be9c280d611891660e041aa52365cb7267d92f09ef3dac55064f62ba236567b33e354595a774c93f86ad09864aaa
+        run: |
+          set -euo pipefail
+          asset=protoc-$PROTOC_VERSION-osx-universal_binary.zip
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
+          echo "$PROTOC_SHA384  $RUNNER_TEMP/$asset" | shasum -a 384 -c -
+          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      - name: Run the CLI tests
+        run: cargo test --locked -p triton -p triton-attest -p triton-machine-image -p triton-release

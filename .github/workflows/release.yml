@@ -1,5 +1,5 @@
 name: CLI release
-# A v* tag builds the triton CLI with GoReleaser, then signs, attests and publishes it.
+# A v* tag builds the triton CLI for Linux and macOS, then signs, attests and publishes it.
 # workflow_dispatch and pull requests run the same build as a dry run. They never sign or publish.
 on:
   push:
@@ -99,7 +99,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build
+    name: Build for Linux
     # A clean runner with no build cache builds every target from source.
     needs: validate
     runs-on: ubuntu-latest
@@ -159,34 +159,152 @@ jobs:
           goreleaser release --clean --skip=publish,validate
           jq -e --arg t "$TAG" '.tag == $t' dist/metadata.json
 
-      - name: Collect the release assets
+      - name: Collect the binaries
         run: |
           set -euo pipefail
-          mkdir -p out/assets
+          mkdir out
           # Binary-format archives keep the build path, so copy each one under its release name.
           jq -r '.[] | select(.type == "Binary" and (.name | startswith("triton-"))) | "\(.path) \(.name)"' dist/artifacts.json |
-            while read -r path name; do cp "$path" "out/assets/$name"; done
-          cp dist/triton-checksums.txt out/assets/
-          cd out/assets
-          ls -l
-          sha256sum -c triton-checksums.txt
-          # triton-checksums.txt lists every binary, and every binary is in it.
-          diff -u <(ls | grep -vxF triton-checksums.txt) <(awk '{print $2}' triton-checksums.txt | sort)
-          for arch in amd64 arm64; do test -s "triton-linux-$arch"; done
-          chmod +x triton-linux-amd64
-          ./triton-linux-amd64 --version
+            while read -r path name; do cp "$path" "out/$name"; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-linux
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    name: Build for macOS ${{ matrix.arch }}
+    needs: validate
+    strategy:
+      matrix:
+        include:
+          - { arch: arm64, runner: macos-15 }
+          - { arch: amd64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      # The oldest macOS that runs the binary.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Install the toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Install protoc
+        # GitHub lists this archive with the SHA-256 5c605763...eb8169. Keep it in sync with test.yml.
+        env:
+          PROTOC_VERSION: "34.1"
+          PROTOC_SHA384: 6121be9c280d611891660e041aa52365cb7267d92f09ef3dac55064f62ba236567b33e354595a774c93f86ad09864aaa
+        run: |
+          set -euo pipefail
+          asset=protoc-$PROTOC_VERSION-osx-universal_binary.zip
+          curl -fsSL -o "$RUNNER_TEMP/$asset" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
+          echo "$PROTOC_SHA384  $RUNNER_TEMP/$asset" | shasum -a 384 -c -
+          unzip -q "$RUNNER_TEMP/$asset" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --package=triton --bin=triton
+          mkdir out
+          cp target/release/triton "out/triton-darwin-$ARCH"
+          # An ad-hoc signature: macOS on arm64 runs no binary without one.
+          codesign --force --sign - --identifier triton "out/triton-darwin-$ARCH"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-darwin-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Collect the release assets
+    needs: [build, build-macos]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: bin-*
+          path: release/assets
+          merge-multiple: true
+
+      - name: Write the checksums
+        working-directory: release/assets
+        run: |
+          set -euo pipefail
+          sha256sum triton-darwin-amd64 triton-darwin-arm64 triton-linux-amd64 triton-linux-arm64 > triton-checksums.txt
+          cat triton-checksums.txt
+          test "$(ls | wc -l)" = 5
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-release
-          path: out/
+          path: release/
           if-no-files-found: error
           retention-days: 30
+
+  smoke:
+    name: Run ${{ matrix.binary }}
+    needs: package
+    strategy:
+      matrix:
+        include:
+          - { binary: triton-linux-amd64, runner: ubuntu-22.04 }
+          - { binary: triton-linux-arm64, runner: ubuntu-22.04-arm }
+          - { binary: triton-darwin-arm64, runner: macos-15 }
+          - { binary: triton-darwin-amd64, runner: macos-15-intel }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    env:
+      BINARY: ${{ matrix.binary }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cli-release
+          path: release
+
+      - name: Run the binary
+        # The policy generator runs offline and uses the vendored OpenSSL build.
+        run: |
+          set -euo pipefail
+          triton=$PWD/release/assets/$BINARY
+          (cd release/assets && grep " $BINARY\$" triton-checksums.txt | shasum -a 256 -c -)
+          chmod +x "$triton"
+          case $BINARY in
+            *linux*) libs=$(ldd "$triton") ;;
+            *) libs=$(otool -L "$triton"); codesign --verify --strict --verbose "$triton" ;;
+          esac
+          echo "$libs"
+          if grep -E 'lib(ssl|crypto)' <<<"$libs"; then exit 1; fi
+          "$triton" --version
+          "$triton" kbs verify --help > /dev/null
+          printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\ndata:\n  k: v\n' > "$RUNNER_TEMP/in.yaml"
+          kata=crates/triton/src/machine/kata
+          bash -c 'exec -a genpolicy "$0" "$@"' "$triton" \
+            -p "$kata/rules.rego" -j "$kata/genpolicy-settings.json" -y "$RUNNER_TEMP/in.yaml"
+          grep -q 'kind: ConfigMap' "$RUNNER_TEMP/in.yaml"
 
   sign:
     name: Sign and attest
     # Tag runs only. cosign signs with a short-lived certificate for this workflow's GitHub OIDC identity.
-    needs: [validate, build]
+    needs: [validate, smoke]
     if: needs.validate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -208,24 +326,27 @@ jobs:
         with:
           cosign-release: v3.1.4
 
-      - name: Sign the checksum file
-        # Rekor records the signature. The bundle holds the certificate, the signature and the Rekor entry.
+      - name: Sign every binary and the checksum file
+        # Rekor records each signature. A bundle holds the certificate, the signature and the Rekor entry.
         working-directory: release/assets
         run: |
           set -euo pipefail
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$TAG"
           test "https://github.com/$GITHUB_WORKFLOW_REF" = "$identity"
-          cosign sign-blob --yes --signing-algorithm ecdsa-sha2-384-nistp384 --bundle triton-checksums.txt.sigstore.json triton-checksums.txt
-          cosign verify-blob triton-checksums.txt --bundle triton-checksums.txt.sigstore.json \
-            --certificate-identity "$identity" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          for file in $(awk '{print $2}' triton-checksums.txt) triton-checksums.txt; do
+            cosign sign-blob --yes --signing-algorithm ecdsa-sha2-384-nistp384 --bundle "$file.sigstore.json" "$file"
+            cosign verify-blob "$file" --bundle "$file.sigstore.json" \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          done
 
       - name: Attest build provenance
         id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            release/assets/triton-linux-*
+            release/assets/triton-linux-a*64
+            release/assets/triton-darwin-a*64
             release/assets/triton-checksums.txt
 
       - name: Add the provenance bundle
@@ -271,7 +392,7 @@ jobs:
           fi
           commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$now" --jq .object.sha)
           test "$commit" = "$GITHUB_SHA"
-          notes="Verify the binaries with triton-checksums.txt, its cosign bundle and the provenance attestation."
+          notes="Verify a binary with cosign and its .sigstore.json bundle, as the README shows."
           flags=(--verify-tag --title "$TAG" --generate-notes --notes "$notes")
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease --latest=false); fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" release/assets/*
