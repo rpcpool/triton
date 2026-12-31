@@ -1,5 +1,5 @@
-# The KBS resource policy: a guest reads `<owner>/<type>/<tag>` and `triton-op/<owner>/registry-auth`
-# only for the owner in its init-data.
+# The KBS resource policy: a guest reads `triton-op/<owner>/registry-auth` of the owner in its
+# init-data, and each `<owner>/<type>/<tag>` that the init-data lists in `triton.resources`.
 # It checks signed SNP claims and AS-checked init-data directly, never the EAR status.
 # triton-kbs-keyd appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
 package policy
@@ -14,6 +14,10 @@ snp := cpu.ear_attester_claims.claims
 
 # The AS adds the parsed init-data only after it checks its digest against HOST_DATA.
 owner := cpu.ear_verifier_claims.init_data["triton.owner"]
+
+# `<type>/<tag>` names with a comma between them, and `secret/<prefix>*` for each secret with that
+# prefix. Without this string no name is listed.
+resources := cpu.ear_verifier_claims.init_data["triton.resources"]
 
 path := data["resource-path"]
 
@@ -61,7 +65,24 @@ owner_ok if {
 	regex.match(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, owner)
 }
 
-# The owner's own resources: `<owner>/<type>/<tag>`.
+listed(type, tag) if {
+	is_string(resources)
+	some entry in split(resources, ",")
+	covers(entry, concat("/", [type, tag]))
+}
+
+covers(entry, name) if entry == name
+
+# The requested name has no `*`, so an entry with another `*` covers nothing.
+covers(entry, name) if {
+	endswith(entry, "*")
+	prefix := trim_suffix(entry, "*")
+	startswith(prefix, "secret/")
+	prefix != "secret/"
+	startswith(name, prefix)
+}
+
+# The owner's own resources that the init-data lists: `<owner>/<type>/<tag>`.
 path_ok if {
 	count(path) == 3
 	path[0] == owner
@@ -69,6 +90,7 @@ path_ok if {
 	is_string(path[2])
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[1])
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
+	listed(path[1], path[2])
 }
 
 # The registry credential that the operator stores for the owner, and no other operator name.
@@ -79,10 +101,11 @@ path_ok if {
 	path[2] == "registry-auth"
 }
 
-# Release one short-lived write key through the guest's encrypted channel.
+# Release one short-lived write key for a listed secret through the guest's encrypted channel.
 path_ok if {
 	count(path) == 3
 	path[0] == "triton-guest"
 	path[1] == owner
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
+	listed("secret", path[2])
 }

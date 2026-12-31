@@ -253,9 +253,40 @@ struct Inspection {
     limits: &'static str,
 }
 
+/// The image keys of `owner` that the Linux/amd64 layers of `image` name. `pull` serves its own
+/// registry, as in [`Resolver::resolve`].
+pub async fn image_keys(
+    resolver: &Resolver,
+    image: &str,
+    owner: &str,
+    pull: Option<&ApiCredential>,
+) -> anyhow::Result<Vec<String>> {
+    let reference = parse_reference(image)?;
+    let report = inspect_with(
+        resolver,
+        &reference,
+        &OnceCell::new_with(Some(pull.cloned())),
+    )
+    .await
+    .context("read the image keys from the image manifest")?;
+    let layers = report.manifest.into_iter().flat_map(|m| m.layers);
+    let keys = layers
+        .filter(|layer| layer.encrypted)
+        .flat_map(|layer| layer.kbs_keys)
+        .filter(|key| key.owner == owner);
+    Ok(keys.map(|k| k.resource_name).collect())
+}
+
 async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<Inspection> {
-    let triton_pull = OnceCell::new();
-    let root = fetch(resolver, reference, &triton_pull).await?;
+    inspect_with(resolver, reference, &OnceCell::new()).await
+}
+
+async fn inspect_with(
+    resolver: &Resolver,
+    reference: &Reference,
+    triton_pull: &OnceCell<Option<ApiCredential>>,
+) -> anyhow::Result<Inspection> {
+    let root = fetch(resolver, reference, triton_pull).await?;
     let document = Document::parse(&root)?;
     let media_type = document.kind(&root)?;
     let mut report = Inspection {
@@ -272,7 +303,7 @@ async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<I
 
     let Some(index) = document.manifests else {
         let config = document.config.as_ref().and_then(|c| c.digest.clone());
-        match config_platform(resolver, reference, config, &triton_pull).await {
+        match config_platform(resolver, reference, config, triton_pull).await {
             Some(platform) => {
                 if !platform.is_linux_amd64() {
                     report
@@ -317,7 +348,7 @@ async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<I
         .context("invalid Linux/amd64 manifest digest in index")?;
     let mut child = reference.clone();
     child.digest = Some(digest);
-    let fetched = fetch(resolver, &child, &triton_pull).await?;
+    let fetched = fetch(resolver, &child, triton_pull).await?;
     ensure!(
         fetched.bytes.len() as u64 == chosen.size,
         "the Linux/amd64 manifest size does not match its index descriptor"
@@ -702,6 +733,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_keys_are_those_of_the_owner_in_the_amd64_manifest() {
+        let owner = "12345678-1234-1234-1234-123456789abc";
+        let other = "87654321-1234-1234-1234-123456789abc";
+        let sealed = manifest(&[LAYER_TAR_ENCRYPTED, LAYER_TAR_ENCRYPTED]);
+        let clear = manifest(&[CLEAR]);
+        let mut stale: Value =
+            serde_json::from_slice(&manifest(&[LAYER_TAR_GZIP_ENCRYPTED])).unwrap();
+        stale["layers"][0]["mediaType"] = json!(CLEAR);
+        let entries = [
+            ("v1".into(), index(&sealed, "amd64")),
+            ("clear".into(), clear),
+            ("stale".into(), serde_json::to_vec(&stale).unwrap()),
+        ];
+        let sealed = [(Digest::of(&sealed).to_string(), sealed)];
+        let (host, _) = serve(entries.into_iter().chain(sealed).collect(), true).await;
+        let resolver = resolver(true);
+        for (tag, owner, want) in [
+            ("v1", owner, &["demo.aabb112233445566"; 2][..]),
+            ("v1", other, &[]),
+            ("clear", owner, &[]),
+            ("stale", owner, &[]),
+        ] {
+            let image = format!("{host}/acct/app:{tag}");
+            let keys = image_keys(&resolver, &image, owner, None).await.unwrap();
+            assert_eq!(keys, want, "{tag} {owner}");
+        }
+        let missing = format!("{host}/acct/app:none");
+        assert!(image_keys(&resolver, &missing, owner, None).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_pinned_manifest_is_downloaded_and_checked() {
         let bytes = manifest(&[LAYER_TAR_GZIP_ENCRYPTED]);
         let digest = Digest::of(&bytes).to_string();
@@ -823,5 +885,18 @@ mod tests {
         let report = describe_manifest(document, digest, OCI_MANIFEST, &mut Vec::new()).unwrap();
         assert_eq!(report.declared_encryption, "clear");
         assert!(report.layers[0].kbs_keys.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_docker_hub_name_gets_its_official_namespace() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (name, repository) in [
+            ("busybox", "library/busybox"),
+            ("docker.io/busybox", "library/busybox"),
+            ("docker.io/acct/app", "acct/app"),
+        ] {
+            let r = parse_reference(&format!("{name}@{digest}")).unwrap();
+            assert_eq!(r.repository, repository, "{name}");
+        }
     }
 }

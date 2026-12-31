@@ -1,6 +1,6 @@
 //! Command-line parsing for the launcher.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -33,6 +33,7 @@ run options:
   --bind ADDR          the IPv4 address for --host-port; default all
   --handoff-port PORT  the port on 127.0.0.1 forwarded to the handoff listener; default 444.
                        No option binds it to another address.
+  --cpus LIST          the host CPUs for the launcher and QEMU, such as 4-7,12; default all
   --qemu PATH          default qemu-system-x86_64
   --tcb-interval SECS  seconds between REPORTED_TCB checks; default 300
   --dry-run            print the QEMU command and exit
@@ -75,6 +76,7 @@ pub struct Run {
     pub host_port: u16,
     pub handoff_port: u16,
     pub bind: Option<Ipv4Addr>,
+    pub cpus: Option<BTreeSet<usize>>,
     pub qemu: String,
     pub tcb_interval: Duration,
     pub dry_run: bool,
@@ -172,7 +174,7 @@ impl Flags {
 }
 
 const COMMON: [(&str, bool); 3] = [("cache", true), ("device", true), ("product", true)];
-const RUN: [(&str, bool); 11] = [
+const RUN: [(&str, bool); 12] = [
     ("image", true),
     ("disk", true),
     ("receive", false),
@@ -181,6 +183,7 @@ const RUN: [(&str, bool); 11] = [
     ("host-port", true),
     ("handoff-port", true),
     ("bind", true),
+    ("cpus", true),
     ("qemu", true),
     ("tcb-interval", true),
     ("dry-run", false),
@@ -378,6 +381,11 @@ pub fn parse(args: &[String]) -> Result<Command, Usage> {
                 host_port: f.number("host-port", 443)?,
                 handoff_port: f.number("handoff-port", 444)?,
                 bind: f.bind()?,
+                cpus: f
+                    .get("cpus")
+                    .map(crate::cpus::parse)
+                    .transpose()
+                    .map_err(|e| Usage::Bad(format!("--cpus {e}")))?,
                 qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
                 tcb_interval: Duration::from_secs_f64(secs),
                 dry_run: f.has("dry-run"),

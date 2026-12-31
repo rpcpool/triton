@@ -24,6 +24,8 @@ use super::verify::{Checked, check_url};
 
 /// The largest value the KBS stores.
 pub const MAX_VALUE: usize = 256 * 1024;
+/// The most names that the KBS stores for one account.
+const MAX_NAMES: usize = 1000;
 /// The issuer that the KBS writer requires in a write ticket.
 pub const TICKET_ISSUER: &str = "https://api.ontriton.io";
 /// The longest write ticket that the KBS writer reads.
@@ -444,6 +446,10 @@ async fn check(
         StatusCode::NOT_FOUND => bail!(
             "the KBS answered 404 for {method} {what}: it lacks the resource write endpoint, or \
              it refuses this resource type or name. Check the KBS URL and the KBS version"
+        ),
+        StatusCode::CONFLICT if method == Method::PUT => bail!(
+            "the KBS did not store {what}: your account has {MAX_NAMES} secrets and image keys, \
+             which is the limit. Delete one with `triton secret rm`, or replace an existing one"
         ),
         StatusCode::PAYLOAD_TOO_LARGE => bail!(
             "the KBS refused {what} with HTTP 413 (Payload Too Large). The maximum value size is {} KiB",
@@ -1076,6 +1082,9 @@ mod tests {
         let w = answering(404).await;
         let e = put(&w).await.unwrap_err().to_string();
         assert!(e.contains("lacks the resource write endpoint"), "{e}");
+        let e = put(&answering(409).await).await.unwrap_err();
+        assert!(e.to_string().contains("1000 secrets and image keys"), "{e}");
+        assert!(!e.is::<Unconfirmed>() && !e.is::<Busy>(), "{e:#}");
         // A 502 leaves the outcome open for a change, and is a plain error for a list.
         let w = answering(502).await;
         let e = put(&w).await.unwrap_err();
