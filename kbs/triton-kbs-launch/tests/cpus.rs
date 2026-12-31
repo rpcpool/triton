@@ -48,10 +48,15 @@ fn a_bad_list_or_an_absent_cpu_stops_the_start() {
     assert!(stderr.contains("--cpus"), "{stderr}");
     let own = std::fs::read_to_string("/proc/thread-self/status").unwrap();
     let cpu = *cpus::parse(allowed(&own)).unwrap().first().unwrap();
-    for list in ["1023".to_owned(), format!("{cpu},1023")] {
-        let (code, stderr) = run(&list);
-        assert_eq!(code, Some(1), "{stderr}");
-        assert!(stderr.contains("no CPU 1023"), "{stderr}");
+    // A host with 1024 online CPUs has no absent one to test.
+    let stat = std::fs::read_to_string("/proc/stat").unwrap();
+    let online = |n: &usize| stat.lines().any(|l| l.starts_with(&format!("cpu{n} ")));
+    if let Some(absent) = (0..1024).rev().find(|n| !online(n)) {
+        for list in [absent.to_string(), format!("{cpu},{absent}")] {
+            let (code, stderr) = run(&list);
+            assert_eq!(code, Some(1), "{stderr}");
+            assert!(stderr.contains(&format!("no CPU {absent} ")), "{stderr}");
+        }
     }
     // An available CPU gets as far as the image check.
     let (code, stderr) = run(&cpu.to_string());
