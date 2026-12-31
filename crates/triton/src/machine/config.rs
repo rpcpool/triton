@@ -105,7 +105,7 @@ pub fn api(flag: Option<String>, file: &File) -> String {
         .to_owned()
 }
 
-/// Picks the region: the flag or `TRITON_REGION`, then the config file. `None` leaves it to the API.
+/// Picks the region: the flag or `TRITON_REGION`, then the config file. `None` means all regions.
 pub fn region(flag: Option<String>, file: &File) -> anyhow::Result<Option<String>> {
     flag.or_else(|| file.region.clone())
         .map(|r| parse_region(&r).map_err(anyhow::Error::msg))

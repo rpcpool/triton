@@ -98,18 +98,10 @@ impl Site {
         })
     }
 
-    /// The owner and the region of a new machine, before anything is made.
-    async fn target(
-        &self,
-        client: &Client,
-        image: &str,
-    ) -> anyhow::Result<(String, Option<String>)> {
-        let (owner, region) = client
-            .create_target()
-            .await
-            .context("look up your account")?;
+    async fn owner(&self, client: &Client, image: &str) -> anyhow::Result<String> {
+        let owner = client.account().await.context("look up your account")?;
         push::check_owner_image(image, &owner, &self.registry)?;
-        Ok((owner, region))
+        Ok(owner)
     }
 
     async fn pull(&self, client: &Client, image: &str) -> anyhow::Result<Option<ApiCredential>> {
@@ -172,7 +164,7 @@ pub async fn plan(client: &Client, input: Input) -> anyhow::Result<Plan> {
 
 async fn plan_in(client: &Client, input: Input, site: &Site) -> anyhow::Result<Plan> {
     const PREVIEW_ID: &str = "0000000000000000";
-    let (owner, _) = site.target(client, &input.image).await?;
+    let owner = site.owner(client, &input.image).await?;
     let reference = Reference::parse(&input.image).context("resolve the image digest")?;
     let pull = if reference.digest.is_none() {
         site.pull(client, &input.image).await?
@@ -221,9 +213,10 @@ async fn run_in(
     site: &Site,
     machines: &Path,
 ) -> anyhow::Result<Created> {
+    let region = client.create_region().await?;
     let mut kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
-    let (owner, region) = site.target(client, &args.input.image).await?;
+    let owner = site.owner(client, &args.input.image).await?;
     let id = template::new_id()?;
     let pull = site.pull(client, &args.input.image).await?;
     let resolver = Resolver::new()?;
@@ -256,7 +249,7 @@ async fn run_in(
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
     let mut tries = if args.name.is_none() { NAME_TRIES } else { 1 };
-    let dir = store::dir(machines, &id, region.as_deref())?;
+    let dir = store::dir(machines, &id, Some(region))?;
     let (init, created) = loop {
         // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
         let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
@@ -267,7 +260,7 @@ async fn run_in(
             name: &name,
             spec: &spec,
             init_data: &init.encoded,
-            region: region.as_deref(),
+            region,
         };
         let created = client.create(&request).await;
         tries -= 1;
@@ -288,15 +281,14 @@ async fn run_in(
     if machine.spec.scratch_gib != spec.scratch_gib {
         bail!("the API returned a different scratch size for machine {id}");
     }
-    if region.is_some() && machine.region != region {
-        let want = region.unwrap_or_default();
+    if machine.region.as_deref() != Some(region) {
         match &machine.region {
             Some(got) => bail!(
-                "the API made machine {id} in region {got}, not {want}; \
+                "the API made machine {id} in region {got}, not {region}; \
                  delete it with triton machine delete {id} --region {got}"
             ),
             None => bail!(
-                "the API made machine {id} but did not confirm the region {want}; \
+                "the API made machine {id} but did not confirm the region {region}; \
                  delete it with triton machine delete {id}"
             ),
         }
@@ -373,16 +365,21 @@ mod tests {
         flags: &[&str],
         answer: fn(usize, &str) -> Result<Option<String>, bool>,
     ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
-        create_with(flags, answer, None, Regions::default()).await
+        create_with(flags, answer, None, AMS).await
     }
 
     /// The chosen region, the ones that the API lists, and the one in its answer.
-    #[derive(Default)]
     struct Regions {
         chosen: Option<&'static str>,
         listed: &'static [&'static str],
         answered: Option<&'static str>,
     }
+
+    const AMS: Regions = Regions {
+        chosen: Some("ams"),
+        listed: &["ams"],
+        answered: Some("ams"),
+    };
 
     /// Like [`create_answered`], for an API that answers with `scratch` and `regions`.
     async fn create_with(
@@ -451,12 +448,7 @@ mod tests {
             .route(
                 "/v1/account",
                 get(move || async move {
-                    let mut account = json!({"owner": mock::OWNER});
-                    if let Some(default) = regions.listed.first() {
-                        account["regions"] = json!(regions.listed);
-                        account["default_region"] = json!(default);
-                    }
-                    Json(account)
+                    Json(json!({"owner": mock::OWNER, "regions": regions.listed}))
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -504,8 +496,7 @@ mod tests {
     async fn create_sends_the_scratch_size_and_checks_the_answer() {
         let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
         for scratch in [Some(8), None, Some(4)] {
-            let (created, bodies) =
-                create_with(&["--scratch-gib", "8"], same, scratch, Regions::default()).await;
+            let (created, bodies) = create_with(&["--scratch-gib", "8"], same, scratch, AMS).await;
             assert_eq!(bodies[0]["scratch_gib"], 8);
             if scratch == Some(8) {
                 assert_eq!(created.unwrap().machine.spec.scratch_gib, 8);
@@ -547,13 +538,16 @@ mod tests {
             assert!(err.ends_with(&end), "{err}");
         }
 
-        // Without a choice, the default of the API is used, and an API without regions works.
-        let (dir, bodies) = run(None, ALL, Some("ams")).await;
-        dir.unwrap();
-        assert_eq!(bodies[0]["region"], "ams");
-        let (dir, bodies) = run(None, &[], None).await;
-        dir.unwrap();
-        assert!(bodies[0].get("region").is_none());
+        // Without a choice nothing is created.
+        for (listed, end) in [(ALL, "available regions: ams, abc"), (&[], "config file")] {
+            let (dir, bodies) = run(None, listed, Some("ams")).await;
+            let err = dir.unwrap_err();
+            for way in ["--region", "TRITON_REGION", "region = "] {
+                assert!(err.contains(way), "{err}");
+            }
+            assert!(err.ends_with(end), "{err}");
+            assert!(bodies.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -653,7 +647,7 @@ mod tests {
                 name: "web",
                 spec: &spec,
                 init_data: "",
-                region: None,
+                region: "ams",
             };
             let err = client.create(&request).await.unwrap_err().to_string();
             assert!(err.ends_with(wanted), "{err}");
@@ -699,6 +693,7 @@ mod tests {
             args: Args,
         }
         let (api, _) = mock::serve("registry.ontriton.io").await;
+        let api = api.with_region(Some("ams".into()));
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
         let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
         let cli = Cli::try_parse_from(args).unwrap();
@@ -742,6 +737,7 @@ mod tests {
             args: Args,
         }
         let (api, seen) = mock::serve("registry.ontriton.io").await;
+        let api = api.with_region(Some("ams".into()));
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
         let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
         let cli = Cli::try_parse_from(args).unwrap();
@@ -916,6 +912,7 @@ mod tests {
         // A registry on loopback takes the realm probe, so the test reaches no other host.
         let (host, probes) = registry().await;
         let (api, seen) = mock::serve(host.clone().leak()).await;
+        let api = api.with_region(Some("ams".into()));
         let digest = "0".repeat(64);
         let image = format!("{host}/{}/app@sha256:{digest}", mock::OWNER);
         let hash = served_hash();
@@ -1036,6 +1033,7 @@ mod tests {
         }
         // The API issues tokens for its own host, which `mint_local_pull` refuses.
         let (api, seen) = mock::serve("registry.example").await;
+        let api = api.with_region(Some("ams".into()));
         let digest = "0".repeat(64);
         let image = format!("registry.example/{}/app@sha256:{digest}", mock::OWNER);
         let hash = served_hash();

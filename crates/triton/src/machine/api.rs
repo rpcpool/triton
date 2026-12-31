@@ -52,8 +52,7 @@ pub struct CreateRequest<'a> {
     #[serde(flatten)]
     pub spec: &'a Spec,
     pub init_data: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<&'a str>,
+    pub region: &'a str,
 }
 
 /// The Pod template of the scheduler, and what goes in the place of each `${NAME}` in it.
@@ -69,7 +68,6 @@ struct Account {
     owner: String,
     #[serde(default)]
     regions: Vec<String>,
-    default_region: Option<String>,
 }
 
 /// A registry token from the scheduler. The registry reads `token` as the Basic auth password.
@@ -179,23 +177,32 @@ impl Client {
         Ok(self.read_account().await?.owner)
     }
 
-    /// The owner, and the region for a new machine: the chosen one or the default of the API.
-    /// An API without regions ignores `region` in a create, so a region that it does not list fails.
-    pub async fn create_target(&self) -> anyhow::Result<(String, Option<String>)> {
-        let a = self.read_account().await?;
-        let Some(region) = &self.region else {
-            return Ok((a.owner, a.default_region));
-        };
-        if a.regions.is_empty() {
-            bail!("the API does not support regions, so region {region} is not available");
-        }
-        if !a.regions.contains(region) {
+    /// The chosen region, for a new machine. Nothing else picks one, so none is an error.
+    pub async fn create_region(&self) -> anyhow::Result<&str> {
+        let account = self.read_account().await;
+        let Some(region) = self.region() else {
+            let available = match account {
+                Ok(a) if !a.regions.is_empty() => {
+                    format!("; available regions: {}", a.regions.join(", "))
+                }
+                _ => String::new(),
+            };
             bail!(
-                "the API has no region {region}; it has {}",
-                a.regions.join(", ")
+                "no region: use --region, set TRITON_REGION or put region = \"...\" in the triton \
+                 config file{available}"
+            );
+        };
+        let regions = account.context("look up the regions")?.regions;
+        if regions.is_empty() {
+            bail!("the API returned no regions, so region {region} is not available");
+        }
+        if !regions.iter().any(|r| r == region) {
+            bail!(
+                "the API has no region {region}; available regions: {}",
+                regions.join(", ")
             );
         }
-        Ok((a.owner, Some(region.clone())))
+        Ok(region)
     }
 
     async fn read_account(&self) -> anyhow::Result<Account> {
@@ -598,7 +605,7 @@ pub(crate) mod mock {
                 "/v1/account",
                 get(|h: HeaderMap| async move {
                     authed(&h)
-                        .then(|| Json(json!({ "owner": OWNER })))
+                        .then(|| Json(json!({ "owner": OWNER, "regions": ["ams"] })))
                         .ok_or(axum::http::StatusCode::UNAUTHORIZED)
                 }),
             )
@@ -814,7 +821,7 @@ mod tests {
                 name: "web",
                 spec: &spec,
                 init_data: "H4sI",
-                region: None,
+                region: "ams",
             })
             .await
             .unwrap();
@@ -835,7 +842,7 @@ mod tests {
         assert_eq!((auth, owner), (&None, &None));
         assert_eq!(
             body,
-            &json!({"id": ID, "name": "web", "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI"})
+            &json!({"id": ID, "name": "web", "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI", "region": "ams"})
         );
         assert_eq!(seen[1].0, "delete");
     }

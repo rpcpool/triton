@@ -38,8 +38,8 @@ pub(crate) use genpolicy::{
 pub struct Args {
     #[command(flatten)]
     pub opts: Opts,
-    /// Region of the machine, such as ams. Without it, create uses the default region of the API
-    /// and the other commands cover all regions. The config file may also set `region`.
+    /// Region of the machine, such as ams. `create` needs one. The other commands cover all
+    /// regions without it. The config file may also set `region`.
     #[arg(long, env = "TRITON_REGION", global = true, value_parser = config::parse_region)]
     pub region: Option<String>,
     #[command(subcommand)]

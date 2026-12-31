@@ -14,7 +14,7 @@ The installer verifies the latest stable CLI release with Cosign 3 before replac
 
 ## Regions
 
-`triton machine --region <label>` selects the region of a machine. `TRITON_REGION` and `region` in `~/.config/triton/config.toml` set it for every command. Without a region, `create` uses the default region of the API and `list` shows all regions. Image cleanup always checks the machines of all regions.
+`triton machine --region <label>` selects the region of a machine. `TRITON_REGION` and `region` in `~/.config/triton/config.toml` set it for every command. `create` needs a region. The other commands cover all regions without one. Image cleanup always checks the machines of all regions.
 
 ## Build
 
