@@ -12,6 +12,10 @@ curl -fsSL https://raw.githubusercontent.com/rpcpool/triton/main/install.sh | sh
 
 The installer verifies the latest stable CLI release with Cosign 3 before replacing `~/.local/bin/triton`. If Cosign 3 is unavailable, the installer downloads a temporary copy of [Cosign v3.1.7](https://github.com/sigstore/cosign/releases/tag/v3.1.7) and checks its pinned SHA-256 digest. Add `~/.local/bin` to your `PATH` and run `triton --version`. Run the installer again to update.
 
+## Regions
+
+`triton machine --region <label>` selects the region of a machine. `TRITON_REGION` and `region` in `~/.config/triton/config.toml` set it for every command. Without a region, `create` uses the default region of the API and `list` shows all regions. Image cleanup always checks the machines of all regions.
+
 ## Build
 
 rustup installs the pinned toolchain. The build needs `protoc` on the `PATH`.

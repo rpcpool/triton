@@ -41,6 +41,8 @@ impl fmt::Debug for Token {
 pub struct File {
     pub api: Option<String>,
     pub token: Option<String>,
+    /// The region that `triton machine` uses without `--region`.
+    pub region: Option<String>,
     /// The KBS series label that commands use without `--series`.
     pub kbs_series: Option<String>,
     /// Where this computer keeps image keys when neither the flag nor the variable names a store.
@@ -101,6 +103,28 @@ pub fn api(flag: Option<String>, file: &File) -> String {
         .unwrap_or_else(|| DEFAULT_API.to_owned())
         .trim_end_matches('/')
         .to_owned()
+}
+
+/// Picks the region: the flag or `TRITON_REGION`, then the config file. `None` leaves it to the API.
+pub fn region(flag: Option<String>, file: &File) -> anyhow::Result<Option<String>> {
+    flag.or_else(|| file.region.clone())
+        .map(|r| parse_region(&r).map_err(anyhow::Error::msg))
+        .transpose()
+}
+
+/// A region label, such as `ams`. The API decides which regions exist.
+pub fn parse_region(region: &str) -> Result<String, String> {
+    let label = region.len() <= 8
+        && region.starts_with(|c: char| c.is_ascii_lowercase())
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if label {
+        return Ok(region.to_owned());
+    }
+    Err(format!(
+        "the region {region:?} must be a lowercase letter, then at most 7 lowercase letters or digits"
+    ))
 }
 
 /// Picks the token: `TRITON_TOKEN`, then the config file. The scheduler finds the account from it.
@@ -205,6 +229,18 @@ mod tests {
         assert_eq!(api(Some("http://flag".into()), &file), "http://flag");
         assert_eq!(api(None, &file), "https://file.example");
         assert_eq!(api(None, &File::default()), DEFAULT_API);
+    }
+
+    #[test]
+    fn region_precedence() {
+        let file: File = toml::from_str("region = \"abc\"\n").unwrap();
+        let pick = |flag: Option<&str>, file: &File| region(flag.map(Into::into), file);
+        assert_eq!(pick(Some("xyz"), &file).unwrap().as_deref(), Some("xyz"));
+        assert_eq!(pick(None, &file).unwrap().as_deref(), Some("abc"));
+        assert_eq!(pick(None, &File::default()).unwrap(), None);
+        for bad in ["", "Abc", "1a", "../x", "abc-1", "abcdefghi"] {
+            assert!(pick(Some(bad), &file).is_err(), "{bad}");
+        }
     }
 
     #[cfg(unix)]

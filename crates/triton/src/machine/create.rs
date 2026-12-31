@@ -98,10 +98,18 @@ impl Site {
         })
     }
 
-    async fn owner(&self, client: &Client, image: &str) -> anyhow::Result<String> {
-        let owner = client.account().await.context("look up your account")?;
+    /// The owner and the region of a new machine, before anything is made.
+    async fn target(
+        &self,
+        client: &Client,
+        image: &str,
+    ) -> anyhow::Result<(String, Option<String>)> {
+        let (owner, region) = client
+            .create_target()
+            .await
+            .context("look up your account")?;
         push::check_owner_image(image, &owner, &self.registry)?;
-        Ok(owner)
+        Ok((owner, region))
     }
 
     async fn pull(&self, client: &Client, image: &str) -> anyhow::Result<Option<ApiCredential>> {
@@ -164,7 +172,7 @@ pub async fn plan(client: &Client, input: Input) -> anyhow::Result<Plan> {
 
 async fn plan_in(client: &Client, input: Input, site: &Site) -> anyhow::Result<Plan> {
     const PREVIEW_ID: &str = "0000000000000000";
-    let owner = site.owner(client, &input.image).await?;
+    let (owner, _) = site.target(client, &input.image).await?;
     let reference = Reference::parse(&input.image).context("resolve the image digest")?;
     let pull = if reference.digest.is_none() {
         site.pull(client, &input.image).await?
@@ -215,7 +223,7 @@ async fn run_in(
 ) -> anyhow::Result<Created> {
     let mut kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
-    let owner = site.owner(client, &args.input.image).await?;
+    let (owner, region) = site.target(client, &args.input.image).await?;
     let id = template::new_id()?;
     let pull = site.pull(client, &args.input.image).await?;
     let resolver = Resolver::new()?;
@@ -248,21 +256,23 @@ async fn run_in(
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
     let mut tries = if args.name.is_none() { NAME_TRIES } else { 1 };
-    let (init, dir, created) = loop {
+    let dir = store::dir(machines, &id, region.as_deref())?;
+    let (init, created) = loop {
         // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
         let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
         let render::Rendered { init, pod_yaml } = rendered;
-        let dir = store::save(machines, &id, &init, &pod_yaml)?;
+        store::save(&dir, &init, &pod_yaml)?;
         let request = CreateRequest {
             id: &id,
             name: &name,
             spec: &spec,
             init_data: &init.encoded,
+            region: region.as_deref(),
         };
         let created = client.create(&request).await;
         tries -= 1;
         if tries == 0 || !created.as_ref().is_err_and(api::wants_another_name) {
-            break (init, dir, created);
+            break (init, created);
         }
         name = names::generate()?;
         pod = template::with_hostname(&pod, &name)?;
@@ -277,6 +287,19 @@ async fn run_in(
     check_answer(&machine, &id, &name, &host_data, &owner)?;
     if machine.spec.scratch_gib != spec.scratch_gib {
         bail!("the API returned a different scratch size for machine {id}");
+    }
+    if region.is_some() && machine.region != region {
+        let want = region.unwrap_or_default();
+        match &machine.region {
+            Some(got) => bail!(
+                "the API made machine {id} in region {got}, not {want}; \
+                 delete it with triton machine delete {id} --region {got}"
+            ),
+            None => bail!(
+                "the API made machine {id} but did not confirm the region {want}; \
+                 delete it with triton machine delete {id}"
+            ),
+        }
     }
     Ok(Created {
         machine,
@@ -350,14 +373,23 @@ mod tests {
         flags: &[&str],
         answer: fn(usize, &str) -> Result<Option<String>, bool>,
     ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
-        create_with_scratch(flags, answer, None).await
+        create_with(flags, answer, None, Regions::default()).await
     }
 
-    /// Like [`create_answered`], for an API that answers with the scratch size `scratch`.
-    async fn create_with_scratch(
+    /// The chosen region, the ones that the API lists, and the one in its answer.
+    #[derive(Default)]
+    struct Regions {
+        chosen: Option<&'static str>,
+        listed: &'static [&'static str],
+        answered: Option<&'static str>,
+    }
+
+    /// Like [`create_answered`], for an API that answers with `scratch` and `regions`.
+    async fn create_with(
         flags: &[&str],
         answer: fn(usize, &str) -> Result<Option<String>, bool>,
         scratch: Option<u32>,
+        regions: Regions,
     ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
         use axum::Json;
         use axum::http::Uri;
@@ -398,6 +430,9 @@ mod tests {
             if let Some(size) = scratch {
                 machine["spec"]["scratch_gib"] = size.into();
             }
+            if let Some(region) = regions.answered {
+                machine["region"] = region.into();
+            }
             (axum::http::StatusCode::CREATED, Json(machine))
         };
         let template = |uri: Uri| async move {
@@ -415,13 +450,22 @@ mod tests {
             .route("/v1/pod-template", get(template))
             .route(
                 "/v1/account",
-                get(|| async { Json(json!({"owner": mock::OWNER})) }),
+                get(move || async move {
+                    let mut account = json!({"owner": mock::OWNER});
+                    if let Some(default) = regions.listed.first() {
+                        account["regions"] = json!(regions.listed);
+                        account["default_region"] = json!(default);
+                    }
+                    Json(account)
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let token = crate::machine::config::Token::new("tok-1").unwrap();
-        let client = Client::new(&format!("http://{address}"), token).unwrap();
+        let client = Client::new(&format!("http://{address}"), token)
+            .unwrap()
+            .with_region(regions.chosen.map(Into::into));
         let files = tempfile::tempdir().unwrap();
         let site = Site {
             registry: push::DEFAULT_REGISTRY.to_owned(),
@@ -461,7 +505,7 @@ mod tests {
         let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
         for scratch in [Some(8), None, Some(4)] {
             let (created, bodies) =
-                create_with_scratch(&["--scratch-gib", "8"], same, scratch).await;
+                create_with(&["--scratch-gib", "8"], same, scratch, Regions::default()).await;
             assert_eq!(bodies[0]["scratch_gib"], 8);
             if scratch == Some(8) {
                 assert_eq!(created.unwrap().machine.spec.scratch_gib, 8);
@@ -470,6 +514,46 @@ mod tests {
                 assert!(err.contains("different scratch size"), "{err}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn create_never_lands_in_another_region_without_an_error() {
+        const ALL: &[&str] = &["ams", "abc"];
+        let run = async |chosen, listed, answered| {
+            let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
+            let regions = Regions {
+                chosen,
+                listed,
+                answered,
+            };
+            let (created, bodies) = create_with(&[], same, None, regions).await;
+            (created.map(|c| c.dir).map_err(|e| format!("{e:#}")), bodies)
+        };
+        let (dir, bodies) = run(Some("abc"), ALL, Some("abc")).await;
+        assert!(dir.unwrap().to_string_lossy().ends_with("-abc"));
+        assert_eq!(bodies[0]["region"], "abc");
+
+        // An API without regions, or without this one, gets no create.
+        for listed in [&[][..], &["ams"]] {
+            let (dir, bodies) = run(Some("abc"), listed, None).await;
+            assert!(dir.unwrap_err().contains("region"));
+            assert!(bodies.is_empty());
+        }
+        for (answered, wanted) in [(Some("ams"), " --region ams"), (None, "")] {
+            let (dir, bodies) = run(Some("abc"), ALL, answered).await;
+            let id = bodies[0]["id"].as_str().unwrap();
+            let err = dir.unwrap_err();
+            let end = format!("triton machine delete {id}{wanted}");
+            assert!(err.ends_with(&end), "{err}");
+        }
+
+        // Without a choice, the default of the API is used, and an API without regions works.
+        let (dir, bodies) = run(None, ALL, Some("ams")).await;
+        dir.unwrap();
+        assert_eq!(bodies[0]["region"], "ams");
+        let (dir, bodies) = run(None, &[], None).await;
+        dir.unwrap();
+        assert!(bodies[0].get("region").is_none());
     }
 
     #[tokio::test]
@@ -569,6 +653,7 @@ mod tests {
                 name: "web",
                 spec: &spec,
                 init_data: "",
+                region: None,
             };
             let err = client.create(&request).await.unwrap_err().to_string();
             assert!(err.ends_with(wanted), "{err}");

@@ -56,7 +56,17 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let dir = store::root()?.join(&args.id);
+    // The record names the region, which selects the local files, and the vCPU count.
+    let known = args.vcpus.is_some() && (args.init_data.is_some() || client.region().is_some());
+    let record = match known {
+        true => None,
+        false => Some(client.get(&args.id).await?),
+    };
+    let region = match &record {
+        Some(m) => m.region.as_deref(),
+        None => client.region(),
+    };
+    let dir = store::dir(&store::root()?, &args.id, region)?;
     let init = match &args.init_data {
         Some(p) => {
             read_init_data(&std::fs::read(p).with_context(|| format!("read {}", p.display()))?)?
@@ -73,10 +83,10 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
             read_init_data(&raw)?
         }
     };
-    let vcpus = match args.vcpus {
-        Some(v) => v,
-        None => client.get(&args.id).await?.spec.vcpus,
-    };
+    let vcpus = args
+        .vcpus
+        .or(record.map(|m| m.spec.vcpus))
+        .context("no vCPU count")?;
     let measurement = attest::measurement(vcpus)
         .with_context(|| format!("no Kata 4.5.0 reference MEASUREMENT for {vcpus} vCPUs"))?;
     let keys = BrokerKeys::parse(&fetch(&args.broker_key, true).await?)?;

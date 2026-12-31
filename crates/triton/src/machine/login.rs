@@ -54,7 +54,7 @@ fn resolve(target: &str, machines: Vec<Machine>) -> anyhow::Result<Machine> {
         .with_context(|| format!("no machine named {target:?}"))?;
     ensure!(
         found.next().is_none(),
-        "ambiguous machine {target:?}, use id:ID from triton machine list"
+        "ambiguous machine {target:?}, use --region or id:ID from triton machine list"
     );
     ensure!(
         api::valid_id(&m.id),
@@ -69,7 +69,7 @@ fn hosts(root: &Path, endpoint: &str, m: &Machine) -> anyhow::Result<PathBuf> {
         "invalid machine or account ID"
     );
     let site = hex::encode(Sha256::digest(endpoint));
-    Ok(root.join(&m.id).join(format!("known_hosts-{site}")))
+    Ok(store::dir(root, &m.id, m.region.as_deref())?.join(format!("known_hosts-{site}")))
 }
 
 fn host_keys(file: &Path, id: &str, reset: bool, available: &str) -> anyhow::Result<String> {
@@ -111,20 +111,8 @@ fn forget(file: &Path, id: &str) -> anyhow::Result<()> {
 }
 
 pub async fn start(client: &Client, id: &str) -> anyhow::Result<Machine> {
-    // A first start has no local pin. A failed lookup keeps the old pin.
-    let pinned = api::valid_id(id)
-        && store::root().is_ok_and(|root| {
-            std::fs::read_dir(root.join(id)).is_ok_and(|mut entries| {
-                entries.any(|entry| {
-                    entry.is_ok_and(|e| e.file_name().to_string_lossy().starts_with("known_hosts-"))
-                })
-            })
-        });
-    let before = if pinned {
-        client.get(id).await.ok()
-    } else {
-        None
-    };
+    // A failed lookup keeps the old pin.
+    let before = client.get(id).await.ok();
     let after = client.start(id).await?;
     if after.status == "pending"
         && before.is_some_and(|m| m.status == "stopped" && m.owner == after.owner)
@@ -142,16 +130,16 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<ExitCode> {
     if args.stdio
         && let Some(id) = args.machine.strip_prefix("id:")
     {
-        return proxy(client, id).await;
+        return proxy(client, id, client.region()).await;
     }
     let m = resolve(&args.machine, client.list().await?)?;
     if args.stdio {
-        return proxy(client, &m.id).await;
+        return proxy(client, &m.id, m.region.as_deref()).await;
     }
     ensure!(m.status == "running", "machine {} is {}", m.id, m.status);
     let file = hosts(&store::root()?, client.endpoint(), &m)?;
     store::create_private_dir(file.parent().unwrap())?;
-    let mut command = native(client, &m.id, &file, &args)?;
+    let mut command = native(client, &m, &file, &args)?;
     if args.reset_host_key {
         forget(&file, &m.id)?;
     }
@@ -183,7 +171,8 @@ fn supported(query: &str, allowed: &[&str]) -> anyhow::Result<String> {
     Ok(common.join(","))
 }
 
-fn native(client: &Client, id: &str, hosts: &Path, args: &Args) -> anyhow::Result<Command> {
+fn native(client: &Client, m: &Machine, hosts: &Path, args: &Args) -> anyhow::Result<Command> {
+    let id = &m.id;
     let kex = supported(
         "kex",
         &[
@@ -199,6 +188,9 @@ fn native(client: &Client, id: &str, hosts: &Path, args: &Args) -> anyhow::Resul
     cmd.env("TRITON_API", client.endpoint())
         .env("TRITON_SSH_HOSTS", hosts)
         .env("TRITON_SSH_CLIENT", std::env::current_exe()?);
+    if let Some(region) = &m.region {
+        cmd.env("TRITON_REGION", region);
+    }
     #[cfg(unix)]
     let exe = r#""$TRITON_SSH_CLIENT""#;
     #[cfg(not(unix))]
@@ -225,8 +217,8 @@ fn native(client: &Client, id: &str, hosts: &Path, args: &Args) -> anyhow::Resul
     Ok(cmd)
 }
 
-async fn proxy(client: &Client, id: &str) -> anyhow::Result<ExitCode> {
-    let req = client.ssh_request(id)?;
+async fn proxy(client: &Client, id: &str, region: Option<&str>) -> anyhow::Result<ExitCode> {
+    let req = client.ssh_request(id, region)?;
     let tls = rustls::ClientConfig::builder_with_provider(
         rustls::crypto::ring::default_provider().into(),
     )
@@ -246,7 +238,9 @@ async fn proxy(client: &Client, id: &str) -> anyhow::Result<ExitCode> {
                 let why = match status.as_u16() {
                     401 | 403 => "check the account token",
                     404 => "machine or SSH endpoint not found",
-                    409 => "machine is not running",
+                    409 => {
+                        "machine is not running, or its ID exists in two regions and needs --region"
+                    }
                     429 => "SSH session limit reached",
                     502 => "guest SSH service unavailable",
                     _ => "upgrade refused",
