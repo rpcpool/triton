@@ -17,9 +17,9 @@ use super::registry::{Access, FetchedManifest, Reference, Resolver};
 use super::{api, config, imagekey, kbs};
 use crate::kbs::write::{Kind, valid_name};
 
-const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
-const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
-const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+pub(super) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub(super) const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
+pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const LIMITS: &str = "Compatibility also depends on layer contents, KBS key availability, genpolicy, and the runtime.";
 
 #[derive(clap::Subcommand)]
@@ -170,22 +170,28 @@ impl Document {
 
     fn kind(&self, fetched: &FetchedManifest) -> anyhow::Result<&'static str> {
         let declared = self.media_type.as_deref().or(fetched.media_type.as_deref());
-        match (self.manifests.is_some(), self.layers.is_some(), declared) {
-            (true, false, Some(DOCKER_LIST)) => Ok(DOCKER_LIST),
-            (
-                true,
-                false,
-                None | Some(OCI_INDEX | "application/json" | "application/octet-stream"),
-            ) => Ok(OCI_INDEX),
-            (false, true, Some(DOCKER_MANIFEST)) => Ok(DOCKER_MANIFEST),
-            (
-                false,
-                true,
-                None | Some(OCI_MANIFEST | "application/json" | "application/octet-stream"),
-            ) => Ok(OCI_MANIFEST),
-            _ => {
-                anyhow::bail!("unsupported OCI document: expected an image manifest or image index")
-            }
+        document_kind(self.manifests.is_some(), self.layers.is_some(), declared)
+    }
+}
+
+pub(super) fn document_kind(
+    index: bool,
+    layers: bool,
+    declared: Option<&str>,
+) -> anyhow::Result<&'static str> {
+    match (index, layers, declared) {
+        (true, false, Some(DOCKER_LIST)) => Ok(DOCKER_LIST),
+        (true, false, None | Some(OCI_INDEX | "application/json" | "application/octet-stream")) => {
+            Ok(OCI_INDEX)
+        }
+        (false, true, Some(DOCKER_MANIFEST)) => Ok(DOCKER_MANIFEST),
+        (
+            false,
+            true,
+            None | Some(OCI_MANIFEST | "application/json" | "application/octet-stream"),
+        ) => Ok(OCI_MANIFEST),
+        _ => {
+            anyhow::bail!("unsupported OCI document: expected an image manifest or image index")
         }
     }
 }
@@ -261,6 +267,35 @@ pub async fn image_keys(
     owner: &str,
     pull: Option<&ApiCredential>,
 ) -> anyhow::Result<Vec<String>> {
+    let manifest = key_manifest(resolver, image, pull).await?;
+    Ok(owner_keys(manifest, owner))
+}
+
+/// Key removal needs a complete answer even for a Machine outside the account registry.
+pub(super) async fn external_image_keys(
+    resolver: &Resolver,
+    image: &str,
+    owner: &str,
+) -> anyhow::Result<Vec<String>> {
+    let manifest = key_manifest(resolver, image, None)
+        .await?
+        .context("the index has no Linux/amd64 image manifest")?;
+    ensure!(
+        manifest
+            .layers
+            .iter()
+            .filter(|l| l.encrypted)
+            .all(|l| l.keys_complete && !l.kbs_keys.is_empty()),
+        "cannot identify all the keys of the encrypted image"
+    );
+    Ok(owner_keys(Some(manifest), owner))
+}
+
+async fn key_manifest(
+    resolver: &Resolver,
+    image: &str,
+    pull: Option<&ApiCredential>,
+) -> anyhow::Result<Option<ManifestReport>> {
     let reference = parse_reference(image)?;
     let report = inspect_with(
         resolver,
@@ -269,12 +304,16 @@ pub async fn image_keys(
     )
     .await
     .context("read the image keys from the image manifest")?;
-    let layers = report.manifest.into_iter().flat_map(|m| m.layers);
+    Ok(report.manifest)
+}
+
+fn owner_keys(manifest: Option<ManifestReport>, owner: &str) -> Vec<String> {
+    let layers = manifest.into_iter().flat_map(|m| m.layers);
     let keys = layers
         .filter(|layer| layer.encrypted)
         .flat_map(|layer| layer.kbs_keys)
         .filter(|key| key.owner == owner);
-    Ok(keys.map(|k| k.resource_name).collect())
+    keys.map(|k| k.resource_name).collect()
 }
 
 async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<Inspection> {
@@ -408,6 +447,8 @@ struct Layer {
     media_type: String,
     encrypted: bool,
     kbs_keys: BTreeSet<KbsKey>,
+    #[serde(skip)]
+    keys_complete: bool,
 }
 
 fn describe_manifest(
@@ -442,11 +483,15 @@ fn describe_manifest(
             .context("declared layer sizes overflow")?;
         let encrypted = layer.media_type.ends_with("+encrypted");
         let packet = layer.annotations.get(ANNOTATION_KEY_PACKET);
-        let kbs_keys = packet
-            .into_iter()
-            .flat_map(|encoded| encoded.split(','))
-            .filter_map(recognize_key)
-            .collect::<BTreeSet<_>>();
+        let mut keys_complete = true;
+        let mut kbs_keys = BTreeSet::new();
+        for encoded in packet.into_iter().flat_map(|p| p.split(',')) {
+            if let Some(key) = recognize_key(encoded) {
+                kbs_keys.insert(key);
+            } else {
+                keys_complete = false;
+            }
+        }
         if encrypted {
             encrypted_layer_count += 1;
             unknown_key |= kbs_keys.is_empty();
@@ -465,6 +510,7 @@ fn describe_manifest(
             media_type: layer.media_type,
             encrypted,
             kbs_keys,
+            keys_complete,
         });
     }
     let declared_encryption = match encrypted_layer_count {
@@ -499,14 +545,14 @@ fn describe_manifest(
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct KbsKey {
-    owner: String,
+pub(super) struct KbsKey {
+    pub(super) owner: String,
     name: String,
-    resource_name: String,
+    pub(super) resource_name: String,
     fingerprint: Option<String>,
 }
 
-fn recognize_key(encoded: &str) -> Option<KbsKey> {
+pub(super) fn recognize_key(encoded: &str) -> Option<KbsKey> {
     #[derive(Deserialize)]
     struct Packet {
         kid: String,

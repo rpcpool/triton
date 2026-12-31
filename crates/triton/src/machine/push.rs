@@ -101,6 +101,12 @@ pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
     let wrap = key.as_ref().map(|k| (&k.kek, &k.id));
     let pushed = push(&Resolver::new()?, &args, source, fallback.as_ref(), wrap).await?;
     if let Some(k) = &key {
+        k.after_push(client).await.with_context(|| {
+            format!(
+                "published {}, but could not verify image key {}. Keep your key and retry the push",
+                pushed.image, k.id
+            )
+        })?;
         eprintln!(
             "encrypted the layers with image key {} in KBS series {}",
             k.id, k.series
@@ -386,6 +392,10 @@ fn in_registry_host(registry: &str, host: &str) -> bool {
 
 /// Repository names under the owner prefix: OCI path components joined by `/`.
 fn check_name(name: &str) -> anyhow::Result<()> {
+    check_repository(name, 200)
+}
+
+pub(super) fn check_repository(name: &str, max: usize) -> anyhow::Result<()> {
     let ok = |c: &str| {
         !c.is_empty()
             && c.bytes()
@@ -393,13 +403,13 @@ fn check_name(name: &str) -> anyhow::Result<()> {
             && c.as_bytes()[0].is_ascii_alphanumeric()
             && c.as_bytes()[c.len() - 1].is_ascii_alphanumeric()
     };
-    if name.len() > 200 || !name.split('/').all(ok) {
+    if name.len() > max || !name.split('/').all(ok) {
         bail!("image name {name:?} must be lowercase path components such as app or team/app");
     }
     Ok(())
 }
 
-fn check_tag(tag: &str) -> anyhow::Result<()> {
+pub(super) fn check_tag(tag: &str) -> anyhow::Result<()> {
     let b = tag.as_bytes();
     let ok = (1..=128).contains(&b.len())
         && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
