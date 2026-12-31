@@ -12,6 +12,7 @@ use super::registry::{Creds, Reference, parse_challenge, read_token, same_origin
 
 /// A credential for one registry, bound to the HTTPS origin of that registry. Its client
 /// follows no redirect out of the origin.
+#[derive(Clone)]
 pub struct ApiCredential {
     registry: String,
     origin: Url,

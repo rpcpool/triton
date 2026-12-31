@@ -8,7 +8,8 @@ use toml::{Table, Value};
 use super::api::Client;
 use super::initdata::{self, InitData};
 use super::registry::{Reference, Resolver};
-use super::{genpolicy, kbs, push, render, store, template};
+use super::{genpolicy, inspect, kbs, push, render, store, template};
+use crate::kbs::write::Kind;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -69,7 +70,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let kbs = args.kbs.resolve().await?;
+    let mut kbs = args.kbs.resolve().await?;
     let m = client.get(&args.id).await?;
     let encoded = m
         .init_data
@@ -86,7 +87,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     // `create` names the owner from the scheduler, so the record's owner rebuilds the same claim.
     let owner = (!m.owner.is_empty()).then_some(m.owner.as_str());
     let ssh = args.ssh.load()?;
-    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, kbs.as_ref())?)?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
     let own = Reference::parse(&m.spec.image)
         .is_ok_and(|r| push::in_registry(&r, push::DEFAULT_REGISTRY));
@@ -94,9 +94,16 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         true => kbs::mint_local_pull(client).await.ok(),
         false => None,
     };
+    let resolver = Resolver::new()?;
+    if let (Some(kbs), Some(owner)) = (&mut kbs, owner) {
+        let pull = fallback.as_ref();
+        let keys = inspect::image_keys(&resolver, &m.spec.image, owner, pull).await?;
+        kbs.allow(Kind::ImageKey, &keys);
+    }
+    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, kbs.as_ref())?)?;
     let others = genpolicy::other_images()?;
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
-    let auth = Resolver::new()?
+    let auth = resolver
         .for_genpolicy(&m.spec.image, fallback.as_ref(), &others)
         .await?;
     let (pod, pod_template_sha384) = pod(client, &m, args.accept_pod.as_deref(), &ssh).await?;

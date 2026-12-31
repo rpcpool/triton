@@ -5,6 +5,7 @@
 pub mod app;
 pub mod args;
 pub mod cache;
+pub mod cpus;
 pub mod image;
 pub mod kds;
 pub mod platform;

@@ -9,7 +9,8 @@ use super::accept::{self, Terminal};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::apicred::ApiCredential;
 use super::registry::{Reference, Resolver};
-use super::{api, genpolicy, kbs, names, push, render, store, template};
+use super::{api, genpolicy, inspect, kbs, names, push, render, store, template};
+use crate::kbs::write::Kind;
 
 /// How many generated names a create tries before it fails.
 const NAME_TRIES: usize = 5;
@@ -212,11 +213,10 @@ async fn run_in(
     site: &Site,
     machines: &Path,
 ) -> anyhow::Result<Created> {
-    let kbs = args.kbs.resolve().await?;
+    let mut kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = site.owner(client, &args.input.image).await?;
     let id = template::new_id()?;
-    let base = kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?;
     let pull = site.pull(client, &args.input.image).await?;
     let resolver = Resolver::new()?;
     // The scheduler renders the Pod from its template, so the customer accepts that Pod first.
@@ -226,7 +226,11 @@ async fn run_in(
         pod,
         template_sha384,
     } = prepare_pod(client, &args.input, &id, &owner, &resolver, pull.as_ref()).await?;
-    let base = ssh.init_data(base)?;
+    if let Some(kbs) = &mut kbs {
+        let keys = inspect::image_keys(&resolver, &spec.image, &owner, pull.as_ref()).await?;
+        kbs.allow(Kind::ImageKey, &keys);
+    }
+    let base = ssh.init_data(kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?)?;
     let mut name = match &args.name {
         Some(name) => name.clone(),
         None => names::generate()?,
