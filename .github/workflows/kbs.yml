@@ -1,5 +1,5 @@
 name: KBS
-# Runs for KBS paths only. test.yml also runs the triton-attest tests with the whole workspace.
+# Runs for the KBS, the shared crate and the CLI code that a KBS test runs. test.yml runs the triton-attest tests.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -9,7 +9,6 @@ on:
     branches: [main]
     paths:
       - .github/workflows/kbs.yml
-      - Cargo.lock
       - crates/triton-attest/**
       - crates/triton/src/kbs/handoff.rs
       - crates/triton/src/kbs/handoff/**
@@ -18,11 +17,11 @@ on:
       - flake.nix
       - .goreleaser.kbs.yaml
       - kbs/**
+      - rust-toolchain.toml
   pull_request:
     branches: [main]
     paths:
       - .github/workflows/kbs.yml
-      - Cargo.lock
       - crates/triton-attest/**
       - crates/triton/src/kbs/handoff.rs
       - crates/triton/src/kbs/handoff/**
@@ -31,6 +30,7 @@ on:
       - flake.nix
       - .goreleaser.kbs.yaml
       - kbs/**
+      - rust-toolchain.toml
 
 permissions:
   contents: read
@@ -40,7 +40,7 @@ env:
 
 jobs:
   test:
-    name: Shared crate, KBS workspace and Trustee pin
+    name: KBS workspace and Trustee pin
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -52,37 +52,45 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
 
       - name: Fetch crates
+        working-directory: kbs
         run: cargo fetch --locked
 
       - name: Check formatting
-        run: cargo fmt -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --check
+        working-directory: kbs
+        run: cargo fmt --all --check
 
       - name: Run clippy
-        run: cargo clippy --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
+        working-directory: kbs
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked -p triton-attest -p triton-kbs-keyd -p triton-kbs-launch -p triton-kbs-check -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox
+        working-directory: kbs
+        run: cargo test --locked --workspace
 
       - name: Lint and test the insecure test boot build
         # The boot smoke test image enables this feature. The release image never does.
+        working-directory: kbs
         run: |
           cargo clippy --locked -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot
 
       - name: Lint and test the writer with the test ticket key
         # The test initrd's writer enables this feature through insecure-test-boot. The release image never does.
+        working-directory: kbs
         run: |
           cargo clippy --locked -p triton-kbs-writer --features triton-kbs-writer/insecure-test-keys --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-writer --features triton-kbs-writer/insecure-test-keys
 
       - name: Lint and test the SNP diagnostic build
         # The SNP diagnostic image enables this feature. The release image never does.
+        working-directory: kbs
         run: |
           cargo clippy --locked -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag
 
       - name: Lint and test the TCG test launcher
         # The VM image smoke's test image enables this feature. The release launcher never does.
+        working-directory: kbs
         run: |
           cargo clippy --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
           cargo test --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
@@ -91,9 +99,10 @@ jobs:
         # The image ships the musl build, so a musl-only compile error fails here before the Nix legs.
         env:
           CC_x86_64_unknown_linux_musl: cc
+        working-directory: kbs
         run: |
           rustup target add x86_64-unknown-linux-musl
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-attest -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
+          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag --all-targets -- -D warnings
           cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch -p triton-kbs-check --all-targets -- -D warnings
@@ -105,6 +114,7 @@ jobs:
       # The Nix build fetches the pinned Trustee commit by hash. These steps check the tag and the default policies.
       - name: Check that the key holder links no TLS, HTTP or C crypto crate
         # The front terminates TLS and parses HTTP. The key holder's release build must not.
+        working-directory: kbs
         run: |
           set -euo pipefail
           cargo tree --locked -e normal --target x86_64-unknown-linux-musl -p triton-kbs-keyd --prefix none | sed 's/ .*//' | sort -u > keyd-crates.txt
@@ -1252,13 +1262,13 @@ jobs:
 
       - name: Build the test launcher and the tests
         run: |
-          cargo build --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
+          (cd kbs && cargo build --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg)
           cargo test --locked -p triton --bin triton --no-run
 
       - name: Move an identity
         env:
           TRITON_KBS_TEST_IMAGE: ${{ github.workspace }}/image
-          TRITON_KBS_TEST_LAUNCH: ${{ github.workspace }}/target/debug/triton-kbs-launch-test
+          TRITON_KBS_TEST_LAUNCH: ${{ github.workspace }}/kbs/target/debug/triton-kbs-launch-test
         run: |
           set -euo pipefail
           TRITON_KBS_TEST_QEMU=$(nix shell --inputs-from . nixpkgs#qemu_kvm -c which qemu-system-x86_64)
