@@ -243,8 +243,7 @@ async fn run_in(
     let auth = resolver
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
-    let generated = args.name.is_none();
-    let mut tries = if generated { NAME_TRIES } else { 1 };
+    let mut tries = if args.name.is_none() { NAME_TRIES } else { 1 };
     let (init, dir, created) = loop {
         // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
         let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
@@ -271,10 +270,7 @@ async fn run_in(
         )
     })?;
     let host_data = init.host_data_hex();
-    // An API without machine names answers none. That fails only a create with --name.
-    let unnamed = generated && machine.name.is_empty();
-    let want = (!unnamed).then_some(name.as_str());
-    check_answer(&machine, &id, want, &host_data, &owner)?;
+    check_answer(&machine, &id, &name, &host_data, &owner)?;
     if machine.spec.scratch_gib != spec.scratch_gib {
         bail!("the API returned a different scratch size for machine {id}");
     }
@@ -289,7 +285,7 @@ async fn run_in(
 fn check_answer(
     machine: &Machine,
     id: &str,
-    name: Option<&str>,
+    name: &str,
     host_data: &str,
     owner: &str,
 ) -> anyhow::Result<()> {
@@ -306,7 +302,7 @@ fn check_answer(
             machine.owner
         );
     }
-    if let Some(name) = name.filter(|n| *n != machine.name) {
+    if machine.name != name {
         bail!(
             "the scheduler made machine {id} with the name {:?}, want {name:?}; delete it",
             machine.name
@@ -479,13 +475,17 @@ mod tests {
         assert_eq!(bodies[0]["name"], name.as_str());
         assert_eq!(name.split('-').count(), 3, "{name}");
 
-        // An API without machine names.
-        let (created, _) = create_answered(&[], |_, _| Ok(None)).await;
-        assert_eq!(created.unwrap().machine.name, "");
-
-        let (created, _) = create_answered(&[], |_, _| Ok(Some("db".into()))).await;
-        let err = created.err().expect("another name").to_string();
-        assert!(err.ends_with("; delete it"), "{err}");
+        // The policy pins the generated name, so an answer without a name or with another one fails.
+        for answer in [|_, _: &str| Ok(None), |_, _: &str| Ok(Some("db".into()))] {
+            let (created, bodies) = create_answered(&[], answer).await;
+            let (id, name) = (&bodies[0]["id"], &bodies[0]["name"]);
+            let err = created.err().expect("another name").to_string();
+            assert!(
+                err.contains(&format!("machine {} ", id.as_str().unwrap())),
+                "{err}"
+            );
+            assert!(err.ends_with(&format!("want {name}; delete it")), "{err}");
+        }
     }
 
     #[tokio::test]
