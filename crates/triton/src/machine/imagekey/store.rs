@@ -329,6 +329,27 @@ impl Keys {
         }
     }
 
+    // The profile lock protects the index. The account lock covers shared keyring credentials
+    // across profiles, including registry publication and recovery.
+    pub async fn transaction(
+        &self,
+        owner: &str,
+    ) -> anyhow::Result<(std::fs::File, Option<std::fs::File>)> {
+        anyhow::ensure!(super::write::valid_owner(owner), "invalid image key owner");
+        let profile = super::lock(&self.root, owner).await?;
+        let shared = if self.mode == Mode::Keyring {
+            let path = self
+                .keyring_lock
+                .as_ref()
+                .context("cannot determine the home directory for the image key lock")?
+                .with_extension(format!("{owner}.transaction.lock"));
+            Some(tokio::task::spawn_blocking(move || super::lock_file(&path)).await??)
+        } else {
+            None
+        };
+        Ok((profile, shared))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -858,6 +879,29 @@ pub(super) mod tests {
         assert!(e.contains("already holds another image key"), "{e}");
         assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/default")], [1; 32]);
         assert_eq!(two.put(A, "default", &kek(1)).unwrap(), Place::Keyring);
+    }
+
+    #[tokio::test]
+    async fn transaction_serializes_profiles_but_allows_short_store_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Fake::default());
+        let (mut one, _) = keys(&tmp.path().join("one"), Mode::Keyring, &fake);
+        let (mut two, _) = keys(&tmp.path().join("two"), Mode::Keyring, &fake);
+        one.keyring_lock = Some(keyring_lock_in(tmp.path()));
+        two.keyring_lock = one.keyring_lock.clone();
+        let held = one.transaction(A).await.unwrap();
+        one.put(A, "demo", &kek(1)).unwrap();
+        let waiting = two.transaction(A);
+        tokio::pin!(waiting);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        drop(held);
+        let _guard = waiting.await.unwrap();
+        two.remove(A, "demo", &super::super::tag("demo", &kek(1)))
+            .unwrap();
     }
 
     #[test]

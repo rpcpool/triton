@@ -13,6 +13,7 @@ enum Case {
     #[default]
     Ok,
     SplitAliases,
+    StoredAliases,
     LegacyPage,
     MixedManifest,
     DuplicateManifest,
@@ -108,6 +109,11 @@ fn inventory(
         _ => {}
     }
     let aliases = match case {
+        Case::StoredAliases => vec![
+            alias("release+build"),
+            alias("a=b:c"),
+            alias(&"t".repeat(255)),
+        ],
         Case::ForeignAlias => vec![json!({"repository":foreign,"digest":digest,"tag":"latest"})],
         Case::OrphanAlias => vec![
             json!({"repository":format!("{OWNER}/team/missing"),"digest":digest,"tag":"latest"}),
@@ -176,7 +182,7 @@ async fn setup(case: Case) -> (Client, Registry, Calls) {
                     assert_eq!(uri.query(), Some("last=x%2Fy"));
                     StatusCode::ACCEPTED.into_response()
                 }
-                (Method::POST,p) if p == format!("/v2/{repo}/gc") => {
+                (Method::POST,p) if p == format!("/v2/{repo}/gc") || p == format!("/v2/{OWNER}/team/z/gc") => {
                     assert!(uri.query().is_none());
                     Json(json!({"success":!matches!(case, Case::FailedGc) && !(matches!(case,Case::RetryGc) && count("POST") == 1)})).into_response()
                 }
@@ -186,7 +192,7 @@ async fn setup(case: Case) -> (Client, Registry, Calls) {
     });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = Client::new(&base, Token::new("test").unwrap()).unwrap();
-    let registry = Registry::new(base.parse().unwrap(), OWNER, "token".into()).unwrap();
+    let registry = Registry::mock(base.parse().unwrap(), OWNER, &client);
     (client, registry, calls)
 }
 
@@ -208,7 +214,7 @@ async fn run(
         .iter()
         .map(|&i| &snapshot.images[i])
         .collect();
-    let repositories = pending.plan(&images, name.is_none());
+    let repositories = pending.plan(&images, name.is_none(), &[]);
     snapshot
         .execute(
             client,
@@ -306,10 +312,25 @@ fn scripts_need_explicit_confirmation_and_flags_parse() {
         assert!(Confirm { yes: false }.ask("delete?").is_err());
     }
     Confirm { yes: true }.ask("delete?").unwrap();
+    for bad in [
+        "key rm demo --legacy --fingerprint 0123456789abcdef",
+        "rm demo:v1 --all-repositories",
+    ] {
+        assert!(
+            crate::Cli::try_parse_from(
+                ["triton", "machine", "image"]
+                    .into_iter()
+                    .chain(bad.split_whitespace())
+            )
+            .is_err()
+        );
+    }
     for args in [
         "ls --json",
         "rm team/app:latest -y",
         "prune --yes",
+        "prune --all-repositories --yes",
+        "key rm demo --legacy",
         "key rm demo --fingerprint 0123456789abcdef --image-key-store file --series b -y",
     ] {
         crate::Cli::try_parse_from(
@@ -407,10 +428,10 @@ async fn cleanup_records_are_scoped_to_the_account_and_refuse_foreign_repositori
     let temp = tempfile::tempdir().unwrap();
     let mut pending = Pending::open(temp.path(), OWNER).await.unwrap();
     pending.set(&format!("{OWNER}/team/app"), true).unwrap();
-    assert!(pending.plan(&[], false).is_empty());
+    assert!(pending.plan(&[], false, &[]).is_empty());
     drop(pending);
     let foreign = Pending::open(temp.path(), other).await.unwrap();
-    assert!(foreign.plan(&[], true).is_empty());
+    assert!(foreign.plan(&[], true, &[]).is_empty());
     let file = temp
         .path()
         .join(DEFAULT_REGISTRY)
@@ -434,7 +455,7 @@ async fn a_failed_journal_write_prevents_deletion() {
     .unwrap();
     let snapshot = Snapshot::load(&client, &registry).await.unwrap();
     let images = [&snapshot.images[0]];
-    let repos = pending.plan(&images, true);
+    let repos = pending.plan(&images, true, &[]);
     let result = snapshot
         .execute(&client, &registry, &registry, &images, &mut pending, &repos)
         .await;
@@ -463,7 +484,7 @@ async fn incomplete_or_mixed_inventory_never_reaches_manifest_fetch_or_deletion(
         (Case::DuplicateManifest, "duplicate manifest"),
         (Case::DuplicateTag, "duplicate tag"),
         (Case::ConflictingTag, "duplicate tag"),
-        (Case::InvalidTag, "valid OCI tag"),
+        (Case::InvalidTag, "invalid registry alias"),
         (Case::ForeignAlias, "another account"),
         (Case::OrphanAlias, "no matching manifest"),
     ] {
@@ -478,4 +499,71 @@ async fn incomplete_or_mixed_inventory_never_reaches_manifest_fetch_or_deletion(
                 .all(|c| c.starts_with("GET /v2/_manifests"))
         );
     }
+}
+
+#[tokio::test]
+async fn removal_accepts_the_registry_alias_grammar_but_reserves_sha256() {
+    let (client, registry, _) = setup(Case::StoredAliases).await;
+    let snapshot = Snapshot::load(&client, &registry).await.unwrap();
+    assert!(snapshot.plan(None).unwrap().is_empty());
+    for tag in ["release+build", "a=b:c", &"t".repeat(255)] {
+        assert_eq!(
+            snapshot.plan(Some(&format!("team/app:{tag}"))).unwrap(),
+            [0]
+        );
+    }
+    for port in ["", ":443"] {
+        let name = format!("{DEFAULT_REGISTRY}{port}/{OWNER}/team/app:a=b:c");
+        assert_eq!(snapshot.plan(Some(&name)).unwrap(), [0]);
+    }
+    for host in ["foreign.example:443", &format!("{DEFAULT_REGISTRY}:5000")] {
+        let name = format!("{host}/{OWNER}/team/app:a=b:c");
+        assert!(snapshot.plan(Some(&name)).is_err());
+    }
+    for bad in [
+        "",
+        "x/y",
+        "x@y",
+        "a b",
+        ".",
+        "+tag",
+        "sha256:",
+        "sha256:bad",
+        &"t".repeat(256),
+        &format!("sha256:{}", "b".repeat(64)),
+    ] {
+        assert!(validate_alias(bad).is_err(), "{bad}");
+    }
+    assert!(snapshot.plan(Some("team/app@sha256:bad")).is_err());
+}
+
+#[tokio::test]
+async fn collecting_orphan_blobs_in_retained_repositories_requires_opt_in() {
+    let (client, registry, calls) = setup(Case::SplitAliases).await;
+    let snapshot = Snapshot::load(&client, &registry).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut pending = Pending::open(temp.path(), OWNER).await.unwrap();
+    assert!(snapshot.plan(None).unwrap().is_empty());
+    assert!(pending.plan(&[], true, &[]).is_empty());
+    let explicit = pending.plan(&[&snapshot.images[0]], false, &snapshot.images);
+    assert_eq!(explicit, BTreeSet::from([format!("{OWNER}/team/app")]));
+    let all = pending.plan(&[], true, &snapshot.images);
+    snapshot
+        .execute(&client, &registry, &registry, &[], &mut pending, &all)
+        .await
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.starts_with("DELETE")));
+    let cleanups: Vec<_> = calls
+        .iter()
+        .filter(|c| c.starts_with("POST"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        cleanups,
+        [
+            format!("POST /v2/{OWNER}/team/app/gc"),
+            format!("POST /v2/{OWNER}/team/z/gc")
+        ]
+    );
 }

@@ -35,7 +35,7 @@ pub(super) fn validate_image(owner: &str, image: &Image) -> anyhow::Result<()> {
     validate_repository(owner, &image.repository)?;
     image.digest.parse::<Digest>()?;
     for tag in &image.tags {
-        push::check_tag(tag)?;
+        super::validate_alias(tag)?;
     }
     Ok(())
 }
@@ -73,6 +73,7 @@ impl Descriptor {
 struct Node {
     children: Vec<usize>,
     parent: Option<usize>,
+    subject: Option<usize>,
     users: Vec<String>,
     keep: bool,
 }
@@ -148,6 +149,7 @@ impl Graph {
                 if let Some(&j) =
                     lookup.get(&(images[i].repository.as_str(), subject.digest.as_str()))
                 {
+                    graph.nodes[i].subject = Some(j);
                     referrers[j].push(i);
                 }
             }
@@ -284,6 +286,11 @@ impl Graph {
         if let Some(parent) = node.parent {
             bail!("image still belongs to index {}", self.refs[parent]);
         }
+        if let Some(subject) = node.subject
+            && self.nodes[subject].keep
+        {
+            bail!("image refers to retained subject {}", self.refs[subject]);
+        }
         Ok(())
     }
 
@@ -344,9 +351,7 @@ impl Graph {
 
 // Older layers name the key without its fingerprint.
 fn needs_key(key: &str, resource: &str) -> bool {
-    key == resource
-        || imagekey::parse_tag(resource).is_some_and(|(label, _)| key == label)
-        || imagekey::parse_tag(key).is_some_and(|(label, _)| resource == label)
+    key == resource || imagekey::parse_tag(resource).is_some_and(|(label, _)| key == label)
 }
 
 #[cfg(test)]
@@ -498,9 +503,10 @@ mod tests {
         let old = packet(OWNER, "legacy");
         let version = "team.0123456789abcdef";
         let g = encrypted(&format!("{old},{}", packet(OWNER, version))).unwrap();
-        for key in ["legacy", "legacy.1111111111111111", "team", version] {
+        for key in ["legacy", "legacy.1111111111111111", version] {
             assert!(g.remove_key(key).is_err(), "{key}");
         }
+        g.remove_key("team").unwrap();
         g.remove_key("team.1111111111111111").unwrap();
         g.remove_key("free").unwrap();
         for bad in [
@@ -552,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_keeps_referrers_of_live_subjects_only() {
+    fn prune_and_explicit_removal_protect_referrers_of_retained_subjects() {
         let subject = manifest(b"app").to_string().into_bytes();
         let mut signature = manifest(b"signature");
         signature["subject"] = descriptor(OCI_MANIFEST, &subject);
@@ -562,25 +568,27 @@ mod tests {
         let raw = [sbom.to_string().into_bytes(), signature, subject];
         let mut images = raw.each_ref().map(|b| image(b));
         let user = machine(&images[2], "aaaaaaaaaaaaaaaa", "stopped");
-        assert!(
-            Graph::build(OWNER, HOST, &images, &raw, &[user])
-                .unwrap()
-                .prune()
-                .is_empty()
-        );
-        assert_eq!(
-            Graph::build(OWNER, HOST, &images, &raw, &[])
-                .unwrap()
-                .prune(),
-            [0, 1, 2]
-        );
+        let pinned = Graph::build(OWNER, HOST, &images, &raw, &[user]).unwrap();
+        assert!(pinned.prune().is_empty());
+        assert!(pinned.remove(0).is_err());
+        let error = pinned.remove(1).unwrap_err().to_string();
+        assert!(error.contains(&images[2].digest));
+
+        let unused = Graph::build(OWNER, HOST, &images, &raw, &[]).unwrap();
+        assert_eq!(unused.prune(), [0, 1, 2]);
+        unused.remove(0).unwrap();
+        unused.remove(1).unwrap();
+
         images[2].tags.push("release".into());
-        assert!(
-            Graph::build(OWNER, HOST, &images, &raw, &[])
-                .unwrap()
-                .prune()
-                .is_empty()
-        );
+        let tagged = Graph::build(OWNER, HOST, &images, &raw, &[]).unwrap();
+        assert!(tagged.prune().is_empty());
+        assert!(tagged.remove(0).is_err());
+        assert!(tagged.remove(1).is_err());
+        tagged.remove(2).unwrap();
+
+        images[1].tags.push("signature".into());
+        let both = Graph::build(OWNER, HOST, &images, &raw, &[]).unwrap();
+        assert!(both.remove(1).is_err());
     }
 
     #[tokio::test]

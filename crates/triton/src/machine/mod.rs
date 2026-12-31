@@ -89,7 +89,7 @@ pub enum ImageCommand {
     /// Delete an unused manifest and every tag that points to it.
     Rm(cleanup::Remove),
     /// Delete unused, untagged images and collect unreferenced data.
-    Prune(cleanup::Confirm),
+    Prune(cleanup::Prune),
     /// Encrypt a local image with your image key, push it to your repository in the machine
     /// registry and print it by digest.
     Push(push::Args),
@@ -180,9 +180,11 @@ pub async fn run(args: Args) -> anyhow::Result<std::process::ExitCode> {
         Command::Stop(Id { id }) => show(json, &client.stop(&id).await?)?,
         Command::Image(ImageCommand::Ls) => cleanup::list(&client, json).await?,
         Command::Image(ImageCommand::Rm(a)) => {
-            cleanup::remove(&client, Some(a.name), a.confirm, json).await?
+            cleanup::remove(&client, Some(a.name), false, a.confirm, json).await?
         }
-        Command::Image(ImageCommand::Prune(a)) => cleanup::remove(&client, None, a, json).await?,
+        Command::Image(ImageCommand::Prune(a)) => {
+            cleanup::remove(&client, None, a.all_repositories, a.confirm, json).await?
+        }
         Command::Image(ImageCommand::Key(KeyCommand::Rm(a))) => {
             cleanup::remove_key(&client, a, json).await?
         }

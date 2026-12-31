@@ -97,7 +97,7 @@ pub struct ImageKey {
     label: String,
     keys: Keys,
     // Hold the same lock as key removal until the push has verified publication.
-    _lock: std::fs::File,
+    _lock: (std::fs::File, Option<std::fs::File>),
 }
 
 /// What key resolution did besides returning the key.
@@ -436,7 +436,7 @@ async fn resolve_in(
     label: &str,
     file: Option<&Path>,
 ) -> anyhow::Result<ImageKey> {
-    let guard = lock(keys.root(), &s.owner).await?;
+    let guard = keys.transaction(&s.owner).await?;
     let (kek, id, outcome) =
         ensure_locked(&keys, &s.writer, &s.ticket, &s.owner, label, file).await?;
     match outcome {
@@ -481,12 +481,21 @@ async fn restore_if_missing(
     Ok(())
 }
 
+pub(super) async fn fresh_ticket(
+    client: &Client,
+    series: &str,
+    writer: &Writer,
+) -> anyhow::Result<String> {
+    let ticket = client.kbs_ticket(series).await?;
+    write::check_ticket(&ticket.ticket, writer.audience())?;
+    Ok(ticket.ticket)
+}
+
 impl ImageKey {
     /// A long push may outlive the first ticket. Keep the original verified KBS identity.
     pub(super) async fn after_push(&self, client: &Client) -> anyhow::Result<()> {
-        let ticket = client.kbs_ticket(&self.series).await?;
-        write::check_ticket(&ticket.ticket, self.writer.audience())?;
-        self.restore(&ticket.ticket).await
+        let ticket = fresh_ticket(client, &self.series, &self.writer).await?;
+        self.restore(&ticket).await
     }
 
     async fn restore(&self, ticket: &str) -> anyhow::Result<()> {
@@ -620,10 +629,11 @@ pub(super) async fn deletion(
     session: &crate::secret::Session,
     label: &str,
     fingerprint: Option<&str>,
+    legacy: bool,
 ) -> anyhow::Result<Deletion> {
     ensure!(write::valid_name(label), "invalid image key label");
     let remote = listed(&session.writer, &session.ticket, &session.owner).await?;
-    let local = if valid_label(label) {
+    let local = if !legacy && valid_label(label) {
         keys.get(&session.owner, label)?
             .map(|(key, _)| tag(label, &key))
     } else {
@@ -635,13 +645,16 @@ pub(super) async fn deletion(
         .cloned()
         .collect();
     names.extend(local.iter().cloned());
+    if legacy {
+        names.retain(|name| parse_tag(name).is_none());
+    }
     if let Some(fp) = fingerprint {
         names.retain(|name| parse_tag(name) == Some((label, fp)));
     }
     ensure!(!names.is_empty(), "no matching image key in this account");
     ensure!(
         names.len() == 1,
-        "several image keys share this name; select one with --fingerprint"
+        "several image keys share this name; select one with --fingerprint or --legacy"
     );
     let resource = names.pop_first().unwrap();
     Ok(Deletion {
@@ -1698,7 +1711,9 @@ mod tests {
         let keys = files(root.path());
         keys.put(A, "demo", &kek(1)).unwrap();
         let name = hold(&remote, "demo", 1);
-        let key = deletion(&keys, &session, "demo", None).await.unwrap();
+        let key = deletion(&keys, &session, "demo", None, false)
+            .await
+            .unwrap();
         let result = key
             .delete(&keys, &session, async {
                 assert!(stored(&remote, &name).is_none());
@@ -1711,6 +1726,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refreshed_ticket_must_match_the_verified_writer() {
+        let (client, _) = crate::machine::api::mock::serve("registry.example").await;
+        let (writer, _) = double::writer().await;
+        assert_eq!(
+            fresh_ticket(&client, double::SERIES, &writer)
+                .await
+                .unwrap(),
+            double::ticket(A)
+        );
+        assert!(fresh_ticket(&client, "b", &writer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_deletion_keeps_fingerprinted_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let keys = files(root.path());
+        let (writer, remote) = double::writer().await;
+        let session = session(writer);
+        keys.put(A, "demo", &kek(1)).unwrap();
+        let sibling = hold(&remote, "demo", 1);
+        remote
+            .lock()
+            .unwrap()
+            .insert((A.into(), "image-key".into(), "demo".into()), vec![2; 32]);
+        assert!(
+            deletion(&keys, &session, "demo", None, false)
+                .await
+                .is_err()
+        );
+        let legacy = deletion(&keys, &session, "demo", None, true).await.unwrap();
+        assert!(!legacy.local && legacy.remote);
+        legacy
+            .delete(&keys, &session, async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(stored(&remote, "demo").is_none());
+        assert!(stored(&remote, &sibling).is_some());
+        assert!(keys.get(A, "demo").unwrap().is_some());
+        assert!(deletion(&keys, &session, "demo", None, true).await.is_err());
+    }
+
+    #[tokio::test]
     async fn deletion_only_removes_the_selected_fingerprint_in_both_stores() {
         for mode in [Mode::File, Mode::Keyring] {
             let root = tempfile::tempdir().unwrap();
@@ -1720,8 +1777,12 @@ mod tests {
             keys.put(A, "demo", &kek(1)).unwrap();
             let first = hold(&remote, "demo", 1);
             let other = hold(&remote, "demo", 2);
-            assert!(deletion(&keys, &session, "demo", None).await.is_err());
-            let selected = deletion(&keys, &session, "demo", Some(&fingerprint(&kek(1))))
+            assert!(
+                deletion(&keys, &session, "demo", None, false)
+                    .await
+                    .is_err()
+            );
+            let selected = deletion(&keys, &session, "demo", Some(&fingerprint(&kek(1))), false)
                 .await
                 .unwrap();
             assert!(selected.local && selected.remote);
@@ -1741,7 +1802,9 @@ mod tests {
             assert!(keys.get(A, "demo").unwrap().is_none());
             assert!(stored(&remote, &first).is_none());
             assert!(stored(&remote, &other).is_some());
-            let remaining = deletion(&keys, &session, "demo", None).await.unwrap();
+            let remaining = deletion(&keys, &session, "demo", None, false)
+                .await
+                .unwrap();
             assert!(!remaining.local && remaining.remote);
             remaining
                 .delete(&keys, &session, async { Ok(()) })
@@ -1749,7 +1812,9 @@ mod tests {
                 .unwrap();
             assert!(image_keys(&remote).is_empty());
             keys.put(A, "demo", &kek(3)).unwrap();
-            let local = deletion(&keys, &session, "demo", None).await.unwrap();
+            let local = deletion(&keys, &session, "demo", None, false)
+                .await
+                .unwrap();
             assert!(local.local && !local.remote);
             local
                 .delete(&keys, &session, async { Ok(()) })

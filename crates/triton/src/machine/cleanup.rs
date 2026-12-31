@@ -40,6 +40,16 @@ impl Confirm {
 }
 
 #[derive(clap::Args)]
+pub struct Prune {
+    /// Also collect unreferenced blobs in every repository with a listed manifest.
+    /// Pause uploads first. Repositories with only blobs require a local pending cleanup record.
+    #[arg(long)]
+    pub all_repositories: bool,
+    #[command(flatten)]
+    pub confirm: Confirm,
+}
+
+#[derive(clap::Args)]
 pub struct Remove {
     /// Repository with tag or digest, e.g. team/app:v1 or team/app@sha256:…
     pub name: String,
@@ -54,6 +64,9 @@ pub struct RemoveKey {
     /// Select one key when several share a label.
     #[arg(long)]
     fingerprint: Option<String>,
+    /// Select the KBS resource without a fingerprint.
+    #[arg(long, conflicts_with = "fingerprint")]
+    legacy: bool,
     #[command(flatten)]
     keys: imagekey::ListArgs,
     #[command(flatten)]
@@ -72,6 +85,20 @@ struct Image {
     uploaded_at: String,
 }
 
+/// The registry accepts stored aliases beyond the stricter OCI tags used for new pushes.
+fn validate_alias(tag: &str) -> anyhow::Result<()> {
+    let b = tag.as_bytes();
+    ensure!(
+        (1..=255).contains(&b.len())
+            && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:+=-".contains(c))
+            && !tag.starts_with("sha256:"),
+        "invalid registry alias"
+    );
+    Ok(())
+}
+
 impl Image {
     fn path(&self) -> String {
         format!("/v2/{}/manifests/{}", self.repository, self.digest)
@@ -84,16 +111,24 @@ impl Image {
             .expect("validated repository");
         let (repo, selector) = match name.split_once('@') {
             Some((repo, digest)) => (repo, digest == self.digest),
-            None => match name.rsplit_once(':') {
-                Some((repo, tag)) => (repo, self.tags.iter().any(|t| t == tag)),
-                None => return false,
-            },
+            None => {
+                let leaf = name.rsplit('/').next().unwrap_or(name);
+                let Some((_, tag)) = leaf.split_once(':') else {
+                    return false;
+                };
+                (
+                    &name[..name.len() - tag.len() - 1],
+                    self.tags.iter().any(|t| t == tag),
+                )
+            }
         };
         if !selector {
             return false;
         }
         match repo.split_once('/') {
-            Some((DEFAULT_REGISTRY, path)) => path == self.repository,
+            Some((host, path)) if host.strip_suffix(":443").unwrap_or(host) == DEFAULT_REGISTRY => {
+                path == self.repository
+            }
             Some((first, _)) if super::api::valid_account(first) => repo == self.repository,
             Some((host, _)) if host.contains(['.', ':']) || host == "localhost" => false,
             _ => repo == short,
@@ -282,6 +317,7 @@ pub async fn list(client: &Client, json: bool) -> anyhow::Result<()> {
 pub async fn remove(
     client: &Client,
     name: Option<String>,
+    all_repositories: bool,
     confirm: Confirm,
     json: bool,
 ) -> anyhow::Result<()> {
@@ -298,7 +334,20 @@ pub async fn remove(
         sum.checked_add(image.size)
             .context("image byte count overflow")
     })?;
-    let repositories = pending.plan(&images, name.is_none());
+    let repositories = pending.plan(
+        &images,
+        name.is_none(),
+        if all_repositories && name.is_none() {
+            &snapshot.images
+        } else {
+            &[]
+        },
+    );
+    if repositories.is_empty() && !all_repositories && name.is_none() {
+        eprintln!(
+            "To collect orphaned blobs in repositories with listed images, pause uploads and run triton machine image prune --all-repositories."
+        );
+    }
     if !repositories.is_empty() {
         for image in &images {
             eprintln!(
@@ -313,7 +362,7 @@ pub async fn remove(
             "Clean up unreferenced blobs in {repositories:?}. Pause uploads to these repositories first."
         );
         confirm.ask(if images.is_empty() {
-            "Retry pending cleanup?"
+            "Collect unreferenced blobs in the listed repositories?"
         } else {
             "Delete these manifests and all their tags, then clean up unreferenced blobs?"
         })?;
@@ -388,11 +437,18 @@ impl Snapshot {
 }
 
 pub async fn remove_key(client: &Client, args: RemoveKey, json: bool) -> anyhow::Result<()> {
-    let session = crate::secret::Session::open(client, &args.keys.trust).await?;
+    let mut session = crate::secret::Session::open(client, &args.keys.trust).await?;
     let registry = Registry::open(client, &session.owner, RegistryScope::Pull).await?;
     let keys = imagekey::Keys::os(imagekey::root()?, args.keys.store.mode()?);
-    let _lock = imagekey::lock(keys.root(), &session.owner).await?;
-    let key = imagekey::deletion(&keys, &session, &args.name, args.fingerprint.as_deref()).await?;
+    let _lock = keys.transaction(&session.owner).await?;
+    let key = imagekey::deletion(
+        &keys,
+        &session,
+        &args.name,
+        args.fingerprint.as_deref(),
+        args.legacy,
+    )
+    .await?;
     let snapshot = Snapshot::load(client, &registry).await?;
     snapshot.graph.remove_key(&key.resource)?;
     snapshot
@@ -407,6 +463,7 @@ pub async fn remove_key(client: &Client, args: RemoveKey, json: bool) -> anyhow:
         "Images in other registries are checked only when a machine in this account uses them."
     );
     args.confirm.ask("Delete this image key?")?;
+    session.ticket = imagekey::fresh_ticket(client, &session.series, &session.writer).await?;
     snapshot.recheck(client, &registry, &[], None).await?;
     key.delete(
         &keys,

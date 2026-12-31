@@ -111,6 +111,7 @@ const MAX_ANSWER: usize = 32 * 1024 * 1024;
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
 
+#[derive(Clone)]
 pub struct Client {
     base: String,
     token: Token,
