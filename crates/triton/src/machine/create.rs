@@ -41,6 +41,10 @@ pub struct Input {
     /// Memory in MiB.
     #[arg(long, default_value_t = 1024)]
     memory_mb: u32,
+    /// Encrypted /scratch request in GiB (0 disables it, maximum 16). Data is lost on stop.
+    /// Exceeding the requested size can cause eviction.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=16))]
+    scratch_gib: u32,
     #[command(flatten)]
     ssh: super::ssh::SshArgs,
 }
@@ -127,13 +131,14 @@ async fn prepare_pod(
         .await
         .context("resolve the image digest")?;
     let served = client
-        .pod_template()
+        .pod_template(input.scratch_gib)
         .await
         .context("read the pod template")?;
     let spec = Spec {
         image,
         vcpus: input.vcpus,
         memory_mb: input.memory_mb,
+        scratch_gib: input.scratch_gib,
     };
     let values = template::Values {
         id,
@@ -141,6 +146,7 @@ async fn prepare_pod(
         image: &spec.image,
         vcpus: spec.vcpus,
         memory_mb: spec.memory_mb,
+        scratch_gib: spec.scratch_gib,
     };
     let template = template::Template::new(&served)?;
     Ok(PreparedPod {
@@ -267,6 +273,9 @@ async fn run_in(
     let unnamed = generated && machine.name.is_empty();
     let want = (!unnamed).then_some(name.as_str());
     check_answer(&machine, &id, want, &host_data, &owner)?;
+    if machine.spec.scratch_gib != spec.scratch_gib {
+        bail!("the API returned a different scratch size for machine {id}");
+    }
     Ok(Created {
         machine,
         host_data,
@@ -334,7 +343,17 @@ mod tests {
         flags: &[&str],
         answer: fn(usize, &str) -> Result<Option<String>, bool>,
     ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
+        create_with_scratch(flags, answer, None).await
+    }
+
+    /// Like [`create_answered`], for an API that answers with the scratch size `scratch`.
+    async fn create_with_scratch(
+        flags: &[&str],
+        answer: fn(usize, &str) -> Result<Option<String>, bool>,
+        scratch: Option<u32>,
+    ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
         use axum::Json;
+        use axum::http::Uri;
         use axum::routing::{get, post};
         use clap::Parser as _;
         use serde_json::{Value, json};
@@ -369,10 +388,19 @@ mod tests {
             if let Some(name) = name {
                 machine["name"] = name.into();
             }
+            if let Some(size) = scratch {
+                machine["spec"]["scratch_gib"] = size.into();
+            }
             (axum::http::StatusCode::CREATED, Json(machine))
         };
-        let template = || async {
-            let served = template::tests::served();
+        let template = |uri: Uri| async move {
+            let served = match uri.query() {
+                None => template::tests::served(),
+                Some(query) => {
+                    assert_eq!(query, "scratch_gib=8");
+                    template::tests::served_scratch(8, |_| {})
+                }
+            };
             Json(json!({"template": served.template, "placeholders": served.placeholders}))
         };
         let app = axum::Router::new()
@@ -393,10 +421,13 @@ mod tests {
             tokens: kbs::default_registry_origin().unwrap(),
         };
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
-        let hash = served_hash();
-        let args = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
+        let args = ["t", "--image", &image, "--no-kbs"];
         let cli = Cli::try_parse_from([&args, flags].concat()).unwrap();
-        let mut term = Script::default();
+        let mut term = Script {
+            interactive: true,
+            answer: "y\n",
+            ..Script::default()
+        };
         let created = run_in(&client, cli.args, &mut term, &Fixed, &site, files.path()).await;
         let bodies = bodies.lock().unwrap().clone();
         (created, bodies)
@@ -415,6 +446,22 @@ mod tests {
             let err = created.err().expect("another name").to_string();
             assert!(err.contains(&format!("machine {id} ")), "{err}");
             assert!(err.ends_with("want \"web\"; delete it"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn create_sends_the_scratch_size_and_checks_the_answer() {
+        let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
+        for scratch in [Some(8), None, Some(4)] {
+            let (created, bodies) =
+                create_with_scratch(&["--scratch-gib", "8"], same, scratch).await;
+            assert_eq!(bodies[0]["scratch_gib"], 8);
+            if scratch == Some(8) {
+                assert_eq!(created.unwrap().machine.spec.scratch_gib, 8);
+            } else {
+                let err = created.err().expect("another scratch size").to_string();
+                assert!(err.contains("different scratch size"), "{err}");
+            }
         }
     }
 
@@ -496,6 +543,7 @@ mod tests {
                 image: "i".into(),
                 vcpus: 1,
                 memory_mb: 512,
+                scratch_gib: 0,
             };
             let request = CreateRequest {
                 id: "0123456789abcdef",
@@ -627,6 +675,7 @@ mod tests {
                 image: image.clone(),
                 vcpus: 3,
                 memory_mb: 2048,
+                scratch_gib: 0,
             },
             &site,
         )
@@ -678,6 +727,7 @@ mod tests {
                 image: format!("{host}/example/app:latest"),
                 vcpus: 1,
                 memory_mb: 1024,
+                scratch_gib: 0,
             },
             &Site {
                 registry: push::DEFAULT_REGISTRY.to_owned(),

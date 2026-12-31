@@ -250,7 +250,7 @@ fn confirm(question: &str) -> anyhow::Result<bool> {
 
 /// A plain table: one row per machine, columns padded to the widest cell.
 fn table(ms: &[Machine]) -> String {
-    let mut rows = vec![[
+    let mut rows = vec![vec![
         "ID".to_owned(),
         "NAME".to_owned(),
         "STATUS".to_owned(),
@@ -259,12 +259,16 @@ fn table(ms: &[Machine]) -> String {
         "CREATED".to_owned(),
         "IMAGE".to_owned(),
     ]];
+    let scratch = ms.iter().any(|m| m.spec.scratch_gib > 0);
+    if scratch {
+        rows[0].insert(5, "SCRATCH".to_owned());
+    }
     for m in ms {
         let status = match &m.reason {
             Some(r) => format!("{} ({r})", m.status),
             None => m.status.clone(),
         };
-        rows.push([
+        let mut row = vec![
             m.id.clone(),
             m.name.clone(),
             status,
@@ -272,9 +276,13 @@ fn table(ms: &[Machine]) -> String {
             format!("{}Mi", m.spec.memory_mb),
             m.created_at.clone(),
             m.spec.image.clone(),
-        ]);
+        ];
+        if scratch {
+            row.insert(5, format!("{}Gi", m.spec.scratch_gib));
+        }
+        rows.push(row);
     }
-    let widths: Vec<usize> = (0..7)
+    let widths: Vec<usize> = (0..rows[0].len())
         .map(|c| rows.iter().map(|r| r[c].len()).max().unwrap_or(0))
         .collect();
     let mut out = String::new();
@@ -352,6 +360,7 @@ mod tests {
                 image: "ghcr.io/a/b@sha256:00".into(),
                 vcpus: 2,
                 memory_mb: 2048,
+                scratch_gib: 0,
             },
             status: "pending".into(),
             reason: Some("ErrImagePull".into()),
