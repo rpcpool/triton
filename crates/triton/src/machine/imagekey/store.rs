@@ -47,6 +47,7 @@ pub trait KeyStore: Send + Sync {
     fn name(&self) -> &'static str;
     fn get(&self, owner: &str, tag: &str) -> anyhow::Result<Option<Kek>>;
     fn put(&self, owner: &str, tag: &str, kek: &Kek, hold: Hold) -> anyhow::Result<()>;
+    fn remove(&self, owner: &str, tag: &str, hold: Hold) -> anyhow::Result<()>;
 }
 
 /// Which store a command uses.
@@ -89,6 +90,15 @@ impl KeyStore for FileStore {
             Ok(false) => Ok(None),
             Err(e) => Err(anyhow!(e).context(format!("check {}", path.display()))),
         }
+    }
+
+    fn remove(&self, owner: &str, tag: &str, _: Hold) -> anyhow::Result<()> {
+        let path = self.path(owner, tag)?;
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+        sync_dirs(
+            path.parent().context("the key has no parent directory")?,
+            &[],
+        )
     }
 
     fn put(&self, owner: &str, tag: &str, kek: &Kek, _hold: Hold) -> anyhow::Result<()> {
@@ -198,8 +208,8 @@ impl KeyringStore {
             // Display only: the Debug form of some errors holds the stored bytes.
             Ok(r) => r.map_err(|e| anyhow!("the OS credential store failed: {e}. {ADVICE}")),
             Err(mpsc::RecvTimeoutError::Timeout) if write => Err(anyhow!(
-                "the OS credential store gave no answer in {secs} seconds to the save of image \
-                 key {owner}/{tag}, so the key may or may not be saved. Unlock the store and run \
+                "the OS credential store gave no answer in {secs} seconds to the change of image \
+                 key {owner}/{tag}, so the key may or may not have changed. Unlock the store and run \
                  the command again"
             )),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
@@ -223,6 +233,10 @@ fn setup(e: keyring_core::Error) -> keyring_core::Error {
 }
 
 impl KeyStore for KeyringStore {
+    fn remove(&self, owner: &str, tag: &str, hold: Hold) -> anyhow::Result<()> {
+        self.call(owner, tag, Some(hold), |entry| entry.delete_credential())
+    }
+
     fn name(&self) -> &'static str {
         "keyring"
     }
@@ -340,6 +354,26 @@ impl Keys {
         }
         let place = self.place(owner, tag)?;
         Ok(kek.map(|k| (k, place)))
+    }
+
+    /// Remove the selected key only if its fingerprint still matches the confirmed name.
+    pub(super) fn remove(&self, owner: &str, label: &str, resource: &str) -> anyhow::Result<()> {
+        let hold = match &self.keyring_lock {
+            Some(path) if self.mode == Mode::Keyring => Some(Arc::new(super::lock_file(path)?)),
+            _ => None,
+        };
+        let key = self
+            .store
+            .get(owner, label)?
+            .context("the local key disappeared")?;
+        if super::tag(label, &key) != resource {
+            bail!("the local image key changed; keep it and check the key list");
+        }
+        self.store.remove(owner, label, hold.clone())?;
+        if self.mode == Mode::Keyring {
+            index::set(&self.root, owner, label, None)?;
+        }
+        Ok(())
     }
 
     /// Saves a new key in the selected store. A key file gets a warning.
@@ -536,6 +570,11 @@ pub(super) mod tests {
     }
 
     impl KeyStore for Arc<Fake> {
+        fn remove(&self, owner: &str, tag: &str, _: Hold) -> anyhow::Result<()> {
+            self.keys.lock().unwrap().remove(&format!("{owner}/{tag}"));
+            Ok(())
+        }
+
         fn name(&self) -> &'static str {
             "keyring"
         }
@@ -1011,7 +1050,7 @@ pub(super) mod tests {
         let mut keys = Keys::new(root.clone(), Mode::Keyring, Box::new(kr), Box::new(|_| {}));
         keys.keyring_lock = Some(lock.clone());
         let e = keys.put(A, "default", &kek(1)).unwrap_err().to_string();
-        assert!(e.contains("may or may not be saved"), "{e}");
+        assert!(e.contains("may or may not have changed"), "{e}");
         assert!(!e.contains("--image-key-store file"), "{e}");
         assert!(!FileStore::new(root).path(A, "default").unwrap().exists());
         let other = std::fs::OpenOptions::new().write(true).open(&lock).unwrap();

@@ -1,0 +1,351 @@
+//! Machine registry inventory and cleanup. Every destructive operation checks the account snapshot again.
+
+mod graph;
+mod registry;
+
+use std::collections::BTreeSet;
+use std::io::IsTerminal as _;
+use std::time::SystemTime;
+
+use anyhow::{Context as _, ensure};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::api::{Client, Machine, RegistryScope};
+use super::imagekey;
+use super::push::DEFAULT_REGISTRY;
+use super::{confirm, print_json};
+use graph::Graph;
+use registry::Registry;
+
+#[derive(clap::Args)]
+pub struct Confirm {
+    /// Delete without asking for confirmation. Required without a terminal.
+    #[arg(short = 'y', long)]
+    yes: bool,
+}
+
+impl Confirm {
+    fn ask(&self, question: &str) -> anyhow::Result<()> {
+        if !self.yes {
+            ensure!(
+                std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+                "deletion needs a terminal or --yes"
+            );
+            ensure!(confirm(question)?, "cancelled");
+        }
+        Ok(())
+    }
+}
+
+#[derive(clap::Args)]
+pub struct Remove {
+    /// Repository with tag or digest, e.g. team/app:v1 or team/app@sha256:…
+    pub name: String,
+    #[command(flatten)]
+    pub confirm: Confirm,
+}
+
+#[derive(clap::Args)]
+pub struct RemoveKey {
+    /// Image key label, as shown by machine image key ls.
+    name: String,
+    /// Select one key when several share a label.
+    #[arg(long)]
+    fingerprint: Option<String>,
+    #[command(flatten)]
+    keys: imagekey::ListArgs,
+    #[command(flatten)]
+    confirm: Confirm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Image {
+    repository: String,
+    digest: String,
+    tags: Vec<String>,
+    size: u64,
+    uploaded_at: String,
+}
+
+impl Image {
+    fn path(&self) -> String {
+        format!("/v2/{}/manifests/{}", self.repository, self.digest)
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        let (_, short) = self
+            .repository
+            .split_once('/')
+            .expect("validated repository");
+        let (repo, selector) = match name.split_once('@') {
+            Some((repo, digest)) => (repo, digest == self.digest),
+            None => match name.rsplit_once(':') {
+                Some((repo, tag)) => (repo, self.tags.iter().any(|t| t == tag)),
+                None => return false,
+            },
+        };
+        if !selector {
+            return false;
+        }
+        match repo.split_once('/') {
+            Some((DEFAULT_REGISTRY, path)) => path == self.repository,
+            Some((first, _)) if super::api::valid_account(first) => repo == self.repository,
+            Some((host, _)) if host.contains(['.', ':']) || host == "localhost" => false,
+            _ => repo == short,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Row<'a> {
+    #[serde(flatten)]
+    image: &'a Image,
+    age_seconds: u64,
+    machines: &'a [String],
+}
+
+fn rows<'a>(images: &'a [Image], graph: &'a Graph) -> anyhow::Result<Vec<Row<'a>>> {
+    let now = SystemTime::now();
+    images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| {
+            let uploaded = humantime::parse_rfc3339(&image.uploaded_at)?;
+            Ok(Row {
+                image,
+                age_seconds: now.duration_since(uploaded).unwrap_or_default().as_secs(),
+                machines: graph.users(i),
+            })
+        })
+        .collect()
+}
+
+fn table(rows: &[Row<'_>]) -> String {
+    use std::fmt::Write as _;
+    if rows.is_empty() {
+        return "no images\n".into();
+    }
+    let mut out = "REPOSITORY  TAGS  DIGEST  AGE  BYTES  MACHINES\n".to_owned();
+    for row in rows {
+        let image = row.image;
+        let tags = if image.tags.is_empty() {
+            "-".into()
+        } else {
+            image.tags.join(",")
+        };
+        let age = humantime::format_duration(std::time::Duration::from_secs(row.age_seconds));
+        writeln!(
+            out,
+            "{}  {tags}  {}  {age}  {}  {}",
+            image.repository,
+            image.digest,
+            image.size,
+            row.machines.join(", ")
+        )
+        .unwrap();
+    }
+    out
+}
+
+struct Snapshot {
+    images: Vec<Image>,
+    machines: Vec<Machine>,
+    graph: Graph,
+}
+
+impl Snapshot {
+    async fn load(client: &Client, registry: &Registry) -> anyhow::Result<Self> {
+        let images = registry.images().await?;
+        let manifests: Vec<_> = stream::iter(images.iter().map(|image| registry.manifest(image)))
+            .buffered(8)
+            .try_collect()
+            .await?;
+        let machines = client.list().await.context("list machines")?;
+        let graph = Graph::build(
+            &registry.owner,
+            DEFAULT_REGISTRY,
+            &images,
+            &manifests,
+            &machines,
+        )?;
+        Ok(Self {
+            images,
+            machines,
+            graph,
+        })
+    }
+
+    fn plan(&self, name: Option<&str>) -> anyhow::Result<Vec<usize>> {
+        let Some(name) = name else {
+            return Ok(self.graph.prune());
+        };
+        let mut matches = self
+            .images
+            .iter()
+            .enumerate()
+            .filter(|(_, img)| img.matches(name));
+        let (i, _) = matches.next().context(
+            "no matching image in your account; specify repository:tag or repository@sha256:digest",
+        )?;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous image; specify the complete registry reference"
+        );
+        self.graph.remove(i)?;
+        Ok(vec![i])
+    }
+
+    async fn recheck(
+        &self,
+        client: &Client,
+        registry: &Registry,
+        deleted: &[&Image],
+    ) -> anyhow::Result<()> {
+        let removed: BTreeSet<_> = deleted
+            .iter()
+            .map(|img| (&img.repository, &img.digest))
+            .collect();
+        // Digests commit to the manifest bytes. A tag move or a new index invalidates the plan.
+        ensure!(
+            registry.images().await?.iter().eq(self
+                .images
+                .iter()
+                .filter(|img| !removed.contains(&(&img.repository, &img.digest)))),
+            "the image list changed; run the command again"
+        );
+        self.recheck_machines(client).await
+    }
+
+    async fn recheck_machines(&self, client: &Client) -> anyhow::Result<()> {
+        fn pins(ms: &[Machine]) -> Vec<(&str, &str, &str)> {
+            let mut pins: Vec<_> = ms
+                .iter()
+                .map(|m| (m.owner.as_str(), m.id.as_str(), m.spec.image.as_str()))
+                .collect();
+            pins.sort_unstable();
+            pins
+        }
+        let machines = client
+            .list()
+            .await
+            .context("recheck machines before deleting")?;
+        ensure!(
+            pins(&machines) == pins(&self.machines),
+            "machine image use changed; run the command again"
+        );
+        Ok(())
+    }
+}
+
+pub async fn list(client: &Client, json: bool) -> anyhow::Result<()> {
+    let owner = client.account().await?;
+    let registry = Registry::open(client, &owner, RegistryScope::Pull).await?;
+    let snapshot = Snapshot::load(client, &registry).await?;
+    let rows = rows(&snapshot.images, &snapshot.graph)?;
+    if json {
+        print_json(&rows)?;
+    } else {
+        print!("{}", table(&rows));
+    }
+    Ok(())
+}
+
+pub async fn remove(
+    client: &Client,
+    name: Option<String>,
+    confirm: Confirm,
+    json: bool,
+) -> anyhow::Result<()> {
+    let owner = client.account().await?;
+    let registry = Registry::open(client, &owner, RegistryScope::Pull).await?;
+    let snapshot = Snapshot::load(client, &registry).await?;
+    let plan = snapshot.plan(name.as_deref())?;
+    let images: Vec<_> = plan.iter().map(|&i| &snapshot.images[i]).collect();
+    let total = images.iter().try_fold(0u64, |sum, image| {
+        sum.checked_add(image.size)
+            .context("image byte count overflow")
+    })?;
+    if !images.is_empty() {
+        for image in &images {
+            eprintln!(
+                "{}@{}  {} bytes  tags: {:?}",
+                image.repository, image.digest, image.size, image.tags
+            );
+        }
+        eprintln!("Up to {total} bytes. Shared layers may reduce the space freed.");
+        confirm.ask("Delete these manifests and all their tags?")?;
+        let writer = Registry::open(client, &owner, RegistryScope::Push).await?;
+        snapshot
+            .execute(client, &registry, &writer, &images)
+            .await?;
+    }
+    if json {
+        print_json(&json!({"deleted": images, "estimated_bytes": total}))?;
+    } else {
+        println!("deleted {} images", images.len());
+    }
+    Ok(())
+}
+
+impl Snapshot {
+    async fn execute(
+        &self,
+        client: &Client,
+        registry: &Registry,
+        writer: &Registry,
+        images: &[&Image],
+    ) -> anyhow::Result<()> {
+        let mut repositories = BTreeSet::new();
+        for (i, image) in images.iter().enumerate() {
+            let result = async {
+                self.recheck(client, registry, &images[..i]).await?;
+                writer
+                    .delete(image, async || self.recheck_machines(client).await)
+                    .await
+            }
+            .await;
+            result.with_context(|| format!(
+                "stopped at {}@{} after {i} completed deletions; cleanup has not run for {repositories:?}",
+                image.repository, image.digest
+            ))?;
+            repositories.insert(&image.repository);
+        }
+        while let Some(repository) = repositories.pop_first() {
+            writer.gc(repository).await.with_context(|| format!(
+                "deleted {} manifests; cleanup failed for {repository}, pending repositories: {repositories:?}",
+                images.len()
+            ))?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn remove_key(client: &Client, args: RemoveKey, json: bool) -> anyhow::Result<()> {
+    let session = crate::secret::Session::open(client, &args.keys.trust).await?;
+    let registry = Registry::open(client, &session.owner, RegistryScope::Pull).await?;
+    let keys = imagekey::Keys::os(imagekey::root()?, args.keys.store.mode()?);
+    let _lock = imagekey::lock(keys.root(), &session.owner).await?;
+    let key = imagekey::deletion(&keys, &session, &args.name, args.fingerprint.as_deref()).await?;
+    let snapshot = Snapshot::load(client, &registry).await?;
+    snapshot.graph.remove_key(&key.resource)?;
+    eprintln!(
+        "Image key {} in account {}, series {} (KBS: {}, local: {})",
+        key.resource, session.owner, session.series, key.remote, key.local
+    );
+    args.confirm.ask("Delete this image key?")?;
+    snapshot.recheck(client, &registry, &[]).await?;
+    key.delete(&keys, &session).await?;
+    if json {
+        print_json(
+            &json!({"deleted":key.resource,"series":session.series,"local":key.local,"kbs":key.remote}),
+        )?;
+    } else {
+        println!("deleted image key {}", key.resource);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

@@ -17,9 +17,9 @@ use super::registry::{Access, FetchedManifest, Reference, Resolver};
 use super::{api, config, imagekey, kbs};
 use crate::kbs::write::{Kind, valid_name};
 
-const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
-const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
-const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+pub(super) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub(super) const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
+pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const LIMITS: &str = "Compatibility also depends on layer contents, KBS key availability, genpolicy, and the runtime.";
 
 #[derive(clap::Subcommand)]
@@ -468,14 +468,14 @@ fn describe_manifest(
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct KbsKey {
-    owner: String,
+pub(super) struct KbsKey {
+    pub(super) owner: String,
     name: String,
-    resource_name: String,
+    pub(super) resource_name: String,
     fingerprint: Option<String>,
 }
 
-fn recognize_key(encoded: &str) -> Option<KbsKey> {
+pub(super) fn recognize_key(encoded: &str) -> Option<KbsKey> {
     #[derive(Deserialize)]
     struct Packet {
         kid: String,

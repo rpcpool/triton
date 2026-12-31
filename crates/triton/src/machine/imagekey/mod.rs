@@ -183,7 +183,7 @@ fn check_private(file: &std::fs::File, path: &Path) -> anyhow::Result<()> {
 }
 
 /// Takes the lock that serialises key resolution for `owner` on this computer.
-async fn lock(root: &Path, owner: &str) -> anyhow::Result<std::fs::File> {
+pub(super) async fn lock(root: &Path, owner: &str) -> anyhow::Result<std::fs::File> {
     let dir = root.join(owner);
     store::create_synced_dirs(&dir)?;
     let path = dir.join(".lock");
@@ -560,6 +560,76 @@ pub async fn run_list(client: &Client, args: &ListArgs) -> anyhow::Result<(Strin
     let keys = Keys::os(root()?, args.store.mode()?);
     let keys = list(&keys, &s.writer, &s.ticket, &s.owner).await?;
     Ok((s.series, keys))
+}
+
+pub(super) struct Deletion {
+    label: String,
+    pub resource: String,
+    pub remote: bool,
+    pub local: bool,
+}
+
+/// Match the label in both stores under the account lock held by the caller.
+pub(super) async fn deletion(
+    keys: &Keys,
+    session: &crate::secret::Session,
+    label: &str,
+    fingerprint: Option<&str>,
+) -> anyhow::Result<Deletion> {
+    ensure!(write::valid_name(label), "invalid image key label");
+    let remote = listed(&session.writer, &session.ticket, &session.owner).await?;
+    let local = if valid_label(label) {
+        keys.get(&session.owner, label)?
+            .map(|(key, _)| tag(label, &key))
+    } else {
+        None
+    };
+    let mut names: BTreeSet<_> = remote
+        .iter()
+        .filter(|name| parse_tag(name).map_or(name.as_str() == label, |(l, _)| l == label))
+        .cloned()
+        .collect();
+    names.extend(local.iter().cloned());
+    if let Some(fp) = fingerprint {
+        names.retain(|name| parse_tag(name) == Some((label, fp)));
+    }
+    ensure!(!names.is_empty(), "no matching image key in this account");
+    ensure!(
+        names.len() == 1,
+        "several image keys share this name; select one with --fingerprint"
+    );
+    let resource = names.pop_first().unwrap();
+    Ok(Deletion {
+        label: label.to_owned(),
+        local: local.as_ref() == Some(&resource),
+        remote: remote.contains(&resource),
+        resource,
+    })
+}
+
+impl Deletion {
+    pub(super) async fn delete(
+        &self,
+        keys: &Keys,
+        session: &crate::secret::Session,
+    ) -> anyhow::Result<()> {
+        if self.remote {
+            session
+                .writer
+                .delete(
+                    &session.ticket,
+                    &session.owner,
+                    Kind::ImageKey,
+                    &self.resource,
+                )
+                .await?;
+        }
+        if self.local {
+            keys.remove(&session.owner, &self.label, &self.resource)
+                .context("remove the local key after checking the KBS; run image key ls to verify both copies")?;
+        }
+        Ok(())
+    }
 }
 
 /// The table that `key list` prints. It never shows a key.
@@ -1472,5 +1542,47 @@ mod tests {
         let cli = cli.unwrap();
         assert_eq!(cli.key.image_key, "v2");
         assert_eq!(cli.key.image_key_file.as_deref(), Some(Path::new("/k")));
+    }
+
+    #[tokio::test]
+    async fn deletion_only_removes_the_selected_fingerprint_in_both_stores() {
+        for mode in [Mode::File, Mode::Keyring] {
+            let root = tempfile::tempdir().unwrap();
+            let keys = store::tests::keys(root.path(), mode, &Arc::new(Fake::default())).0;
+            let (writer, remote) = double::writer().await;
+            let mut session = crate::secret::Session {
+                owner: A.into(),
+                ticket: double::ticket(A),
+                writer,
+                series: double::SERIES.into(),
+                url: String::new(),
+                genesis: String::new(),
+            };
+            keys.put(A, "demo", &kek(1)).unwrap();
+            let first = hold(&remote, "demo", 1);
+            let other = hold(&remote, "demo", 2);
+            assert!(deletion(&keys, &session, "demo", None).await.is_err());
+            let selected = deletion(&keys, &session, "demo", Some(&fingerprint(&kek(1))))
+                .await
+                .unwrap();
+            assert!(selected.local && selected.remote);
+            let ticket = std::mem::take(&mut session.ticket);
+            assert!(selected.delete(&keys, &session).await.is_err());
+            assert!(keys.get(A, "demo").unwrap().is_some());
+            session.ticket = ticket;
+            selected.delete(&keys, &session).await.unwrap();
+            assert!(keys.get(A, "demo").unwrap().is_none());
+            assert!(stored(&remote, &first).is_none());
+            assert!(stored(&remote, &other).is_some());
+            let remaining = deletion(&keys, &session, "demo", None).await.unwrap();
+            assert!(!remaining.local && remaining.remote);
+            remaining.delete(&keys, &session).await.unwrap();
+            assert!(image_keys(&remote).is_empty());
+            keys.put(A, "demo", &kek(3)).unwrap();
+            let local = deletion(&keys, &session, "demo", None).await.unwrap();
+            assert!(local.local && !local.remote);
+            local.delete(&keys, &session).await.unwrap();
+            assert!(keys.get(A, "demo").unwrap().is_none());
+        }
     }
 }
