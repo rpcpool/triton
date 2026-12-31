@@ -93,7 +93,7 @@ fn validate_alias(tag: &str) -> anyhow::Result<()> {
             && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
             && b.iter()
                 .all(|c| c.is_ascii_alphanumeric() || b"._:+=-".contains(c))
-            && !tag.starts_with("sha256:"),
+            && tag.parse::<triton_machine_image::Digest>().is_err(),
         "invalid registry alias"
     );
     Ok(())

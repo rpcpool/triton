@@ -20,6 +20,7 @@ enum Case {
     DuplicateTag,
     ConflictingTag,
     InvalidTag,
+    DigestAsAlias,
     ForeignAlias,
     OrphanAlias,
     MissingCursor,
@@ -111,6 +112,7 @@ fn inventory(
     let aliases = match case {
         Case::StoredAliases => vec![
             alias("release+build"),
+            alias("sha256:canary"),
             alias("a=b:c"),
             alias(&"t".repeat(255)),
         ],
@@ -122,6 +124,7 @@ fn inventory(
         Case::ConflictingTag => {
             vec![json!({"repository":repo,"digest":Digest::of(b"new").to_string(),"tag":"stable"})]
         }
+        Case::DigestAsAlias => vec![alias(&Digest::of(b"other content").to_string())],
         Case::InvalidTag => vec![alias("a/b")],
         Case::Retagged if count("GET /v2/_manifests") > 2 => vec![alias("latest")],
         Case::NewTagDuringDelete if deleted > 0 => vec![alias("new")],
@@ -485,6 +488,7 @@ async fn incomplete_or_mixed_inventory_never_reaches_manifest_fetch_or_deletion(
         (Case::DuplicateTag, "duplicate tag"),
         (Case::ConflictingTag, "duplicate tag"),
         (Case::InvalidTag, "invalid registry alias"),
+        (Case::DigestAsAlias, "invalid registry alias"),
         (Case::ForeignAlias, "another account"),
         (Case::OrphanAlias, "no matching manifest"),
     ] {
@@ -502,11 +506,11 @@ async fn incomplete_or_mixed_inventory_never_reaches_manifest_fetch_or_deletion(
 }
 
 #[tokio::test]
-async fn removal_accepts_the_registry_alias_grammar_but_reserves_sha256() {
+async fn removal_accepts_the_registry_alias_grammar_but_reserves_exact_digests() {
     let (client, registry, _) = setup(Case::StoredAliases).await;
     let snapshot = Snapshot::load(&client, &registry).await.unwrap();
     assert!(snapshot.plan(None).unwrap().is_empty());
-    for tag in ["release+build", "a=b:c", &"t".repeat(255)] {
+    for tag in ["sha256:canary", "release+build", "a=b:c", &"t".repeat(255)] {
         assert_eq!(
             snapshot.plan(Some(&format!("team/app:{tag}"))).unwrap(),
             [0]
@@ -527,14 +531,28 @@ async fn removal_accepts_the_registry_alias_grammar_but_reserves_sha256() {
         "a b",
         ".",
         "+tag",
-        "sha256:",
-        "sha256:bad",
         &"t".repeat(256),
         &format!("sha256:{}", "b".repeat(64)),
     ] {
         assert!(validate_alias(bad).is_err(), "{bad}");
     }
-    assert!(snapshot.plan(Some("team/app@sha256:bad")).is_err());
+    assert!(snapshot.plan(Some("team/app@sha256:canary")).is_err());
+}
+
+#[test]
+fn only_canonical_sha256_references_are_reserved_among_valid_aliases() {
+    for suffix in [
+        "",
+        "bad",
+        &"a".repeat(63),
+        &"a".repeat(65),
+        &"A".repeat(64),
+        &"g".repeat(64),
+        &"Aa".repeat(32),
+    ] {
+        validate_alias(&format!("sha256:{suffix}")).unwrap();
+    }
+    assert!(validate_alias(&format!("sha256:{}", "0a".repeat(32))).is_err());
 }
 
 #[tokio::test]
