@@ -1,6 +1,8 @@
 //! The init-data that `create` hands to genpolicy: the owner claim, and the verified KBS address
 //! and genesis CA for the guest's attestation agent and CDH. genpolicy adds `policy.rego`.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, bail};
 use toml::{Table, Value};
 
@@ -8,11 +10,15 @@ use super::api::Client;
 use super::apicred::{ApiCredential, same_host};
 use super::push::DEFAULT_REGISTRY;
 use crate::kbs::verify::{self, TrustArgs};
+use crate::kbs::write::{Kind, valid_name};
 
 /// The `[data]` key that names the owner. The KBS resource policy reads it.
 pub const OWNER_KEY: &str = "triton.owner";
 /// The `[data]` key that names the machine. It makes HOST_DATA unique to one machine.
 pub const MACHINE_KEY: &str = "triton.machine";
+/// The `[data]` key that lists the KBS resources that the machine may use, as `<type>/<tag>`
+/// names with a comma between them. The KBS releases no other secret or image key to it.
+const RESOURCES_KEY: &str = "triton.resources";
 /// The guest TEE key type in `aa.toml`. The KBS encrypts each released value to this key.
 const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
@@ -26,8 +32,35 @@ pub struct KbsArgs {
     /// public images.
     #[arg(long, verbatim_doc_comment)]
     no_registry_auth: bool,
+    /// Let the machine read and write this secret. A prefix with one `*` at the end stands for
+    /// every secret that starts with it, also a later one. Quote the `*`: --secret 'myapp-*'.
+    /// Repeat the flag for more secrets. The list is fixed for the life of the machine.
+    #[arg(
+        long = "secret",
+        value_name = "NAME",
+        value_parser = parse_secret,
+        conflicts_with = "no_kbs",
+        verbatim_doc_comment
+    )]
+    secrets: Vec<String>,
     #[command(flatten)]
     trust: TrustArgs,
+}
+
+fn parse_secret(name: &str) -> Result<String, String> {
+    // A name of one more character must be valid too, so a prefix has room for a longer name.
+    let valid = match name.strip_suffix('*') {
+        Some(prefix) => valid_name(prefix) && valid_name(&format!("{prefix}0")),
+        None => valid_name(name),
+    };
+    match valid {
+        true => Ok(name.to_owned()),
+        false => Err(
+            "expected a secret name of the form [a-z0-9][a-z0-9._-]{0,62}, or a prefix of 1 to 62 \
+             such characters with one * at the end"
+                .into(),
+        ),
+    }
 }
 
 /// A verified KBS endpoint for the guest. `series` is the label in its genesis doc: the
@@ -40,6 +73,8 @@ pub struct Kbs {
     pub cert: String,
     /// True when the guest reads its registry pull credentials from this KBS.
     pub registry_auth: bool,
+    /// The `<type>/<tag>` names that the machine may use.
+    resources: BTreeSet<String>,
 }
 
 impl KbsArgs {
@@ -52,6 +87,7 @@ impl KbsArgs {
         let checked = verify::establish(&self.trust).await?;
         let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
         kbs.series = checked.series;
+        kbs.allow(Kind::Secret, &self.secrets);
         Ok(Some(kbs))
     }
 }
@@ -69,7 +105,14 @@ impl Kbs {
             series: String::new(),
             cert,
             registry_auth,
+            resources: BTreeSet::new(),
         })
+    }
+
+    /// Adds `names` of type `kind` to the resources that the machine may use.
+    pub fn allow(&mut self, kind: Kind, names: &[String]) {
+        let names = names.iter().map(|n| format!("{}/{n}", kind.as_str()));
+        self.resources.extend(names);
     }
 }
 
@@ -167,6 +210,10 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
             ]);
             cdh.insert("image".into(), Value::Table(image));
         }
+        if !k.resources.is_empty() {
+            let names: Vec<_> = k.resources.iter().map(String::as_str).collect();
+            data.insert(RESOURCES_KEY.into(), names.join(",").into());
+        }
         data.insert("aa.toml".into(), toml::to_string(&aa)?.into());
         data.insert("cdh.toml".into(), toml::to_string(&cdh)?.into());
     }
@@ -243,6 +290,22 @@ mod tests {
     }
 
     #[test]
+    fn the_init_data_lists_the_resources_of_the_machine() {
+        let owner = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+        let mut kbs = Kbs::new(URL, CERT.into(), true).unwrap();
+        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
+        assert!(d.get(RESOURCES_KEY).is_none());
+        let secrets = ["db", "myapp-*", "api.key", "db"].map(String::from);
+        kbs.allow(Kind::Secret, &secrets);
+        kbs.allow(Kind::ImageKey, &["default.aabb112233445566".into()]);
+        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
+        assert_eq!(
+            d[RESOURCES_KEY].as_str(),
+            Some("image-key/default.aabb112233445566,secret/api.key,secret/db,secret/myapp-*")
+        );
+    }
+
+    #[test]
     fn no_kbs_and_no_owner_names_only_the_machine() {
         let d = data(&initdata_toml(ID, None, None).unwrap());
         assert_eq!(d.len(), 1);
@@ -281,6 +344,23 @@ mod tests {
         assert_eq!(cli.kbs.trust.series.as_deref(), Some("b"));
         assert!(!cli.kbs.no_kbs);
         assert!(!cli.kbs.no_registry_auth);
+        assert!(cli.kbs.secrets.is_empty());
+        let cli = Cli::try_parse_from(["t", "--secret", "db", "--secret", "api"]).unwrap();
+        assert_eq!(cli.kbs.secrets, ["db", "api"]);
+        let longest = format!("{}*", "a".repeat(62));
+        for good in ["myapp-*", "m*", &longest] {
+            let cli = Cli::try_parse_from(["t", "--secret", good]).unwrap();
+            assert_eq!(cli.kbs.secrets, [good]);
+        }
+        let long = format!("{}*", "a".repeat(63));
+        for bad in [
+            "", "Db", "a,b", "a/b", "-a", "*", "**", "*a", "a*b", "a**", "a*b*", "-a*", "A*", &long,
+        ] {
+            let parsed = Cli::try_parse_from(["t", &format!("--secret={bad}")]);
+            let err = parsed.err().expect(bad).to_string();
+            assert!(err.contains("one * at the end"), "{bad}: {err}");
+        }
+        assert!(Cli::try_parse_from(["t", "--no-kbs", "--secret", "db"]).is_err());
         assert!(Cli::try_parse_from(["t", "--kbs-registry-auth"]).is_err());
         // A user certificate is no longer a way to trust a KBS.
         assert!(Cli::try_parse_from(["t", "--kbs-cert", "x.pem"]).is_err());
