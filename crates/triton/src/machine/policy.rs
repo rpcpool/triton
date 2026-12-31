@@ -118,7 +118,7 @@ async fn pod(
     ssh: &super::ssh::Keys,
 ) -> anyhow::Result<(String, String)> {
     let served = client
-        .pod_template()
+        .pod_template(m.spec.scratch_gib)
         .await
         .context("read the pod template")?;
     let template = template::Template::new(&served)?;
@@ -132,6 +132,7 @@ async fn pod(
         image: &m.spec.image,
         vcpus: m.spec.vcpus,
         memory_mb: m.spec.memory_mb,
+        scratch_gib: m.spec.scratch_gib,
     };
     let pod = ssh.pod(&served, template.fill(&values)?)?;
     let pod = template::with_hostname(&pod, &m.name)?;
@@ -435,6 +436,7 @@ mod tests {
                 image: "registry.ontriton.io/team/image@sha256:0123".into(),
                 vcpus: 7,
                 memory_mb: 6144,
+                scratch_gib: 0,
             },
             status: "stopped".into(),
             reason: None,
