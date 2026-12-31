@@ -1,4 +1,5 @@
 /target
+/kbs/target
 /dist/
 __pycache__/
 /result

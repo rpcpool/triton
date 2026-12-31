@@ -12,32 +12,14 @@
       pkgs = nixpkgs.legacyPackages.${system};
       inherit (pkgs) lib;
 
-      # The members of the KBS workspace: the shared crate and every crate folder under kbs/.
-      members = [ "crates/triton-attest" ]
-      ++ map (n: "kbs/${n}") (
-        lib.attrNames (lib.filterAttrs (n: t: t == "directory" && lib.hasPrefix "triton-kbs-" n) (builtins.readDir ./kbs))
-      );
-
-      filtered = lib.fileset.toSource {
+      # The KBS workspace with its own lock file, and the shared crate.
+      src = lib.fileset.toSource {
         root = ./.;
         fileset = lib.fileset.unions [
           ./kbs
           ./crates/triton-attest
-          ./Cargo.lock
-          (lib.fileset.maybeMissing ./flake.lock)
         ];
       };
-
-      # The KBS workspace root: a manifest with the KBS members, and the lock file of the repository.
-      src = pkgs.runCommand "triton-kbs-src" { } ''
-        cp -r ${filtered} $out
-        chmod -R u+w $out
-        cp ${pkgs.writeText "Cargo.toml" ''
-          [workspace]
-          resolver = "3"
-          members = ${builtins.toJSON members}
-        ''} $out/Cargo.toml
-      '';
 
       # PID 1. The initrd holds these exact bytes as /sbin/tini.
       tini = pkgs.pkgsStatic.tini;
@@ -141,14 +123,7 @@
           '';
       musl = "x86_64-unknown-linux-musl";
 
-      # Every crate of the lock file. Cargo builds only the ones that the KBS members need.
-      vendor = pkgs.rustPlatform.importCargoLock {
-        lockFile = ./Cargo.lock;
-        # nixpkgs keys git hashes by commit, so one entry covers every crate of each git source.
-        outputHashes."genpolicy-0.1.0" = "sha256-l/CPjZ5MoHQApnSienBuGBC5rXcTZsa5RQNUZ9Xacp0=";
-        outputHashes."ocicrypt-rs-0.1.0" = "sha256-SHp3Tu9Kh3OD5aPRuRBX5aGstOJZOVW1Uv302eo5b/8=";
-        outputHashes."sigstore-verify-0.18.0" = "sha256-ZjjwH1220onrvah9+Dp0tVvkPW+0U46h7lts9t6eaxg=";
-      };
+      vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
       # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
@@ -190,6 +165,7 @@
         // lib.optionalAttrs release { TRITON_KBS_RELEASE = releaseTag; };
         configurePhase = ''
           runHook preConfigure
+          cd kbs
           export CARGO_HOME=$NIX_BUILD_TOP/cargo-home
           mkdir -p $CARGO_HOME
           cat > $CARGO_HOME/config.toml <<EOF
@@ -197,18 +173,6 @@
           replace-with = "vendored-sources"
           [source.vendored-sources]
           directory = "${vendor}"
-          [source."git+https://github.com/kata-containers/kata-containers?rev=9320643bebdd1a668e3924dca2763521047f418c"]
-          git = "https://github.com/kata-containers/kata-containers"
-          rev = "9320643bebdd1a668e3924dca2763521047f418c"
-          replace-with = "vendored-sources"
-          [source."git+https://github.com/confidential-containers/guest-components?rev=eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"]
-          git = "https://github.com/confidential-containers/guest-components"
-          rev = "eae0bf63a3a9db7721f86e0a2b0b9941a7fcba3a"
-          replace-with = "vendored-sources"
-          [source."git+https://github.com/sigstore/sigstore-rust?rev=9da064050c32318d6b2303d42d481e41f6a664ef"]
-          git = "https://github.com/sigstore/sigstore-rust"
-          rev = "9da064050c32318d6b2303d42d481e41f6a664ef"
-          replace-with = "vendored-sources"
           EOF
           # No binary names the vendor folder, so its store path, which follows the lock file, enters no output.
           export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=${vendor}=/cargo/vendor"
@@ -216,8 +180,7 @@
         '';
         buildPhase = ''
           runHook preBuild
-          # --locked refuses a lock file with crates that no member needs. The vendor folder holds only locked crates.
-          cargo ${if test then "test" else "build"} --release --offline ${packages} ${
+          cargo ${if test then "test" else "build"} --release --locked --offline ${packages} ${
             lib.optionalString (features != [ ]) "--features ${lib.concatStringsSep "," features}"
           }
           runHook postBuild
@@ -287,7 +250,6 @@
     {
       packages.${system} = {
         inherit kbs kbs-tests;
-        kbs-src = src;
         kbs-tini = tini;
         kbs-image = image.image;
         kbs-ovmf = image.ovmf;

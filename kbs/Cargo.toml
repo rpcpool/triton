@@ -1,0 +1,4 @@
+# The KBS has its own lock file, so a CLI dependency change leaves the measured image as it is.
+[workspace]
+resolver = "3"
+members = ["triton-kbs-*"]
