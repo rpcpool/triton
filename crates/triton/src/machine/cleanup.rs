@@ -61,9 +61,12 @@ pub struct RemoveKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Image {
     repository: String,
     digest: String,
+    // Inventory aliases can arrive on a different page. Only the joined CLI result has tags.
+    #[serde(skip_deserializing)]
     tags: Vec<String>,
     size: u64,
     uploaded_at: String,

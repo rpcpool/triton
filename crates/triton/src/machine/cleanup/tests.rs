@@ -12,6 +12,15 @@ use triton_machine_image::encrypt::OCI_MANIFEST;
 enum Case {
     #[default]
     Ok,
+    SplitAliases,
+    LegacyPage,
+    MixedManifest,
+    DuplicateManifest,
+    DuplicateTag,
+    ConflictingTag,
+    InvalidTag,
+    ForeignAlias,
+    OrphanAlias,
     MissingCursor,
     RepeatedCursor,
     BadCursor,
@@ -34,6 +43,89 @@ enum Case {
 
 type Calls = Arc<Mutex<Vec<String>>>;
 
+fn inventory(
+    case: Case,
+    uri: &Uri,
+    repo: &str,
+    digest: &str,
+    size: usize,
+    calls: &[String],
+) -> serde_json::Value {
+    let foreign = "11111111-2222-3333-4444-555555555555/team/app";
+    let count = |prefix: &str| calls.iter().filter(|c| c.starts_with(prefix)).count();
+    let deleted = count("DELETE");
+    let alias = |tag: &str| json!({"repository":repo,"digest":digest,"tag":tag});
+    let mut first = json!({"repository":repo,"digest":digest,"size":size,
+        "uploaded_at":"2026-02-02T00:00:00.000Z"});
+    match case {
+        Case::MissingCursor => return json!({"manifests":[],"aliases":[]}),
+        Case::BadCursor => return json!({"manifests":[],"aliases":[],"cursor":1}),
+        _ => {}
+    }
+    if matches!(case, Case::RepeatedCursor) || uri.query() == Some("limit=100") {
+        let aliases = match case {
+            Case::SplitAliases | Case::DuplicateTag | Case::ConflictingTag => vec![alias("stable")],
+            _ => vec![],
+        };
+        return json!({"manifests":[],"aliases":aliases,"cursor":"p+/="});
+    }
+    if matches!(case, Case::SplitAliases) && uri.query() == Some("limit=100&cursor=last") {
+        return json!({"manifests":[],"aliases":[alias("beta")],"cursor":null});
+    }
+    assert_eq!(uri.query(), Some("limit=100&cursor=p%2B%2F%3D"));
+    match case {
+        Case::SplitAliases => {
+            let mut other = first.clone();
+            other["repository"] = json!(format!("{OWNER}/team/z"));
+            let mut tag = alias("stable");
+            tag["repository"] = other["repository"].clone();
+            return json!({"manifests":[other,first],"aliases":[tag],"cursor":"last"});
+        }
+        Case::LegacyPage => return json!({"manifests":[],"cursor":null}),
+        Case::MixedManifest => first["tags"] = json!([]),
+        Case::DuplicateManifest => {
+            return json!({"manifests":[first,first],"aliases":[],"cursor":null});
+        }
+        Case::Foreign => first["repository"] = json!(foreign),
+        Case::RetryGc if deleted >= 2 => return json!({"manifests":[],"aliases":[],"cursor":null}),
+        Case::NewIndexDuringDelete if deleted > 0 => {
+            let mut index = first.clone();
+            index["digest"] = json!(Digest::of(b"index").to_string());
+            let mut tag = alias("new-index");
+            tag["digest"] = index["digest"].clone();
+            return json!({"manifests":[first,index],"aliases":[tag],"cursor":null});
+        }
+        Case::NewTagDuringPrune => {
+            let mut second = first.clone();
+            second["repository"] = json!(format!("{OWNER}/team/z"));
+            if deleted == 2 {
+                let mut tag = alias("production");
+                tag["repository"] = second["repository"].clone();
+                return json!({"manifests":[second],"aliases":[tag],"cursor":null});
+            }
+            return json!({"manifests":[first,second],"aliases":[],"cursor":null});
+        }
+        _ => {}
+    }
+    let aliases = match case {
+        Case::ForeignAlias => vec![json!({"repository":foreign,"digest":digest,"tag":"latest"})],
+        Case::OrphanAlias => vec![
+            json!({"repository":format!("{OWNER}/team/missing"),"digest":digest,"tag":"latest"}),
+        ],
+        Case::DuplicateTag => vec![alias("stable")],
+        Case::ConflictingTag => {
+            vec![json!({"repository":repo,"digest":Digest::of(b"new").to_string(),"tag":"stable"})]
+        }
+        Case::InvalidTag => vec![alias("a/b")],
+        Case::Retagged if count("GET /v2/_manifests") > 2 => vec![alias("latest")],
+        Case::NewTagDuringDelete if deleted > 0 => vec![alias("new")],
+        Case::RemovedAlias | Case::RestoredAlias if deleted == 1 => vec![alias("latest")],
+        Case::RemovedAlias | Case::RestoredAlias => vec![alias("latest"), alias("stable")],
+        _ => vec![],
+    };
+    json!({"manifests":[first],"aliases":aliases,"cursor":null})
+}
+
 async fn setup(case: Case) -> (Client, Registry, Calls) {
     let calls = Calls::default();
     let log = calls.clone();
@@ -54,48 +146,11 @@ async fn setup(case: Case) -> (Client, Registry, Calls) {
             let path = format!("/v2/{repo}/manifests/{digest}");
             match (method,uri.path()) {
                 (Method::GET,"/v2/_manifests") => {
-                    match case {
-                        Case::MissingCursor => return Json(json!({"manifests":[]})).into_response(),
-                        Case::BadCursor => return Json(json!({"manifests":[],"cursor":1})).into_response(),
-                        Case::FailedList => return StatusCode::BAD_GATEWAY.into_response(),
-                        _ => {}
+                    if matches!(case,Case::FailedList) {
+                        return StatusCode::BAD_GATEWAY.into_response();
                     }
-                    if matches!(case, Case::RepeatedCursor) || uri.query() == Some("limit=100") {
-                        return Json(json!({"manifests":[],"cursor":"p+/="})).into_response();
-                    }
-                    assert_eq!(uri.query(), Some("limit=100&cursor=p%2B%2F%3D"));
-                    if matches!(case, Case::RetryGc) && count("DELETE") >= 2 {
-                        return Json(json!({"manifests":[],"cursor":null})).into_response();
-                    }
-                    if matches!(case, Case::NewIndexDuringDelete) && count("DELETE") > 0 {
-                        let first = json!({"repository":repo,"digest":digest,"size":raw.len()+2,"tags":[],"uploaded_at":"2026-02-02T00:00:00.000Z"});
-                        let mut index = first.clone();
-                        index["digest"] = json!(Digest::of(b"index").to_string());
-                        index["tags"] = json!(["new-index"]);
-                        return Json(json!({"manifests":[first,index],"cursor":null})).into_response();
-                    }
-                    if matches!(case,Case::NewTagDuringPrune) {
-                        let first = json!({"repository":repo,"digest":digest,"size":raw.len()+2,"tags":[],"uploaded_at":"2026-02-02T00:00:00.000Z"});
-                        let mut second = first.clone();
-                        second["repository"] = json!(format!("{OWNER}/team/z"));
-                        let manifests = if count("DELETE") == 2 {
-                            second["tags"] = json!(["production"]);
-                            vec![second]
-                        } else {
-                            vec![first,second]
-                        };
-                        return Json(json!({"manifests":manifests,"cursor":null})).into_response();
-                    }
-                    let repository = if matches!(case, Case::Foreign) { "11111111-2222-3333-4444-555555555555/team/app".to_string() } else { repo };
-                    let tags = match case {
-                        Case::Retagged if count("GET /v2/_manifests") > 2 => vec!["latest"],
-                        Case::NewTagDuringDelete if count("DELETE") > 0 => vec!["new"],
-                        Case::RemovedAlias | Case::RestoredAlias if count("DELETE") == 1 => vec!["latest"],
-                        Case::RemovedAlias | Case::RestoredAlias => vec!["latest","stable"],
-                        _ => vec![],
-                    };
-                    Json(json!({"manifests":[{"repository":repository,"digest":digest,"size":raw.len()+2,"tags":tags,
-                        "uploaded_at":"2026-02-02T00:00:00.000Z"}],"cursor":null})).into_response()
+                    let page = inventory(case,&uri,&repo,&digest,raw.len()+2,&calls);
+                    Json(page).into_response()
                 }
                 (Method::GET,"/v1/machines") => {
                     if matches!(case,Case::FailedMachines) && count("GET /v1/machines") > 1 {
@@ -385,4 +440,42 @@ async fn a_failed_journal_write_prevents_deletion() {
         .await;
     assert!(format!("{:#}", result.unwrap_err()).contains("record pending cleanup"));
     assert!(calls.lock().unwrap().iter().all(|c| c.starts_with("GET")));
+}
+
+#[tokio::test]
+async fn tags_before_and_after_a_digest_join_only_their_own_repository() {
+    let (client, registry, calls) = setup(Case::SplitAliases).await;
+    let snapshot = Snapshot::load(&client, &registry).await.unwrap();
+    assert_eq!(snapshot.images.len(), 2);
+    assert_eq!(snapshot.images[0].tags, ["beta", "stable"]);
+    assert_eq!(snapshot.images[1].tags, ["stable"]);
+    assert!(snapshot.plan(None).unwrap().is_empty());
+    assert_eq!(snapshot.plan(Some("team/app:beta")).unwrap(), [0]);
+    assert_eq!(snapshot.plan(Some("team/z:stable")).unwrap(), [1]);
+    assert!(calls.lock().unwrap().iter().all(|c| c.starts_with("GET")));
+}
+
+#[tokio::test]
+async fn incomplete_or_mixed_inventory_never_reaches_manifest_fetch_or_deletion() {
+    for (case, reason) in [
+        (Case::LegacyPage, "missing field `aliases`"),
+        (Case::MixedManifest, "unknown field `tags`"),
+        (Case::DuplicateManifest, "duplicate manifest"),
+        (Case::DuplicateTag, "duplicate tag"),
+        (Case::ConflictingTag, "duplicate tag"),
+        (Case::InvalidTag, "valid OCI tag"),
+        (Case::ForeignAlias, "another account"),
+        (Case::OrphanAlias, "no matching manifest"),
+    ] {
+        let (client, registry, calls) = setup(case).await;
+        let error = prune(&client, &registry).await.unwrap_err();
+        assert!(format!("{error:#}").contains(reason), "{case:?}: {error:#}");
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|c| c.starts_with("GET /v2/_manifests"))
+        );
+    }
 }

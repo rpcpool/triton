@@ -1,6 +1,6 @@
 //! Read every account manifest before cleanup. Never follow a registry redirect or a pagination link.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
@@ -8,7 +8,7 @@ use reqwest::{Method, StatusCode, Url, header::LINK};
 use serde::Deserialize;
 
 use super::super::api::{Client, RegistryScope};
-use super::super::push::DEFAULT_REGISTRY;
+use super::super::push::{DEFAULT_REGISTRY, check_tag};
 use super::super::registry::{MAX_MANIFEST, read_capped};
 use super::{Image, graph};
 
@@ -16,8 +16,17 @@ const MAX_PAGE: usize = 8 * 1024 * 1024;
 const MAX_PAGES: usize = 10_000;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Alias {
+    repository: String,
+    digest: String,
+    tag: String,
+}
+
+#[derive(Deserialize)]
 struct Page {
     manifests: Vec<Image>,
+    aliases: Vec<Alias>,
     // A missing cursor is an incomplete response. The last page must explicitly say null.
     #[serde(deserialize_with = "Option::deserialize")]
     cursor: Option<String>,
@@ -79,7 +88,8 @@ impl Registry {
     pub(super) async fn images(&self) -> anyhow::Result<Vec<Image>> {
         let mut cursor = None;
         let mut seen = HashSet::new();
-        let mut images = Vec::new();
+        let mut images = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
         for _ in 0..MAX_PAGES {
             let mut request = self
                 .request(Method::GET, "/v2/_manifests")?
@@ -95,19 +105,33 @@ impl Registry {
             );
             let page: Page =
                 serde_json::from_slice(&read_capped(response, MAX_PAGE, "image list").await?)?;
-            for mut image in page.manifests {
+            for image in page.manifests {
                 graph::validate_image(&self.owner, &image)?;
                 humantime::parse_rfc3339(&image.uploaded_at).context("read image upload time")?;
-                image.tags.sort();
+                let key = (image.repository.clone(), image.digest.clone());
                 ensure!(
-                    image.tags.windows(2).all(|t| t[0] != t[1]),
+                    images.insert(key, image).is_none(),
+                    "duplicate manifest in registry inventory"
+                );
+            }
+            for alias in page.aliases {
+                graph::validate_repository(&self.owner, &alias.repository)?;
+                check_tag(&alias.tag)?;
+                let key = (alias.repository, alias.tag);
+                ensure!(
+                    aliases.insert(key, alias.digest).is_none(),
                     "duplicate tag in registry inventory"
                 );
-                images.push(image);
             }
             let Some(next) = page.cursor else {
-                images.sort_by(|a, b| (&a.repository, &a.digest).cmp(&(&b.repository, &b.digest)));
-                return Ok(images);
+                // Tags sort by repository and name. Only the last page can establish a missing target.
+                for ((repository, tag), digest) in aliases {
+                    let image = images
+                        .get_mut(&(repository, digest))
+                        .context("registry tag has no matching manifest")?;
+                    image.tags.push(tag);
+                }
+                return Ok(images.into_values().collect());
             };
             ensure!(
                 !next.is_empty()
