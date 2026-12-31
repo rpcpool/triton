@@ -544,8 +544,8 @@ async fn remove(
     .await
 }
 
-/// Whether a put of `resource` stays in the limit: it replaces a name, or fewer than `MAX_NAMES`
-/// are stored. Puts that run at the same time can pass the limit by at most `MAX_CHANGES`.
+/// Whether `resource` replaces a name, or fewer than `MAX_NAMES` are stored. Puts that run at the
+/// same time, or that finish after a timeout, can pass the limit.
 async fn room(app: &App, resource: &Resource) -> Result<bool, StoreError> {
     if resource.operator {
         return Ok(true);
