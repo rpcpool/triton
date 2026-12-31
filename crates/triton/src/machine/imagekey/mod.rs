@@ -91,11 +91,16 @@ impl StoreArgs {
 pub struct ImageKey {
     pub kek: Kek,
     pub id: KeyId,
-    /// The KBS series that holds the key.
     pub series: String,
+    writer: Writer,
+    owner: String,
+    label: String,
+    keys: Keys,
+    // Hold the same lock as key removal until the push has verified publication.
+    _lock: std::fs::File,
 }
 
-/// What [`ensure`] did besides returning the key.
+/// What key resolution did besides returning the key.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The KBS already listed the key. Nothing was written.
@@ -298,7 +303,7 @@ fn save_file_key(
 }
 
 /// The only PUT of an image key. The name comes from the key's own fingerprint, so a PUT never
-/// replaces another key, and `ensure` skips it when the KBS lists that name.
+/// replaces another key. Callers skip it when the KBS lists that name.
 async fn upload(
     writer: &Writer,
     ticket: &str,
@@ -352,7 +357,7 @@ async fn upload(
 
 /// Finds or creates the key named `label` and makes sure the KBS holds it under the name that
 /// ends in its fingerprint. `file` replaces the local key store.
-pub async fn ensure(
+async fn ensure_locked(
     keys: &Keys,
     writer: &Writer,
     ticket: &str,
@@ -361,7 +366,6 @@ pub async fn ensure(
     file: Option<&Path>,
 ) -> anyhow::Result<(Kek, KeyId, Outcome)> {
     check_label(label)?;
-    let _lock = lock(keys.root(), owner).await?;
     let in_hand = match file {
         Some(f) => Some(read_key(f)?),
         None => keys.get(owner, label)?.map(|(kek, _)| kek),
@@ -423,15 +427,18 @@ pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey
     check_label(&args.image_key)?;
     let s = crate::secret::Session::open(client, &args.trust).await?;
     let keys = Keys::os(root()?, args.store.mode()?);
-    let (kek, id, outcome) = ensure(
-        &keys,
-        &s.writer,
-        &s.ticket,
-        &s.owner,
-        &args.image_key,
-        args.image_key_file.as_deref(),
-    )
-    .await?;
+    resolve_in(keys, s, &args.image_key, args.image_key_file.as_deref()).await
+}
+
+async fn resolve_in(
+    keys: Keys,
+    s: crate::secret::Session,
+    label: &str,
+    file: Option<&Path>,
+) -> anyhow::Result<ImageKey> {
+    let guard = lock(keys.root(), &s.owner).await?;
+    let (kek, id, outcome) =
+        ensure_locked(&keys, &s.writer, &s.ticket, &s.owner, label, file).await?;
     match outcome {
         Outcome::Present => {}
         Outcome::Stored(None) => eprintln!("stored image key {id} in KBS series {}", s.series),
@@ -450,7 +457,45 @@ pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey
         kek,
         id,
         series: s.series,
+        writer: s.writer,
+        owner: s.owner,
+        label: label.to_owned(),
+        keys,
+        _lock: guard,
     })
+}
+
+async fn restore_if_missing(
+    writer: &Writer,
+    ticket: &str,
+    owner: &str,
+    label: &str,
+    kek: &Kek,
+) -> anyhow::Result<()> {
+    if !listed(writer, ticket, owner)
+        .await?
+        .contains(&tag(label, kek))
+    {
+        upload(writer, ticket, owner, label, kek).await?;
+    }
+    Ok(())
+}
+
+impl ImageKey {
+    /// A long push may outlive the first ticket. Keep the original verified KBS identity.
+    pub(super) async fn after_push(&self, client: &Client) -> anyhow::Result<()> {
+        let ticket = client.kbs_ticket(&self.series).await?;
+        write::check_ticket(&ticket.ticket, self.writer.audience())?;
+        self.restore(&ticket.ticket).await
+    }
+
+    async fn restore(&self, ticket: &str) -> anyhow::Result<()> {
+        // A deletion on another computer can run during upload. Keep a different local key intact.
+        let local = save_file_key(&self.keys, &self.owner, &self.label, &self.kek);
+        restore_if_missing(&self.writer, ticket, &self.owner, &self.label, &self.kek).await?;
+        local.context("check the local image key")?;
+        Ok(())
+    }
 }
 
 /// One image key: its name, its fingerprint, and whether this computer and the KBS hold it.
@@ -612,7 +657,20 @@ impl Deletion {
         &self,
         keys: &Keys,
         session: &crate::secret::Session,
+        recheck: impl Future<Output = anyhow::Result<()>>,
     ) -> anyhow::Result<()> {
+        let backup = if self.local && self.remote {
+            let (key, _) = keys
+                .get(&session.owner, &self.label)?
+                .context("the local image key disappeared")?;
+            ensure!(
+                tag(&self.label, &key) == self.resource,
+                "the local image key changed"
+            );
+            Some(key)
+        } else {
+            None
+        };
         if self.remote {
             session
                 .writer
@@ -623,6 +681,18 @@ impl Deletion {
                     &self.resource,
                 )
                 .await?;
+            // A push can publish after our preflight. Recheck before discarding the last local copy.
+            if let Err(changed) = recheck.await {
+                let Some(key) = backup else {
+                    return Err(changed.context("KBS deletion completed without a local copy. Recheck image usage and restore the key from a computer that holds it"));
+                };
+                restore_if_missing(&session.writer, &session.ticket, &session.owner, &self.label, &key)
+                    .await
+                    .context("could not confirm recovery of the KBS image key. Keep the local copy and push with it again")?;
+                return Err(
+                    changed.context("kept the local image key and ensured the KBS has a copy")
+                );
+            }
         }
         if self.local {
             keys.remove(&session.owner, &self.label, &self.resource)
@@ -662,6 +732,18 @@ mod tests {
     use std::sync::atomic::Ordering;
     use store::save_new;
     use store::tests::{A, Fake};
+
+    async fn ensure(
+        keys: &Keys,
+        writer: &Writer,
+        ticket: &str,
+        owner: &str,
+        label: &str,
+        file: Option<&Path>,
+    ) -> anyhow::Result<(Kek, KeyId, Outcome)> {
+        let _guard = lock(keys.root(), owner).await?;
+        ensure_locked(keys, writer, ticket, owner, label, file).await
+    }
 
     /// The file store only, so no test reaches the OS credential store.
     fn files(root: &Path) -> Keys {
@@ -1544,20 +1626,97 @@ mod tests {
         assert_eq!(cli.key.image_key_file.as_deref(), Some(Path::new("/k")));
     }
 
+    fn session(writer: Writer) -> crate::secret::Session {
+        crate::secret::Session {
+            owner: A.into(),
+            ticket: double::ticket(A),
+            writer,
+            series: double::SERIES.into(),
+            url: String::new(),
+            genesis: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn push_holds_the_account_lock_and_restores_missing_copies_after_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let (writer, remote, faults) = kbs().await;
+        let keys = files(root.path());
+        keys.put(A, "demo", &kek(1)).unwrap();
+        let name = hold(&remote, "demo", 1);
+        let pushed = resolve_in(keys, session(writer), "demo", None)
+            .await
+            .unwrap();
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.path().join(A).join(".lock"))
+            .unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        remote.lock().unwrap().clear();
+        std::fs::remove_file(key_path(root.path(), A, "demo").unwrap()).unwrap();
+        let different = hold(&remote, "demo", 2);
+        pushed.restore(&double::ticket(A)).await.unwrap();
+        assert_eq!(stored(&remote, &name).unwrap(), vec![1; 32]);
+        assert_eq!(stored(&remote, &different).unwrap(), vec![2; 32]);
+        assert_eq!(
+            pushed.keys.get(A, "demo").unwrap().unwrap().0.as_bytes(),
+            &[1; 32]
+        );
+        // A later check keeps a different local key and leaves the KBS entry untouched.
+        pushed.keys.remove(A, "demo", &name).unwrap();
+        pushed.keys.put(A, "demo", &kek(3)).unwrap();
+        pushed.restore(&double::ticket(A)).await.unwrap();
+        assert_eq!(
+            pushed.keys.get(A, "demo").unwrap().unwrap().0.as_bytes(),
+            &[3; 32]
+        );
+        assert_eq!(faults.puts.lock().unwrap().len(), 1);
+        drop(pushed);
+        // A process forked by a parallel test can share the descriptor until exec.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match other.try_lock() {
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    result => break result.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("push releases the account lock");
+    }
+
+    #[tokio::test]
+    async fn a_push_during_key_deletion_keeps_the_local_copy_and_recovers_the_kbs_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let (writer, remote) = double::writer().await;
+        let session = session(writer);
+        let keys = files(root.path());
+        keys.put(A, "demo", &kek(1)).unwrap();
+        let name = hold(&remote, "demo", 1);
+        let key = deletion(&keys, &session, "demo", None).await.unwrap();
+        let result = key
+            .delete(&keys, &session, async {
+                assert!(stored(&remote, &name).is_none());
+                bail!("image list changed")
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(stored(&remote, &name).unwrap(), vec![1; 32]);
+        assert_eq!(keys.get(A, "demo").unwrap().unwrap().0.as_bytes(), &[1; 32]);
+    }
+
     #[tokio::test]
     async fn deletion_only_removes_the_selected_fingerprint_in_both_stores() {
         for mode in [Mode::File, Mode::Keyring] {
             let root = tempfile::tempdir().unwrap();
             let keys = store::tests::keys(root.path(), mode, &Arc::new(Fake::default())).0;
             let (writer, remote) = double::writer().await;
-            let mut session = crate::secret::Session {
-                owner: A.into(),
-                ticket: double::ticket(A),
-                writer,
-                series: double::SERIES.into(),
-                url: String::new(),
-                genesis: String::new(),
-            };
+            let mut session = session(writer);
             keys.put(A, "demo", &kek(1)).unwrap();
             let first = hold(&remote, "demo", 1);
             let other = hold(&remote, "demo", 2);
@@ -1567,21 +1726,35 @@ mod tests {
                 .unwrap();
             assert!(selected.local && selected.remote);
             let ticket = std::mem::take(&mut session.ticket);
-            assert!(selected.delete(&keys, &session).await.is_err());
+            assert!(
+                selected
+                    .delete(&keys, &session, async { Ok(()) })
+                    .await
+                    .is_err()
+            );
             assert!(keys.get(A, "demo").unwrap().is_some());
             session.ticket = ticket;
-            selected.delete(&keys, &session).await.unwrap();
+            selected
+                .delete(&keys, &session, async { Ok(()) })
+                .await
+                .unwrap();
             assert!(keys.get(A, "demo").unwrap().is_none());
             assert!(stored(&remote, &first).is_none());
             assert!(stored(&remote, &other).is_some());
             let remaining = deletion(&keys, &session, "demo", None).await.unwrap();
             assert!(!remaining.local && remaining.remote);
-            remaining.delete(&keys, &session).await.unwrap();
+            remaining
+                .delete(&keys, &session, async { Ok(()) })
+                .await
+                .unwrap();
             assert!(image_keys(&remote).is_empty());
             keys.put(A, "demo", &kek(3)).unwrap();
             let local = deletion(&keys, &session, "demo", None).await.unwrap();
             assert!(local.local && !local.remote);
-            local.delete(&keys, &session).await.unwrap();
+            local
+                .delete(&keys, &session, async { Ok(()) })
+                .await
+                .unwrap();
             assert!(keys.get(A, "demo").unwrap().is_none());
         }
     }

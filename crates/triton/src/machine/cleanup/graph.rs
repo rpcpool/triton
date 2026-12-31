@@ -8,19 +8,31 @@ use triton_machine_image::Digest;
 use triton_machine_image::encrypt::{ANNOTATION_KEY_PACKET, OCI_MANIFEST};
 
 use super::{Image, Machine};
-use crate::machine::{api, imagekey, inspect, push, registry::Reference};
+use crate::machine::{
+    api, imagekey, inspect, push,
+    registry::{Reference, Resolver},
+};
 
-pub(super) fn validate_image(owner: &str, image: &Image) -> anyhow::Result<()> {
+pub(super) fn validate_repository(owner: &str, repository: &str) -> anyhow::Result<()> {
     ensure!(api::valid_account(owner), "invalid account ID");
-    let (account, name) = image
-        .repository
+    let (account, name) = repository
         .split_once('/')
         .context("missing repository owner")?;
     ensure!(
         account == owner,
         "the registry returned an image of another account"
     );
-    push::check_repository(name, 255 - owner.len() - 1)?;
+    ensure!(
+        !name
+            .split('/')
+            .any(|part| matches!(part, "blobs" | "manifests" | "insertion")),
+        "reserved registry path"
+    );
+    push::check_repository(name, 255 - owner.len() - 1)
+}
+
+pub(super) fn validate_image(owner: &str, image: &Image) -> anyhow::Result<()> {
+    validate_repository(owner, &image.repository)?;
     image.digest.parse::<Digest>()?;
     for tag in &image.tags {
         push::check_tag(tag)?;
@@ -32,7 +44,8 @@ pub(super) fn validate_image(owner: &str, image: &Image) -> anyhow::Result<()> {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema_version: u32,
-    media_type: String,
+    media_type: Option<String>,
+    subject: Option<Descriptor>,
     manifests: Option<Vec<Descriptor>>,
     layers: Option<Vec<Descriptor>>,
     config: Option<Descriptor>,
@@ -69,6 +82,8 @@ pub(super) struct Graph {
     refs: Vec<String>,
     keys: BTreeMap<String, usize>,
     order: Vec<usize>,
+    missing: Vec<String>,
+    registry: String,
 }
 
 impl Graph {
@@ -91,6 +106,8 @@ impl Graph {
             refs: Vec::new(),
             keys: BTreeMap::new(),
             order: Vec::new(),
+            missing: Vec::new(),
+            registry: registry.to_owned(),
         };
         for (i, image) in images.iter().enumerate() {
             validate_image(owner, image)?;
@@ -110,6 +127,7 @@ impl Graph {
         }
 
         let mut parents = vec![0; images.len()];
+        let mut referrers = vec![Vec::new(); images.len()];
         for (i, raw) in manifests.iter().enumerate() {
             ensure!(
                 Digest::of(raw).to_string() == images[i].digest,
@@ -119,7 +137,21 @@ impl Graph {
             let m: Manifest =
                 serde_json::from_slice(raw).with_context(|| format!("read {}", graph.refs[i]))?;
             ensure!(m.schema_version == 2, "unsupported manifest schema");
-            match (m.media_type.as_str(), m.manifests, m.config, m.layers) {
+            let kind = inspect::document_kind(
+                m.manifests.is_some(),
+                m.layers.is_some(),
+                m.media_type.as_deref(),
+            )?;
+            if let Some(subject) = m.subject {
+                subject.check()?;
+                // An explicit removal can leave a referrer whose subject is already gone.
+                if let Some(&j) =
+                    lookup.get(&(images[i].repository.as_str(), subject.digest.as_str()))
+                {
+                    referrers[j].push(i);
+                }
+            }
+            match (kind, m.manifests, m.config, m.layers) {
                 (inspect::OCI_INDEX | inspect::DOCKER_LIST, Some(children), None, None) => {
                     for child in children {
                         child.check()?;
@@ -177,29 +209,46 @@ impl Graph {
                 .digest
                 .context("Machine image has no digest")?
                 .to_string();
-            let &i = lookup
-                .get(&(image.repository.as_str(), digest.as_str()))
-                .with_context(|| format!("missing image for Machine {}", machine.id))?;
+            validate_repository(owner, &image.repository)?;
             let user = if machine.name.is_empty() {
                 machine.id.clone()
             } else {
                 format!("{} ({})", machine.name, machine.id)
             };
+            let Some(&i) = lookup.get(&(image.repository.as_str(), digest.as_str())) else {
+                graph.missing.push(format!(
+                    "missing image {} for Machine {user}",
+                    machine.spec.image
+                ));
+                continue;
+            };
             graph.nodes[i].users.push(user);
             graph.nodes[i].keep = true;
         }
 
-        // Visit an index before its children. A shared child inherits every parent's protections.
+        // Kept subjects protect their signatures and other referrers, even across nested indexes.
+        // A referrer can itself be an index that lists the subject, so visit each live node once.
+        let mut live: Vec<_> = (0..images.len()).filter(|&i| graph.nodes[i].keep).collect();
+        while let Some(i) = live.pop() {
+            let mut links = std::mem::take(&mut referrers[i]);
+            links.extend_from_slice(&graph.nodes[i].children);
+            for j in links {
+                if !graph.nodes[j].keep {
+                    graph.nodes[j].keep = true;
+                    live.push(j);
+                }
+            }
+        }
+
+        // Index children inherit Machine users. Referrers do not affect deletion order.
         let mut ready: VecDeque<_> = (0..images.len()).filter(|&i| parents[i] == 0).collect();
         while let Some(i) = ready.pop_front() {
             graph.order.push(i);
             let node = &mut graph.nodes[i];
             node.users.sort_unstable();
             node.users.dedup();
-            let keep = node.keep;
             let users = node.users.clone();
             for j in std::mem::take(&mut node.children) {
-                graph.nodes[j].keep |= keep;
                 graph.nodes[j].users.extend_from_slice(&users);
                 parents[j] -= 1;
                 if parents[j] == 0 {
@@ -211,11 +260,21 @@ impl Graph {
         Ok(graph)
     }
 
+    pub(super) fn missing(&self) -> &[String] {
+        &self.missing
+    }
+
+    pub(super) fn ensure_complete(&self) -> anyhow::Result<()> {
+        ensure!(self.missing.is_empty(), "{}", self.missing.join(", "));
+        Ok(())
+    }
+
     pub(super) fn users(&self, i: usize) -> &[String] {
         &self.nodes[i].users
     }
 
     pub(super) fn remove(&self, i: usize) -> anyhow::Result<()> {
+        self.ensure_complete()?;
         let node = &self.nodes[i];
         ensure!(
             node.users.is_empty(),
@@ -237,17 +296,57 @@ impl Graph {
     }
 
     pub(super) fn remove_key(&self, resource_name: &str) -> anyhow::Result<()> {
+        self.ensure_complete()?;
         for (key, &i) in &self.keys {
-            // Older layers name the key without its fingerprint.
-            if key == resource_name
-                || imagekey::parse_tag(resource_name).is_some_and(|(label, _)| key == label)
-                || imagekey::parse_tag(key).is_some_and(|(label, _)| resource_name == label)
-            {
+            if needs_key(key, resource_name) {
                 bail!("image {} needs key {key}", self.refs[i]);
             }
         }
         Ok(())
     }
+
+    pub(super) async fn check_external_keys(
+        &self,
+        machines: &[Machine],
+        owner: &str,
+        resource: &str,
+    ) -> anyhow::Result<()> {
+        self.ensure_complete()?;
+        let mut seen = BTreeSet::new();
+        let resolver = Resolver::new()?;
+        for machine in machines {
+            ensure!(
+                machine.owner == owner,
+                "the scheduler returned a Machine of another account"
+            );
+            let image = &machine.spec.image;
+            let reference = Reference::parse(image)?;
+            if push::in_registry(&reference, &self.registry) || !seen.insert(image) {
+                continue;
+            }
+            ensure!(
+                reference.digest.is_some(),
+                "Machine {} has no image digest",
+                machine.id
+            );
+            let keys = inspect::external_image_keys(&resolver, image, owner)
+                .await
+                .with_context(|| format!("check the image of Machine {}", machine.id))?;
+            ensure!(
+                !keys.iter().any(|key| needs_key(key, resource)),
+                "Machine {} uses image {image} which needs key {resource}",
+                machine.id
+            );
+        }
+        Ok(())
+    }
+}
+
+// Older layers name the key without its fingerprint.
+fn needs_key(key: &str, resource: &str) -> bool {
+    key == resource
+        || imagekey::parse_tag(resource).is_some_and(|(label, _)| key == label)
+        || imagekey::parse_tag(key).is_some_and(|(label, _)| resource == label)
 }
 
 #[cfg(test)]
@@ -369,14 +468,14 @@ mod tests {
         }
         let mut user = machine(&row, "bbbbbbbbbbbbbbbb", "stopped");
         user.owner = OTHER.into();
-        assert!(build(&row, &raw, &[user.clone()]).is_err());
-        user.owner = OWNER.into();
-        user.spec.image = format!("{HOST}/{OWNER}/missing@{}", row.digest);
         assert!(build(&row, &raw, &[user]).is_err());
         for repo in [
             format!("{OTHER}/team/app"),
             format!("{OWNER}/../app"),
             format!("{OWNER}/x?z"),
+            format!("{OWNER}/manifests/team"),
+            format!("{OWNER}/repo/blobs"),
+            format!("{OWNER}/repo/insertion/name"),
         ] {
             row.repository = repo;
             assert!(build(&row, &raw, &[]).is_err());
@@ -411,6 +510,132 @@ mod tests {
             packet(OWNER, "../key"),
         ] {
             assert!(encrypted(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_machine_image_allows_listing_but_blocks_deletion() {
+        let raw = [manifest(b"local").to_string().into_bytes()];
+        let images = [image(&raw[0])];
+        let local = machine(&images[0], "aaaaaaaaaaaaaaaa", "running");
+        let absent = machine(&image(b"absent"), "bbbbbbbbbbbbbbbb", "stopped");
+        let g = Graph::build(OWNER, HOST, &images, &raw, &[local, absent.clone()]).unwrap();
+        assert_eq!(g.users(0), ["running (aaaaaaaaaaaaaaaa)"]);
+        assert_eq!(
+            g.missing(),
+            [format!(
+                "missing image {} for Machine stopped (bbbbbbbbbbbbbbbb)",
+                absent.spec.image
+            )]
+        );
+        assert!(g.ensure_complete().is_err());
+        assert!(g.remove_key("free").is_err());
+        let g = Graph::build(OWNER, HOST, &images, &raw, std::slice::from_ref(&absent)).unwrap();
+        assert!(g.remove(0).is_err());
+        let empty = Graph::build(OWNER, HOST, &[], &[], &[absent]).unwrap();
+        assert_eq!(empty.missing(), g.missing());
+        assert!(empty.ensure_complete().is_err());
+    }
+
+    #[test]
+    fn optional_media_types_still_identify_the_manifest_and_index() {
+        let mut leaf = manifest(b"linux");
+        leaf.as_object_mut().unwrap().remove("mediaType");
+        let leaf = leaf.to_string().into_bytes();
+        let root = json!({"schemaVersion":2, "manifests":[descriptor(OCI_MANIFEST, &leaf)]});
+        let raw = [leaf, root.to_string().into_bytes()];
+        let mut images = raw.each_ref().map(|b| image(b));
+        images[1].tags.push("latest".into());
+        let g = Graph::build(OWNER, HOST, &images, &raw, &[]).unwrap();
+        assert!(g.prune().is_empty());
+        assert!(g.remove(0).is_err());
+    }
+
+    #[test]
+    fn prune_keeps_referrers_of_live_subjects_only() {
+        let subject = manifest(b"app").to_string().into_bytes();
+        let mut signature = manifest(b"signature");
+        signature["subject"] = descriptor(OCI_MANIFEST, &subject);
+        let signature = signature.to_string().into_bytes();
+        let sbom = json!({"schemaVersion":2,"mediaType":inspect::OCI_INDEX,
+            "subject":descriptor(OCI_MANIFEST,&signature), "manifests":[]});
+        let raw = [sbom.to_string().into_bytes(), signature, subject];
+        let mut images = raw.each_ref().map(|b| image(b));
+        let user = machine(&images[2], "aaaaaaaaaaaaaaaa", "stopped");
+        assert!(
+            Graph::build(OWNER, HOST, &images, &raw, &[user])
+                .unwrap()
+                .prune()
+                .is_empty()
+        );
+        assert_eq!(
+            Graph::build(OWNER, HOST, &images, &raw, &[])
+                .unwrap()
+                .prune(),
+            [0, 1, 2]
+        );
+        images[2].tags.push("release".into());
+        assert!(
+            Graph::build(OWNER, HOST, &images, &raw, &[])
+                .unwrap()
+                .prune()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn key_removal_checks_the_pinned_linux_image_of_an_external_machine() {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        let packet = STANDARD.encode(
+            json!({"kid":format!("kbs:///{OWNER}/image-key/team.0123456789abcdef")}).to_string(),
+        );
+        let mut encrypted = manifest(b"config");
+        let mut layer = descriptor(LAYER_TAR_ENCRYPTED, b"layer");
+        layer["annotations"] = json!({ANNOTATION_KEY_PACKET: packet});
+        encrypted["layers"] = json!([layer]);
+        let leaf = encrypted.to_string().into_bytes();
+        encrypted["layers"][0]["annotations"] =
+            json!({ANNOTATION_KEY_PACKET:format!("{packet},bad")});
+        let malformed = encrypted.to_string().into_bytes();
+        let mut root = descriptor(OCI_MANIFEST, &leaf);
+        root["platform"] = json!({"os":"linux", "architecture":"amd64"});
+        let mut index = json!({"schemaVersion":2,"manifests":[root]});
+        let amd = index.to_string().into_bytes();
+        index["manifests"][0]["platform"]["architecture"] = json!("arm64");
+        let arm = index.to_string().into_bytes();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut app = axum::Router::new().fallback(|| async { StatusCode::NOT_FOUND });
+        for doc in [&leaf, &amd, &arm, &malformed] {
+            let path = format!("/v2/team/app/manifests/{}", Digest::of(doc));
+            let bytes = doc.clone();
+            app = app.route(&path, get(move || async move { bytes }));
+        }
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let external = |bytes: &[u8]| {
+            let mut m = machine(&image(bytes), "bbbbbbbbbbbbbbbb", "stopped");
+            m.spec.image = format!("{addr}/team/app@{}", Digest::of(bytes));
+            m
+        };
+        let machines = [external(&amd)];
+        let graph = Graph::build(OWNER, HOST, &[], &[], &machines).unwrap();
+        let err = graph
+            .check_external_keys(&machines, OWNER, "team.0123456789abcdef")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("bbbbbbbbbbbbbbbb"));
+        graph
+            .check_external_keys(&machines, OWNER, "free")
+            .await
+            .unwrap();
+        for bad in [arm.as_slice(), malformed.as_slice(), b"missing"] {
+            assert!(
+                graph
+                    .check_external_keys(&[external(bad)], OWNER, "free")
+                    .await
+                    .is_err()
+            );
         }
     }
 }

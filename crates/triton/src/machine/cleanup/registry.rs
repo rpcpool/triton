@@ -99,6 +99,10 @@ impl Registry {
                 graph::validate_image(&self.owner, &image)?;
                 humantime::parse_rfc3339(&image.uploaded_at).context("read image upload time")?;
                 image.tags.sort();
+                ensure!(
+                    image.tags.windows(2).all(|t| t[0] != t[1]),
+                    "duplicate tag in registry inventory"
+                );
                 images.push(image);
             }
             let Some(next) = page.cursor else {
@@ -130,7 +134,7 @@ impl Registry {
     pub(super) async fn delete(
         &self,
         image: &Image,
-        recheck: impl AsyncFn() -> anyhow::Result<()>,
+        mut recheck: impl AsyncFnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let path = image.path();
         let mut seen = HashSet::new();
@@ -198,6 +202,75 @@ impl Registry {
             result.success,
             "the registry could not finish cleaning up {repository}"
         );
+        Ok(())
+    }
+}
+
+/// Keep failed cleanup retryable on this computer even when the last manifest is gone.
+pub(super) struct Pending {
+    _lock: std::fs::File,
+    path: std::path::PathBuf,
+    repositories: std::collections::BTreeSet<String>,
+}
+
+impl Pending {
+    pub(super) async fn open(root: &std::path::Path, owner: &str) -> anyhow::Result<Self> {
+        ensure!(
+            super::super::api::valid_account(owner),
+            "invalid account ID"
+        );
+        let registry = root.join(DEFAULT_REGISTRY);
+        let lock = super::imagekey::lock(&registry, owner).await?;
+        let path = registry.join(owner).join("pending-gc.json");
+        let repositories: std::collections::BTreeSet<String> = match std::fs::read(&path) {
+            Ok(bytes) => {
+                serde_json::from_slice(&bytes).context("read pending repository cleanup")?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(e).context("open pending repository cleanup"),
+        };
+        for repository in &repositories {
+            graph::validate_repository(owner, repository)?;
+        }
+        Ok(Self {
+            _lock: lock,
+            path,
+            repositories,
+        })
+    }
+
+    pub(super) fn plan(
+        &self,
+        images: &[&Image],
+        prune: bool,
+    ) -> std::collections::BTreeSet<String> {
+        let mut repos = if prune {
+            self.repositories.clone()
+        } else {
+            Default::default()
+        };
+        repos.extend(images.iter().map(|image| image.repository.clone()));
+        repos
+    }
+
+    pub(super) fn set(&mut self, repository: &str, pending: bool) -> anyhow::Result<()> {
+        if self.repositories.contains(repository) == pending {
+            return Ok(());
+        }
+        let mut updated = self.repositories.clone();
+        if pending {
+            updated.insert(repository.to_owned());
+        } else {
+            updated.remove(repository);
+        }
+        let dir = self.path.parent().context("missing cleanup folder")?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(&mut file, &updated)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.path)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        self.repositories = updated;
         Ok(())
     }
 }

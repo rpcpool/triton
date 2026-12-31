@@ -17,7 +17,7 @@ use super::imagekey;
 use super::push::DEFAULT_REGISTRY;
 use super::{confirm, print_json};
 use graph::Graph;
-use registry::Registry;
+use registry::{Pending, Registry};
 
 #[derive(clap::Args)]
 pub struct Confirm {
@@ -178,6 +178,7 @@ impl Snapshot {
     }
 
     fn plan(&self, name: Option<&str>) -> anyhow::Result<Vec<usize>> {
+        self.graph.ensure_complete()?;
         let Some(name) = name else {
             return Ok(self.graph.prune());
         };
@@ -202,19 +203,39 @@ impl Snapshot {
         client: &Client,
         registry: &Registry,
         deleted: &[&Image],
+        mut current: Option<&mut Image>,
     ) -> anyhow::Result<()> {
+        self.graph.ensure_complete()?;
         let removed: BTreeSet<_> = deleted
             .iter()
             .map(|img| (&img.repository, &img.digest))
             .collect();
-        // Digests commit to the manifest bytes. A tag move or a new index invalidates the plan.
-        ensure!(
-            registry.images().await?.iter().eq(self
-                .images
-                .iter()
-                .filter(|img| !removed.contains(&(&img.repository, &img.digest)))),
-            "the image list changed; run the command again"
-        );
+        let mut expected = self
+            .images
+            .iter()
+            .filter(|img| !removed.contains(&(&img.repository, &img.digest)));
+        let changed = "the image list changed; run the command again";
+        for image in registry.images().await? {
+            let prior = expected.next().context(changed)?;
+            // A paged DELETE can remove some aliases of its target before returning the next cursor.
+            if let Some(target) = current.as_deref_mut()
+                && prior.repository == target.repository
+                && prior.digest == target.digest
+            {
+                ensure!(
+                    image
+                        .tags
+                        .iter()
+                        .all(|tag| target.tags.binary_search(tag).is_ok()),
+                    "{changed}"
+                );
+                target.tags.clone_from(&image.tags);
+                ensure!(&image == target, "{changed}");
+            } else {
+                ensure!(&image == prior, "{changed}");
+            }
+        }
+        ensure!(expected.next().is_none(), "{changed}");
         self.recheck_machines(client).await
     }
 
@@ -243,6 +264,9 @@ pub async fn list(client: &Client, json: bool) -> anyhow::Result<()> {
     let owner = client.account().await?;
     let registry = Registry::open(client, &owner, RegistryScope::Pull).await?;
     let snapshot = Snapshot::load(client, &registry).await?;
+    for missing in snapshot.graph.missing() {
+        eprintln!("warning: {missing}");
+    }
     let rows = rows(&snapshot.images, &snapshot.graph)?;
     if json {
         print_json(&rows)?;
@@ -260,6 +284,10 @@ pub async fn remove(
 ) -> anyhow::Result<()> {
     let owner = client.account().await?;
     let registry = Registry::open(client, &owner, RegistryScope::Pull).await?;
+    let root = super::config::xdg_dir("XDG_DATA_HOME", ".local/share")?
+        .join("triton")
+        .join("registry");
+    let mut pending = Pending::open(&root, &owner).await?;
     let snapshot = Snapshot::load(client, &registry).await?;
     let plan = snapshot.plan(name.as_deref())?;
     let images: Vec<_> = plan.iter().map(|&i| &snapshot.images[i]).collect();
@@ -267,24 +295,45 @@ pub async fn remove(
         sum.checked_add(image.size)
             .context("image byte count overflow")
     })?;
-    if !images.is_empty() {
+    let repositories = pending.plan(&images, name.is_none());
+    if !repositories.is_empty() {
         for image in &images {
             eprintln!(
                 "{}@{}  {} bytes  tags: {:?}",
                 image.repository, image.digest, image.size, image.tags
             );
         }
-        eprintln!("Up to {total} bytes. Shared layers may reduce the space freed.");
-        confirm.ask("Delete these manifests and all their tags?")?;
+        if !images.is_empty() {
+            eprintln!("Up to {total} bytes. Shared layers may reduce the space freed.");
+        }
+        eprintln!(
+            "Clean up unreferenced blobs in {repositories:?}. Pause uploads to these repositories first."
+        );
+        confirm.ask(if images.is_empty() {
+            "Retry pending cleanup?"
+        } else {
+            "Delete these manifests and all their tags, then clean up unreferenced blobs?"
+        })?;
         let writer = Registry::open(client, &owner, RegistryScope::Push).await?;
         snapshot
-            .execute(client, &registry, &writer, &images)
+            .execute(
+                client,
+                &registry,
+                &writer,
+                &images,
+                &mut pending,
+                &repositories,
+            )
             .await?;
     }
     if json {
-        print_json(&json!({"deleted": images, "estimated_bytes": total}))?;
+        print_json(&json!({"deleted": images, "estimated_bytes": total, "cleaned": repositories}))?;
     } else {
-        println!("deleted {} images", images.len());
+        println!(
+            "deleted {} images, cleaned {} repositories",
+            images.len(),
+            repositories.len()
+        );
     }
     Ok(())
 }
@@ -296,27 +345,40 @@ impl Snapshot {
         registry: &Registry,
         writer: &Registry,
         images: &[&Image],
+        pending: &mut Pending,
+        repositories: &BTreeSet<String>,
     ) -> anyhow::Result<()> {
-        let mut repositories = BTreeSet::new();
-        for (i, image) in images.iter().enumerate() {
+        if images.is_empty() {
+            self.recheck(client, registry, &[], None).await?;
+        }
+        for (i, &image) in images.iter().enumerate() {
             let result = async {
-                self.recheck(client, registry, &images[..i]).await?;
+                self.recheck(client, registry, &images[..i], None).await?;
+                pending
+                    .set(&image.repository, true)
+                    .context("record pending cleanup before deletion")?;
+                let mut current = image.clone();
                 writer
-                    .delete(image, async || self.recheck_machines(client).await)
+                    .delete(image, async || {
+                        self.recheck(client, registry, &images[..i], Some(&mut current))
+                            .await
+                    })
                     .await
             }
             .await;
             result.with_context(|| format!(
-                "stopped at {}@{} after {i} completed deletions; cleanup has not run for {repositories:?}",
+                "stopped at {}@{} after {i} completed deletions; rerun triton machine image prune on this computer to retry pending cleanup",
                 image.repository, image.digest
             ))?;
-            repositories.insert(&image.repository);
         }
-        while let Some(repository) = repositories.pop_first() {
+        for repository in repositories {
             writer.gc(repository).await.with_context(|| format!(
-                "deleted {} manifests; cleanup failed for {repository}, pending repositories: {repositories:?}",
+                "deleted {} manifests; cleanup failed for {repository}; rerun triton machine image prune on this computer",
                 images.len()
             ))?;
+            pending
+                .set(repository, false)
+                .context("clear the completed cleanup record")?;
         }
         Ok(())
     }
@@ -330,13 +392,25 @@ pub async fn remove_key(client: &Client, args: RemoveKey, json: bool) -> anyhow:
     let key = imagekey::deletion(&keys, &session, &args.name, args.fingerprint.as_deref()).await?;
     let snapshot = Snapshot::load(client, &registry).await?;
     snapshot.graph.remove_key(&key.resource)?;
+    snapshot
+        .graph
+        .check_external_keys(&snapshot.machines, &session.owner, &key.resource)
+        .await?;
     eprintln!(
         "Image key {} in account {}, series {} (KBS: {}, local: {})",
         key.resource, session.owner, session.series, key.remote, key.local
     );
+    eprintln!(
+        "Images in other registries are checked only when a machine in this account uses them."
+    );
     args.confirm.ask("Delete this image key?")?;
-    snapshot.recheck(client, &registry, &[]).await?;
-    key.delete(&keys, &session).await?;
+    snapshot.recheck(client, &registry, &[], None).await?;
+    key.delete(
+        &keys,
+        &session,
+        snapshot.recheck(client, &registry, &[], None),
+    )
+    .await?;
     if json {
         print_json(
             &json!({"deleted":key.resource,"series":session.series,"local":key.local,"kbs":key.remote}),

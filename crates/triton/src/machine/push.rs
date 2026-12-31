@@ -101,6 +101,12 @@ pub async fn run(args: Args, client: &Client) -> anyhow::Result<Pushed> {
     let wrap = key.as_ref().map(|k| (&k.kek, &k.id));
     let pushed = push(&Resolver::new()?, &args, source, fallback.as_ref(), wrap).await?;
     if let Some(k) = &key {
+        k.after_push(client).await.with_context(|| {
+            format!(
+                "published {}, but could not verify image key {}. Keep your key and retry the push",
+                pushed.image, k.id
+            )
+        })?;
         eprintln!(
             "encrypted the layers with image key {} in KBS series {}",
             k.id, k.series
