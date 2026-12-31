@@ -8,13 +8,6 @@ members = [
     "crates/triton-shreds",
     "crates/triton-shreds-common",
     "crates/triton-shreds-ebpf",
-    "kbs/triton-kbs-check",
-    "kbs/triton-kbs-front",
-    "kbs/triton-kbs-ipc",
-    "kbs/triton-kbs-keyd",
-    "kbs/triton-kbs-launch",
-    "kbs/triton-kbs-sandbox",
-    "kbs/triton-kbs-writer",
 ]
 # The shreds crates build only with `--features shreds`; the eBPF crate builds only through aya-build.
 default-members = [
@@ -22,13 +15,6 @@ default-members = [
     "crates/triton-attest",
     "crates/triton-machine-image",
     "crates/triton-release",
-    "kbs/triton-kbs-check",
-    "kbs/triton-kbs-front",
-    "kbs/triton-kbs-ipc",
-    "kbs/triton-kbs-keyd",
-    "kbs/triton-kbs-launch",
-    "kbs/triton-kbs-sandbox",
-    "kbs/triton-kbs-writer",
 ]
 
 [workspace.package]

@@ -1,9 +1,18 @@
 name: Test
+# KBS changes run kbs.yml only. A change to the shared crate triton-attest runs both.
 on:
   push:
     branches: [main]
+    paths-ignore: &kbs-only
+      - .github/workflows/kbs.yml
+      - .github/workflows/kbs-release.yml
+      - .goreleaser.kbs.yaml
+      - flake.lock
+      - flake.nix
+      - kbs/**
   pull_request:
     branches: [main]
+    paths-ignore: *kbs-only
 
 permissions:
   contents: read
@@ -47,7 +56,7 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             ./target
-          key: rust-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
+          key: rust-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Check formatting
         run: cargo fmt --all --check
