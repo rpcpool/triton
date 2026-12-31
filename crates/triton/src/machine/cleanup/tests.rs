@@ -13,6 +13,7 @@ enum Case {
     #[default]
     Ok,
     SplitAliases,
+    RetryRetainedGc,
     StoredAliases,
     LegacyPage,
     MixedManifest,
@@ -66,17 +67,22 @@ fn inventory(
     }
     if matches!(case, Case::RepeatedCursor) || uri.query() == Some("limit=100") {
         let aliases = match case {
-            Case::SplitAliases | Case::DuplicateTag | Case::ConflictingTag => vec![alias("stable")],
+            Case::SplitAliases
+            | Case::RetryRetainedGc
+            | Case::DuplicateTag
+            | Case::ConflictingTag => vec![alias("stable")],
             _ => vec![],
         };
         return json!({"manifests":[],"aliases":aliases,"cursor":"p+/="});
     }
-    if matches!(case, Case::SplitAliases) && uri.query() == Some("limit=100&cursor=last") {
+    if matches!(case, Case::SplitAliases | Case::RetryRetainedGc)
+        && uri.query() == Some("limit=100&cursor=last")
+    {
         return json!({"manifests":[],"aliases":[alias("beta")],"cursor":null});
     }
     assert_eq!(uri.query(), Some("limit=100&cursor=p%2B%2F%3D"));
     match case {
-        Case::SplitAliases => {
+        Case::SplitAliases | Case::RetryRetainedGc => {
             let mut other = first.clone();
             other["repository"] = json!(format!("{OWNER}/team/z"));
             let mut tag = alias("stable");
@@ -187,7 +193,7 @@ async fn setup(case: Case) -> (Client, Registry, Calls) {
                 }
                 (Method::POST,p) if p == format!("/v2/{repo}/gc") || p == format!("/v2/{OWNER}/team/z/gc") => {
                     assert!(uri.query().is_none());
-                    Json(json!({"success":!matches!(case, Case::FailedGc) && !(matches!(case,Case::RetryGc) && count("POST") == 1)})).into_response()
+                    Json(json!({"success":!matches!(case, Case::FailedGc) && !(matches!(case,Case::RetryGc | Case::RetryRetainedGc) && count("POST") == 1)})).into_response()
                 }
                 _ => StatusCode::NOT_FOUND.into_response()
             }
@@ -517,8 +523,13 @@ async fn removal_accepts_the_registry_alias_grammar_but_reserves_exact_digests()
         );
     }
     for port in ["", ":443"] {
-        let name = format!("{DEFAULT_REGISTRY}{port}/{OWNER}/team/app:a=b:c");
-        assert_eq!(snapshot.plan(Some(&name)).unwrap(), [0]);
+        for host in [DEFAULT_REGISTRY, "Registry.OnTriton.io"] {
+            let name = format!("{host}{port}/{OWNER}/team/app:a=b:c");
+            assert_eq!(snapshot.plan(Some(&name)).unwrap(), [0]);
+            let digest = &snapshot.images[0].digest;
+            let pinned = format!("{host}{port}/{OWNER}/team/app@{digest}");
+            assert_eq!(snapshot.plan(Some(&pinned)).unwrap(), [0]);
+        }
     }
     for host in ["foreign.example:443", &format!("{DEFAULT_REGISTRY}:5000")] {
         let name = format!("{host}/{OWNER}/team/app:a=b:c");
@@ -580,6 +591,40 @@ async fn collecting_orphan_blobs_in_retained_repositories_requires_opt_in() {
     assert_eq!(
         cleanups,
         [
+            format!("POST /v2/{OWNER}/team/app/gc"),
+            format!("POST /v2/{OWNER}/team/z/gc")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn plain_prune_retries_all_retained_repositories_after_first_gc_fails() {
+    let (client, registry, calls) = setup(Case::RetryRetainedGc).await;
+    let snapshot = Snapshot::load(&client, &registry).await.unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let mut pending = Pending::open(temp.path(), OWNER).await.unwrap();
+    assert!(snapshot.plan(None).unwrap().is_empty());
+    let all = pending.plan(&[], true, &snapshot.images);
+    let err = snapshot
+        .execute(&client, &registry, &registry, &[], &mut pending, &all)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cleanup failed"));
+    drop(pending);
+
+    run(&client, &registry, temp.path(), None).await.unwrap();
+    run(&client, &registry, temp.path(), None).await.unwrap();
+    let calls = calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.starts_with("DELETE")));
+    let cleanups: Vec<_> = calls
+        .iter()
+        .filter(|c| c.starts_with("POST"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        cleanups,
+        [
+            format!("POST /v2/{OWNER}/team/app/gc"),
             format!("POST /v2/{OWNER}/team/app/gc"),
             format!("POST /v2/{OWNER}/team/z/gc")
         ]

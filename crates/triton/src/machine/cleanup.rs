@@ -126,7 +126,7 @@ impl Image {
             return false;
         }
         match repo.split_once('/') {
-            Some((host, path)) if host.strip_suffix(":443").unwrap_or(host) == DEFAULT_REGISTRY => {
+            Some((host, path)) if super::apicred::same_host(host, DEFAULT_REGISTRY) => {
                 path == self.repository
             }
             Some((first, _)) if super::api::valid_account(first) => repo == self.repository,
@@ -423,6 +423,9 @@ impl Snapshot {
                 image.repository, image.digest
             ))?;
         }
+        pending
+            .record_all(repositories)
+            .context("record the selected repositories before cleanup")?;
         for repository in repositories {
             writer.gc(repository).await.with_context(|| format!(
                 "deleted {} manifests; cleanup failed for {repository}; rerun triton machine image prune on this computer",
@@ -440,7 +443,7 @@ pub async fn remove_key(client: &Client, args: RemoveKey, json: bool) -> anyhow:
     let mut session = crate::secret::Session::open(client, &args.keys.trust).await?;
     let registry = Registry::open(client, &session.owner, RegistryScope::Pull).await?;
     let keys = imagekey::Keys::os(imagekey::root()?, args.keys.store.mode()?);
-    let _lock = keys.transaction(&session.owner).await?;
+    let _lock = imagekey::begin_transaction(client, &keys, &mut session).await?;
     let key = imagekey::deletion(
         &keys,
         &session,

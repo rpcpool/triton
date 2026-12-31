@@ -427,16 +427,35 @@ pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey
     check_label(&args.image_key)?;
     let s = crate::secret::Session::open(client, &args.trust).await?;
     let keys = Keys::os(root()?, args.store.mode()?);
-    resolve_in(keys, s, &args.image_key, args.image_key_file.as_deref()).await
+    resolve_in(
+        client,
+        keys,
+        s,
+        &args.image_key,
+        args.image_key_file.as_deref(),
+    )
+    .await
+}
+
+// A push can hold the transaction through an upload that outlasts the initial ticket.
+pub(super) async fn begin_transaction(
+    client: &Client,
+    keys: &Keys,
+    session: &mut crate::secret::Session,
+) -> anyhow::Result<(std::fs::File, Option<std::fs::File>)> {
+    let guard = keys.transaction(&session.owner).await?;
+    session.ticket = fresh_ticket(client, &session.series, &session.writer).await?;
+    Ok(guard)
 }
 
 async fn resolve_in(
+    client: &Client,
     keys: Keys,
-    s: crate::secret::Session,
+    mut s: crate::secret::Session,
     label: &str,
     file: Option<&Path>,
 ) -> anyhow::Result<ImageKey> {
-    let guard = keys.transaction(&s.owner).await?;
+    let guard = begin_transaction(client, &keys, &mut s).await?;
     let (kek, id, outcome) =
         ensure_locked(&keys, &s.writer, &s.ticket, &s.owner, label, file).await?;
     match outcome {
@@ -1657,7 +1676,10 @@ mod tests {
         let keys = files(root.path());
         keys.put(A, "demo", &kek(1)).unwrap();
         let name = hold(&remote, "demo", 1);
-        let pushed = resolve_in(keys, session(writer), "demo", None)
+        let (client, _) = crate::machine::api::mock::serve("registry.example").await;
+        let mut stale = session(writer);
+        stale.ticket.clear();
+        let pushed = resolve_in(&client, keys, stale, "demo", None)
             .await
             .unwrap();
         let other = std::fs::OpenOptions::new()
@@ -1723,6 +1745,33 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(stored(&remote, &name).unwrap(), vec![1; 32]);
         assert_eq!(keys.get(A, "demo").unwrap().unwrap().0.as_bytes(), &[1; 32]);
+    }
+
+    #[tokio::test]
+    async fn removal_refreshes_after_the_push_releases_the_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let keys = files(root.path());
+        let held = keys.transaction(A).await.unwrap();
+        let (client, seen) = crate::machine::api::mock::serve("registry.example").await;
+        let (writer, remote) = double::writer().await;
+        let mut stale = session(writer);
+        stale.ticket.clear();
+        let name = hold(&remote, "demo", 1);
+        let _guard = {
+            let waiting = begin_transaction(&client, &keys, &mut stale);
+            tokio::pin!(waiting);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), &mut waiting)
+                    .await
+                    .is_err()
+            );
+            assert!(seen.lock().unwrap().is_empty());
+            drop(held);
+            waiting.await.unwrap()
+        };
+        assert_eq!(seen.lock().unwrap()[0].0, "kbs-ticket");
+        let key = deletion(&keys, &stale, "demo", None, false).await.unwrap();
+        assert_eq!(key.resource, name);
     }
 
     #[tokio::test]

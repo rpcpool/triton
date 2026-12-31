@@ -1,6 +1,6 @@
 //! Read every account manifest before cleanup. Never follow a registry redirect or a pagination link.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, bail, ensure};
@@ -289,7 +289,7 @@ impl Registry {
 pub(super) struct Pending {
     _lock: std::fs::File,
     path: std::path::PathBuf,
-    repositories: std::collections::BTreeSet<String>,
+    repositories: BTreeSet<String>,
 }
 
 impl Pending {
@@ -301,7 +301,7 @@ impl Pending {
         let registry = root.join(DEFAULT_REGISTRY);
         let lock = super::imagekey::lock(&registry, owner).await?;
         let path = registry.join(owner).join("pending-gc.json");
-        let repositories: std::collections::BTreeSet<String> = match std::fs::read(&path) {
+        let repositories: BTreeSet<String> = match std::fs::read(&path) {
             Ok(bytes) => {
                 serde_json::from_slice(&bytes).context("read pending repository cleanup")?
             }
@@ -323,7 +323,7 @@ impl Pending {
         images: &[&Image],
         prune: bool,
         inventory: &[Image],
-    ) -> std::collections::BTreeSet<String> {
+    ) -> BTreeSet<String> {
         let mut repos = if prune {
             self.repositories.clone()
         } else {
@@ -346,6 +346,17 @@ impl Pending {
         } else {
             updated.remove(repository);
         }
+        self.persist(updated)
+    }
+
+    pub(super) fn record_all(&mut self, repositories: &BTreeSet<String>) -> anyhow::Result<()> {
+        if repositories.is_subset(&self.repositories) {
+            return Ok(());
+        }
+        self.persist(self.repositories.union(repositories).cloned().collect())
+    }
+
+    fn persist(&mut self, updated: BTreeSet<String>) -> anyhow::Result<()> {
         let dir = self.path.parent().context("missing cleanup folder")?;
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut file, &updated)?;
