@@ -261,7 +261,7 @@ pub async fn image_keys(
     owner: &str,
     pull: Option<&ApiCredential>,
 ) -> anyhow::Result<Vec<String>> {
-    let reference = Reference::parse(image)?;
+    let reference = parse_reference(image)?;
     let report = inspect_with(
         resolver,
         &reference,
@@ -885,5 +885,18 @@ mod tests {
         let report = describe_manifest(document, digest, OCI_MANIFEST, &mut Vec::new()).unwrap();
         assert_eq!(report.declared_encryption, "clear");
         assert!(report.layers[0].kbs_keys.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_docker_hub_name_gets_its_official_namespace() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (name, repository) in [
+            ("busybox", "library/busybox"),
+            ("docker.io/busybox", "library/busybox"),
+            ("docker.io/acct/app", "acct/app"),
+        ] {
+            let r = parse_reference(&format!("{name}@{digest}")).unwrap();
+            assert_eq!(r.repository, repository, "{name}");
+        }
     }
 }
