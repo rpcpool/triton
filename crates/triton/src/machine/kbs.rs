@@ -32,8 +32,9 @@ pub struct KbsArgs {
     /// public images.
     #[arg(long, verbatim_doc_comment)]
     no_registry_auth: bool,
-    /// Let the machine read and update this secret. Repeat it for each secret. The machine gets no
-    /// other secret, and the list is fixed for its lifetime.
+    /// Let the machine read and write this secret. A prefix with one `*` at the end stands for
+    /// every secret that starts with it, also a later one. Quote the `*`: --secret 'myapp-*'.
+    /// Repeat the flag for more secrets. The list is fixed for the life of the machine.
     #[arg(
         long = "secret",
         value_name = "NAME",
@@ -47,9 +48,18 @@ pub struct KbsArgs {
 }
 
 fn parse_secret(name: &str) -> Result<String, String> {
-    match valid_name(name) {
+    // A name of one more character must be valid too, so a prefix has room for a longer name.
+    let valid = match name.strip_suffix('*') {
+        Some(prefix) => valid_name(prefix) && valid_name(&format!("{prefix}0")),
+        None => valid_name(name),
+    };
+    match valid {
         true => Ok(name.to_owned()),
-        false => Err("a secret name must match [a-z0-9][a-z0-9._-]{0,62}".into()),
+        false => Err(
+            "expected a secret name of the form [a-z0-9][a-z0-9._-]{0,62}, or a prefix of 1 to 62 \
+             such characters with one * at the end"
+                .into(),
+        ),
     }
 }
 
@@ -285,12 +295,13 @@ mod tests {
         let mut kbs = Kbs::new(URL, CERT.into(), true).unwrap();
         let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
         assert!(d.get(RESOURCES_KEY).is_none());
-        kbs.allow(Kind::Secret, &["db".into(), "api.key".into(), "db".into()]);
+        let secrets = ["db", "myapp-*", "api.key", "db"].map(String::from);
+        kbs.allow(Kind::Secret, &secrets);
         kbs.allow(Kind::ImageKey, &["default.aabb112233445566".into()]);
         let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
         assert_eq!(
             d[RESOURCES_KEY].as_str(),
-            Some("image-key/default.aabb112233445566,secret/api.key,secret/db")
+            Some("image-key/default.aabb112233445566,secret/api.key,secret/db,secret/myapp-*")
         );
     }
 
@@ -336,11 +347,18 @@ mod tests {
         assert!(cli.kbs.secrets.is_empty());
         let cli = Cli::try_parse_from(["t", "--secret", "db", "--secret", "api"]).unwrap();
         assert_eq!(cli.kbs.secrets, ["db", "api"]);
-        for bad in ["", "Db", "a,b", "a/b", "-a"] {
-            assert!(
-                Cli::try_parse_from(["t", &format!("--secret={bad}")]).is_err(),
-                "{bad}"
-            );
+        let longest = format!("{}*", "a".repeat(62));
+        for good in ["myapp-*", "m*", &longest] {
+            let cli = Cli::try_parse_from(["t", "--secret", good]).unwrap();
+            assert_eq!(cli.kbs.secrets, [good]);
+        }
+        let long = format!("{}*", "a".repeat(63));
+        for bad in [
+            "", "Db", "a,b", "a/b", "-a", "*", "**", "*a", "a*b", "a**", "a*b*", "-a*", "A*", &long,
+        ] {
+            let parsed = Cli::try_parse_from(["t", &format!("--secret={bad}")]);
+            let err = parsed.err().expect(bad).to_string();
+            assert!(err.contains("one * at the end"), "{bad}: {err}");
         }
         assert!(Cli::try_parse_from(["t", "--no-kbs", "--secret", "db"]).is_err());
         assert!(Cli::try_parse_from(["t", "--kbs-registry-auth"]).is_err());

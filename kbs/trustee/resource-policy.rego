@@ -15,7 +15,8 @@ snp := cpu.ear_attester_claims.claims
 # The AS adds the parsed init-data only after it checks its digest against HOST_DATA.
 owner := cpu.ear_verifier_claims.init_data["triton.owner"]
 
-# `<type>/<tag>` names with a comma between them. Without this string no name is listed.
+# `<type>/<tag>` names with a comma between them, and `secret/<prefix>*` for each secret with that
+# prefix. Without this string no name is listed.
 resources := cpu.ear_verifier_claims.init_data["triton.resources"]
 
 path := data["resource-path"]
@@ -66,7 +67,19 @@ owner_ok if {
 
 listed(type, tag) if {
 	is_string(resources)
-	concat("/", [type, tag]) in split(resources, ",")
+	some entry in split(resources, ",")
+	covers(entry, concat("/", [type, tag]))
+}
+
+covers(entry, name) if entry == name
+
+# The requested name has no `*`, so an entry with another `*` covers nothing.
+covers(entry, name) if {
+	endswith(entry, "*")
+	prefix := trim_suffix(entry, "*")
+	startswith(prefix, "secret/")
+	prefix != "secret/"
+	startswith(name, prefix)
 }
 
 # The owner's own resources that the init-data lists: `<owner>/<type>/<tag>`.

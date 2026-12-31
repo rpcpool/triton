@@ -31,6 +31,9 @@ Examples:
   # Let a machine read and update the secret
   triton machine create --secret db-password --image <image>
 
+  # Let it also create, read and update every secret that starts with myapp-
+  triton machine create --secret db-password --secret 'myapp-*' --image <image>
+
   # Inside that machine with TRITON_ACCOUNT_ID set
   triton secret put db-password --attested --from-file ./db-password.txt
 

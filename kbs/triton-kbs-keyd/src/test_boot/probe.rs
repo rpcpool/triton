@@ -990,7 +990,7 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
             }},
             "ear_verifier_claims": {"init_data": {
                 "triton.owner": owner,
-                "triton.resources": "secret/probe,secret/absent,secret/full,secret/from-guest",
+                "triton.resources": "secret/probe,secret/absent,secret/full,secret/from-*",
             }},
         }},
     }))

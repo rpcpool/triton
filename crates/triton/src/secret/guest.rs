@@ -58,7 +58,7 @@ async fn proof(
     ensure!(
         response.status() == reqwest::StatusCode::OK,
         "the Confidential Data Hub refused guest authorization (HTTP {}). A machine can write only \
-         the secrets that its create named with --secret",
+         the secrets that its create named with --secret, by name or by prefix",
         response.status()
     );
     ensure!(

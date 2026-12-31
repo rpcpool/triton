@@ -190,6 +190,58 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
     }
 }
 
+#[test]
+fn a_listed_prefix_covers_the_secrets_that_start_with_it() {
+    let read = |c: &Value, tag: &str| allow(c, &[OWNER, "secret", tag]);
+    let write = |c: &Value, tag: &str| allow(c, &["triton-guest", OWNER, tag]);
+    let c = listing(json!("image-key/default,secret/db,secret/myapp-*"));
+    let long = format!("myapp-{}", "a".repeat(57));
+    for tag in ["db", "myapp-", "myapp-a", "myapp-a.b_c-2", &long] {
+        assert!(read(&c, tag) && write(&c, tag), "{tag}");
+    }
+    let over = format!("{long}a");
+    for tag in [
+        "db2", "myapp", "my", "other", "xmyapp-a", "myapp-*", "myapp-A", &over,
+    ] {
+        assert!(!read(&c, tag) && !write(&c, tag), "{tag}");
+    }
+    let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
+    for path in [
+        [other, "secret", "myapp-a"],
+        ["triton-guest", other, "myapp-a"],
+        [OWNER, "image-key", "myapp-a"],
+        [OWNER, "image-key", "default2"],
+    ] {
+        assert!(!allow(&c, &path), "{path:?}");
+    }
+    assert!(allow(&c, &[OWNER, "image-key", "default"]));
+    // An entry of any other form covers nothing.
+    for bad in [
+        "*",
+        "/*",
+        "secret*",
+        "secret/*",
+        "secret/**",
+        "secret/myapp-**",
+        "secret/*myapp-a",
+        "secret/my*-a",
+        "secret/m*app-*",
+        "secret/myapp-* ",
+        " secret/myapp-*",
+        "secret/.*",
+        "secret/Myapp-*",
+        "image-key/myapp-*",
+        "image-key/*",
+        "*/myapp-a",
+        "*/myapp-*",
+        "myapp-*",
+    ] {
+        let c = listing(json!(bad));
+        assert!(!read(&c, "myapp-a") && !write(&c, "myapp-a"), "{bad}");
+        assert!(!allow(&c, &[OWNER, "image-key", "myapp-a"]), "{bad}");
+    }
+}
+
 /// A token of the patched Trustee, with the values that its report lacks to pass the policy.
 #[test]
 fn the_policy_accepts_the_claims_of_a_real_token() {
