@@ -580,7 +580,7 @@ async fn a_change_over_the_bound_gets_503() {
         for _ in 0..3000 {
             let now = match arrived {
                 true => h.fake().arrived,
-                false => h.calls().len(),
+                false => h.calls().iter().filter(|c| c.0 != Method::GET).count(),
             };
             if now == want {
                 return;
@@ -606,8 +606,8 @@ async fn a_change_over_the_bound_gets_503() {
         "a refused change reached Trustee"
     );
     h.fake().holds = false;
-    // The put of `old`, the list and every admitted change.
-    until(2 + MAX_CHANGES, h.clone(), false).await;
+    // The put of `old` and every admitted change.
+    until(1 + MAX_CHANGES, h.clone(), false).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(h.put("over", b"v").await, 204);
     assert_eq!(h.delete("old").await, 204);
@@ -644,14 +644,9 @@ async fn a_large_list_fits_in_bounded_pages() {
     assert_eq!(page.resources, want[..7133]);
     assert!(page.next.is_none());
 
-    assert_eq!(
-        h.put_as(TEST_OWNER, &want[7133].kind, &want[7133].tag, b"v")
-            .await,
-        204
-    );
     {
         let mut fake = h.fake();
-        for name in &want[7134..] {
+        for name in &want[7133..] {
             fake.store
                 .insert(format!("{TEST_OWNER}/{}", name.cursor()), vec![1]);
         }
@@ -808,9 +803,10 @@ async fn owners_are_isolated() {
         let a = call(h.writer, method, &p, Some(&mine), b"a").await;
         assert_eq!(a.status, 403, "{method} {p}");
     }
+    // The one put, and the list before it.
     assert_eq!(
         h.calls().len(),
-        1,
+        2,
         "a ticket of another owner reached Trustee"
     );
     assert_eq!(h.stored()[&format!("{OTHER_OWNER}/secret/x")], b"b");
@@ -992,7 +988,8 @@ async fn an_operator_ticket_is_refused_everywhere_else() {
             assert_eq!(a.status, want, "{method} {p}");
         }
     }
-    assert_eq!(h.calls().len(), 2, "a refused ticket reached Trustee");
+    // The two puts, and the list before each.
+    assert_eq!(h.calls().len(), 4, "a refused ticket reached Trustee");
     assert_eq!(h.stored().len(), 2);
     assert_eq!(h.stored()[&name("x")], b"mine");
     h.check_calls();
@@ -1041,9 +1038,10 @@ async fn bad_tickets_get_401() {
     assert!(h.calls().is_empty(), "a refused ticket reached Trustee");
 }
 
-/// With Trustee down a put, a delete and the list fail with 502.
+/// With Trustee down a delete and the list fail with 502. A put fails with 503, because it stops
+/// at the list of names and stores nothing.
 #[tokio::test]
-async fn trustee_down_is_502() {
+async fn trustee_down_is_an_error() {
     // A bound socket that never listens refuses each connection and keeps its port.
     let down = tokio::net::TcpSocket::new_v4().unwrap();
     down.bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1060,13 +1058,13 @@ async fn trustee_down_is_502() {
     let writer = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router(Arc::new(app))).await.unwrap() });
     let auth = bearer(TEST_OWNER);
-    for (method, p) in [
-        ("PUT", path(TEST_OWNER, "secret", "x")),
-        ("DELETE", path(TEST_OWNER, "secret", "x")),
-        ("GET", format!("/triton/v1/resource/{TEST_OWNER}")),
+    for (method, p, want) in [
+        ("PUT", path(TEST_OWNER, "secret", "x"), 503),
+        ("DELETE", path(TEST_OWNER, "secret", "x"), 502),
+        ("GET", format!("/triton/v1/resource/{TEST_OWNER}"), 502),
     ] {
         let a = call(writer, method, &p, Some(&auth), b"v").await;
-        assert_eq!((a.status, a.body.as_str()), (502, ""), "{method}");
+        assert_eq!((a.status, a.body.as_str()), (want, ""), "{method}");
     }
 }
 
@@ -1109,9 +1107,55 @@ async fn the_list_is_the_owners_part_of_trustees_list() {
     h.fake().list_fails = true;
     let a = h.list(TEST_OWNER).await;
     assert_eq!((a.status, a.body.as_str()), (502, ""));
-    // A put and a delete need no list.
-    assert_eq!(h.put("y", b"v").await, 204);
-    assert_eq!(h.delete("y").await, 204);
+    // A put needs the list to count the names, and stores nothing without it. A delete does not.
+    assert_eq!(h.put("y", b"v").await, 503);
+    assert!(!h.stored().contains_key(&name("y")));
+    assert_eq!(h.delete("x").await, 204);
+    h.check_calls();
+}
+
+/// An account stores `MAX_NAMES` names of all types together. At the limit a new name gets 409,
+/// and a replacement, a delete, the operator and another account go on.
+#[tokio::test]
+async fn an_account_stores_a_bounded_number_of_names() {
+    let h = harness().await;
+    for i in 0..MAX_NAMES - 1 {
+        let kind = ["secret", "image-key"][i % 2];
+        let name = format!("{TEST_OWNER}/{kind}/n{i}");
+        h.fake().store.insert(name, vec![1]);
+    }
+    assert_eq!(h.put("last", b"v").await, 204);
+    let auth = bearer(TEST_OWNER);
+    for kind in ["secret", "image-key", "other"] {
+        let p = path(TEST_OWNER, kind, "over");
+        let a = call(h.writer, "PUT", &p, Some(&auth), b"v").await;
+        let text = "the account has 1000 names, which is the limit\n";
+        assert_eq!((a.status, a.body.as_str()), (409, text), "{kind}");
+    }
+    // A write from a guest has the same limit.
+    let guest_put = async |tag: &str| {
+        let body = serde_json::to_vec(&(TEST_OWNER, tag)).unwrap();
+        let key = call(h.internal, "POST", "/internal/guest", None, &body).await;
+        let proof = testing::guest_proof(&key.body, b"guest");
+        let p = path(TEST_OWNER, "secret", tag);
+        call(h.writer, "PUT", &p, Some(&proof), b"guest")
+            .await
+            .status
+    };
+    assert_eq!(guest_put("over").await, 409);
+    assert_eq!(guest_put("last").await, 204);
+    assert_eq!(h.stored()[&name("last")], b"guest");
+    assert_eq!(h.stored().len(), MAX_NAMES);
+
+    let credential = operator_path(TEST_OWNER, "registry-auth");
+    let ticket = operator(TEST_OWNER, &[]);
+    let a = call(h.writer, "PUT", &credential, Some(&ticket), b"v").await;
+    assert_eq!(a.status, 204);
+    assert_eq!(h.put_as(OTHER_OWNER, "secret", "x", b"v").await, 204);
+
+    assert_eq!(h.delete("last").await, 204);
+    assert_eq!(h.put("over", b"v").await, 204);
+    assert_eq!(h.put("again", b"v").await, 409);
     h.check_calls();
 }
 
