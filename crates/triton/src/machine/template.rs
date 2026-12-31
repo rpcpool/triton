@@ -233,6 +233,13 @@ fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
             bail!("the pod template has {other}");
         }
     }
+    // Each of these gives the guest another hostname than `spec.hostname`, which the policy pins.
+    for field in ["hostnameOverride", "hostNetwork", "setHostnameAsFQDN"] {
+        let value = &spec[field];
+        if !value.is_null() && (field == "hostnameOverride" || *value != false) {
+            bail!("the pod template sets {field} to {value}, which changes the machine hostname");
+        }
+    }
     let containers = spec["containers"].as_array().map(Vec::as_slice);
     let [container] = containers.unwrap_or_default() else {
         bail!("the pod template must have exactly one container");
@@ -253,6 +260,14 @@ fn check(pod: &str, v: &Values) -> anyhow::Result<String> {
         }
     }
     serde_json::to_string_pretty(&pod).context("serialize the checked pod")
+}
+
+/// `pod` with the machine name as its hostname, which the scheduler sets too. The policy pins it.
+pub fn with_hostname(pod: &str, name: &str) -> anyhow::Result<String> {
+    let mut pod: Value = serde_json::from_str(pod).context("read the filled pod")?;
+    let spec = pod["spec"].as_object_mut().context("the pod has no spec")?;
+    spec.insert("hostname".to_owned(), name.into());
+    serde_json::to_string_pretty(&pod).context("serialize the pod")
 }
 
 fn check_scratch(pod: &Value, container: &Value, size: u32) -> anyhow::Result<()> {
@@ -393,6 +408,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pod_that_changes_the_hostname_is_refused() {
+        for (field, value, refused) in [
+            ("hostnameOverride", json!("db"), true),
+            ("hostnameOverride", json!(null), false),
+            ("hostNetwork", json!(true), true),
+            ("hostNetwork", json!(false), false),
+            ("setHostnameAsFQDN", json!(true), true),
+            ("setHostnameAsFQDN", json!(false), false),
+        ] {
+            let served = served_with(|pod| pod["spec"][field] = value.clone());
+            let filled = Template::new(&served).unwrap().fill(&values());
+            match filled {
+                Ok(_) => assert!(!refused, "accepted {field}: {value}"),
+                Err(e) => assert!(refused && e.to_string().contains(field), "{e}"),
+            }
+        }
+    }
+
+    #[test]
     fn scratch_requires_one_disk_at_the_requested_path_and_size() {
         scratch_pod(8, |_| {}).unwrap();
         let invalid: &[fn(&mut Value)] = &[
@@ -454,12 +488,12 @@ pub(crate) mod tests {
     fn the_fill_takes_whatever_else_the_api_puts_in_the_pod() {
         // The CLI has no template of its own: the review is the control over these.
         let more = served_with(|p| {
-            p["spec"]["hostNetwork"] = json!(true);
+            p["spec"]["hostPID"] = json!(true);
             p["spec"]["containers"][0]["env"] = json!([{"name": "A", "value": "b"}]);
         });
         let out = Template::new(&more).unwrap().fill(&values()).unwrap();
         let pod: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(pod["spec"]["hostNetwork"], true);
+        assert_eq!(pod["spec"]["hostPID"], true);
         assert_eq!(pod["spec"]["containers"][0]["env"][0]["value"], "b");
     }
 

@@ -231,6 +231,11 @@ async fn run_in(
         kbs.allow(Kind::ImageKey, &keys);
     }
     let base = ssh.init_data(kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?)?;
+    let mut name = match &args.name {
+        Some(name) => name.clone(),
+        None => names::generate()?,
+    };
+    let mut pod = template::with_hostname(&pod, &name)?;
     let review = accept::Review {
         pod: &pod,
         template_sha384: &template_sha384,
@@ -242,18 +247,12 @@ async fn run_in(
     let auth = resolver
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
-    // The Pod that genpolicy pins is the string that the customer accepted.
-    let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
-    let render::Rendered { init, pod_yaml } = rendered;
-    let dir = store::save(machines, &id, &init, &pod_yaml)?;
-
-    let generated = args.name.is_none();
-    let mut tries = if generated { NAME_TRIES } else { 1 };
-    let (name, created) = loop {
-        let name = match &args.name {
-            Some(name) => name.clone(),
-            None => names::generate()?,
-        };
+    let mut tries = if args.name.is_none() { NAME_TRIES } else { 1 };
+    let (init, dir, created) = loop {
+        // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
+        let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
+        let render::Rendered { init, pod_yaml } = rendered;
+        let dir = store::save(machines, &id, &init, &pod_yaml)?;
         let request = CreateRequest {
             id: &id,
             name: &name,
@@ -263,8 +262,10 @@ async fn run_in(
         let created = client.create(&request).await;
         tries -= 1;
         if tries == 0 || !created.as_ref().is_err_and(api::wants_another_name) {
-            break (name, created);
+            break (init, dir, created);
         }
+        name = names::generate()?;
+        pod = template::with_hostname(&pod, &name)?;
     };
     let machine = created.with_context(|| {
         format!(
@@ -273,10 +274,7 @@ async fn run_in(
         )
     })?;
     let host_data = init.host_data_hex();
-    // An API without machine names answers none. That fails only a create with --name.
-    let unnamed = generated && machine.name.is_empty();
-    let want = (!unnamed).then_some(name.as_str());
-    check_answer(&machine, &id, want, &host_data, &owner)?;
+    check_answer(&machine, &id, &name, &host_data, &owner)?;
     if machine.spec.scratch_gib != spec.scratch_gib {
         bail!("the API returned a different scratch size for machine {id}");
     }
@@ -291,7 +289,7 @@ async fn run_in(
 fn check_answer(
     machine: &Machine,
     id: &str,
-    name: Option<&str>,
+    name: &str,
     host_data: &str,
     owner: &str,
 ) -> anyhow::Result<()> {
@@ -308,7 +306,7 @@ fn check_answer(
             machine.owner
         );
     }
-    if let Some(name) = name.filter(|n| *n != machine.name) {
+    if machine.name != name {
         bail!(
             "the scheduler made machine {id} with the name {:?}, want {name:?}; delete it",
             machine.name
@@ -323,7 +321,7 @@ mod tests {
     use crate::machine::accept::tests::Script;
     use crate::machine::api::mock;
 
-    /// A stand-in for genpolicy that returns small init-data.
+    /// A stand-in for genpolicy that returns the Pod as the policy.
     struct Fixed;
 
     impl render::Render for Fixed {
@@ -333,7 +331,12 @@ mod tests {
             base: &str,
             _: Option<&crate::machine::registry::GenpolicyAuth<'_>>,
         ) -> anyhow::Result<render::Rendered> {
-            let encoded = crate::machine::initdata::encode(base);
+            let mut doc: toml::Table = base.parse()?;
+            doc["data"]
+                .as_table_mut()
+                .context("no data")?
+                .insert("policy.rego".into(), pod.into());
+            let encoded = crate::machine::initdata::encode(&toml::to_string(&doc)?);
             Ok(render::Rendered {
                 init: crate::machine::initdata::check(&encoded)?,
                 pod_yaml: pod.to_owned(),
@@ -476,13 +479,17 @@ mod tests {
         assert_eq!(bodies[0]["name"], name.as_str());
         assert_eq!(name.split('-').count(), 3, "{name}");
 
-        // An API without machine names.
-        let (created, _) = create_answered(&[], |_, _| Ok(None)).await;
-        assert_eq!(created.unwrap().machine.name, "");
-
-        let (created, _) = create_answered(&[], |_, _| Ok(Some("db".into()))).await;
-        let err = created.err().expect("another name").to_string();
-        assert!(err.ends_with("; delete it"), "{err}");
+        // The policy pins the generated name, so an answer without a name or with another one fails.
+        for answer in [|_, _: &str| Ok(None), |_, _: &str| Ok(Some("db".into()))] {
+            let (created, bodies) = create_answered(&[], answer).await;
+            let (id, name) = (&bodies[0]["id"], &bodies[0]["name"]);
+            let err = created.err().expect("another name").to_string();
+            assert!(
+                err.contains(&format!("machine {} ", id.as_str().unwrap())),
+                "{err}"
+            );
+            assert!(err.ends_with(&format!("want {name}; delete it")), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -495,7 +502,15 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert_eq!(bodies[1]["name"], created.unwrap().machine.name.as_str());
         assert_eq!(bodies[0]["id"], bodies[1]["id"]);
-        assert_eq!(bodies[0]["init_data"], bodies[1]["init_data"]);
+        // The policy of each request is made for the name in it.
+        for body in bodies {
+            let init = body["init_data"].as_str().unwrap();
+            let init = crate::machine::initdata::check(init).unwrap();
+            let doc: toml::Table = init.toml.parse().unwrap();
+            let pod = doc["data"]["policy.rego"].as_str().unwrap();
+            let pod: serde_json::Value = serde_json::from_str(pod).unwrap();
+            assert_eq!(pod["spec"]["hostname"], body["name"]);
+        }
     }
 
     #[tokio::test]

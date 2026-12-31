@@ -18,8 +18,8 @@ use triton_attest::{Cpu, Product, Tcb};
 
 use super::kbs::MACHINE_KEY;
 
-/// Launch MEASUREMENT of Kata 4.2.0 SNP guests by VM vCPU count, as the scheduler records them.
-const MEASUREMENTS: &str = include_str!("snp-measurements-kata-4.2.0.json");
+/// Launch MEASUREMENT of Kata 4.5.0 SNP guests by VM vCPU count, as the scheduler records them.
+const MEASUREMENTS: &str = include_str!("snp-measurements-kata-4.5.0.json");
 /// Clock skew allowed between this computer and the broker.
 const SKEW_SECS: i64 = 60;
 
@@ -655,7 +655,7 @@ pub(crate) mod tests {
     fn measurement_table_uses_vcpus_plus_one() {
         assert_eq!(
             measurement(0).unwrap(),
-            "ca559e2d6f39c669559a91461c0ad1e8cdf4548c3fe6affb892a92cdc1418c5284ff779f40dbbd8d6d1b3f83a5f4e4b0"
+            "49ae3e1406c968174673c0ae2287280af36cc2652bcb488621e8d53899b7a0cf5f2a57e022c728739e6a94c8f6d773c5"
         );
         assert!(measurement(15).is_some() && measurement(16).is_none());
         assert!(measurement(u32::MAX).is_none());

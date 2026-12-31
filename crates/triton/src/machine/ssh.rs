@@ -125,7 +125,7 @@ pub fn pin(base: &str, generated: &str) -> anyhow::Result<String> {
         .get("policy.rego")
         .and_then(toml::Value::as_str)
         .context("missing Kata policy")?;
-    let anchor = r#"    i_cri_type == "container""#;
+    let anchor = r#"    role == "container""#;
     ensure!(
         source.matches(anchor).count() == 1,
         "expected one Kata workload rule"

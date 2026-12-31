@@ -78,7 +78,9 @@ impl XdpMonitor {
         let armed = Array::try_from(take_map(&mut ebpf, "verify_armed")?)?;
         let nonce = Array::try_from(take_map(&mut ebpf, "verify_nonce_map")?)?;
         let events = RingBuf::try_from(take_map(&mut ebpf, "verify_events")?)?;
-        let events = AsyncFd::new(events).context("watch the verify ring buffer")?;
+        // SAFETY: the ring buffer owns its map descriptor and keeps it open until it is dropped.
+        let events =
+            unsafe { AsyncFd::register(events) }.context("watch the verify ring buffer")?;
         tracing::info!(iface, port, mode, "XDP health check attached");
         Ok(Self {
             stats,

@@ -1,5 +1,5 @@
 //! `triton machine verify`: checks the Trustee attestation token of a machine against the
-//! broker key, the local init-data and the Kata 4.2.0 reference values.
+//! broker key, the local init-data and the Kata 4.5.0 reference values.
 //! See https://docs.triton.one/triton-machines/verify-a-machine.
 
 use std::io::Read as _;
@@ -78,7 +78,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
         None => client.get(&args.id).await?.spec.vcpus,
     };
     let measurement = attest::measurement(vcpus)
-        .with_context(|| format!("no Kata 4.2.0 reference MEASUREMENT for {vcpus} vCPUs"))?;
+        .with_context(|| format!("no Kata 4.5.0 reference MEASUREMENT for {vcpus} vCPUs"))?;
     let keys = BrokerKeys::parse(&fetch(&args.broker_key, true).await?)?;
     let jwt = token_from(&fetch(&args.token, false).await?)?;
     let now = std::time::SystemTime::now()
