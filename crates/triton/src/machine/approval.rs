@@ -11,7 +11,7 @@ use triton_approval::{GroupId, Handover, Space, Statement};
 use super::api::{self, Client};
 use super::initdata::{self, InitData};
 use super::{kbs, store};
-use crate::kbs::protect::{Approval, Approve, Holder, Move, NotMoved};
+use crate::kbs::protect::{Approval, Approve, Holder, Move, NotMoved, PAUSES};
 use crate::kbs::verify::TrustArgs;
 use crate::kbs::write::{Kind, Resource};
 use crate::key::group::{Desk, Group, Groups, needed};
@@ -125,7 +125,7 @@ pub struct Version {
     pub space: Space,
     /// Whether the init-data names the space, so this is no first version.
     pub names_space: bool,
-    resources: Vec<Kind>,
+    resources: Vec<String>,
     /// The KBS in the init-data. None for a Machine without one.
     pub kbs_url: Option<String>,
     /// Whether `create` saved this HOST_DATA on this computer.
@@ -147,7 +147,7 @@ impl Version {
             .as_ref()
             .and_then(|c| c.get("kbc")?.get("url")?.as_str());
         let resources = text(kbs::RESOURCES_KEY).unwrap_or_default().split(',');
-        let resources = resources.filter_map(|r| r.split_once('/')?.0.parse().ok());
+        let resources = resources.filter(|r| !r.is_empty()).map(str::to_owned);
         Ok(Self {
             id: id.to_owned(),
             group: text(kbs::GROUP_KEY).map(str::parse).transpose()?,
@@ -256,7 +256,9 @@ impl Take {
         let holders = s.writer.holders(&s.ticket, &s.owner).await?;
         let Some(number) = old.holds(&holders) else {
             let holder = holders.iter().find(|h| h.space == old.space.as_str());
-            let holder = holder.map_or("", |h| h.host_data.as_str());
+            let Some(holder) = holder.map(|h| h.host_data.as_str()) else {
+                bail!("machine {id} does not hold its secrets. The machine before it holds them")
+            };
             match store::hosts(root)?.get(holder) {
                 Some(now) => {
                     bail!("machine {id} does not hold its secrets. Machine {now} holds them")
@@ -280,6 +282,82 @@ impl Take {
     /// can write until then.
     pub async fn has_secrets(&self, s: &Session) -> anyhow::Result<bool> {
         Ok(self.number > 1 || !own_names(s, &self.old.space).await?.is_empty())
+    }
+}
+
+/// Who holds the space after a handover that the KBS did not confirm.
+#[derive(Debug)]
+enum Left {
+    Old(String),
+    Other,
+    /// Nobody knows, so the new Machine with this ID can be the holder.
+    Unknown(String),
+}
+
+impl std::fmt::Display for Left {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Old(id) => write!(f, "machine {id} still holds the secrets"),
+            Self::Other => f.write_str("another machine holds the secrets now"),
+            Self::Unknown(id) => write!(
+                f,
+                "the KBS did not say which machine holds the secrets. Machine {id} can hold them, \
+                 so keep its local files and its approval"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Left {}
+
+/// Reads who holds the space after the handover to `new` failed with `error`. A change can land
+/// after its answer is lost, so only a refusal makes the first look at the old holder enough.
+async fn read_back(
+    client: &Client,
+    s: &mut Session,
+    take: &Take,
+    id: &str,
+    new: &str,
+    error: anyhow::Error,
+) -> anyhow::Result<()> {
+    let space = take.old.space.as_str();
+    let mut pauses = PAUSES.iter();
+    loop {
+        if let Err(e) = s.renew(client).await {
+            eprintln!("could not renew the KBS ticket: {e:#}");
+        }
+        let left = match s.writer.holders(&s.ticket, &s.owner).await {
+            Err(_) => Left::Unknown(id.to_owned()),
+            Ok(all) => match all.iter().find(|h| h.space == space) {
+                Some(h) if h.host_data == new && h.number == take.number => return Ok(()),
+                Some(h) if h.host_data == new => Left::Unknown(id.to_owned()),
+                _ if take.old.holds(&all) == Some(take.number - 1) => {
+                    Left::Old(take.old.id.clone())
+                }
+                _ => Left::Other,
+            },
+        };
+        let clear = match left {
+            Left::Old(_) => error.is::<NotMoved>(),
+            Left::Other => true,
+            Left::Unknown(_) => false,
+        };
+        match pauses.next() {
+            Some(pause) if !clear => tokio::time::sleep(*pause).await,
+            _ => return Err(error.context(left)),
+        }
+    }
+}
+
+/// Adds the next step to the error of a handover. `stopped` is the old Machine when it can start
+/// again, and `unknown` is the step when the new Machine can hold the secrets.
+pub fn next_step(e: anyhow::Error, stopped: Option<&str>, unknown: String) -> anyhow::Error {
+    match (e.downcast_ref::<Left>(), stopped) {
+        (Some(Left::Unknown(_)), _) => e.context(unknown),
+        (Some(Left::Other), _) | (_, None) => e,
+        (_, Some(id)) => e.context(format!(
+            "machine {id} is stopped. `triton machine start {id}` starts it again"
+        )),
     }
 }
 
@@ -317,10 +395,25 @@ pub async fn approve(
     let others = groups.iter().filter(|g| last.is_none_or(|l| l.id != g.id));
     let groups: Vec<&Group> = others.chain(last).collect();
     let sets: Vec<_> = groups.iter().map(|g| &g.keys).collect();
+    let version = Version::parse(id, &s.owner, init.clone(), true)?;
     eprintln!(
         "approve machine {id} with host data {}",
         init.host_data_hex()
     );
+    for group in &groups {
+        eprintln!("  for key group {}", group.id);
+    }
+    for resource in &version.resources {
+        eprintln!("  can read {resource}");
+    }
+    if let Some(Take { old, number, .. }) = take {
+        eprintln!(
+            "  takes the secrets in space {} from machine {} with host data {}, handover {number}",
+            old.space,
+            old.id,
+            old.host_data()
+        );
+    }
     let signed = desk.sign_for(&statement, &sets)?;
     s.renew(client).await?;
     for group in &groups {
@@ -345,9 +438,10 @@ pub async fn approve(
             None => s.writer.approve(&s.ticket, &s.owner, &request).await?,
             Some(t) => {
                 let old = &t.old.init.encoded;
-                s.writer
-                    .hand_over(&s.ticket, &s.owner, &request, old)
-                    .await?
+                let moved = s.writer.hand_over(&s.ticket, &s.owner, &request, old);
+                if let Err(e) = moved.await {
+                    read_back(client, s, t, id, &host_data, e).await?;
+                }
             }
         }
     }
@@ -367,7 +461,7 @@ pub async fn withdraw(s: &Session, host_data: &str) -> anyhow::Result<usize> {
 
 /// Offers to withdraw the approval of a Machine that lost the race for a space.
 pub async fn offer_withdrawal(s: &Session, desk: &mut Desk, err: &anyhow::Error, host_data: &str) {
-    if !err.is::<NotMoved>() {
+    if !err.is::<NotMoved>() || matches!(err.downcast_ref(), Some(Left::Unknown(_))) {
         return;
     }
     let question = "The new machine can have an approval and holds no secrets. Withdraw it?";
@@ -432,7 +526,9 @@ pub async fn handover(
     new.check_kbs(s)?;
     new.check_trusted(&groups, &approvals)?;
     let take = Take::plan(s, root, &groups, old).await?;
-    let needs = needed(&new.resources);
+    let kinds = new.resources.iter();
+    let kinds = kinds.filter_map(|r| r.split_once('/')?.0.parse().ok());
+    let needs = needed(&kinds.collect::<Vec<Kind>>());
     let needs: Vec<Group> = needs
         .iter()
         .map(|g| groups.get(g))
@@ -451,17 +547,10 @@ pub async fn handover(
     .await;
     if let Err(e) = done {
         offer_withdrawal(s, desk, &e, &new.host_data()).await;
-        return Err(if stopped {
-            e.context(start_again(&args.id))
-        } else {
-            e
-        });
+        let again = "run the same handover again".to_owned();
+        return Err(next_step(e, stopped.then_some(&args.id), again));
     }
     Ok(new.host_data())
-}
-
-pub fn start_again(id: &str) -> String {
-    format!("machine {id} is stopped. `triton machine start {id}` starts it again")
 }
 
 /// Deletes the Machine after its approvals and, when it holds its space, its own secrets. When

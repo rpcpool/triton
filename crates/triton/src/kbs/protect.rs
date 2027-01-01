@@ -19,13 +19,13 @@ pub const FIRST_RELEASE: &str = "kbs-v0.4.0";
 const MAX_ANSWER: usize = 1024 * 1024;
 /// The pauses between the tries of a request without a clear answer.
 #[cfg(not(test))]
-const PAUSES: [Duration; 3] = [
+pub const PAUSES: [Duration; 3] = [
     Duration::from_secs(1),
     Duration::from_secs(3),
     Duration::from_secs(5),
 ];
 #[cfg(test)]
-const PAUSES: [Duration; 3] = [Duration::from_millis(5); 3];
+pub const PAUSES: [Duration; 3] = [Duration::from_millis(5); 3];
 
 /// The current member record of a key group.
 #[derive(Debug, Clone, Deserialize)]
@@ -69,7 +69,7 @@ pub struct Approve<'a> {
     pub handover: Option<&'a Move>,
 }
 
-/// The KBS did not move the space, and it can hold the approval of the new Machine.
+/// The KBS refused to move the space, and it can hold the approval of the new Machine.
 #[derive(Debug)]
 pub struct NotMoved;
 
@@ -274,7 +274,7 @@ impl Writer {
     }
 
     /// Stores the approval and moves the space. `holder_init_data` is the init-data of the
-    /// Machine that holds it. Returns only when the KBS names the new holder.
+    /// Machine that holds it. After an error, only [`Writer::holders`] says who holds the space.
     pub async fn hand_over(
         &self,
         ticket: &str,
@@ -286,7 +286,6 @@ impl Writer {
         struct Moved {
             holder: bool,
         }
-        let moved = approve.handover.context("no handover in the approval")?;
         let (status, body) = self
             .send_approval(ticket, owner, approve, Some(holder_init_data))
             .await?;
@@ -296,14 +295,6 @@ impl Writer {
             return Ok(());
         }
         if status == StatusCode::CONFLICT {
-            let holders = self.holders(ticket, owner).await?;
-            let done = holders.iter().any(|h| {
-                (h.space.as_str(), h.number, h.host_data.as_str())
-                    == (moved.space.as_str(), moved.number, approve.host_data)
-            });
-            if done {
-                return Ok(());
-            }
             return Err(NotMoved.into());
         }
         done(status, "the handover")?;
@@ -421,6 +412,10 @@ pub(crate) mod book {
         pub(crate) fail_clean: bool,
         /// Answer 503 with a partial result to the next handover.
         pub(crate) partial: bool,
+        /// Store each handover and answer 502.
+        pub(crate) lose: bool,
+        /// Answer 500 to each list of the holders.
+        pub(crate) hide_holders: bool,
         /// A handover needs the files of the new machine in this folder.
         pub(crate) files: Option<PathBuf>,
     }
@@ -585,6 +580,9 @@ pub(crate) mod book {
         }
         book.holders.insert(space, (number, host_data));
         book.log.push(format!("hand over to {machine}"));
+        if book.lose {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         Ok(Json(json!({"holder": true})).into_response())
     }
 
@@ -642,10 +640,13 @@ pub(crate) mod book {
                 "/triton/v1/holder/{owner}",
                 get(|State((book, _)): Ctx| async move {
                     let book = book.lock().unwrap();
+                    if book.hide_holders {
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
                     let all = book.holders.iter().map(|(s, (number, h))| {
                         json!({"space": s, "number": number, "host_data": h})
                     });
-                    Json(json!({"holders": all.collect::<Vec<_>>()}))
+                    Ok(Json(json!({"holders": all.collect::<Vec<_>>()})))
                 }),
             )
             .route(

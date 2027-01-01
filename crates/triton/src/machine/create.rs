@@ -303,6 +303,9 @@ pub(super) async fn run_in(
             dir,
         })
     };
+    if let Some(s) = &mut session {
+        signing.start_groups(client, s).await?;
+    }
     if signed {
         let (kbs, session) = (kbs.as_mut(), session.as_mut());
         let (kbs, session) = kbs.zip(session).context("no KBS session")?;
@@ -312,19 +315,19 @@ pub(super) async fn run_in(
             let base = ssh.init_data(kbs::initdata_toml(&id, Some(&owner), Some(kbs))?)?;
             let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
             let dir = store::save(&site.machines, &id, &rendered.init, &rendered.pod_yaml)?;
-            eprintln!("machine {name} ({id}) runs {} and can read:", spec.image);
-            for resource in kbs.resources() {
-                eprintln!("  {resource}");
-            }
+            eprintln!("machine {name} ({id}) runs {}", spec.image);
             signing
                 .approve(client, session, desk, &id, &rendered.init)
                 .await?;
             anyhow::Ok((rendered.init, dir))
         }
         .await;
-        let (init, dir) = prepared.map_err(|e| match stopped {
-            Some(old) => e.context(approval::start_again(&old)),
-            None => e,
+        let (init, dir) = prepared.map_err(|e| {
+            let unknown = format!(
+                "run `triton machine create --replace {id}` with the same image and secrets. It \
+                 goes on when machine {id} holds the secrets, and says who holds them when not"
+            );
+            approval::next_step(e, stopped.as_deref(), unknown)
         })?;
         let request = CreateRequest {
             id: &id,
@@ -377,6 +380,8 @@ pub(super) async fn run_in(
 struct Signing {
     /// The groups of the protected secrets and image keys.
     needs: Vec<Group>,
+    /// The group in the init-data.
+    named: Option<Group>,
     /// The handover of `--replace`.
     take: Option<Take>,
 }
@@ -412,6 +417,7 @@ impl Signing {
         let needs = needed(secrets.iter().map(|(kind, _)| kind).chain(&image_kinds));
         let needs = needs.iter().map(|g| groups.get(g));
         let needs: Vec<Group> = needs.collect::<anyhow::Result<_>>()?;
+        let mut named = None;
         if s.is_some() {
             let group = needs.first().cloned().or_else(|| groups.usual(ring));
             if group.is_none() {
@@ -420,11 +426,31 @@ impl Signing {
                      can never move to a new version. Make a key first with `triton key add`"
                 );
             }
-            kbs.group = group.map(|g| g.id);
+            kbs.group = group.as_ref().map(|g| g.id.clone());
+            named = group;
         }
         kbs.allow(secrets.iter().map(|(kind, name)| format!("{kind}/{name}")));
         kbs.allow(image_keys);
-        Ok(Self { needs, take: None })
+        Ok(Self {
+            needs,
+            named,
+            take: None,
+        })
+    }
+
+    /// Stores the first member record of each new group before any machine names it. The account
+    /// has a limit for groups, and a group without a record cannot hand secrets over.
+    async fn start_groups(&self, client: &Client, s: &mut Session) -> anyhow::Result<()> {
+        let groups = self.needs.iter().chain(&self.named);
+        let new: Vec<&Group> = groups.filter(|g| !g.started).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        s.renew(client).await?;
+        for group in new {
+            group.start(s).await?;
+        }
+        Ok(())
     }
 
     /// Plans the handover from the machine `old`. Nothing changes yet.
@@ -442,6 +468,7 @@ impl Signing {
         let groups = Groups::read(s, ring).await?;
         let take = Take::plan(s, root, &groups, version).await?;
         kbs.group = Some(take.group.id.clone());
+        self.named = Some(take.group.clone());
         self.take = Some(take);
         Ok(())
     }

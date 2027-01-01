@@ -312,7 +312,7 @@ async fn a_replaced_machine_hands_its_secrets_over() {
     let old = w.create(&mut desk, &[]).await.unwrap();
     let own = own_kind(&old.host_data);
     let old = old.machine.id;
-    w.take_log();
+    assert!(w.take_log()[0].starts_with("start "));
 
     // The machine stores its only secret while it stops. The first answer is a partial one.
     w.api.lock().unwrap().late = Some(own.clone());
@@ -324,9 +324,8 @@ async fn a_replaced_machine_hands_its_secrets_over() {
         .err()
         .unwrap();
     let log = w.take_log();
-    let new = log[1].strip_prefix("hand over to ").unwrap().to_owned();
-    assert!(log[0].starts_with("start "), "{log:?}");
-    assert_eq!(log[2..], [format!("create {new}")]);
+    let new = log[0].strip_prefix("hand over to ").unwrap().to_owned();
+    assert_eq!(log[1..], [format!("create {new}")]);
     assert!(
         format!("{err:#}").contains(&format!("--replace {new}")),
         "{err:#}"
@@ -368,6 +367,48 @@ async fn a_replaced_machine_hands_its_secrets_over() {
     assert!(w.holds(&own, "late"));
     w.delete(id).await.unwrap();
     assert!(!w.holds(&own, "late"));
+}
+
+#[tokio::test]
+async fn a_handover_with_a_lost_answer_is_settled_by_the_holder_record() {
+    let w = world().await;
+    let mut desk = Desk::software(&[1]);
+    let old = w.create(&mut desk, &[]).await.unwrap();
+    w.hold(&own_kind(&old.host_data), "db");
+    w.book.lock().unwrap().lose = true;
+    let new = w.create(&mut desk, &["--replace", &old.machine.id]).await;
+    let new = new.unwrap().machine.id;
+
+    // Nobody knows the holder, so the new machine keeps its approval.
+    let hide = |hide| w.book.lock().unwrap().hide_holders = hide;
+    let mut s = w.session();
+    let old = Version::load(w.files.path(), &w.client, &new, OWNER).await;
+    let groups = Groups::read(&s, &desk.ring).await.unwrap();
+    let take = Take::plan(&s, w.files.path(), &groups, old.unwrap().unwrap()).await;
+    let take = take.unwrap();
+    let approval = (take.group.id.to_string(), "aa".to_owned());
+    w.book.lock().unwrap().approvals.insert(approval.clone());
+    desk.device = Box::new(Software {
+        answer: "y",
+        ..Software::default()
+    });
+    hide(true);
+    let refused = || anyhow::Error::from(NotMoved);
+    let err = read_back(&w.client, &mut s, &take, "1", "aa", refused()).await;
+    let err = err.unwrap_err();
+    offer_withdrawal(&s, &mut desk, &err, "aa").await;
+    let err = format!("{:#}", next_step(err, Some(&new), "go on".into()));
+    assert!(err.contains("Machine 1 can hold them"), "{err}");
+    assert!(!err.contains("machine start"), "{err}");
+    assert!(w.book.lock().unwrap().approvals.contains(&approval));
+
+    hide(false);
+    let err = read_back(&w.client, &mut s, &take, "1", "aa", refused()).await;
+    let err = err.unwrap_err();
+    offer_withdrawal(&s, &mut desk, &err, "aa").await;
+    assert!(!w.book.lock().unwrap().approvals.contains(&approval));
+    let err = format!("{:#}", next_step(err, Some(&new), "go on".into()));
+    assert!(err.contains(&format!("machine start {new}")), "{err}");
 }
 
 #[tokio::test]

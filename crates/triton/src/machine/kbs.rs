@@ -156,10 +156,6 @@ impl Kbs {
     pub fn allow(&mut self, names: impl IntoIterator<Item = String>) {
         self.resources.extend(names);
     }
-
-    pub fn resources(&self) -> &BTreeSet<String> {
-        &self.resources
-    }
 }
 
 /// How long the credential lasts that this computer and genpolicy pull an image with.

@@ -350,8 +350,8 @@ fn image_keys(all: &[Resource]) -> Vec<(Kind, &str)> {
         .collect()
 }
 
-/// Stops a key file whose key another scope uses, in the KBS or on this computer. A key that is
-/// also stored without protection is not protected.
+/// Stops a key that another scope uses, in the KBS or on this computer. A key that is also
+/// stored without protection is not protected.
 fn check_one_scope(
     keys: &Keys,
     owner: &str,
@@ -359,8 +359,6 @@ fn check_one_scope(
     kek: &Kek,
     all: &[Resource],
 ) -> anyhow::Result<()> {
-    let (kind, _) = scope_of(local);
-    let ours = fingerprint(kek);
     let remote = image_keys(all);
     let named =
         |(kind, tag): &(Kind, &str)| parse_tag(tag).map(|(label, _)| local_name(kind, label));
@@ -370,16 +368,27 @@ fn check_one_scope(
         let same = entry.key.is_ok_and(|k| k.as_bytes() == kek.as_bytes());
         same.then(|| scope_of(&name).0)
     });
-    let there = remote
+    one_scope(local, here)?;
+    check_remote_scopes(local, kek, all)
+}
+
+/// Stops a key that the KBS lists in another scope.
+fn check_remote_scopes(local: &str, kek: &Kek, all: &[Resource]) -> anyhow::Result<()> {
+    let ours = fingerprint(kek);
+    let there = image_keys(all)
         .into_iter()
-        .filter(|(_, tag)| parse_tag(tag).is_some_and(|(_, fp)| fp == ours))
-        .map(|(kind, _)| kind);
-    if let Some(other) = here.chain(there).find(|other| *other != kind) {
+        .filter(|(_, tag)| parse_tag(tag).is_some_and(|(_, fp)| fp == ours));
+    one_scope(local, there.map(|(kind, _)| kind))
+}
+
+fn one_scope(local: &str, mut used: impl Iterator<Item = Kind>) -> anyhow::Result<()> {
+    let (kind, _) = scope_of(local);
+    if let Some(other) = used.find(|other| *other != kind) {
         let used = match other.group() {
             None => "without protection".to_owned(),
             Some(group) => format!("with the protection of key group {group}"),
         };
-        bail!("this key is already used {used}. Use a new key file");
+        bail!("this key is already used {used}. Use another --image-key name or a new key file");
     }
     Ok(())
 }
@@ -500,7 +509,7 @@ async fn ensure_locked(
         None => keys.get(owner, label)?.map(|(kek, _)| kek),
     };
     let all = writer.list(ticket, owner).await?;
-    if let (Some(kek), Some(_)) = (&in_hand, file) {
+    if let Some(kek) = &in_hand {
         check_one_scope(keys, owner, label, kek, &all)?;
     }
     let names = tags(&all, &kind);
@@ -618,10 +627,9 @@ async fn restore_if_missing(
     label: &str,
     kek: &Kek,
 ) -> anyhow::Result<()> {
-    if !listed(writer, ticket, owner, &scope_of(label).0)
-        .await?
-        .contains(&tag(label, kek))
-    {
+    let all = writer.list(ticket, owner).await?;
+    check_remote_scopes(label, kek, &all)?;
+    if !tags(&all, &scope_of(label).0).contains(&tag(label, kek)) {
         upload(writer, ticket, owner, label, kek).await?;
     }
     Ok(())
@@ -1853,7 +1861,7 @@ mod tests {
             for keys in [&keys, &files(empty.path())] {
                 let err = ensure(keys, &w, &t, A, &other, Some(&file)).await;
                 let err = err.err().unwrap().to_string();
-                assert!(err.ends_with("Use a new key file"), "{err}");
+                assert!(err.contains("this key is already used"), "{err}");
             }
             // The local copy alone is enough to stop it.
             store.lock().unwrap().clear();
@@ -1861,6 +1869,38 @@ mod tests {
             assert!(err.is_err());
             assert!(store.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_keyring_copy_is_refused_after_a_key_file_protected_the_same_key() {
+        let desk = crate::key::group::Desk::software(&[1]);
+        let set = triton_approval::KeySet::parse(&[desk.ring.entries[0].key.as_str()]).unwrap();
+        let protected = local_name(&Kind::ProtectedImageKey(set.group_id()), "app");
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let id = set.group_id().to_string();
+        faults.book.lock().unwrap().groups.insert(id, (0, set));
+        let (t, os) = (double::ticket(A), Arc::new(Fake::default()));
+        let keyring = store::tests::keys(root.path(), Mode::Keyring, &os).0;
+        let (kek, ..) = ensure(&keyring, &w, &t, A, "app", None).await.unwrap();
+        store.lock().unwrap().clear();
+
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        ensure(&files(other.path()), &w, &t, A, &protected, Some(&file))
+            .await
+            .unwrap();
+        let err = ensure(&keyring, &w, &t, A, "app", None)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("this key is already used"),
+            "{err}"
+        );
+        assert!(restore_if_missing(&w, &t, A, "app", &kek).await.is_err());
+        assert_eq!(store.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

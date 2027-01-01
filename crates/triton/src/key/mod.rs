@@ -281,6 +281,9 @@ async fn change(
         (false, true) => vec![&new],
         (false, false) => vec![&group.keys],
     };
+    eprintln!("change {number} of key group {}", group.id);
+    eprintln!("  keys now    {}", desk.ring.names(&group.keys));
+    eprintln!("  keys after  {}", desk.ring.names(&new));
     let signatures = desk.sign_for(&statement, &sets)?;
     s.scoped(|scope| verify_change(scope, &group.id, number, &group.keys, &new, &signatures))?;
     s.renew(client).await?;
