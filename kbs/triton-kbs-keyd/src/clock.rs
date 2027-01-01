@@ -70,13 +70,6 @@ pub(crate) fn follow(reference: impl Fn() -> io::Result<i64>) -> io::Result<Step
     Ok(Step::Slewed(offset))
 }
 
-/// The offset of the host's time from CLOCK_REALTIME in microseconds.
-#[cfg(feature = "snp-diag")]
-pub fn host_offset() -> io::Result<i64> {
-    let device = std::fs::File::open(DEVICE)?;
-    Ok(read(device_clock(&device))?.saturating_sub(read(libc::CLOCK_REALTIME)?))
-}
-
 /// The clock id of an open clock device, as `FD_TO_CLOCKID` of the kernel headers makes it.
 fn device_clock(device: &std::fs::File) -> libc::clockid_t {
     (!device.as_raw_fd() << 3) | 3

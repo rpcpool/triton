@@ -1,4 +1,4 @@
-//! `triton-kbs-launch-test`: the INSECURE TEST LAUNCHER for the VM image smoke. It needs the
+//! `triton-kbs-launch-test`: the INSECURE TEST LAUNCHER for the handoff test. It needs the
 //! `insecure-tcg` feature; the release image never holds it.
 
 use std::process::ExitCode;

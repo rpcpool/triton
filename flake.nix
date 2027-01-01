@@ -51,17 +51,12 @@
       # Trustee v0.23.0 with one source patch. The initrd holds its `kbs` and `grpc-as` binaries.
       trustee = import ./kbs/trustee { inherit pkgs; };
 
-      # Kata Containers reference parts for the SNP hardware check. The release never uses them.
-      # The kernel build checks its pinned copy of Kata's kernel config against kernelConfigSha256.
-      kata = import ./kbs/image/kata.nix { inherit pkgs; };
-
       image = import ./kbs/image {
-        inherit pkgs tini trustee kata;
+        inherit pkgs tini trustee;
         trusteeConfig = ./kbs/trustee/kbs.toml;
         trusteeAsConfig = ./kbs/trustee/as.json;
         init = "${kbs}/bin/triton-kbs-keyd";
         testInit = "${kbs-test}/bin/triton-kbs-keyd";
-        diagInit = "${kbs-diag}/bin/triton-kbs-keyd";
         writer = "${kbs}/bin/triton-kbs-writer";
         # kbs-test builds the writer with the test ticket key; only the test initrd holds it.
         testWriter = "${kbs-test}/bin/triton-kbs-writer";
@@ -73,34 +68,19 @@
         mke2fs = "${mke2fs.bin}/bin/mke2fs";
       };
 
-      # QEMU 10.2.4 for the VM image and the SNP hardware check. See kbs/image/qemu.nix.
+      # QEMU 10.2.4 for the VM image. See kbs/image/qemu.nix.
       qemu = import ./kbs/image/qemu.nix { inherit pkgs; };
 
-      # The SNP hardware check image. It boots the diagnostic and release images; it is never released.
-      snpCheck = import ./kbs/image/snp-check.nix {
-        inherit pkgs kata qemu;
-        launcher = kbs-launcher;
-        check = kbs-check;
-        kbsSeries = snpCheckSeries;
-        kbsHost = builtins.replaceStrings [ "{series}" ] [ snpCheckSeries ] (
-          builtins.head (lib.splitString " " serverNameTemplates)
-        );
-        inherit (image) image diagImage diagMatrix;
-      };
-
-      # The KBS VM image: the launcher, QEMU and the kbs-image files. `test` is the TCG smoke variant.
+      # The KBS VM image: the launcher, QEMU and the kbs-image files.
       vm = import ./kbs/image/vm.nix {
         inherit pkgs qemu;
         launcher = kbs-launcher;
-        testLauncher = kbs-launcher-test;
         inherit (image) image;
       };
 
       # The DNS name templates of the RA-TLS leaf. They are measured; a change gives a new MEASUREMENT.
       # The series label of the genesis record replaces {series}, so one build serves every series.
       serverNameTemplates = "kbs-{series}.ontriton.io";
-      # The series label of the scratch genesis in the SNP hardware check.
-      snpCheckSeries = "a";
       # The release tag of this tree. Each build without a test feature compiles it in, so the MEASUREMENT binds it.
       releaseTag = lib.fileContents ./kbs/RELEASE;
 
@@ -126,9 +106,9 @@
       vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./kbs/Cargo.lock; };
 
       # Static musl binaries of the KBS workspace. GoReleaser releases these bytes as built here.
-      # `features` is only for test and diagnostic builds. `test` runs cargo test in place of the build.
+      # `features` is only for test builds. `test` runs cargo test in place of the build.
       # `packages` selects the crates; `only` installs one binary; `noRefs` forbids store references.
-      # `release = false` leaves the release tag out; only the INSECURE and diagnostic builds set it.
+      # `release = false` leaves the release tag out; only the INSECURE builds set it.
       mkKbs =
         {
           pname,
@@ -212,19 +192,13 @@
         test = true;
         packages = "--workspace";
       };
-      # The INSECURE test init for the boot smoke only. It is never released or measured.
+      # The INSECURE test init for the boot test only. It is never released or measured.
       kbs-test = mkKbs {
         pname = "triton-kbs-test";
         features = [ "triton-kbs-keyd/insecure-test-boot" ];
         release = false;
       };
-      # The SNP diagnostic init for the SNP hardware check only. It is never released or part of kbs-image.
-      kbs-diag = mkKbs {
-        pname = "triton-kbs-diag";
-        features = [ "triton-kbs-keyd/snp-diag" ];
-        release = false;
-      };
-      # triton-kbs-check: the launch measurements, the VM image check and the SNP hardware check. It is never measured.
+      # triton-kbs-check: the launch measurements and the VM image check. It is never measured.
       kbs-check = mkKbs {
         pname = "triton-kbs-check";
         packages = "-p triton-kbs-check";
@@ -235,15 +209,6 @@
         pname = "triton-kbs-launch";
         packages = "-p triton-kbs-launch";
         only = "triton-kbs-launch";
-        noRefs = true;
-      };
-      # The INSECURE TCG test launcher for the VM image smoke. Only kbs-vm-test holds it.
-      kbs-launcher-test = mkKbs {
-        pname = "triton-kbs-launch-test";
-        packages = "-p triton-kbs-launch";
-        features = [ "triton-kbs-launch/insecure-tcg" ];
-        release = false;
-        only = "triton-kbs-launch-test";
         noRefs = true;
       };
     in
@@ -259,20 +224,12 @@
         kbs-dmsetup = dmsetup;
         kbs-mke2fs = mke2fs.bin;
         kbs-trustee = trustee;
+        kbs-trustee-src = trustee.patched;
         inherit kbs-test;
         kbs-test-initrd = image.testInitrd;
-        inherit kbs-diag;
-        kbs-diag-initrd = image.diagInitrd;
-        kbs-diag-image = image.diagImage;
-        kbs-diag-matrix = image.diagMatrix;
-        kbs-kernel-earlycon = image.kernelEarlycon;
-        kbs-kata = kata;
-        kbs-snp-check-runner = snpCheck.runner;
-        kbs-snp-check-oci = snpCheck.oci;
         inherit kbs-check;
-        inherit kbs-launcher kbs-launcher-test;
-        kbs-vm = vm.release;
-        kbs-vm-test = vm.test;
+        inherit kbs-launcher;
+        kbs-vm = vm;
         kbs-measurements-check = image.measurementsCheck;
         inherit (image) sev-snp-measure;
         default = kbs;
