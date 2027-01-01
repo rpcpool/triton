@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
-use triton_approval::{Key, KeySet};
+use triton_approval::{Key, KeySet, KeyType};
 
 use crate::kbs::write::valid_name;
 use crate::machine::{config, store};
@@ -20,6 +20,38 @@ pub struct Entry {
     pub name: String,
     pub key: Key,
     pub handle: Option<Vec<u8>>,
+}
+
+impl Entry {
+    /// The line that [`Entry::parse`] reads. For a security key it also has the handle, which is
+    /// not secret and which the key needs for each signature. Nothing sends it to the KBS.
+    pub fn line(&self) -> String {
+        match &self.handle {
+            Some(handle) if self.key.kind() == KeyType::Fido2P256 => {
+                format!("{}:{}", self.key, hex::encode(handle))
+            }
+            _ => self.key.to_string(),
+        }
+    }
+
+    /// Reads a public key, or a line with the handle of a security key.
+    pub fn parse(name: String, line: &str) -> anyhow::Result<Self> {
+        let line = line.trim();
+        let (key, handle) = match line.match_indices(':').nth(1) {
+            Some((at, _)) => (&line[..at], Some(&line[at + 1..])),
+            None => (line, None),
+        };
+        let key: Key = key.parse()?;
+        let handle = handle.map(hex::decode).transpose();
+        let handle = handle.context("the handle in the line is not hex")?;
+        ensure!(
+            handle
+                .as_ref()
+                .is_none_or(|h| !h.is_empty() && key.kind() == KeyType::Fido2P256),
+            "only the line of a security key has a handle"
+        );
+        Ok(Self { name, key, handle })
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -95,6 +127,14 @@ impl Ring {
 
     /// Adds `entry`. An imported key gets its handle when the same key comes with one.
     pub fn insert(&mut self, entry: Entry) -> anyhow::Result<()> {
+        let same = self.entries.iter_mut().find(|e| e.key == entry.key);
+        if let Some(same) = same
+            && same.handle.is_none()
+            && entry.handle.is_some()
+        {
+            same.handle = entry.handle;
+            return Ok(());
+        }
         self.check_new(&entry.name)?;
         if let Some(same) = self.entries.iter().find(|e| e.key == entry.key) {
             bail!("this key is already here with the name {}", same.name);
@@ -114,6 +154,12 @@ impl Ring {
     pub fn name_of(&self, key: &Key) -> String {
         let entry = self.entries.iter().find(|e| e.key == *key);
         entry.map_or_else(|| key.to_string(), |e| e.name.clone())
+    }
+
+    /// Whether this computer can sign with a key in `set`.
+    pub fn can_sign(&self, set: &KeySet) -> bool {
+        let mut usable = self.entries.iter().filter(|e| e.handle.is_some());
+        usable.any(|e| set.contains(&e.key))
     }
 
     /// The names of the keys in `set`.
@@ -141,5 +187,35 @@ impl Ring {
         tmp.persist(&self.path)
             .with_context(|| format!("write {}", self.path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key::device::software::entry;
+
+    #[test]
+    fn an_exported_security_key_signs_on_another_computer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |name: &str| Ring::open_at(&tmp.path().join(name).join("keys.toml")).unwrap();
+        let mut first = open("first");
+        first.insert(entry("k1", 1)).unwrap();
+        first.save().unwrap();
+        let made = open("first").entries.remove(0);
+
+        let mut second = open("second");
+        let public = Entry::parse("backup".into(), made.key.as_str()).unwrap();
+        assert_eq!(public.handle, None);
+        second.insert(public).unwrap();
+        let full = Entry::parse("k1".into(), &made.line()).unwrap();
+        assert_eq!(full, made);
+        // The full line completes a key that is here with its public half only.
+        second.insert(full).unwrap();
+        second.save().unwrap();
+        let [entry] = &open("second").entries[..] else {
+            panic!("one key");
+        };
+        assert_eq!((&entry.key, &entry.handle), (&made.key, &made.handle));
     }
 }

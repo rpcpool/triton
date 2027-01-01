@@ -9,7 +9,7 @@ pub mod ring;
 
 use anyhow::{Context as _, bail, ensure};
 use serde_json::json;
-use triton_approval::{GroupId, KeySet, Statement, verify_change};
+use triton_approval::{GroupId, KeySet, KeyType, Statement, verify_change};
 
 use crate::kbs::protect::Approval;
 use crate::kbs::verify::TrustArgs;
@@ -25,9 +25,10 @@ Examples:
   triton key add yubikey --fido2
   triton key add backup --fido2
 
-  # Protect a secret with them, and approve a machine that reads it
+  # Protect a secret with them, and approve a machine that reads it. `triton machine image push`
+  # prints the image with its digest
   triton secret put db-password --protect --from-file ./db-password.txt
-  triton machine create --region <region> --secret db-password --image <image>";
+  triton machine create --region <region> --secret db-password --image <image>@sha256:<digest>";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -51,14 +52,15 @@ pub enum Command {
         #[arg(long, group = "device")]
         touch_id: bool,
     },
-    /// List the keys of this computer with their public lines.
+    /// List the keys of this computer with the lines that `triton key import` takes.
     #[command(visible_alias = "list")]
     Ls,
-    /// Add the public line of a key that another computer made.
+    /// Add a key that another computer made. With the full line of a security key, this computer
+    /// can sign with it too.
     Import {
         /// A name for the key.
         name: String,
-        /// The public line, as `triton key ls` prints it there.
+        /// The line that `triton key ls` prints there, or the public key alone.
         line: String,
     },
     /// Remove a key from this computer. Key groups keep it.
@@ -118,7 +120,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let ring = Ring::open()?;
             if json {
                 let keys = ring.entries.iter().map(|e| {
-                    json!({"name": e.name, "key": e.key.as_str(), "can_sign": e.handle.is_some()})
+                    json!({"name": e.name, "key": e.key.as_str(), "line": e.line(), "can_sign": e.handle.is_some()})
                 });
                 return print_json(&keys.collect());
             }
@@ -128,27 +130,25 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 } else {
                     "  (public line only)"
                 };
-                println!("{}  {}{note}", e.name, e.key);
+                println!("{}  {}{note}", e.name, e.line());
             }
             Ok(())
         }
         Command::Import { name, line } => {
             let mut ring = Ring::open()?;
-            let key = line.trim().parse()?;
-            ring.insert(Entry {
-                name,
-                key,
-                handle: None,
-            })?;
+            ring.insert(Entry::parse(name, &line)?)?;
             ring.save()
         }
         Command::Rm { name, yes } => {
             let mut desk = Desk::open()?;
-            desk.ring.get(&name)?;
+            let fido2 = desk.ring.get(&name)?.key.kind() == KeyType::Fido2P256;
             if !yes {
-                let question = format!(
-                    "Remove {name}? Without its entry, this computer can never sign with it again."
-                );
+                let needs = match fido2 {
+                    true => "its line from `triton key ls`, a security key",
+                    false => "its entry, this computer",
+                };
+                let question =
+                    format!("Remove {name}? Without {needs} can never sign with it again.");
                 ensure!(desk.device.confirm(&question)?, "not removed");
             }
             desk.ring.entries.retain(|e| e.name != name);
@@ -185,14 +185,34 @@ fn print_json(v: &serde_json::Value) -> anyhow::Result<()> {
 fn add(desk: &mut Desk, name: &str, make: Make) -> anyhow::Result<()> {
     desk.device.ready()?;
     desk.ring.check_new(name)?;
+    let own = |e: &&Entry| e.key.kind() == KeyType::EnclaveP256 && e.handle.is_some();
+    if make == Make::TouchId
+        && let Some(own) = desk.ring.entries.iter().find(own)
+    {
+        bail!(
+            "this Mac has the Touch ID key {} already, and a second one is lost with the same Mac. \
+             For a backup, add a security key with `triton key add backup --fido2`, or import the \
+             key of another Mac with `triton key import`",
+            own.name
+        );
+    }
     let (key, handle) = desk.device.create(make, name, &desk.ring.entries)?;
-    println!("{name}  {key}");
-    desk.ring.insert(Entry {
+    let entry = Entry {
         name: name.to_owned(),
         key,
         handle: Some(handle),
-    })?;
+    };
+    let line = entry.line();
+    desk.ring.insert(entry)?;
     desk.ring.save()?;
+    println!("{name}  {line}");
+    if make == Make::Fido2 {
+        eprintln!(
+            "Store this line with your backup key. It is not secret, and without it the security \
+             key cannot sign for a key group. On another computer, run `triton key import {name} \
+             <line>`"
+        );
+    }
     if desk.ring.entries.len() == 1 {
         eprintln!(
             "warning: this is your only key, and there is no reset when you lose it. Add a second \
@@ -284,6 +304,19 @@ async fn change(
     eprintln!("change {number} of key group {}", group.id);
     eprintln!("  keys now    {}", desk.ring.names(&group.keys));
     eprintln!("  keys after  {}", desk.ring.names(&new));
+    if !add {
+        let after = Group {
+            keys: new.clone(),
+            ..group.clone()
+        };
+        after.warn_single();
+        if !desk.ring.can_sign(&new) {
+            eprintln!(
+                "warning: after this change, this computer can no longer sign for group {}",
+                group.id
+            );
+        }
+    }
     let signatures = desk.sign_for(&statement, &sets)?;
     s.scoped(|scope| verify_change(scope, &group.id, number, &group.keys, &new, &signatures))?;
     s.renew(client).await?;

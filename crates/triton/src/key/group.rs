@@ -220,11 +220,10 @@ impl Desk {
     pub fn ready<'a>(&self, groups: impl IntoIterator<Item = &'a Group>) -> anyhow::Result<()> {
         self.device.ready()?;
         for group in groups {
-            let mut usable = self.ring.entries.iter().filter(|e| e.handle.is_some());
             ensure!(
-                usable.any(|e| group.keys.contains(&e.key)),
-                "this computer has only the public lines of the keys of group {}. Use the computer \
-                 that made one of them: {}",
+                self.ring.can_sign(&group.keys),
+                "this computer has only the public keys of group {}. Use the computer that made one \
+                 of them, or import the line that `triton key ls` prints there: {}",
                 group.id,
                 self.ring.names(&group.keys)
             );
@@ -252,7 +251,8 @@ impl Desk {
             ensure!(
                 best > 0,
                 "this computer has only the public line of every key that can sign this. Use the \
-                 computer that made one of them: {}",
+                 computer that made one of them, or import the line that `triton key ls` prints \
+                 there: {}",
                 self.ring.names(sets[open[0]])
             );
             let keys: Vec<&Entry> = usable
