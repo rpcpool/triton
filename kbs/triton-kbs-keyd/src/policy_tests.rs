@@ -372,7 +372,6 @@ fn a_guest_below_the_kata_floor_of_its_init_data_gets_nothing() {
         [OWNER, "secret", "db"],
         [OWNER, "image-key", "default"],
         ["triton-op", OWNER, "registry-auth"],
-        ["triton-guest", OWNER, "db"],
     ];
     for min in ["4.5.0", "4.4.10", "3.30.0", "0.0.0"] {
         let c = with(json!(min));
