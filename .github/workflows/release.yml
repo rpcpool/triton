@@ -184,6 +184,8 @@ jobs:
     env:
       # The oldest macOS that runs the binary.
       MACOSX_DEPLOYMENT_TARGET: "15.0"
+      # The SDK that the Swift code for Touch ID needs.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
