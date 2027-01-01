@@ -17,6 +17,7 @@
         root = ./.;
         fileset = lib.fileset.unions [
           ./kbs
+          ./crates/triton-approval
           ./crates/triton-attest
         ];
       };

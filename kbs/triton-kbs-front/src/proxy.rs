@@ -25,6 +25,9 @@ const REQUEST_HEADERS: [header::HeaderName; 4] = [
     header::COOKIE,
 ];
 
+/// The customer's signature for a protected secret. It reaches the writer and never Trustee.
+const SIGNATURE: header::HeaderName = header::HeaderName::from_static("triton-signature");
+
 /// Response headers that reach the client. Everything else is dropped.
 const RESPONSE_HEADERS: [header::HeaderName; 3] = [
     header::CONTENT_TYPE,
@@ -138,23 +141,29 @@ pub fn allowed(method: &Method, uri: &Uri) -> bool {
 /// The usage totals of every owner. The writer answers a usage ticket alone.
 const USAGE_PATH: &str = "/triton/v1/usage";
 
-/// Allows the writer list, put, delete and usage paths. The list and the usage take a cursor.
+/// Allows the paths of the writer. The list and the usage take a cursor, and no other path a query.
 pub fn writer_allowed(method: &Method, uri: &Uri) -> bool {
     if uri.path() == USAGE_PATH {
         return *method == Method::GET && uri.query().is_none_or(usage_query_allowed);
     }
-    let Some(rest) = uri.path().strip_prefix("/triton/v1/resource/") else {
+    let Some(rest) = uri.path().strip_prefix("/triton/v1/") else {
         return false;
     };
     let parts: Vec<&str> = rest.split('/').collect();
     if !parts.iter().all(|p| segment_ok(p)) {
         return false;
     }
-    match parts.len() {
-        1 => *method == Method::GET && uri.query().is_none_or(list_query_allowed),
-        3 => uri.query().is_none() && (*method == Method::PUT || *method == Method::DELETE),
-        _ => false,
+    if let (["resource", _], Some(query)) = (&parts[..], uri.query()) {
+        return *method == Method::GET && list_query_allowed(query);
     }
+    let methods: &[Method] = match parts[..] {
+        ["resource" | "approval" | "holder" | "group", _] => &[Method::GET],
+        ["resource" | "approval", _, _, _] => &[Method::PUT, Method::DELETE],
+        ["group", _, _] => &[Method::PUT],
+        ["machine", _, _, _, _] => &[Method::DELETE],
+        _ => &[],
+    };
+    uri.query().is_none() && methods.contains(method)
 }
 
 /// A cursor of the usage: an owner, which the writer checks in full.
@@ -305,6 +314,7 @@ async fn relay(
     copy_headers(&parts.headers, request.headers_mut(), &REQUEST_HEADERS);
     if let Some(Ok(id)) = writer_request.map(HeaderValue::from_str) {
         request.headers_mut().insert(WRITER_REQUEST_ID, id);
+        copy_headers(&parts.headers, request.headers_mut(), &[SIGNATURE]);
     }
     if let Ok(host) = HeaderValue::from_str(&upstream.to_string()) {
         request.headers_mut().insert(header::HOST, host);
@@ -435,7 +445,27 @@ mod tests {
             Method::PUT,
             &format!("/triton/v1/resource/triton-op/{OWNER}/registry-auth/x")
         ));
+        for (method, path) in [
+            (Method::PUT, "resource/o/_secret.ab/db"),
+            (Method::PUT, "resource/o/_machine.self/db"),
+            (Method::DELETE, "machine/o/ab/cd/db"),
+            (Method::GET, "approval/o"),
+            (Method::PUT, "approval/o/ab/cd"),
+            (Method::DELETE, "approval/o/ab/cd"),
+            (Method::GET, "holder/o"),
+            (Method::GET, "group/o"),
+            (Method::PUT, "group/o/ab"),
+        ] {
+            let uri = format!("/triton/v1/{path}");
+            assert!(writer(method.clone(), &uri), "{method} {path}");
+            let query = format!("{uri}?record=_holder.ab&current=");
+            assert!(!writer(method.clone(), &query), "{method} {path}");
+            assert!(!writer(Method::POST, &uri), "{path}");
+        }
         for (method, uri) in [
+            (Method::DELETE, "/triton/v1/group/o/ab".to_string()),
+            (Method::PUT, "/triton/v1/holder/o/ab".to_string()),
+            (Method::GET, "/triton/v1/approval/o/ab/cd".to_string()),
             (
                 Method::POST,
                 format!("/triton/v1/resource/{OWNER}/secret/a"),

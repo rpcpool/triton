@@ -1,5 +1,5 @@
 //! `triton-kbs-writer`: the key holder starts it after Trustee and restarts it when it exits.
-//! Its one argument is the ticket audience of this KBS series.
+//! Its arguments are the ticket audience and the genesis hash of this KBS series.
 
 use std::sync::Arc;
 
@@ -15,14 +15,16 @@ fn fail(what: &str, e: impl std::fmt::Display) -> ! {
     std::process::exit(1)
 }
 
-/// Takes the ticket audience from the arguments. Nothing else may follow it.
-fn audience() -> String {
-    let usage = "usage: triton-kbs-writer <ticket audience>";
+/// Takes the ticket audience and the genesis hash from the arguments. Nothing else may follow.
+fn arguments() -> (String, [u8; 64]) {
+    let usage = "usage: triton-kbs-writer <ticket audience> <genesis hash in hex>";
     let mut args = std::env::args().skip(1);
-    match (args.next(), args.next()) {
-        (Some(audience), None) => audience,
-        _ => fail("arguments", usage),
-    }
+    let (Some(audience), Some(genesis), None) = (args.next(), args.next(), args.next()) else {
+        fail("arguments", usage)
+    };
+    let mut hash = [0; 64];
+    hex::decode_to_slice(genesis, &mut hash).unwrap_or_else(|_| fail("arguments", usage));
+    (audience, hash)
 }
 
 #[cfg(target_os = "linux")]
@@ -39,7 +41,7 @@ fn main() {
         set_dumpable_behavior(DumpableBehavior::NotDumpable)
             .unwrap_or_else(|e| fail("PR_SET_DUMPABLE", e));
     }
-    let audience = audience();
+    let (audience, genesis) = arguments();
     let keys = Keys::compiled()
         .and_then(|keys| keys.for_audience(&audience))
         .unwrap_or_else(|e| fail("ticket keys", e));
@@ -61,7 +63,7 @@ fn main() {
     // no file. This is the one thread so far, and each later thread inherits it.
     triton_kbs_writer::sandbox::fence().unwrap_or_else(|e| fail("Landlock", e));
     let trustee = Trustee::new(triton_kbs_writer::TRUSTEE, admin);
-    let app = Arc::new(App::new(keys, trustee, api::system_clock));
+    let app = Arc::new(App::new(keys, trustee, api::system_clock, genesis));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

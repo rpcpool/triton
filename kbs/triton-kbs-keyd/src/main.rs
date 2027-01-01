@@ -177,8 +177,9 @@ fn serve(
     let genesis = boot::load_genesis(dir, tmk)?;
     // The leaf names and the ticket audience come from the genesis doc, never from the host.
     let names = config::server_names(&genesis.series)?;
-    let services = supervise::name_audience(services, names.audience()?);
-    console!("{}", lines::genesis(&genesis.hash()?));
+    let genesis_hash = genesis.hash()?;
+    let services = supervise::name_series(services, names.audience()?, &genesis_hash);
+    console!("{}", lines::genesis(&genesis_hash));
     console!("triton-kbs-keyd: series {}", genesis.series);
     if matches!(role, Role::Holding(_)) {
         // What an accepted handoff left behind.

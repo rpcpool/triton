@@ -8,13 +8,43 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
+use triton_approval::Space;
+
 use crate::api::{App, Resource};
+use crate::records::host_data_ok;
 
 const LIMIT: usize = 4096;
 const TTL: Duration = Duration::from_secs(60);
 
+/// One own secret, and the HOST_DATA of the Machine that asked for the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub host_data: String,
+    pub space: Space,
+    owner: String,
+    name: String,
+}
+
+impl Target {
+    fn parse([host_data, space, owner, name]: [String; 4]) -> Option<Self> {
+        let space: Space = space.parse().ok()?;
+        Resource::parse(&owner, &format!("_machine.{space}"), &name)?;
+        host_data_ok(&host_data).then_some(Self {
+            host_data,
+            space,
+            owner,
+            name,
+        })
+    }
+
+    pub fn resource(&self) -> Resource {
+        let kind = format!("_machine.{}", self.space);
+        Resource::parse(&self.owner, &kind, &self.name).expect("checked by parse")
+    }
+}
+
 struct Grant {
-    target: Resource,
+    target: Target,
     key: Zeroizing<String>,
     issued: Instant,
 }
@@ -25,9 +55,9 @@ pub struct Grants(Mutex<HashMap<String, Grant>>);
 /// The front rejects this internal route. Trustee calls it over loopback only.
 pub async fn issue(
     State(app): State<Arc<App>>,
-    Json((owner, name)): Json<(String, String)>,
+    Json(names): Json<[String; 4]>,
 ) -> Result<String, StatusCode> {
-    let target = Resource::parse(&owner, "secret", &name).ok_or(StatusCode::BAD_REQUEST)?;
+    let target = Target::parse(names).ok_or(StatusCode::BAD_REQUEST)?;
     let mut bytes = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *bytes).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let key = hex::encode(*bytes);
@@ -49,31 +79,24 @@ pub async fn issue(
 }
 
 impl Grants {
-    pub fn consume(&self, proof: &str, target: &Resource, body: &[u8]) -> bool {
-        let Some((id, mac)) = proof.split_once('.') else {
-            return false;
-        };
+    /// Takes the grant that `proof` names when it is for this owner, name and body.
+    pub fn consume(&self, proof: &str, owner: &str, name: &str, body: &[u8]) -> Option<Target> {
+        let (id, mac) = proof.split_once('.')?;
         if id.len() != 16 || mac.len() != 64 {
-            return false;
+            return None;
         }
-        let Ok(tag) = hex::decode(mac) else {
-            return false;
-        };
+        let tag = hex::decode(mac).ok()?;
         let mut grants = self.0.lock().unwrap();
-        let Some(grant) = grants.get(id) else {
-            return false;
-        };
-        if grant.issued.elapsed() >= TTL || grant.target != *target {
-            return false;
+        let grant = grants.get(id)?;
+        let asked = grant.target.owner == owner && grant.target.name == name;
+        if grant.issued.elapsed() >= TTL || !asked {
+            return None;
         }
         let mut verifier = Hmac::<Sha256>::new_from_slice(grant.key.as_bytes())
             .expect("HMAC accepts any key length");
         verifier.update(body);
-        if verifier.verify_slice(&tag).is_err() {
-            return false;
-        }
-        grants.remove(id);
-        true
+        verifier.verify_slice(&tag).ok()?;
+        grants.remove(id).map(|grant| grant.target)
     }
 }
 
@@ -84,7 +107,9 @@ mod tests {
     #[test]
     fn expired_grant_rejects_a_valid_proof() {
         let grants = Grants::default();
-        let target = Resource::parse(crate::testing::TEST_OWNER, "secret", "db").unwrap();
+        let owner = crate::testing::TEST_OWNER;
+        let names = [&"ab".repeat(32), &"ab".repeat(24), owner, "db"];
+        let target = Target::parse(names.map(String::from)).unwrap();
         let key = "ab".repeat(32);
         let id = &key[..16];
         let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
@@ -93,11 +118,11 @@ mod tests {
         grants.0.lock().unwrap().insert(
             id.into(),
             Grant {
-                target: target.clone(),
+                target,
                 key: Zeroizing::new(key),
                 issued: Instant::now() - TTL,
             },
         );
-        assert!(!grants.consume(&proof, &target, b"value"));
+        assert_eq!(grants.consume(&proof, owner, "db", b"value"), None);
     }
 }

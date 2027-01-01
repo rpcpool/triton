@@ -468,12 +468,12 @@ pub async fn run(service: Service, policy: Policy, switch: std::sync::Arc<Switch
     }
 }
 
-/// Gives the writer among `services` the ticket audience of this series as an argument. The
-/// writer accepts a ticket for this audience only.
-pub fn name_audience(services: Vec<Service>, audience: &str) -> Vec<Service> {
+/// Gives the writer among `services` the ticket audience and the genesis hash of this series. It
+/// accepts tickets for this audience and signed statements for this hash only.
+pub fn name_series(services: Vec<Service>, audience: &str, genesis: &[u8; 64]) -> Vec<Service> {
     let named = |mut s: Service| {
         if s.path() == confine::WRITER_BINARY {
-            s.argv.push(audience.to_owned());
+            s.argv.extend([audience.to_owned(), hex::encode(genesis)]);
         }
         s
     };
@@ -532,13 +532,15 @@ mod tests {
     };
 
     #[test]
-    fn only_the_writer_gets_the_ticket_audience() {
+    fn only_the_writer_gets_the_series() {
         let commands = ["/sbin/kbs", confine::WRITER_BINARY, confine::FRONT_BINARY];
         let services = commands.map(|c| Service::unconfined(&[c])).to_vec();
-        let named = name_audience(services, "kbs-a.ontriton.io");
+        let named = name_series(services, "kbs-a.ontriton.io", &[0xab; 64]);
         let argv: Vec<&[String]> = named.iter().map(|s| s.argv.as_slice()).collect();
         assert_eq!(argv[0], ["/sbin/kbs"]);
-        assert_eq!(argv[1], [confine::WRITER_BINARY, "kbs-a.ontriton.io"]);
+        let genesis = "ab".repeat(64);
+        let writer = [confine::WRITER_BINARY, "kbs-a.ontriton.io", &genesis];
+        assert_eq!(argv[1], writer);
         assert_eq!(argv[2], [confine::FRONT_BINARY]);
     }
 

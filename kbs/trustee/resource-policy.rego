@@ -1,6 +1,6 @@
-# The KBS resource policy: a guest reads `triton-op/<owner>/registry-auth` of the owner in its
-# init-data, and each `<owner>/<type>/<tag>` that the init-data lists in `triton.resources`.
-# It checks signed SNP claims and AS-checked init-data directly, never the EAR status.
+# The KBS resource policy: a guest reads the registry credential of its owner, each resource that its
+# init-data lists in `triton.resources`, and its own secrets. It checks signed SNP claims and
+# AS-checked init-data, never the EAR status. The KBS adds `data.approved` and `data.holder`.
 # triton-kbs-keyd appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
 package policy
 
@@ -101,11 +101,48 @@ path_ok if {
 	path[2] == "registry-auth"
 }
 
-# Release one short-lived write key for a listed secret through the guest's encrypted channel.
+init := cpu.ear_verifier_claims.init_data
+
+# HOST_DATA from the signed report: the SHA-256 of the init-data.
+host_data := cpu.ear_attester_claims.init_data if {
+	is_string(cpu.ear_attester_claims.init_data)
+	regex.match(`^[0-9a-f]{64}$`, cpu.ear_attester_claims.init_data)
+}
+
+# The space of the machine's own secrets. A first version names none, and its hash gives it.
+space := substring(host_data, 0, 48) if not "triton.space" in object.keys(init)
+
+space := init["triton.space"] if {
+	is_string(init["triton.space"])
+	regex.match(`^[0-9a-f]{48}$`, init["triton.space"])
+}
+
+# A protected secret or image key: the init-data lists it, and its key group approved the machine.
 path_ok if {
 	count(path) == 3
-	path[0] == "triton-guest"
-	path[1] == owner
+	path[0] == owner
+	regex.match(`^_(secret|image-key)\.[0-9a-f]{48}$`, path[1])
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
-	listed("secret", path[2])
+	listed(path[1], path[2])
+	data.approved == true
+}
+
+# The own secrets of the machine, while it holds their space.
+path_ok if {
+	count(path) == 3
+	path[0] == owner
+	path[1] == concat(".", ["_machine", space])
+	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
+	data.holder == true
+}
+
+# A short-lived write key for one of them, through the guest's encrypted channel.
+path_ok if {
+	count(path) == 5
+	path[0] == "triton-guest"
+	path[1] == host_data
+	path[2] == space
+	path[3] == owner
+	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[4])
+	data.holder == true
 }
