@@ -96,12 +96,13 @@ fn path(owner: &str, what: &str, rest: &str) -> anyhow::Result<String> {
 }
 
 impl Writer {
-    /// Sends a request until it has a clear answer, and returns its status and body.
+    /// Sends a request until it has a clear answer, and returns its status and body. The last
+    /// value is true when an earlier try has no clear answer, so it can still take effect.
     async fn settle(
         &self,
         what: &str,
         send: impl AsyncFn() -> anyhow::Result<Response>,
-    ) -> anyhow::Result<(StatusCode, Vec<u8>)> {
+    ) -> anyhow::Result<(StatusCode, Vec<u8>, bool)> {
         let mut pauses = PAUSES.iter();
         // Set once a try may have changed the KBS; a later answer never clears it.
         let mut unsure = false;
@@ -117,7 +118,7 @@ impl Writer {
                     | StatusCode::GATEWAY_TIMEOUT
                     | StatusCode::REQUEST_TIMEOUT => unsure = true,
                     status => match http::read_bounded(resp, MAX_ANSWER).await {
-                        Ok(body) => return Ok((status, body)),
+                        Ok(body) => return Ok((status, body, unsure)),
                         Err(_) => unsure = true,
                     },
                 },
@@ -145,7 +146,7 @@ impl Writer {
         ticket: &str,
         body: Option<&serde_json::Value>,
         what: &str,
-    ) -> anyhow::Result<(StatusCode, Vec<u8>)> {
+    ) -> anyhow::Result<(StatusCode, Vec<u8>, bool)> {
         let bytes = body.map(|b| b.to_string().into_bytes());
         self.settle(what, async || {
             self.send(method.clone(), path, ticket, bytes.clone()).await
@@ -207,7 +208,7 @@ impl Writer {
         let path = path(owner, "group", &format!("/{group}"))?;
         let body = json!({"change": 0, "keys": texts(keys)});
         let what = format!("the start of key group {group}");
-        let (status, _) = self
+        let (status, ..) = self
             .change(Method::PUT, &path, ticket, Some(&body), &what)
             .await?;
         done(status, &what)
@@ -230,7 +231,7 @@ impl Writer {
             "change": change, "keys": texts(old), "new_keys": texts(new), "signatures": signatures,
         });
         let what = format!("the change of key group {group}");
-        let (status, _) = self
+        let (status, ..) = self
             .change(Method::PUT, &path, ticket, Some(&body), &what)
             .await?;
         done(status, &what)
@@ -253,7 +254,7 @@ impl Writer {
         let path = resource_path(owner, Some((&kind, name)))?;
         let signature = json!({"keys": texts(keys), "by": by}).to_string();
         let what = format!("the store of {kind}/{name}");
-        let (status, _) = self
+        let (status, ..) = self
             .settle(&what, async || {
                 self.send_signed(&path, ticket, &signature, value.clone())
                     .await
@@ -269,12 +270,13 @@ impl Writer {
         owner: &str,
         approve: &Approve<'_>,
     ) -> anyhow::Result<()> {
-        let (status, _) = self.send_approval(ticket, owner, approve, None).await?;
+        let (status, ..) = self.send_approval(ticket, owner, approve, None).await?;
         done(status, &format!("the approval of group {}", approve.group))
     }
 
     /// Stores the approval and moves the space. `holder_init_data` is the init-data of the
-    /// Machine that holds it. After an error, only [`Writer::holders`] says who holds the space.
+    /// Machine that holds it. After [`Unconfirmed`] the move can still take effect, and after any
+    /// other error it cannot.
     pub async fn hand_over(
         &self,
         ticket: &str,
@@ -286,7 +288,7 @@ impl Writer {
         struct Moved {
             holder: bool,
         }
-        let (status, body) = self
+        let (status, body, unsure) = self
             .send_approval(ticket, owner, approve, Some(holder_init_data))
             .await?;
         if status == StatusCode::OK
@@ -294,11 +296,14 @@ impl Writer {
         {
             return Ok(());
         }
+        if unsure || !status.is_client_error() {
+            let text = format!("the KBS did not confirm the handover (last status {status})");
+            return Err(Unconfirmed(text).into());
+        }
         if status == StatusCode::CONFLICT {
             return Err(NotMoved.into());
         }
-        done(status, "the handover")?;
-        bail!("the KBS stored the approval and did not say that it moved the secrets")
+        done(status, "the handover")
     }
 
     async fn send_approval(
@@ -307,7 +312,7 @@ impl Writer {
         owner: &str,
         a: &Approve<'_>,
         holder_init_data: Option<&str>,
-    ) -> anyhow::Result<(StatusCode, Vec<u8>)> {
+    ) -> anyhow::Result<(StatusCode, Vec<u8>, bool)> {
         let path = path(owner, "approval", &format!("/{}/{}", a.group, a.host_data))?;
         let mut body = json!({"keys": texts(a.keys), "by": a.by, "machine": a.machine});
         if let Some(handover) = a.handover {
@@ -330,7 +335,7 @@ impl Writer {
         let rest = format!("/{}/{}", approval.group, approval.host_data);
         let path = path(owner, "approval", &rest)?;
         let what = "the withdrawal of an approval";
-        let (status, _) = self
+        let (status, ..) = self
             .change(Method::DELETE, &path, ticket, None, what)
             .await?;
         done(status, what)
@@ -348,7 +353,7 @@ impl Writer {
     ) -> anyhow::Result<bool> {
         let path = path(owner, "machine", &format!("/{space}/{host_data}/{name}"))?;
         let what = format!("the deletion of own secret {name}");
-        let (status, _) = self
+        let (status, ..) = self
             .change(Method::DELETE, &path, ticket, None, &what)
             .await?;
         if status == StatusCode::CONFLICT {
@@ -414,6 +419,9 @@ pub(crate) mod book {
         pub(crate) partial: bool,
         /// Store each handover and answer 502.
         pub(crate) lose: bool,
+        /// Answer 502 to each handover and keep its holder record in `late`.
+        pub(crate) stall: bool,
+        pub(crate) late: Option<(String, (u32, String))>,
         /// Answer 500 to each list of the holders.
         pub(crate) hide_holders: bool,
         /// A handover needs the files of the new machine in this folder.
@@ -577,6 +585,10 @@ pub(crate) mod book {
         if std::mem::take(&mut book.partial) {
             let body = json!({"approval": "stored", "holder": "unchanged"});
             return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response());
+        }
+        if book.stall {
+            book.late = Some((space, (number, host_data)));
+            return Err(StatusCode::BAD_GATEWAY);
         }
         book.holders.insert(space, (number, host_data));
         book.log.push(format!("hand over to {machine}"));

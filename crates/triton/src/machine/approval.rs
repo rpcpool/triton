@@ -13,7 +13,7 @@ use super::initdata::{self, InitData};
 use super::{kbs, store};
 use crate::kbs::protect::{Approval, Approve, Holder, Move, NotMoved, PAUSES};
 use crate::kbs::verify::TrustArgs;
-use crate::kbs::write::{Kind, Resource};
+use crate::kbs::write::{Kind, Resource, Unconfirmed};
 use crate::key::group::{Desk, Group, Groups, needed};
 use crate::key::ring::Ring;
 use crate::secret::{Session, parse_full};
@@ -301,7 +301,7 @@ impl std::fmt::Display for Left {
             Self::Other => f.write_str("another machine holds the secrets now"),
             Self::Unknown(id) => write!(
                 f,
-                "the KBS did not say which machine holds the secrets. Machine {id} can hold them, \
+                "the KBS did not confirm which machine holds the secrets. Machine {id} can hold them, \
                  so keep its local files and its approval"
             ),
         }
@@ -310,8 +310,8 @@ impl std::fmt::Display for Left {
 
 impl std::error::Error for Left {}
 
-/// Reads who holds the space after the handover to `new` failed with `error`. A change can land
-/// after its answer is lost, so only a refusal makes the first look at the old holder enough.
+/// Reads who holds the space after the handover to `new` failed with `error`. An unconfirmed one
+/// can still take effect, so the old holder counts only after a clear refusal.
 async fn read_back(
     client: &Client,
     s: &mut Session,
@@ -321,6 +321,7 @@ async fn read_back(
     error: anyhow::Error,
 ) -> anyhow::Result<()> {
     let space = take.old.space.as_str();
+    let unsure = error.is::<Unconfirmed>();
     let mut pauses = PAUSES.iter();
     loop {
         if let Err(e) = s.renew(client).await {
@@ -331,19 +332,13 @@ async fn read_back(
             Ok(all) => match all.iter().find(|h| h.space == space) {
                 Some(h) if h.host_data == new && h.number == take.number => return Ok(()),
                 Some(h) if h.host_data == new => Left::Unknown(id.to_owned()),
-                _ if take.old.holds(&all) == Some(take.number - 1) => {
-                    Left::Old(take.old.id.clone())
-                }
-                _ => Left::Other,
+                _ if take.old.holds(&all) != Some(take.number - 1) => Left::Other,
+                _ if unsure => Left::Unknown(id.to_owned()),
+                _ => Left::Old(take.old.id.clone()),
             },
         };
-        let clear = match left {
-            Left::Old(_) => error.is::<NotMoved>(),
-            Left::Other => true,
-            Left::Unknown(_) => false,
-        };
         match pauses.next() {
-            Some(pause) if !clear => tokio::time::sleep(*pause).await,
+            Some(pause) if matches!(left, Left::Unknown(_)) => tokio::time::sleep(*pause).await,
             _ => return Err(error.context(left)),
         }
     }

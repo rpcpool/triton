@@ -409,6 +409,21 @@ async fn a_handover_with_a_lost_answer_is_settled_by_the_holder_record() {
     assert!(!w.book.lock().unwrap().approvals.contains(&approval));
     let err = format!("{:#}", next_step(err, Some(&new), "go on".into()));
     assert!(err.contains(&format!("machine start {new}")), "{err}");
+
+    // The old machine holds the secrets in every read, and then the handover takes effect.
+    w.book.lock().unwrap().lose = false;
+    w.book.lock().unwrap().stall = true;
+    let err = w.create(&mut desk, &["--replace", &new]).await;
+    let err = format!("{:#}", err.err().unwrap());
+    let (space, record) = w.book.lock().unwrap().late.take().unwrap();
+    let third = store::hosts(w.files.path()).unwrap()[&record.1].clone();
+    assert!(err.contains(&format!("--replace {third}")), "{err}");
+    assert!(!err.contains("machine start"), "{err}");
+    let approval = (approval.0, record.1.clone());
+    assert!(w.book.lock().unwrap().approvals.contains(&approval));
+    w.book.lock().unwrap().stall = false;
+    w.book.lock().unwrap().holders.insert(space, record);
+    w.create(&mut desk, &["--replace", &third]).await.unwrap();
 }
 
 #[tokio::test]
