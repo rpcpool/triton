@@ -220,6 +220,15 @@ async fn a_ticket_writes_no_approval_and_no_record() {
         h.ticket("PUT", &p_group, first.as_bytes()).await.status,
         400
     );
+    // Record 0 has no other field, not even a null one.
+    for field in ["new_keys", "signatures"] {
+        let mut first = serde_json::json!({"change": 0, "keys": keys(&[&a])});
+        first[field] = serde_json::Value::Null;
+        let refused = h
+            .ticket("PUT", &p_group, first.to_string().as_bytes())
+            .await;
+        assert_eq!(refused.status, 400, "{field}");
+    }
     assert_eq!(h.change_keys(&group, 1, (&[&a], &[&b]), &[&b]).await, 422);
     assert_eq!(h.stored(), before);
 

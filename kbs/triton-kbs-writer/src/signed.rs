@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use triton_approval::{GroupId, Handover, KeySet, Signed, Space, Statement};
@@ -78,8 +78,17 @@ struct Move {
 struct KeyChange {
     change: u32,
     keys: Vec<String>,
+    #[serde(default, deserialize_with = "not_null")]
     new_keys: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "not_null")]
     signatures: Option<Vec<Signed>>,
+}
+
+/// A field that may be absent and is never null.
+fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    field: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(field).map(Some)
 }
 
 fn bad(why: &str) -> Refused {
