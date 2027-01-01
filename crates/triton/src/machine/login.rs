@@ -111,11 +111,16 @@ fn forget(file: &Path, id: &str) -> anyhow::Result<()> {
 }
 
 pub async fn start(client: &Client, id: &str) -> anyhow::Result<Machine> {
-    // A failed lookup keeps the old pin.
-    let before = client.get(id).await.ok();
+    // The lookup finds the one region of the ID. The start and the pin stay in that region.
+    let before = client.get(id).await?;
+    let client = match &before.region {
+        Some(region) => &client.clone().with_region(Some(region.clone())),
+        None => client,
+    };
     let after = client.start(id).await?;
     if after.status == "pending"
-        && before.is_some_and(|m| m.status == "stopped" && m.owner == after.owner)
+        && before.status == "stopped"
+        && before.owner == after.owner
         && let Err(e) = store::root()
             .and_then(|root| hosts(&root, client.endpoint(), &after))
             .and_then(|file| forget(&file, id))
@@ -238,13 +243,14 @@ async fn proxy(client: &Client, id: &str, region: Option<&str>) -> anyhow::Resul
                 let why = match status.as_u16() {
                     401 | 403 => "check the account token",
                     404 => "machine or SSH endpoint not found",
-                    409 => {
-                        "machine is not running, or its ID exists in two regions and needs --region"
-                    }
+                    409 => "machine is not running, or its ID needs --region",
                     429 => "SSH session limit reached",
                     502 => "guest SSH service unavailable",
+                    503 => "a region is unavailable, try again later",
                     _ => "upgrade refused",
                 };
+                let said = response.body().as_deref().and_then(api::error_text);
+                let why = said.as_deref().unwrap_or(why);
                 anyhow::anyhow!("SSH connection failed ({status}): {why}")
             }
             e => anyhow::Error::new(e).context("open the SSH connection"),
@@ -328,8 +334,52 @@ async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
 
 #[cfg(test)]
 mod tests {
-    use super::host_keys;
+    use super::*;
     use std::fs;
+
+    #[tokio::test]
+    async fn a_start_stays_in_the_region_that_the_lookup_found() {
+        use axum::extract::RawQuery;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use std::sync::{Arc, Mutex};
+
+        const ID: &str = "0123456789abcdef";
+        let machine = || {
+            axum::Json(serde_json::json!({
+                "id": ID, "region": "abc", "status": "running",
+                "spec": {"image": "a", "vcpus": 1, "memory_mb": 512},
+            }))
+        };
+        for down in [false, true] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let starts = seen.clone();
+            let look = move || async move {
+                match down {
+                    true => Err(StatusCode::SERVICE_UNAVAILABLE),
+                    false => Ok(machine()),
+                }
+            };
+            let start = move |RawQuery(query): RawQuery| async move {
+                starts.lock().unwrap().push(query);
+                machine()
+            };
+            let app = axum::Router::new()
+                .route(&format!("/v1/machines/{ID}"), get(look))
+                .route(&format!("/v1/machines/{ID}/start"), post(start));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let token = crate::machine::config::Token::new("tok-1").unwrap();
+            let client = Client::new(&base, token).unwrap();
+            assert_eq!(super::start(&client, ID).await.is_err(), down);
+            let wanted = match down {
+                true => vec![],
+                false => vec![Some("region=abc".to_owned())],
+            };
+            assert_eq!(*seen.lock().unwrap(), wanted);
+        }
+    }
 
     #[test]
     fn invalid_or_unsupported_pins_require_a_deliberate_reset() {

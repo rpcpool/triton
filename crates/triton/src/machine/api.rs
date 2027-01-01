@@ -492,23 +492,29 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Formats an error answer. The API sends `{"error": "..."}`.
-/// Other bodies, such as gateway deny pages, show the status and a short text snippet.
-fn api_error(status: StatusCode, body: &[u8]) -> String {
+/// The text of an `{"error": "..."}` answer. It names the flag where the API names its query.
+pub(super) fn error_text(body: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct E {
         error: String,
     }
-    let own = serde_json::from_slice::<E>(body);
+    let said = serde_json::from_slice::<E>(body).ok()?.error;
+    Some(said.replace("?region=", "--region"))
+}
+
+/// Formats an error answer. The API sends `{"error": "..."}`.
+/// Other bodies, such as gateway deny pages, show the status and a short text snippet.
+fn api_error(status: StatusCode, body: &[u8]) -> String {
+    let own = error_text(body);
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return match own {
-            Ok(e) => format!("{status}: the API refused the token: {}. {CHECK}", e.error),
-            Err(_) => format!("{status}: the API refused the token. {CHECK}"),
+            Some(e) => format!("{status}: the API refused the token: {e}. {CHECK}"),
+            None => format!("{status}: the API refused the token. {CHECK}"),
         };
     }
     match own {
-        Ok(e) => format!("{status}: {}", e.error),
-        Err(_) => match snippet(body) {
+        Some(e) => format!("{status}: {e}"),
+        None => match snippet(body) {
             s if s.is_empty() => status.to_string(),
             s => format!("{status}: {s}"),
         },
