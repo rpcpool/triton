@@ -32,10 +32,24 @@ fn ts(t: Option<DateTime<Utc>>) -> String {
     )
 }
 
+/// Strips any embedded `user:pass@` userinfo from a server URL before storing or serving it.
+pub fn redact_server_url(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return raw.to_owned();
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        return url.into();
+    }
+    raw.to_owned()
+}
+
 impl Status {
     /// The summary `triton shreds status` prints.
     pub fn render(&self) -> String {
         let mut out = String::new();
+        let server = redact_server_url(&self.server);
         let _ = writeln!(
             out,
             "shreds: up (subscriber={} ip={} port={} iface={} xdp={} server={} since={})",
@@ -44,7 +58,7 @@ impl Status {
             self.port,
             self.iface,
             self.xdp_mode,
-            self.server,
+            server,
             ts(self.since)
         );
         let health = match (self.healthy, self.last_packet_at) {
@@ -125,6 +139,35 @@ mod tests {
         assert!(
             s.render()
                 .contains("verified: no (nonce did not arrive within 5s)")
+        );
+    }
+
+    #[test]
+    fn redacts_userinfo_from_server_url() {
+        assert_eq!(
+            redact_server_url("https://alice:s3cret@aegis.example:8443/api"),
+            "https://aegis.example:8443/api"
+        );
+        assert_eq!(
+            redact_server_url("https://alice@aegis.example/"),
+            "https://aegis.example/"
+        );
+        assert_eq!(
+            redact_server_url("https://aegis.example:8443"),
+            "https://aegis.example:8443"
+        );
+        let s = Status {
+            server: "https://alice:s3cret@aegis.example:8443/".into(),
+            ..base()
+        };
+        let rendered = s.render();
+        assert!(
+            !rendered.contains("alice") && !rendered.contains("s3cret"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("server=https://aegis.example:8443/"),
+            "{rendered}"
         );
     }
 }

@@ -65,9 +65,38 @@ impl Reference {
             Some(_) => ("docker.io".to_owned(), name.to_owned()),
             None => ("docker.io".to_owned(), format!("library/{name}")),
         };
-        let valid = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"._-/".contains(&c);
-        if repository.is_empty() || !repository.bytes().all(valid) {
+        let host = reqwest::Url::parse(&format!("https://{registry}"))
+            .with_context(|| format!("registry host {registry:?} is not valid"))?;
+        ensure!(
+            host.has_host()
+                && host.username().is_empty()
+                && host.password().is_none()
+                && host.path() == "/"
+                && host.query().is_none()
+                && host.fragment().is_none(),
+            "registry host {registry:?} is not valid"
+        );
+        let valid_segment = |part: &str| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+                && part.as_bytes()[0].is_ascii_alphanumeric()
+                && part.as_bytes()[part.len() - 1].is_ascii_alphanumeric()
+        };
+        if repository.is_empty() || !repository.split('/').all(valid_segment) {
             bail!("image repository {repository:?} is not a valid name");
+        }
+        if let Some(tag) = &tag {
+            let b = tag.as_bytes();
+            ensure!(
+                (1..=128).contains(&b.len())
+                    && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
+                    && b.iter()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c))
+                    && !tag.contains(".."),
+                "image tag {tag:?} is not a valid OCI tag"
+            );
         }
         Ok(Self {
             registry,
@@ -533,7 +562,8 @@ impl Resolver {
             bail!("{}: unsupported registry auth {challenge:?}", r.registry);
         }
         let (realm, query) = token_request(r, &params, scope)?;
-        let mut req = self.http.get(&realm).query(&query);
+        let realm_url = validate_realm(r, &realm)?;
+        let mut req = self.http.get(realm_url).query(&query);
         if let Some(b) = &basic {
             req = req.header(AUTHORIZATION, format!("Basic {b}"));
         }
@@ -549,6 +579,29 @@ impl Resolver {
             false => "docker login",
         }
     }
+}
+
+/// Validates the `realm` URL from a Bearer auth challenge. Non-local registries require HTTPS,
+/// and embedded URL credentials are always refused.
+fn validate_realm(r: &Reference, realm: &str) -> anyhow::Result<reqwest::Url> {
+    let url = reqwest::Url::parse(realm)
+        .with_context(|| format!("{}: invalid bearer realm URL {realm:?}", r.registry))?;
+    let scheme_ok = match url.scheme() {
+        "https" => true,
+        "http" => is_local(r.api_host()),
+        _ => false,
+    };
+    ensure!(
+        scheme_ok && url.has_host(),
+        "{}: bearer realm {realm:?} must use https://",
+        r.registry
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "{}: bearer realm must not contain embedded credentials",
+        r.registry
+    );
+    Ok(url)
 }
 
 /// The `WWW-Authenticate` value of a 401 answer.
@@ -709,7 +762,11 @@ fn creds_exact(cfg: &DockerConfigIndex, text: &str, host: &str) -> anyhow::Resul
     let helper_key = keys.iter().find(|k| cfg.cred_helpers.contains_key(*k));
     if let Some(k) = helper_key {
         let helper = &cfg.cred_helpers[k];
-        if !helper.is_empty() && !valid_helper_name(helper) {
+        if helper.is_empty() {
+            // An explicit empty helper opts this host out without falling back to credsStore.
+            return Ok(None);
+        }
+        if !valid_helper_name(helper) {
             bail!("docker credential helper name {helper:?} is not valid");
         }
     }
@@ -723,7 +780,20 @@ fn creds_exact(cfg: &DockerConfigIndex, text: &str, host: &str) -> anyhow::Resul
     else {
         return Ok(None);
     };
-    match docker_credential::get_credential_from_reader(text.as_bytes(), server) {
+    // Strip an empty `credsStore` so `docker_credential` never tries to exec `docker-credential-`.
+    let sanitized;
+    let reader_bytes = if cfg.creds_store.as_deref() == Some("") {
+        let mut val: serde_json::Value = serde_json::from_str(text)
+            .map_err(|_| anyhow::anyhow!("Docker config is not valid JSON"))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("credsStore");
+        }
+        sanitized = serde_json::to_vec(&val)?;
+        sanitized.as_slice()
+    } else {
+        text.as_bytes()
+    };
+    match docker_credential::get_credential_from_reader(reader_bytes, server) {
         Ok(DockerCredential::UsernamePassword(username, secret)) => {
             Ok(Some(Creds { username, secret }))
         }
@@ -770,7 +840,24 @@ mod tests {
             r.pinned(&r.digest.unwrap()),
             format!("192.0.2.50:5000/acct/app@{D}")
         );
-        for bad in ["", "a b", "Upper/x", "x@sha256:12", "x@md5:00"] {
+        for bad in [
+            "",
+            "a b",
+            "Upper/x",
+            "x@sha256:12",
+            "x@md5:00",
+            "registry.ontriton.io/acct/../other/app:latest",
+            "registry.ontriton.io/acct/./app:latest",
+            "registry.ontriton.io/acct//app:latest",
+            "registry.ontriton.io/acct/app:v1?foo=bar",
+            "registry.ontriton.io/acct/app:v1#frag",
+            "registry.ontriton.io/acct/app:..",
+            "registry.ontriton.io/acct/app:a..b",
+            "registry.ontriton.io/acct/app:",
+            "user:pass@registry.ontriton.io/acct/app:v1",
+            "evil.com?x=1/acct/app:v1",
+            "evil.com#x/acct/app:v1",
+        ] {
             assert!(Reference::parse(bad).is_err(), "{bad}");
         }
     }
@@ -785,12 +872,49 @@ mod tests {
             }),
         );
         let addr = crate::test_support::serve_host(app).await;
-        let r = Reference::parse("registry.ontriton.io/acct/app:1").unwrap();
-        // The realm is on another host than the registry, as public registries have it.
+        // A local registry may use a plain-HTTP token realm on another local port.
+        let r = Reference::parse("localhost:5000/acct/app:1").unwrap();
         let challenge = format!(r#"Bearer realm="http://{addr}/token",service="reg""#);
         let (resolver, docker) = (resolver(None), up());
         let auth = resolver.authorize(&r, &challenge, docker.as_ref(), None);
         assert_eq!(auth.await.unwrap(), "Bearer Basic dTpw");
+    }
+
+    #[tokio::test]
+    async fn non_local_registry_refuses_http_and_userinfo_bearer_realms() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = axum::Router::new().route(
+            "/token",
+            get(move || {
+                let h = h.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({"token": "leaked"}))
+                }
+            }),
+        );
+        let addr = crate::test_support::serve_host(app).await;
+        let r = Reference::parse("ghcr.io/acct/app:1").unwrap();
+        let (res, docker) = (resolver(None), up());
+        for realm in [
+            format!("http://{addr}/token"),
+            format!("ftp://{addr}/token"),
+            "https://user:pass@auth.example/token".to_owned(),
+            "https://user@auth.example/token".to_owned(),
+            "not-a-url".to_owned(),
+        ] {
+            let challenge = format!(r#"Bearer realm="{realm}",service="reg""#);
+            assert!(
+                res.authorize(&r, &challenge, docker.as_ref(), None)
+                    .await
+                    .is_err(),
+                "{realm}"
+            );
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     fn api(host: &str) -> ApiCredential {
@@ -1266,11 +1390,12 @@ mod tests {
             "localhostx:5000",
             "128.0.0.1",
             "127.1",
-            "127.0.0.256",
-            "localhost:5000x",
-            "[::1]x",
         ] {
             assert_eq!(scheme(host), "https", "{host}");
+        }
+        for bad_host in ["127.0.0.256", "localhost:5000x", "[::1]x"] {
+            assert!(!is_local(bad_host), "{bad_host}");
+            assert!(Reference::parse(&format!("{bad_host}/acct/app:v1")).is_err());
         }
     }
 
@@ -1307,5 +1432,35 @@ mod tests {
             assert_eq!(creds_from_json(&cfg, host).unwrap(), None, "{host}");
         }
         assert_eq!(creds_from_json(&cfg, "localhost").unwrap(), up());
+    }
+
+    #[test]
+    fn empty_cred_helper_opts_out_and_empty_creds_store_is_ignored() {
+        // Explicit empty credHelpers entry opts out without calling credsStore.
+        let opt_out = serde_json::json!({
+            "credHelpers": { "other.example": "" },
+            "credsStore": "nonexistent-helper-should-not-run",
+            "auths": { "other.example": { "auth": STANDARD.encode("u:p") } }
+        })
+        .to_string();
+        assert_eq!(creds_from_json(&opt_out, "other.example").unwrap(), None);
+
+        // Empty credsStore is stripped so `docker-credential-` is never executed, while auths work.
+        let empty_store = serde_json::json!({
+            "credsStore": "",
+            "auths": {
+                "other.example": { "auth": STANDARD.encode("u:p") },
+                "empty.example": {}
+            }
+        })
+        .to_string();
+        assert_eq!(
+            creds_from_json(&empty_store, "other.example").unwrap(),
+            up()
+        );
+        assert_eq!(
+            creds_from_json(&empty_store, "empty.example").unwrap(),
+            None
+        );
     }
 }

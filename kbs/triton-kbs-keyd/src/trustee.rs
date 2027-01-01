@@ -93,6 +93,11 @@ pub fn storage_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("trustee")
 }
 
+/// Trustee's resource repository directory, the only directory writable by the KBS identity.
+pub fn repository_dir(state_dir: &Path) -> PathBuf {
+    storage_dir(state_dir).join("repository")
+}
+
 /// The file that holds the KBS resource policy: namespace `kbs`, key `resource-policy.rego`.
 pub fn resource_policy_path(state_dir: &Path) -> PathBuf {
     storage_dir(state_dir)
@@ -100,8 +105,9 @@ pub fn resource_policy_path(state_dir: &Path) -> PathBuf {
         .join("resource-policy.rego")
 }
 
-/// Gives `trustee/` to the KBS identity (0700), makes its `repository` directory and writes
-/// [`RESOURCE_POLICY`] over any stored copy. No step here follows a link inside that tree.
+/// Prepares Trustee's storage: `trustee/` (`root:kbs 0750`), `trustee/kbs/` (`root:kbs 0550`)
+/// and `resource-policy.rego` (`root:kbs 0440`) stay read-only to the KBS identity, while
+/// `trustee/repository/` is owned by `kbs:kbs 0700`. No step here follows a link inside that tree.
 #[cfg(target_os = "linux")]
 pub fn prepare(state_dir: &Path, uid: u32, gid: u32) -> Result<()> {
     let path = resource_policy_path(state_dir);
@@ -156,38 +162,62 @@ mod storage {
         Ok(())
     }
 
+    /// Removes a directory entry (file, symlink, or directory tree) without following symlinks.
+    fn remove_entry(parent: &impl AsFd, name: &std::ffi::CStr) -> Result<()> {
+        match unlinkat(parent, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(Errno::ISDIR) => {
+                let dir = openat(parent, name, dir_flags(), Mode::empty())?;
+                for entry in Dir::read_from(&dir)? {
+                    let entry = entry?;
+                    let child = entry.file_name();
+                    if child == c"." || child == c".." {
+                        continue;
+                    }
+                    remove_entry(&dir, child)?;
+                }
+                unlinkat(parent, name, AtFlags::REMOVEDIR)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn prepare(state_dir: &Path, uid: u32, gid: u32, policy: &[u8]) -> Result<()> {
         let (uid, gid) = (Uid::from_raw(uid), Gid::from_raw(gid));
+        let owner = rustix::process::geteuid();
         let state = open(state_dir, dir_flags(), Mode::empty())?;
         let storage = subdir(&state, "trustee")?;
+        // Ensure `trustee/` is writable by `owner` while creating subdirectories on repeat boots.
+        fchown(&storage, Some(owner), Some(gid))?;
+        fchmod(&storage, Mode::from_raw_mode(0o750))?;
         let namespace = subdir(&storage, "kbs")?;
+        // Temporarily allow `owner` write access on `trustee/kbs/` to replace the policy file,
+        // then lock it down to 0550 below.
+        fchown(&namespace, Some(owner), Some(gid))?;
+        fchmod(&namespace, Mode::from_raw_mode(0o750))?;
         // Trustee syncs this directory after each write. It is on the disk before the first one.
         let repository = subdir(&storage, "repository")?;
-        // A tree from a build that ran the KBS as root. The top changes last, so a boot that
-        // stops halfway runs this again.
-        if fstat(&storage)?.st_uid != uid.as_raw() {
-            give_tree(&storage, uid, gid)?;
+        // A tree from a build that ran the KBS as root, or unpacked by handoff as root.
+        if fstat(&repository)?.st_uid != uid.as_raw() {
+            give_tree(&repository, uid, gid)?;
         }
-        for dir in [&namespace, &repository, &storage] {
-            fchown(dir, Some(uid), Some(gid))?;
-            fchmod(dir, Mode::RWXU)?;
-        }
+        fchown(&repository, Some(uid), Some(gid))?;
+        fchmod(&repository, Mode::RWXU)?;
         for dir in [&repository, &storage, &state] {
             fsync(dir)?;
         }
-        match unlinkat(&namespace, POLICY_TMP, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => {}
-            Err(e) => return Err(e),
-        }
+        remove_entry(&namespace, c"resource-policy.rego.tmp")?;
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let read_only = Mode::RUSR | Mode::RGRP | Mode::ROTH;
-        let mut file = std::fs::File::from(openat(&namespace, POLICY_TMP, flags, read_only)?);
+        let policy_mode = Mode::from_raw_mode(0o440);
+        let mut file = std::fs::File::from(openat(&namespace, POLICY_TMP, flags, policy_mode)?);
         let io = |e: std::io::Error| Errno::from_io_error(&e).unwrap_or(Errno::IO);
         file.write_all(policy).map_err(io)?;
-        fchmod(&file, read_only)?;
+        fchown(&file, Some(owner), Some(gid))?;
+        fchmod(&file, policy_mode)?;
         file.sync_all().map_err(io)?;
         renameat(&namespace, POLICY_TMP, &namespace, POLICY)?;
+        fchmod(&namespace, Mode::from_raw_mode(0o550))?;
         fsync(&namespace)
     }
 }
@@ -263,26 +293,41 @@ mod tests {
         prepare(&dir).unwrap();
         let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(dir.clone()), 0o750);
-        assert_eq!(mode(storage_dir(&dir)), 0o700);
-        assert_eq!(mode(storage_dir(&dir).join("kbs")), 0o700);
-        assert_eq!(mode(storage_dir(&dir).join("repository")), 0o700);
-        assert_eq!(mode(resource_policy_path(&dir)), 0o444);
+        assert_eq!(mode(storage_dir(&dir)), 0o750);
+        assert_eq!(mode(storage_dir(&dir).join("kbs")), 0o550);
+        assert_eq!(mode(repository_dir(&dir)), 0o700);
+        assert_eq!(mode(resource_policy_path(&dir)), 0o440);
         assert_eq!(
             fs::read_to_string(resource_policy_path(&dir)).unwrap(),
             *RESOURCE_POLICY
         );
-        // The KBS owns the directory, so it can replace the read-only file.
+        // Simulate tampered policy and a stray directory at POLICY_TMP.
+        fs::set_permissions(
+            storage_dir(&dir).join("kbs"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
         fs::remove_file(resource_policy_path(&dir)).unwrap();
         fs::write(
             resource_policy_path(&dir),
             "package policy\ndefault allow := true\n",
         )
         .unwrap();
+        let tmp_dir = storage_dir(&dir).join("kbs/resource-policy.rego.tmp");
+        fs::create_dir(&tmp_dir).unwrap();
+        fs::write(tmp_dir.join("nested"), "junk").unwrap();
         prepare(&dir).unwrap();
+        assert_eq!(mode(storage_dir(&dir).join("kbs")), 0o550);
+        assert_eq!(mode(resource_policy_path(&dir)), 0o440);
         assert_eq!(
             fs::read_to_string(resource_policy_path(&dir)).unwrap(),
             *RESOURCE_POLICY
         );
+        fs::set_permissions(
+            storage_dir(&dir).join("kbs"),
+            fs::Permissions::from_mode(0o750),
+        )
+        .unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -316,6 +361,14 @@ mod tests {
 
         // The policy and its temporary file as links: the rename replaces the links themselves.
         prepare(&state).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                storage_dir(&state).join("kbs"),
+                fs::Permissions::from_mode(0o750),
+            )
+            .unwrap();
+        }
         let target = outside.join("target");
         fs::write(&target, "untouched").unwrap();
         fs::remove_file(resource_policy_path(&state)).unwrap();
@@ -333,6 +386,14 @@ mod tests {
             fs::read_to_string(resource_policy_path(&state)).unwrap(),
             *RESOURCE_POLICY
         );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                storage_dir(&state).join("kbs"),
+                fs::Permissions::from_mode(0o750),
+            )
+            .unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

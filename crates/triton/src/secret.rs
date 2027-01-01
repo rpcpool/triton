@@ -12,6 +12,7 @@ use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::kbs::verify::{self, TrustArgs};
 use crate::kbs::write::{self, Kind, MAX_VALUE, Writer};
@@ -126,6 +127,23 @@ impl Session {
     }
 }
 
+/// Zeroizes `Session.ticket` when `triton secret` finishes or errors out.
+struct ZeroizeSession(Session);
+
+impl std::ops::Deref for ZeroizeSession {
+    type Target = Session;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizeSession {
+    fn drop(&mut self) {
+        self.0.ticket.zeroize();
+    }
+}
+
 pub async fn run(args: Args) -> anyhow::Result<()> {
     let json = args.opts.json;
     match args.command {
@@ -137,7 +155,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             }
             let root = names_root()?;
             let client = machine::client(&args.opts)?;
-            let s = Session::open(&client, &a.trust).await?;
+            let s = ZeroizeSession(Session::open(&client, &a.trust).await?);
             ensure!(
                 a.account.as_ref().is_none_or(|id| id == &s.owner),
                 "the authenticated account differs from the expected account"
@@ -156,7 +174,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         Command::Ls(a) => {
             let root = names_root()?;
             let client = machine::client(&args.opts)?;
-            let s = Session::open(&client, &a.trust).await?;
+            let s = ZeroizeSession(Session::open(&client, &a.trust).await?);
             let (names, missing) = ls(&s, &root).await?;
             if json {
                 print_json(&json!({
@@ -178,7 +196,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             check_name(&a.name)?;
             let root = names_root()?;
             let client = machine::client(&args.opts)?;
-            let s = Session::open(&client, &a.trust).await?;
+            let s = ZeroizeSession(Session::open(&client, &a.trust).await?);
             rm(&s, &root, &a.name).await?;
             if json {
                 print_json(&json!({ "name": a.name, "deleted": true }))?;
@@ -199,8 +217,8 @@ fn check_name(name: &str) -> anyhow::Result<()> {
 }
 
 /// Reads a value of 1 byte to 256 KiB from `file` or stdin.
-fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
-    let mut value = Vec::new();
+fn read_value(file: Option<&Path>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let mut value = Zeroizing::new(Vec::new());
     let limit = MAX_VALUE as u64 + 1;
     match file {
         Some(p) => {
@@ -249,8 +267,9 @@ pub async fn put(
     s: &Session,
     root: &Path,
     name: &str,
-    value: Vec<u8>,
+    value: impl Into<Zeroizing<Vec<u8>>>,
 ) -> anyhow::Result<BTreeSet<String>> {
+    let value = value.into();
     // The lock covers the write and the record of its name, so runs record in the KBS order.
     let _lock = lock(root).await?;
     let stored = s.writer.put(&s.ticket, &s.owner, Kind::Secret, name, value);
@@ -354,8 +373,37 @@ async fn lock(root: &Path) -> anyhow::Result<std::fs::File> {
     let path = root.join(LOCK);
     machine::store::create_private_dir(root)?;
     tokio::task::spawn_blocking(move || {
-        let file =
-            std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            ensure!(
+                meta.file_type().is_file(),
+                "{} is not a regular file",
+                path.display()
+            );
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let lmeta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("stat {}", path.display()))?;
+            let fmeta = file
+                .metadata()
+                .with_context(|| format!("fstat {}", path.display()))?;
+            ensure!(
+                lmeta.file_type().is_file()
+                    && fmeta.file_type().is_file()
+                    && lmeta.dev() == fmeta.dev()
+                    && lmeta.ino() == fmeta.ino(),
+                "{} is not a regular file",
+                path.display()
+            );
+        }
         file.lock()
             .with_context(|| format!("lock {}", path.display()))?;
         Ok(file)
@@ -386,6 +434,7 @@ fn names_root() -> anyhow::Result<PathBuf> {
 }
 
 const LOCK: &str = "secrets.lock";
+const MAX_NAMES_FILE: usize = 1024 * 1024;
 
 /// The secret names of one account at one KBS URL under one KBS identity, at
 /// `<root>/<genesis>/secrets/<owner>/<sha256 of the URL>.json`. It holds names only, never values.
@@ -414,9 +463,40 @@ impl Names {
     /// The names for the session's URL and account under `genesis`. Empty when none are stored.
     fn load(root: &Path, genesis: &str, s: &Session) -> anyhow::Result<Self> {
         let path = Self::path(root, genesis, &s.url, &s.owner)?;
-        let names: Self = match std::fs::read(&path) {
-            Ok(b) => {
-                serde_json::from_slice(&b).with_context(|| format!("parse {}", path.display()))?
+        let names: Self = match std::fs::symlink_metadata(&path) {
+            Ok(lmeta) => {
+                ensure!(
+                    lmeta.file_type().is_file(),
+                    "{} is not a regular file",
+                    path.display()
+                );
+                let file = std::fs::File::open(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let fmeta = file
+                        .metadata()
+                        .with_context(|| format!("read {}", path.display()))?;
+                    ensure!(
+                        fmeta.file_type().is_file()
+                            && lmeta.dev() == fmeta.dev()
+                            && lmeta.ino() == fmeta.ino(),
+                        "{} is not a regular file",
+                        path.display()
+                    );
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_NAMES_FILE as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("read {}", path.display()))?;
+                ensure!(
+                    bytes.len() <= MAX_NAMES_FILE,
+                    "{} is larger than {MAX_NAMES_FILE} bytes",
+                    path.display()
+                );
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse {}", path.display()))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
                 url: s.url.clone(),
@@ -454,7 +534,11 @@ impl Names {
         let mut found = Vec::new();
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", root.display()))?;
-            if !entry.path().is_dir() {
+            if !entry
+                .file_type()
+                .with_context(|| format!("read {}", root.display()))?
+                .is_dir()
+            {
                 continue;
             }
             if let Some(genesis) = entry.file_name().to_str()
@@ -882,5 +966,46 @@ mod tests {
         assert!(check_name("DB").is_err());
         assert!(Names::path(dir.path(), "../x", URL, OWNER).is_err());
         assert!(Names::path(dir.path(), G1, URL, "../x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_identities_and_load_reject_symlinks_and_oversize_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(LOCK)).unwrap();
+        assert!(lock(dir.path()).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+        // Fresh lock file is created with mode 0600.
+        std::fs::remove_file(dir.path().join(LOCK)).unwrap();
+        let _guard = lock(dir.path()).await.unwrap();
+        let mode = std::fs::symlink_metadata(dir.path().join(LOCK))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Symlinked identity directory is ignored by Names::identities().
+        let real = dir.path().join("real-dir");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("cc")).unwrap();
+        assert!(Names::identities(dir.path()).unwrap().is_empty());
+
+        // Oversize and symlinked names files are rejected by Names::load().
+        let (s, _) = session(G1).await;
+        let path = Names::path(dir.path(), G1, &s.url, &s.owner).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![b' '; MAX_NAMES_FILE + 1]).unwrap();
+        let err = Names::load(dir.path(), G1, &s).unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = Names::load(dir.path(), G1, &s).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 }

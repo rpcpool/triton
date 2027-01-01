@@ -94,10 +94,13 @@ fn cpio_entries(raw: &[u8]) -> Result<Vec<Entry<'_>>, String> {
     const HEADER: usize = 110;
     let bad = |at: usize, why: &str| format!("initrd: {why} at byte {at}");
     let mut entries: Vec<Entry<'_>> = Vec::new();
-    let mut at = 0;
+    let mut at: usize = 0;
     loop {
+        let header_end = at
+            .checked_add(HEADER)
+            .ok_or_else(|| bad(at, "offset overflow"))?;
         let header = raw
-            .get(at..at + HEADER)
+            .get(at..header_end)
             .ok_or_else(|| bad(at, "no header"))?;
         if &header[..6] != b"070701" {
             return Err(bad(at, "no newc header"));
@@ -105,27 +108,43 @@ fn cpio_entries(raw: &[u8]) -> Result<Vec<Entry<'_>>, String> {
         let field = |n: usize| {
             std::str::from_utf8(&header[6 + 8 * n..14 + 8 * n])
                 .ok()
+                .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                 .ok_or_else(|| bad(at, "a header field that is not hex"))
         };
         let (mode, links, size, name_len) = (field(1)?, field(4)?, field(6)?, field(11)?);
-        let name_end = at + HEADER + name_len as usize;
+        let name_end = header_end
+            .checked_add(name_len as usize)
+            .ok_or_else(|| bad(at, "name length overflow"))?;
         let name = raw
-            .get(at + HEADER..name_end)
+            .get(header_end..name_end)
             .and_then(|n| n.strip_suffix(b"\0"))
             .and_then(|n| std::str::from_utf8(n).ok())
             .ok_or_else(|| bad(at, "no name"))?;
-        let data_at = name_end.next_multiple_of(4);
+        let data_at = name_end
+            .checked_next_multiple_of(4)
+            .ok_or_else(|| bad(at, "data offset overflow"))?;
+        let data_end = data_at
+            .checked_add(size as usize)
+            .ok_or_else(|| bad(at, "data length overflow"))?;
         let data = raw
-            .get(data_at..data_at + size as usize)
+            .get(data_at..data_end)
             .ok_or_else(|| bad(at, "data past the end"))?;
-        at = (data_at + size as usize).next_multiple_of(4);
+        at = data_end
+            .checked_next_multiple_of(4)
+            .ok_or_else(|| bad(at, "next entry offset overflow"))?;
         if name == "TRAILER!!!" {
+            if size != 0 {
+                return Err(bad(at, "trailer has data"));
+            }
             break;
         }
         // The kernel reads a name up to its first NUL and resolves empty, `.` and `..` parts.
         if name.contains('\0') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(format!("initrd: {name:?} is not a canonical path"));
+        }
+        if matches!(mode & 0o170000, 0o040000 | 0o020000) && size != 0 {
+            return Err(format!("initrd: {name} has non-zero size {size}"));
         }
         if mode & 0o170000 != 0o040000 && links != 1 {
             return Err(bad(at, "a hard link"));
@@ -408,6 +427,33 @@ mod tests {
         let mut magic = good.clone();
         magic[5] = b'2';
         refused(&magic, "no newc header");
+        // Non-zero size on directory, character device, or TRAILER!!! is rejected.
+        refused(
+            &archive(&[
+                entry("sbin", 0o040755, 2, b"junk"),
+                init.clone(),
+                json.clone(),
+            ]),
+            "has non-zero size",
+        );
+        refused(
+            &archive(&[
+                entry("dev/null", 0o020666, 1, b"junk"),
+                init.clone(),
+                json.clone(),
+            ]),
+            "has non-zero size",
+        );
+        let mut trailer_data = [folders(), vec![init.clone(), json.clone()]]
+            .concat()
+            .concat();
+        trailer_data.extend(entry("TRAILER!!!", 0, 1, b"junk"));
+        trailer_data.resize(trailer_data.len().next_multiple_of(512), 0);
+        refused(&trailer_data, "trailer has data");
+        // A leading '+' in a hex field is rejected (from_str_radix alone would accept it).
+        let mut plus_hex = good.clone();
+        plus_hex[6 + 8 * 4] = b'+';
+        refused(&plus_hex, "a header field that is not hex");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

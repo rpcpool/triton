@@ -448,7 +448,16 @@ async fn store(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Triton-Guest "));
-    let jti = if proof.is_some() {
+    let jti = if let Some(proof) = proof {
+        let precheck = !resource.operator
+            && resource.kind == "secret"
+            && crate::guest::Grants::parse_proof(proof)
+                .is_some_and(|(id, _)| app.grants.has_active(id, &resource));
+        if !precheck {
+            let status = StatusCode::UNAUTHORIZED;
+            audit(op, &owner, Some(&resource), 0, "guest", None, status);
+            return status.into_response();
+        }
         "guest".to_owned()
     } else {
         match authorize(&app, &headers, &owner, resource.role()) {

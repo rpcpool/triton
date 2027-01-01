@@ -200,11 +200,15 @@ fn text(v: &Value) -> String {
     }
 }
 
-/// The most table cells of the line diff: 16 MiB. The scheduler chooses the running text.
-const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
+/// The most changed lines passed to the Myers diff. The scheduler chooses the running text, so
+/// skewed inputs (many lines on one side, one on the other) must also be bounded by the sum.
+const MAX_DIFF_LINES: usize = 4096;
+
+/// Hard wall-clock deadline for one Myers diff run.
+const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A line diff: `-` running only, `+` local only. It is the shortest one unless the changed part
-/// needs more than [`MAX_DIFF_CELLS`].
+/// has more than [`MAX_DIFF_LINES`] lines combined.
 pub fn line_diff(running: &str, local: &str) -> String {
     use std::fmt::Write as _;
 
@@ -216,7 +220,7 @@ pub fn line_diff(running: &str, local: &str) -> String {
     let tail = tail.take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
     let mut out = String::new();
-    if (a.len() + 1).saturating_mul(b.len() + 1) > MAX_DIFF_CELLS {
+    if a.len().saturating_add(b.len()) > MAX_DIFF_LINES {
         for l in a {
             let _ = writeln!(out, "-{l}");
         }
@@ -225,7 +229,10 @@ pub fn line_diff(running: &str, local: &str) -> String {
         }
         return out;
     }
-    for change in similar::TextDiff::from_slices(a, b).iter_all_changes() {
+    let diff = similar::TextDiff::configure()
+        .deadline(std::time::Instant::now() + DIFF_DEADLINE)
+        .diff_slices(a, b);
+    for change in diff.iter_all_changes() {
         match change.tag() {
             similar::ChangeTag::Delete => {
                 let _ = writeln!(out, "-{}", change.value());
@@ -512,5 +519,21 @@ mod tests {
         // Texts past the cap with no common line fall back immediately.
         let (a, b) = (lines(5_000, "a"), lines(5_000, "b"));
         assert_eq!(line_diff(&a, &b).lines().count(), 10_000);
+    }
+
+    #[test]
+    fn skewed_diff_hits_fallback_immediately() {
+        let many: String = (0..5_000).map(|i| format!("running-{i}\n")).collect();
+        let one = "local-0\n";
+        let start = std::time::Instant::now();
+        let diff = line_diff(&many, one);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "skewed diff took {elapsed:?}"
+        );
+        assert_eq!(diff.lines().count(), 5_001);
+        assert!(diff.starts_with("-running-0\n"));
+        assert!(diff.ends_with("+local-0\n"));
     }
 }

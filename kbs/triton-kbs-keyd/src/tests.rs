@@ -154,6 +154,67 @@ fn debug_policy_is_refused() {
 }
 
 #[test]
+fn non_zero_host_data_is_refused() {
+    let raw = testing::signed_report(&ReportFields {
+        host_data: [1; 32],
+        ..ReportFields::default()
+    });
+    let err = Identity::from_report(&raw).unwrap_err();
+    assert!(
+        matches!(&err, Error::Seal(m) if m.contains("HOST_DATA")),
+        "{err}"
+    );
+}
+
+#[test]
+fn boot_refuses_below_floor_launch_or_reported_tcb() {
+    let high = tcb_snp(9);
+    let low = tcb_snp(8);
+    // Committed TCB meets the floor, while launch_tcb or reported_tcb is below it.
+    let cases = [
+        (
+            "launch",
+            identity(&ReportFields {
+                committed_tcb: high,
+                reported_tcb: high,
+                launch_tcb: Some(low),
+                ..ReportFields::default()
+            }),
+        ),
+        (
+            "reported",
+            identity(&ReportFields {
+                committed_tcb: high,
+                reported_tcb: low,
+                launch_tcb: Some(high),
+                ..ReportFields::default()
+            }),
+        ),
+    ];
+    for (name, me) in cases {
+        let disk = disk();
+        let psp = FakePsp::new(CHIP, &me);
+        // Genesis refuses below-floor launch/reported TCB before touching the disk.
+        let err = boot::genesis(&disk, &psp, &me, RELEASE, &high, "a").unwrap_err();
+        assert!(
+            matches!(&err, Error::Seal(m) if m.contains(name)),
+            "{name}: {err}"
+        );
+        assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
+
+        // Existing sealed disk also refuses boot when launch/reported TCB is below min_tcb.
+        boot::genesis(&disk, &psp, &me, RELEASE, &low, "a").unwrap();
+        let slots = sealed(&disk).unwrap();
+        let err = boot::boot(&disk, &slots, &psp, &me, &high).unwrap_err();
+        assert!(
+            matches!(&err, Error::Seal(m) if m.contains(name)),
+            "{name}: {err}"
+        );
+        std::fs::remove_dir_all(&disk.dir).unwrap();
+    }
+}
+
+#[test]
 fn firmware_update_reseals_under_the_new_tcb() {
     let old = identity(&ReportFields {
         committed_tcb: tcb_snp(8),
@@ -436,6 +497,7 @@ fn a_slot_below_the_minimum_tcb_falls_back_or_fails() {
     });
     let high = identity(&ReportFields {
         committed_tcb: tcb_snp(9),
+        reported_tcb: tcb_snp(9),
         ..ReportFields::default()
     });
     let psp = FakePsp::new(CHIP, &high);
@@ -1417,7 +1479,7 @@ async fn slow_heads_and_idle_keep_alive_connections_time_out() {
 }
 
 #[tokio::test]
-async fn a_slow_body_gets_408_and_holds_no_trustee_slot() {
+async fn a_slow_body_gets_408_and_bounds_concurrent_body_buffering() {
     let reports = FakeReports::new(ReportFields::default());
     let inst = instance(&reports, &[3; 32]);
     let limits = proxy::Limits {
@@ -1434,11 +1496,16 @@ async fn a_slow_body_gets_408_and_holds_no_trustee_slot() {
     )
     .await
     .unwrap();
-    // The only slot is free while the slow body is still arriving.
-    let fast = send_raw(port, &inst.ca_der, &post("/kbs/v0/auth", "", "{}")).await;
-    assert!(fast.starts_with("HTTP/1.1 200"), "{fast}");
+    // Give the slow request a moment to acquire the single concurrency slot.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // While the slow body is still buffering, the single slot is held and another request gets 503.
+    let overflow = send_raw(port, &inst.ca_der, &post("/kbs/v0/auth", "", "{}")).await;
+    assert!(overflow.starts_with("HTTP/1.1 503"), "{overflow}");
     let late = read_until_closed(&mut slow).await;
     assert!(late.starts_with("HTTP/1.1 408"), "{late}");
+    // Once the slow request times out and releases its permit, a normal request succeeds.
+    let fast = send_raw(port, &inst.ca_der, &post("/kbs/v0/auth", "", "{}")).await;
+    assert!(fast.starts_with("HTTP/1.1 200"), "{fast}");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     server.abort();
 }

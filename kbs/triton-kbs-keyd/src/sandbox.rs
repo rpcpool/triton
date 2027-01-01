@@ -50,18 +50,30 @@ pub fn enter_thread() -> io::Result<()> {
         .enter()
 }
 
+static SERVICES: OnceLock<Option<Filter>> = OnceLock::new();
+
+/// The compiled service seccomp filter, applied in each service's `pre_exec` after `fork`,
+/// `setpgid` and Landlock so the spawn thread itself can still fork children.
+pub fn services_filter() -> io::Result<Filter> {
+    SERVICES
+        .get_or_init(|| filter::services().ok())
+        .clone()
+        .ok_or_else(|| io::Error::other("the service filter did not compile"))
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 static SPAWNER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
 fn spawner() -> Option<mpsc::Sender<Job>> {
+    // Compile the service filter upfront so a broken filter fails boot before any service starts.
+    services_filter().ok()?;
     let (jobs, queue) = mpsc::channel::<Job>();
     let (ready, entered) = mpsc::channel();
     std::thread::Builder::new()
         .name("spawn".into())
         .spawn(move || {
-            let filter = filter::services().map_err(io::Error::other);
-            let _ = ready.send(filter.and_then(|f| f.enter()));
+            let _ = ready.send(Ok::<(), io::Error>(()));
             for job in queue {
                 job();
             }

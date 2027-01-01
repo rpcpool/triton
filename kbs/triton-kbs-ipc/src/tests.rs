@@ -110,7 +110,7 @@ fn responses() -> Vec<Response> {
 }
 
 fn frames() -> Vec<Vec<u8>> {
-    let mut frames: Vec<Vec<u8>> = requests().iter().map(|r| r.encode(7)).collect();
+    let mut frames: Vec<Vec<u8>> = requests().iter().map(|r| r.encode(7).unwrap()).collect();
     frames.extend(responses().iter().map(|r| r.encode(7).unwrap()));
     frames
 }
@@ -119,7 +119,7 @@ fn frames() -> Vec<Vec<u8>> {
 fn every_message_round_trips_with_its_id() {
     for id in [0, 1, 0x0102_0304, u32::MAX] {
         for request in requests() {
-            let frame = request.encode(id);
+            let frame = request.encode(id).unwrap();
             assert!(frame.len() <= MAX_FRAME);
             assert_eq!(Request::decode(&frame), Ok((id, request)));
             assert_eq!(frame_id(&frame), id);
@@ -147,7 +147,8 @@ fn a_field_over_its_bound_never_decodes() {
         field(&mut request).push(0);
         let req = Request::Grant(Box::new(request));
         assert!(!req.fits(), "field {i}");
-        let encoded = req.encode(1);
+        assert!(req.encode(1).is_none(), "field {i}");
+        let encoded = encode_frame(DIR_REQUEST, 1, &req);
         assert!(
             matches!(
                 Request::decode(&encoded),
@@ -162,8 +163,9 @@ fn a_field_over_its_bound_never_decodes() {
         piece: vec![0; MAX_PIECE + 1],
     };
     assert!(!oversized_piece.fits());
+    assert!(oversized_piece.encode(1).is_none());
     assert_eq!(
-        Request::decode(&oversized_piece.encode(1)),
+        Request::decode(&encode_frame(DIR_REQUEST, 1, &oversized_piece)),
         Err(DecodeError::FieldTooLong)
     );
 }
@@ -196,7 +198,7 @@ fn trailing_bytes_fail() {
         assert!(Request::decode(&frame).is_err());
         assert!(Response::decode(&frame).is_err());
     }
-    let mut frame = Request::Documents.encode(1);
+    let mut frame = Request::Documents.encode(1).unwrap();
     frame.push(0);
     assert_eq!(Request::decode(&frame), Err(DecodeError::Trailing));
     let mut frame = Response::Refused(Refusal::Busy).encode(1).unwrap();
@@ -261,7 +263,7 @@ fn oversized_frames_and_fields_fail() {
 #[test]
 fn version_direction_and_invalid_discriminants_fail() {
     for version in 0..=u8::MAX {
-        let mut frame = Request::Documents.encode(0);
+        let mut frame = Request::Documents.encode(0).unwrap();
         frame[0] = version;
         let got = Request::decode(&frame);
         if version == VERSION {
@@ -273,7 +275,7 @@ fn version_direction_and_invalid_discriminants_fail() {
     // A request is never a response and a response is never a request.
     for request in requests() {
         assert_eq!(
-            Response::decode(&request.encode(1)),
+            Response::decode(&request.encode(1).unwrap()),
             Err(DecodeError::Malformed)
         );
     }
@@ -301,6 +303,39 @@ fn version_direction_and_invalid_discriminants_fail() {
             Err(DecodeError::Malformed)
         );
     }
+}
+
+#[test]
+fn non_canonical_overlong_varint_frames_fail() {
+    // Request::Documents is discriminant 2; canonical is [0x02], overlong varint is [0x82, 0x00].
+    assert_eq!(
+        Request::decode(&[VERSION, DIR_REQUEST, 0, 0, 0, 0, 0x02]),
+        Ok((0, Request::Documents))
+    );
+    assert_eq!(
+        Request::decode(&[VERSION, DIR_REQUEST, 0, 0, 0, 0, 0x82, 0x00]),
+        Err(DecodeError::Malformed)
+    );
+    // Response::Documents { genesis: [] } is discriminant 2, length 0 ([0x02, 0x00]).
+    // Overlong varint length [0x02, 0x80, 0x00] must be rejected.
+    assert_eq!(
+        Response::decode(&[VERSION, DIR_RESPONSE, 0, 0, 0, 0, 0x02, 0x00]),
+        Ok((0, Response::Documents { genesis: vec![] }))
+    );
+    assert_eq!(
+        Response::decode(&[VERSION, DIR_RESPONSE, 0, 0, 0, 0, 0x02, 0x80, 0x00]),
+        Err(DecodeError::Malformed)
+    );
+    // Request::ReadPiece with overlong index varint (1 encoded as [0x81, 0x00]).
+    let mut read_piece = Request::ReadPiece {
+        snapshot: [0; SNAPSHOT_LEN],
+        index: 1,
+    }
+    .encode(5)
+    .unwrap();
+    assert_eq!(read_piece.pop(), Some(0x01));
+    read_piece.extend_from_slice(&[0x81, 0x00]);
+    assert_eq!(Request::decode(&read_piece), Err(DecodeError::Malformed));
 }
 
 /// xorshift64*, seeded: the random frames are the same on every run.
@@ -331,7 +366,7 @@ fn random_and_mutated_frames_never_panic_or_violate_bounds() {
         }
         if let Ok((id, req)) = Request::decode(&frame) {
             assert!(req.fits());
-            assert_eq!(Request::decode(&req.encode(id)), Ok((id, req)));
+            assert_eq!(Request::decode(&req.encode(id).unwrap()), Ok((id, req)));
         }
         if let Ok((id, resp)) = Response::decode(&frame) {
             let reencoded = resp.encode(id).unwrap();
@@ -360,7 +395,7 @@ fn random_and_mutated_frames_never_panic_or_violate_bounds() {
         }
         if let Ok((id, req)) = Request::decode(&frame) {
             assert!(req.fits());
-            assert_eq!(Request::decode(&req.encode(id)), Ok((id, req)));
+            assert_eq!(Request::decode(&req.encode(id).unwrap()), Ok((id, req)));
         }
         if let Ok((id, resp)) = Response::decode(&frame) {
             let reencoded = resp.encode(id).unwrap();
@@ -373,8 +408,8 @@ fn random_and_mutated_frames_never_panic_or_violate_bounds() {
 #[test]
 fn the_channel_keeps_frame_boundaries_and_reports_a_closed_peer() {
     let (a, b) = Channel::pair().unwrap();
-    let first = Request::Documents.encode(1);
-    let second = Request::Evidence { nonce: [9; 32] }.encode(2);
+    let first = Request::Documents.encode(1).unwrap();
+    let second = Request::Evidence { nonce: [9; 32] }.encode(2).unwrap();
     a.send(&first).unwrap();
     a.send(&second).unwrap();
     assert_eq!(b.recv().unwrap().unwrap(), first);
@@ -402,7 +437,7 @@ fn a_packet_over_the_bound_is_received_as_oversized() {
     assert_eq!(got.len(), MAX_FRAME + 1);
     assert_eq!(Request::decode(&got), Err(DecodeError::Oversized));
     // The rest of the oversized packet is gone, and the next frame is whole.
-    let next = Request::Documents.encode(3);
+    let next = Request::Documents.encode(3).unwrap();
     raw.send(&next).unwrap();
     assert_eq!(b.recv().unwrap().unwrap(), next);
     // A receive timeout fails the call.

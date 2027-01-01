@@ -126,7 +126,9 @@ impl Dm {
             .open(mapped)
             .map_err(io)?;
         let chunk = vec![0u8; 1 << 20];
-        let mut left = sectors * 512;
+        let mut left = sectors
+            .checked_mul(512)
+            .ok_or_else(|| Error::Disk(format!("sector count {sectors} overflows byte size")))?;
         while left > 0 {
             let n = usize::try_from(left.min(chunk.len() as u64)).unwrap_or(chunk.len());
             file.write_all(&chunk[..n]).map_err(io)?;

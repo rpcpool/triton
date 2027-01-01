@@ -98,7 +98,10 @@ impl Client {
         link.channel
             .set_timeouts(Some(answer), Some(SEND_TIMEOUT))
             .map_err(io)?;
-        link.channel.send(&request.encode(id)).map_err(io)?;
+        let frame = request
+            .encode(id)
+            .ok_or_else(|| Error::Keyd("request over its bound".into()))?;
+        link.channel.send(&frame).map_err(io)?;
         let frame = link
             .channel
             .recv()

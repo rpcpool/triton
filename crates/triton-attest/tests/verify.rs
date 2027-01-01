@@ -370,3 +370,84 @@ fn the_verified_tcb_is_the_lower_of_the_reported_and_the_launch_tcb() {
     });
     assert_eq!(verified(Some(mixed)).tcb, lower(|t| t.snp -= 1));
 }
+
+#[test]
+fn committed_and_current_tcb_must_meet_the_minimum() {
+    let low = Tcb {
+        snp: testing::TCB.snp - 1,
+        ..testing::TCB
+    };
+    let allow = allowlist(&hex::encode([0x11; 48]), "0x30000");
+
+    // Low COMMITTED_TCB fails verify_with_roots and shows up in lowest_tcb().
+    let mut fields = testing::ReportFields {
+        committed_tcb: low,
+        ..Default::default()
+    };
+    let raw = testing::signed_report(&fields);
+    let e = test_expect(&fields, testing::TCB, &allow);
+    let err = verify_with_roots(&raw, testing::VCEK_DER, &e, &testing::roots()).unwrap_err();
+    assert!(
+        matches!(err, Error::TcbTooLow { actual, .. } if actual == low),
+        "{err}"
+    );
+    assert_eq!(Report::from_bytes(&raw).unwrap().lowest_tcb().unwrap(), low);
+
+    // Low CURRENT_TCB alone (with reported, launch, committed all at TCB) also fails.
+    fields = testing::ReportFields::default();
+    let mut raw = testing::signed_report(&fields);
+    raw[0x38..0x40].copy_from_slice(&low.to_raw());
+    testing::resign(&mut raw);
+    let err = verify_with_roots(&raw, testing::VCEK_DER, &e, &testing::roots()).unwrap_err();
+    assert!(
+        matches!(err, Error::TcbTooLow { actual, .. } if actual == low),
+        "{err}"
+    );
+    let parsed = Report::from_bytes(&raw).unwrap();
+    assert_eq!(parsed.current_tcb().unwrap(), low);
+    assert_eq!(parsed.lowest_tcb().unwrap(), low);
+}
+
+#[test]
+fn cpu_product_must_match_vcek_product() {
+    let fields = testing::ReportFields::default();
+    let allow = allowlist(&hex::encode(fields.measurement), "0x30000");
+    let e = test_expect(&fields, testing::TCB, &allow);
+    let roots = testing::roots();
+
+    // A v3 Milan report with a Milan CPUID (family 0x19, model 0x01) passes.
+    let mut ok = testing::signed_report(&fields);
+    ok[0] = 3;
+    ok[0x188..0x18b].copy_from_slice(&[0x19, 0x01, 0x01]);
+    testing::resign(&mut ok);
+    verify_with_roots(&ok, testing::VCEK_DER, &e, &roots).unwrap();
+
+    // A v3 Milan report with a Genoa CPUID or unknown CPU model is rejected.
+    for (fam, model) in [(0x19u8, 0x11u8), (0x19, 0x99), (0x1a, 0x02)] {
+        let mut bad = testing::signed_report(&fields);
+        bad[0] = 3;
+        bad[0x188..0x18b].copy_from_slice(&[fam, model, 0x01]);
+        testing::resign(&mut bad);
+        let err = verify_with_roots(&bad, testing::VCEK_DER, &e, &roots).unwrap_err();
+        assert!(
+            matches!(err, Error::Report(_)),
+            "{fam:#x}/{model:#x}: {err}"
+        );
+    }
+}
+
+#[test]
+fn invalid_key_info_bits_are_rejected() {
+    for (bits, needle) in [
+        (1u32 << 1, "MASK_CHIP_KEY"),
+        (1u32 << 2, "signing key"),
+        (1u32 << 5, "KEY_INFO"),
+        (1u32 << 31, "KEY_INFO"),
+    ] {
+        let mut raw = testing::signed_report(&testing::ReportFields::default());
+        raw[0x48..0x4c].copy_from_slice(&bits.to_le_bytes());
+        testing::resign(&mut raw);
+        let err = Report::from_bytes(&raw).unwrap_err().to_string();
+        assert!(err.contains(needle), "{bits:#x}: {err}");
+    }
+}

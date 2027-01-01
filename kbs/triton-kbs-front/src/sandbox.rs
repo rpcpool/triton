@@ -7,15 +7,32 @@ use triton_kbs_sandbox::filter::{self, Call, Filter};
 
 /// The Landlock rules: no file, no bind, and a TCP connection to Trustee or the writer.
 pub fn rules() -> Rules {
+    rules_for(false)
+}
+
+/// The Landlock rules for the front. In receive mode it connects to no loopback service.
+pub fn rules_for(receive: bool) -> Rules {
     Rules {
-        connect: vec![crate::config::TRUSTEE.port(), crate::config::WRITER.port()],
+        connect: if receive {
+            Vec::new()
+        } else {
+            vec![crate::config::TRUSTEE.port(), crate::config::WRITER.port()]
+        },
         ..Rules::default()
     }
 }
 
 /// Enters [`rules`]. Call it before any other thread starts.
 pub fn fence() -> std::io::Result<()> {
-    rules().build().map_err(std::io::Error::other)?.enter()
+    fence_for(false)
+}
+
+/// Enters [`rules_for`]. Call it before any other thread starts.
+pub fn fence_for(receive: bool) -> std::io::Result<()> {
+    rules_for(receive)
+        .build()
+        .map_err(std::io::Error::other)?
+        .enter()
 }
 
 /// The system calls of the running front: it accepts on the listener it was given, connects to
@@ -29,4 +46,18 @@ pub fn seal() -> std::io::Result<()> {
     Filter::allow(&calls())
         .map_err(std::io::Error::other)?
         .enter_all_threads()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_mode_omits_upstream_connect_ports() {
+        assert_eq!(
+            rules_for(false).connect,
+            vec![crate::config::TRUSTEE.port(), crate::config::WRITER.port()]
+        );
+        assert!(rules_for(true).connect.is_empty());
+    }
 }

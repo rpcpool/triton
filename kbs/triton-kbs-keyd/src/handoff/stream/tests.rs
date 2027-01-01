@@ -263,3 +263,34 @@ fn a_snapshot_follows_no_link() {
     assert!(Snapshot::new(&a.0).is_err());
     assert!(super::room(&a.0).is_err());
 }
+
+/// Truncating `INCOMING` at an exact file boundary after `genesis.json` before `unpack`
+/// must be detected and rejected even though `Unpacker::finish` sees a complete file.
+#[test]
+fn truncation_at_file_boundary_before_unpack_is_rejected() {
+    let (a, b) = (dir(), dir());
+    // 1 byte version + 22 bytes genesis.json header + edge bytes = exactly CHUNK (piece 0).
+    let edge = CHUNK - 1 - 22;
+    put(&a, GENESIS_FILE, &vec![b'g'; edge]);
+    put(
+        &a,
+        "trustee/repository/secret",
+        b"must not be silently dropped",
+    );
+    let mut from = Snapshot::new(&a.0).unwrap();
+    assert_eq!(from.pieces(), 2);
+    let mut to = Inbox::open(&b.0).unwrap();
+    send(&mut from, &mut to);
+    // Truncate INCOMING on disk to piece 0 alone (an exact file boundary after genesis.json).
+    let incoming = OpenOptions::new()
+        .write(true)
+        .open(b.0.join(INCOMING))
+        .unwrap();
+    incoming.set_len(PIECE as u64).unwrap();
+    let err = to.unpack(from.key()).unwrap_err();
+    assert!(
+        err.to_string().contains("changed on disk"),
+        "unexpected error: {err}"
+    );
+    assert!(!b.0.join(GENESIS_FILE).exists());
+}

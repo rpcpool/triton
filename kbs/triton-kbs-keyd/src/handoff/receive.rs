@@ -112,11 +112,22 @@ impl Station {
             .rules
             .check(&granted.report, &granted.vcek, &bound)
             .map_err(deny)?;
-        self.rules.allow(&from, &self.me, document).map_err(deny)?;
+        let dir = self.sealed.dir();
+        let verified_seq = self
+            .rules
+            .allow(&from, &self.me, document, dir)
+            .map_err(deny)?;
         let (data_key, tmk) = self.open(&inbox.digest(), &granted.sealed).map_err(deny)?;
 
-        let dir = self.sealed.dir();
         inbox.unpack(&data_key).map_err(deny)?;
+        // `inbox.unpack` clears `dir` before unpacking the sender's snapshot; ensure the highest
+        // verified trust sequence survives unpacking.
+        let unpacked_seq = super::load_trust_seq(dir).map_err(deny)?;
+        if let Some(seq) = [unpacked_seq, verified_seq].into_iter().flatten().max()
+            && unpacked_seq.is_none_or(|u| seq > u)
+        {
+            super::save_trust_seq(dir, seq).map_err(deny)?;
+        }
         crate::boot::load_genesis(dir, &tmk).map_err(deny)?;
         super::seal_role(
             self.sealed.as_ref(),

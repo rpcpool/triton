@@ -177,7 +177,8 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
         .try_into()
         .map_err(|_| "public key length".to_owned())?;
     let issue = Request::IssueLeaf { public_key };
-    let binding = match ask(&channel, &issue.encode(1))? {
+    let issue_frame = issue.encode(1).ok_or("encode issue")?;
+    let binding = match ask(&channel, &issue_frame)? {
         Response::Leaf { leaf, binding, .. } => {
             let cmw =
                 triton_attest::RaTlsEvidence::from_certificate(&leaf).map_err(|e| e.to_string())?;
@@ -195,7 +196,9 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
     if binding.tls_spki_sha256 != hex::encode(Sha256::digest(spki.as_bytes())) {
         return Err("the binding doc names another leaf key".into());
     }
-    let evidence = Request::Evidence { nonce: [0x5c; 32] }.encode(2);
+    let evidence = Request::Evidence { nonce: [0x5c; 32] }
+        .encode(2)
+        .ok_or("encode evidence")?;
     match ask(&channel, &evidence)? {
         Response::Evidence { report, .. } if !report.is_empty() => {}
         other => return Err(format!("evidence: {other:?}")),
@@ -313,6 +316,19 @@ fn refused_calls() -> Vec<(&'static str, i64, i64)> {
             raw(libc::SYS_clone3, 0, 0, 0),
             -i64::from(libc::ENOSYS),
         ),
+        #[cfg(target_arch = "x86_64")]
+        ("fork", raw(libc::SYS_fork, 0, 0, 0), eperm),
+        #[cfg(target_arch = "x86_64")]
+        ("vfork", raw(libc::SYS_vfork, 0, 0, 0), eperm),
+        (
+            "clone(SIGCHLD)",
+            raw(libc::SYS_clone, libc::SIGCHLD as u64, 0, 0),
+            eperm,
+        ),
+        ("setsid", raw(libc::SYS_setsid, 0, 0, 0), eperm),
+        ("setpgid", raw(libc::SYS_setpgid, 0, 0, 0), eperm),
+        ("memfd_create", raw(libc::SYS_memfd_create, 0, 0, 0), eperm),
+        ("execveat", raw(libc::SYS_execveat, 0, 0, 0), eperm),
     ]
 }
 
@@ -532,6 +548,13 @@ fn child(name: &str, args: &[String]) -> i32 {
         || files.rlim_cur != confine::MAX_FILES
     {
         fail(format!("RLIMIT_NOFILE is {}", files.rlim_cur));
+    }
+    let mut procs = core;
+    // SAFETY: getrlimit writes one rlimit into the live local.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut procs) } != 0
+        || procs.rlim_cur != confine::MAX_PROCS
+    {
+        fail(format!("RLIMIT_NPROC is {}", procs.rlim_cur));
     }
 
     // The key devices and every dm node: no read and no write.

@@ -5,9 +5,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 
 use crate::kbs::{http, verify};
@@ -54,10 +58,29 @@ pub(in crate::kbs) enum Phase {
     Receiving,
 }
 
+/// Validates a handoff snapshot identifier: strictly 32 lowercase hex characters.
+pub(super) fn check_snapshot(snapshot: &str) -> anyhow::Result<()> {
+    ensure!(
+        snapshot.len() == 32
+            && snapshot
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "invalid handoff snapshot identifier"
+    );
+    Ok(())
+}
+
+fn deserialize_snapshot<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let text = String::deserialize(d)?;
+    check_snapshot(&text).map_err(serde::de::Error::custom)?;
+    Ok(text)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::kbs) struct Status {
     pub phase: Phase,
+    #[serde(deserialize_with = "deserialize_snapshot")]
     pub snapshot: String,
     /// The pieces of the snapshot, or the ones that a receiver holds.
     pub pieces: u64,
@@ -153,6 +176,72 @@ pub(super) trait Receives {
     async fn accept(&self, granted: &Granted, document: &Document) -> Answer<()>;
 }
 
+/// Accepts only a leaf certificate verified earlier in this run.
+#[derive(Debug)]
+pub(super) struct PinnedLeaves {
+    leaves: Vec<Vec<u8>>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl PinnedLeaves {
+    pub(super) fn new(leaves: Vec<Vec<u8>>) -> anyhow::Result<Self> {
+        ensure!(!leaves.is_empty(), "no verified sender leaves to pin");
+        Ok(Self {
+            leaves,
+            algorithms: verify::provider().signature_verification_algorithms,
+        })
+    }
+
+    pub(super) fn check(&self, leaf: &[u8]) -> Result<(), rustls::Error> {
+        if self.leaves.iter().any(|l| l == leaf) {
+            Ok(())
+        } else {
+            Err(rustls::Error::General(
+                "the sender handoff listener presented a certificate that this run did not verify"
+                    .into(),
+            ))
+        }
+    }
+}
+
+impl ServerCertVerifier for PinnedLeaves {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.check(end_entity)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOfferedOrEnabled,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
 /// One handoff listener over HTTPS.
 pub(super) struct Listener {
     url: String,
@@ -160,12 +249,23 @@ pub(super) struct Listener {
 }
 
 impl Listener {
+    /// Connects without pinning a leaf, for initial `--receiver` discovery before offer verification.
     pub fn new(at: SocketAddr) -> anyhow::Result<Self> {
         let host = triton_attest::series::receive_name(triton_attest::series::HOST_TEMPLATE)?;
         let url = format!("https://{host}");
         let capture = Arc::new(verify::CaptureLeaves::new());
         Ok(Self {
             client: verify::client(&url, Some(at), capture, STEP_TIMEOUT)?,
+            url: verify::url_at(&url, Some(at))?,
+        })
+    }
+
+    /// Connects to a verified sender listener pinned strictly to the leaves verified by `establish`.
+    pub fn new_pinned(at: SocketAddr, url: &str, leaves: Vec<Vec<u8>>) -> anyhow::Result<Self> {
+        let url = verify::check_url(url)?;
+        let pinned = Arc::new(PinnedLeaves::new(leaves)?);
+        Ok(Self {
+            client: verify::client(&url, Some(at), pinned, STEP_TIMEOUT)?,
             url: verify::url_at(&url, Some(at))?,
         })
     }
@@ -219,6 +319,9 @@ impl Sends for Listener {
     }
 
     async fn data(&self, snapshot: &str, from: u64) -> Answer<Vec<u8>> {
+        if let Err(e) = check_snapshot(snapshot) {
+            return Err(Failure::Unreachable(e));
+        }
         let request = self.get(&format!("data?snapshot={snapshot}&from={from}"));
         send(request, MAX_PIECES * PIECE_LEN).await
     }
@@ -235,6 +338,9 @@ impl Receives for Listener {
     }
 
     async fn take(&self, snapshot: &str, from: u64, pieces: Vec<u8>) -> Answer<()> {
+        if let Err(e) = check_snapshot(snapshot) {
+            return Err(Failure::Unreachable(e));
+        }
         let request = self.post(&format!("data?snapshot={snapshot}&from={from}"));
         send(request.body(pieces), 0).await.map(drop)
     }

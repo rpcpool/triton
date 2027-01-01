@@ -112,7 +112,23 @@ fn canonical_json(input: &str) -> anyhow::Result<String> {
     Ok(canonical)
 }
 
-/// A JSON value with unique object keys at every depth.
+/// Rejects control characters (other than `\n`, `\r`, `\t`) and Unicode Bidi formatting
+/// characters so a hostile API cannot disguise Pod fields during interactive terminal review.
+fn check_display_str(s: &str) -> Result<(), &'static str> {
+    for c in s.chars() {
+        if (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            || matches!(
+                c,
+                '\u{061C}' | '\u{200E}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        {
+            return Err("pod template contains control or bidirectional formatting characters");
+        }
+    }
+    Ok(())
+}
+
+/// A JSON value with unique object keys at every depth and safe display strings.
 struct StrictJson(Value);
 
 impl<'de> Deserialize<'de> for StrictJson {
@@ -151,6 +167,7 @@ impl<'de> Deserialize<'de> for StrictJson {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+                check_display_str(v).map_err(E::custom)?;
                 Ok(v.into())
             }
 
@@ -169,6 +186,7 @@ impl<'de> Deserialize<'de> for StrictJson {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
                 let mut object = Map::new();
                 while let Some(key) = map.next_key::<String>()? {
+                    check_display_str(&key).map_err(de::Error::custom)?;
                     match object.entry(key) {
                         serde_json::map::Entry::Occupied(entry) => {
                             return Err(de::Error::custom(format!(
@@ -719,5 +737,42 @@ pub(crate) mod tests {
     fn ids_are_random_hex() {
         let (a, b) = (new_id().unwrap(), new_id().unwrap());
         assert!(crate::machine::api::valid_id(&a) && a != b);
+    }
+
+    #[test]
+    fn rejects_control_and_bidi_characters_in_template_strings_and_keys() {
+        for bad in [
+            "\u{001b}[31mred\u{001b}[0m",
+            "a\u{0000}b",
+            "a\u{0008}b",
+            "a\u{007f}b",
+            "a\u{009b}b",
+            "a\u{061c}b",
+            "a\u{200e}b",
+            "a\u{200f}b",
+            "a\u{202a}b",
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+        ] {
+            let in_val = served_with(|p| p["metadata"]["annotations"]["note"] = json!(bad));
+            let err = format!("{:#}", Template::new(&in_val).unwrap_err());
+            assert!(
+                err.contains("control or bidirectional"),
+                "value {bad:?}: {err}"
+            );
+
+            let in_key = served_with(|p| p["metadata"]["annotations"][bad] = json!("ok"));
+            let err = format!("{:#}", Template::new(&in_key).unwrap_err());
+            assert!(
+                err.contains("control or bidirectional"),
+                "key {bad:?}: {err}"
+            );
+        }
+        // Normal whitespace escapes (\n, \r, \t) remain allowed.
+        let allowed = served_with(|p| {
+            p["metadata"]["annotations"]["note"] = json!("line1\n\tline2\r\n");
+        });
+        assert!(Template::new(&allowed).is_ok());
     }
 }

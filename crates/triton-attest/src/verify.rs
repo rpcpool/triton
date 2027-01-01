@@ -33,7 +33,7 @@ pub struct Verified {
     pub release: String,
     pub measurement: [u8; 48],
     pub policy: GuestPolicy,
-    /// The lower of REPORTED_TCB and LAUNCH_TCB in each component.
+    /// The lower of REPORTED_TCB, LAUNCH_TCB, COMMITTED_TCB and CURRENT_TCB in each component.
     pub tcb: Tcb,
     /// The report's 64-byte CHIP_ID. On Turin the hwID is its first 8 bytes and the rest are zero.
     pub chip_id: Vec<u8>,
@@ -58,10 +58,22 @@ pub fn verify_with_roots(
     let product = vcek.chain_to(roots)?;
     report.verify_signature(&vcek)?;
     report.check_matches_vcek(&vcek, product)?;
+    if let Some(cpu) = report.cpu()
+        && cpu.product() != Some(product)
+    {
+        return Err(Error::Report(format!(
+            "report CPU family {:#x} model {:#x} does not match {product}",
+            cpu.family, cpu.model
+        )));
+    }
 
-    // 3. The TCB minimum, for the reported TCB and for the TCB that launched the guest.
-    let tcb = report.reported_tcb()?;
-    for actual in [tcb, report.launch_tcb()?] {
+    // 3. The TCB minimum, for REPORTED, LAUNCH, COMMITTED and CURRENT TCB.
+    for actual in [
+        report.reported_tcb()?,
+        report.launch_tcb()?,
+        report.committed_tcb()?,
+        report.current_tcb()?,
+    ] {
         if !actual.meets(&expect.min_tcb) {
             return Err(Error::TcbTooLow {
                 actual,

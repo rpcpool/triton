@@ -168,9 +168,9 @@ impl ApiCredential {
 
     /// The token URL of a bearer challenge. It must be in the registry.
     fn realm(&self, realm: &str) -> anyhow::Result<Url> {
-        let url = Url::parse(realm)
-            .ok()
-            .filter(|u| same_origin(u, &self.origin));
+        let url = Url::parse(realm).ok().filter(|u| {
+            same_origin(u, &self.origin) && u.username().is_empty() && u.password().is_none()
+        });
         url.with_context(|| {
             format!(
                 "{} asks for a token at {realm}, outside the registry: the Triton credential \

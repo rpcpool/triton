@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use p384::ecdsa::VerifyingKey;
 use triton_attest::handoff::{SEAL_INFO, grant_report_data, offer_report_data};
-use triton_attest::trust::{ApprovalKey, Release, check_move};
+use triton_attest::trust::{ApprovalKey, Release, check_move_seq};
 use triton_attest::{Cpu, Product, Report, Roots, Tcb, Vcek};
 use triton_kbs_ipc::{Document, Granted, Offer, Phase, Status};
 
@@ -34,6 +34,28 @@ pub struct Rules {
     pub key: VerifyingKey,
     /// The lowest TCB of each product.
     pub floor: fn(Product, Option<Cpu>) -> Tcb,
+}
+
+/// The highest verified trust document `seq` persisted on the encrypted data disk.
+pub const TRUST_SEQ_FILE: &str = "trust-seq";
+
+pub(crate) fn load_trust_seq(dir: &Path) -> Result<Option<u64>> {
+    let path = dir.join(TRUST_SEQ_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(path.display().to_string(), e)),
+    };
+    let seq = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| Error::Handoff("malformed trust-seq".into()))?;
+    Ok(Some(seq))
+}
+
+pub(crate) fn save_trust_seq(dir: &Path, seq: u64) -> Result<()> {
+    let path = dir.join(TRUST_SEQ_FILE);
+    crate::boot::write_atomic_mode(&path, format!("{seq}\n").as_bytes(), true, Some(0o600))
 }
 
 impl Rules {
@@ -83,9 +105,29 @@ impl Rules {
         Ok(evidence)
     }
 
-    fn allow(&self, from: &Release, to: &Release, document: &Document) -> Result<()> {
-        check_move(from, to, &document.json, &document.signature, &self.key)?;
-        Ok(())
+    fn allow(
+        &self,
+        from: &Release,
+        to: &Release,
+        document: &Document,
+        dir: &Path,
+    ) -> Result<Option<u64>> {
+        let saved = load_trust_seq(dir)?;
+        let verified = check_move_seq(
+            from,
+            to,
+            &document.json,
+            &document.signature,
+            &self.key,
+            saved,
+        )?;
+        let best = [saved, verified].into_iter().flatten().max();
+        if let Some(seq) = best
+            && saved.is_none_or(|prev| seq > prev)
+        {
+            save_trust_seq(dir, seq)?;
+        }
+        Ok(best)
     }
 }
 
@@ -326,7 +368,9 @@ impl Sender {
                 &offer_report_data(&offer.data, &offer.key),
             )
             .map_err(deny)?;
-        self.rules.allow(&self.me, &to, document).map_err(deny)?;
+        self.rules
+            .allow(&self.me, &to, document, self.sealed.dir())
+            .map_err(deny)?;
         // The receiver has all of the frozen data, as this sender read it.
         if snapshot.digest() != Some(offer.data) {
             return denied("the receiver does not hold the data of this sender");

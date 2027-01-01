@@ -775,3 +775,117 @@ fn names_and_special_files() {
     f.layers[1].push(symlink(launcher.path, "/opt/launcher"));
     assert!(f.refusal().contains("the image holds no executable"));
 }
+
+#[test]
+fn cmd_env_and_outer_tarball_entries_are_strict() {
+    let _serial = crate::serial();
+    // Duplicate SSL_CERT_FILE and dangerous env variables are refused.
+    let mut f = Fixture::new();
+    f.env.push("SSL_CERT_FILE=/etc/ssl/ca-bundle.crt".into());
+    assert!(f.refusal().contains("SSL_CERT_FILE more than once"));
+    for bad in [
+        "LD_PRELOAD=/lib/evil.so",
+        "LD_LIBRARY_PATH=/tmp",
+        "HTTP_PROXY=http://127.0.0.1:8080",
+        "https_proxy=http://127.0.0.1:8080",
+        "SSL_CERT_DIR=/tmp/certs",
+    ] {
+        let mut f = Fixture::new();
+        f.env.push(bad.into());
+        assert!(f.refusal().contains("forbidden env"), "{bad}");
+    }
+
+    // Build custom outer tarballs to test non-empty Cmd, duplicate JSON/layers, and non-file layers.
+    let make_outer = |f: &Fixture,
+                      cmd: serde_json::Value,
+                      dup_config: bool,
+                      dup_layer: bool,
+                      symlink_layer: bool| {
+        let mut outer = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let add = |outer: &mut tar::Builder<_>, path: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            outer.append_data(&mut header, path, data).unwrap();
+        };
+        let mut names = Vec::new();
+        for (i, layer) in f.layers.iter().enumerate() {
+            let mut inner = tar::Builder::new(Vec::new());
+            for item in layer {
+                let host = std::fs::read(&item.path)
+                    .ok()
+                    .filter(|_| item.data == b"host");
+                let data = host.as_ref().unwrap_or(&item.data);
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(item.kind);
+                header.set_mode(item.mode);
+                header.set_size(data.len() as u64);
+                let path = format!(".{}", item.path);
+                inner
+                    .append_data(&mut header, path, data.as_slice())
+                    .unwrap();
+            }
+            let name = format!("layer{i}/layer.tar");
+            let bytes = inner.into_inner().unwrap();
+            if symlink_layer && i == 0 {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                outer.append_link(&mut header, &name, "/etc/hosts").unwrap();
+            } else {
+                add(&mut outer, &name, &bytes);
+                if dup_layer && i == 0 {
+                    add(&mut outer, &name, &bytes);
+                }
+            }
+            names.push(name);
+        }
+        let config = serde_json::json!({
+            "config": {"Entrypoint": f.entrypoint, "Cmd": cmd, "Env": f.env}
+        });
+        let config_bytes = config.to_string().into_bytes();
+        add(&mut outer, "config.json", &config_bytes);
+        if dup_config {
+            add(&mut outer, "config.json", &config_bytes);
+        }
+        let manifest = serde_json::json!([{"Config": "config.json", "Layers": names}]);
+        add(&mut outer, "manifest.json", manifest.to_string().as_bytes());
+        let path = f.dir.join("custom.tar.gz");
+        std::fs::write(&path, outer.into_inner().unwrap().finish().unwrap()).unwrap();
+        let mut lines = Vec::new();
+        check(&path, &f.image, &f.launcher, &mut lines)
+    };
+
+    let f = Fixture::new();
+    // Null and empty Cmd pass.
+    make_outer(&f, serde_json::Value::Null, false, false, false).unwrap();
+    make_outer(&f, serde_json::json!([]), false, false, false).unwrap();
+    // Non-empty Cmd is rejected.
+    assert!(
+        make_outer(&f, serde_json::json!(["--tcg"]), false, false, false)
+            .unwrap_err()
+            .contains("sets Cmd")
+    );
+    // Duplicate config.json in outer tarball is rejected.
+    assert!(
+        make_outer(&f, serde_json::Value::Null, true, false, false)
+            .unwrap_err()
+            .contains("holds /config.json twice")
+    );
+    // Duplicate layer tarball in outer tarball is rejected.
+    assert!(
+        make_outer(&f, serde_json::Value::Null, false, true, false)
+            .unwrap_err()
+            .contains("holds /layer0/layer.tar twice")
+    );
+    // Non-regular-file layer entry in outer tarball is rejected.
+    assert!(
+        make_outer(&f, serde_json::Value::Null, false, false, true)
+            .unwrap_err()
+            .contains("is not a regular file")
+    );
+}

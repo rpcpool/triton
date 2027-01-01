@@ -22,7 +22,8 @@ pub struct Heartbeat<A> {
 impl<A: Aegis> Heartbeat<A> {
     /// Runs until `shutdown` fires, then deregisters.
     pub async fn run(self, shutdown: CancellationToken) {
-        let mut ticker = interval_at(Instant::now() + self.interval, self.interval);
+        let interval = self.interval.max(Duration::from_secs(1));
+        let mut ticker = interval_at(Instant::now() + interval, interval);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -45,7 +46,7 @@ impl<A: Aegis> Heartbeat<A> {
 
     /// Returns false when shutdown fires before a register succeeds.
     async fn reconnect(&self, shutdown: &CancellationToken) -> bool {
-        let max = self.interval * 8;
+        let max = max_backoff(self.interval);
         let mut backoff = FIRST_BACKOFF.min(max);
         loop {
             tokio::select! {
@@ -59,9 +60,56 @@ impl<A: Aegis> Heartbeat<A> {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, next_retry_in = ?backoff, "reconnect failed");
-                    backoff = (backoff * 2).min(max);
+                    backoff = backoff.saturating_mul(2).min(max);
                 }
             }
         }
+    }
+}
+
+fn max_backoff(interval: Duration) -> Duration {
+    interval.saturating_mul(8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoopAegis;
+    impl Aegis for NoopAegis {
+        async fn register(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn heartbeat(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn deregister(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn verify(&self, _: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zero_interval_does_not_panic_and_backoff_saturates() {
+        let hb = Heartbeat {
+            aegis: Arc::new(NoopAegis),
+            ip: "127.0.0.1".into(),
+            interval: Duration::ZERO,
+        };
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        hb.run(shutdown).await;
+
+        assert_eq!(max_backoff(Duration::MAX), Duration::MAX);
+        assert_eq!(
+            max_backoff(Duration::from_secs(u64::MAX / 4)),
+            Duration::MAX
+        );
+        assert_eq!(
+            max_backoff(Duration::from_secs(15)),
+            Duration::from_secs(120)
+        );
     }
 }
