@@ -16,11 +16,12 @@ const VERSIONS: &[(&str, &str)] = &[(
 /// `major.minor.patch`. Arrays compare number by number.
 pub type Version = [u32; 3];
 
-/// Parses `major.minor.patch` without leading zeros. Any other form gives None.
+/// Parses `major.minor.patch`, each of at most six digits without leading zeros, as the KBS
+/// resource policy does. Any other form gives None.
 pub fn version(text: &str) -> Option<Version> {
     let parts: Vec<u32> = text
         .split('.')
-        .map(|n| n.parse().ok())
+        .map(|n| n.parse().ok().filter(|n| *n <= 999_999))
         .collect::<Option<_>>()?;
     let [major, minor, patch] = parts[..] else {
         return None;
@@ -54,6 +55,7 @@ mod tests {
             "4.5",
             "4.5.0.0",
             "4.05.0",
+            "4.4.1000000",
             "+4.5.0",
             "4.5.0-rc0",
             "v4.5.0",
