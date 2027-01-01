@@ -69,14 +69,15 @@ impl Allowlist {
     }
 }
 
-/// A KBS release tag: `kbs-v` followed by `[0-9A-Za-z.+-]`.
+/// A KBS release tag: `kbs-v` followed by `[0-9A-Za-z._+-]`, at most 64 bytes.
 pub fn check_release_tag(tag: &str) -> Result<()> {
-    let ok = tag.strip_prefix("kbs-v").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
-    });
+    let ok = tag.len() <= crate::handoff::MAX_TAG_LEN
+        && tag.strip_prefix("kbs-v").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        });
     if ok {
         Ok(())
     } else {
@@ -165,10 +166,19 @@ mod tests {
 
     #[test]
     fn release_tags() {
-        for good in ["kbs-v1.0.0", "kbs-v1.0.0-rc.1"] {
+        let max_len = format!("kbs-v{}", "1".repeat(crate::handoff::MAX_TAG_LEN - 5));
+        let too_long = format!("kbs-v{}", "1".repeat(crate::handoff::MAX_TAG_LEN - 4));
+        for good in ["kbs-v1.0.0", "kbs-v1.0.0-rc.1", max_len.as_str()] {
             check_release_tag(good).unwrap();
         }
-        for bad in ["v1.0.0", "kbs-v", "kbs-v1 0", "kbs-v1\"", "KBS-v1"] {
+        for bad in [
+            "v1.0.0",
+            "kbs-v",
+            "kbs-v1 0",
+            "kbs-v1\"",
+            "KBS-v1",
+            too_long.as_str(),
+        ] {
             assert!(check_release_tag(bad).is_err(), "{bad}");
         }
     }

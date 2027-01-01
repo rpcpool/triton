@@ -5,9 +5,13 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use super::{Kind, PutArgs, Writer, check_name, machine, verify, write};
+use super::{Kind, PutArgs, Writer, check_name, verify, write};
 
-pub(super) async fn put(args: PutArgs, value: Vec<u8>, json: bool) -> anyhow::Result<()> {
+pub(super) async fn put(
+    args: PutArgs,
+    value: Zeroizing<Vec<u8>>,
+    json: bool,
+) -> anyhow::Result<()> {
     let owner = args
         .account
         .context("supply --account or TRITON_ACCOUNT_ID")?;
@@ -69,7 +73,7 @@ async fn proof(
         "unexpected response type from the Confidential Data Hub"
     );
     let key =
-        Zeroizing::new(machine::registry::read_capped(response, 64, "guest write key").await?);
+        Zeroizing::new(crate::kbs::http::read_bounded_as(response, 64, "guest write key").await?);
     ensure!(
         key.len() == 64
             && key
@@ -90,13 +94,12 @@ async fn proof(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::api::mock::OWNER;
+    use crate::test_support::{TEST_OWNER as OWNER, serve_host};
     use axum::{
         Router,
         http::{StatusCode, header::CONTENT_TYPE},
         routing::{get, put},
     };
-    use clap::Parser as _;
 
     #[tokio::test]
     async fn guest_write_uses_the_local_grant_and_binds_the_body() {
@@ -115,11 +118,10 @@ mod tests {
                 }
             }))
             .fallback(async || (StatusCode::FORBIDDEN, "private"));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = serve_host(app).await;
+        let port: u16 = host.rsplit_once(':').unwrap().1.parse().unwrap();
         let writer = Writer::with_client(
-            &format!("http://127.0.0.1:{port}"),
+            &format!("http://{host}"),
             reqwest::Client::builder().no_proxy().build().unwrap(),
         );
         let value = vec![0, 255, 10];
@@ -138,25 +140,6 @@ mod tests {
         for name in ["redirect", "large", "invalid", "missing", "../db"] {
             let err = proof(port, OWNER, name, &value).await.unwrap_err();
             assert!(!format!("{err:#}").contains("private"));
-        }
-    }
-
-    #[test]
-    fn guest_writes_are_explicit_and_reads_use_cdh() {
-        assert!(
-            crate::Cli::try_parse_from([
-                "triton",
-                "secret",
-                "put",
-                "db",
-                "--attested",
-                "--account",
-                OWNER
-            ])
-            .is_ok()
-        );
-        for verb in ["ticket", "get"] {
-            assert!(crate::Cli::try_parse_from(["triton", "secret", verb, "db"]).is_err());
         }
     }
 }

@@ -105,6 +105,8 @@ mod tests {
     use std::sync::Mutex;
     use triton_attest::{Product, Tcb, testing};
 
+    use crate::cache::tests::Fake;
+
     struct Reads(Mutex<VecDeque<Result<[u8; 8]>>>);
 
     impl ReadTcb for Reads {
@@ -114,31 +116,6 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(Err(err!("no more reads")))
-        }
-    }
-
-    struct Fake {
-        calls: Mutex<u32>,
-        fail: bool,
-    }
-
-    impl Fetch for Fake {
-        async fn get(&self, url: &str) -> Result<Vec<u8>> {
-            *self.calls.lock().unwrap() += 1;
-            if self.fail {
-                return Err(err!("GET {url}: HTTP 503"));
-            }
-            let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../crates/triton-attest/tests/data");
-            Ok(if url.ends_with("/cert_chain") {
-                [
-                    std::fs::read(dir.join("test-ask.pem")).unwrap(),
-                    std::fs::read(dir.join("test-ark.pem")).unwrap(),
-                ]
-                .concat()
-            } else {
-                testing::VCEK_DER.to_vec()
-            })
         }
     }
 
@@ -154,12 +131,11 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&cache);
+        let mut fetch = Fake::test_chain();
+        fetch.fail = fail;
         TcbWatch {
             reader: Reads(Mutex::new(reads.into())),
-            fetch: Fake {
-                calls: Mutex::new(0),
-                fail,
-            },
+            fetch,
             initial: OLD.to_raw(),
             want: Want {
                 product: Product::Milan,
@@ -178,7 +154,7 @@ mod tests {
     async fn an_unchanged_tcb_continues() {
         let mut w = watch(vec![Ok(OLD.to_raw())], false, "same");
         assert_eq!(w.check().await.unwrap(), Check::Continue);
-        assert_eq!(*w.fetch.calls.lock().unwrap(), 0);
+        assert_eq!(w.fetch.calls(), 0);
     }
 
     #[tokio::test]
@@ -200,7 +176,7 @@ mod tests {
     async fn a_failed_fetch_keeps_qemu_running() {
         let mut w = watch(vec![Ok(testing::TCB.to_raw())], true, "fetch");
         assert_eq!(w.check().await.unwrap(), Check::Continue);
-        assert!(*w.fetch.calls.lock().unwrap() >= 1);
+        assert!(w.fetch.calls() >= 1);
         // A VCEK that does not match the new TCB is not accepted either.
         let mut w = watch(
             vec![Ok(Tcb {

@@ -1,20 +1,24 @@
 //! The messages between `triton-kbs-keyd` (the key holder) and `triton-kbs-front` (the public
-//! TLS server), over one `SOCK_SEQPACKET` socket pair. One frame is one packet. The decoder
-//! accepts exactly the frames below and nothing else. This crate has no dependencies.
+//! TLS server), over one `SOCK_SEQPACKET` socket pair. One frame is one packet.
 //!
-//! Frame: `version u8 | kind u8 | id u32 LE | body`. A byte string in a body is `len u32 LE`
-//! and then `len` bytes, with a fixed bound per field. The answer carries the request's `id`.
+//! Frame: `version u8 | dir u8 | id u32 LE | postcard body`. Every variable-length field is
+//! checked against a fixed bound after decoding, and trailing bytes are refused.
 
 mod channel;
+
+use serde::{Deserialize, Serialize};
 
 pub use channel::Channel;
 
 /// The protocol version in every frame.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// The largest frame in either direction.
 pub const MAX_FRAME: usize = 96 * 1024;
-/// The frame head: version, kind and id.
+/// The frame head: version, direction and id.
 pub const HEAD_LEN: usize = 6;
+
+const DIR_REQUEST: u8 = 0;
+const DIR_RESPONSE: u8 = 1;
 
 /// An uncompressed SEC1 P-384 point: `0x04 | X | Y`.
 pub const PUBLIC_KEY_LEN: usize = 97;
@@ -42,6 +46,8 @@ pub const RECEIVE_ARG: &str = "receive";
 pub const SNAPSHOT_LEN: usize = 16;
 /// The longest encrypted piece of a snapshot: 32 KiB and the tag.
 pub const MAX_PIECE: usize = 32 * 1024 + 16;
+
+// Worst-case postcard overhead is 1-byte tag + 3-byte varint per variable field (<= 4 bytes each).
 const _: () = assert!(
     HEAD_LEN
         + 16
@@ -57,57 +63,26 @@ const _: () = assert!(
     HEAD_LEN + 20 + MAX_SEALED + MAX_REPORT + MAX_VCEK_DER + MAX_DOCUMENT + MAX_SIGNATURE
         <= MAX_FRAME
 );
-const _: () = assert!(HEAD_LEN + SNAPSHOT_LEN + 8 + 4 + MAX_PIECE <= MAX_FRAME);
-
-// The largest answer of each kind fits one frame.
+const _: () = assert!(HEAD_LEN + SNAPSHOT_LEN + 10 + 4 + MAX_PIECE <= MAX_FRAME);
 const _: () = assert!(HEAD_LEN + 12 + MAX_LEAF + MAX_CA + MAX_BINDING <= MAX_FRAME);
 const _: () = assert!(HEAD_LEN + 8 + MAX_REPORT + MAX_VCEK_PEM <= MAX_FRAME);
 const _: () = assert!(HEAD_LEN + 4 + MAX_GENESIS <= MAX_FRAME);
 
-/// The message kinds. Requests have the high bit clear, answers have it set.
-pub mod kind {
-    pub const ISSUE_LEAF: u8 = 0x01;
-    pub const EVIDENCE: u8 = 0x02;
-    pub const DOCUMENTS: u8 = 0x03;
-    pub const GRANT: u8 = 0x05;
-    pub const OFFER: u8 = 0x06;
-    pub const ACCEPT: u8 = 0x07;
-    pub const STATUS: u8 = 0x09;
-    pub const FREEZE: u8 = 0x0a;
-    pub const ABORT: u8 = 0x0b;
-    pub const READ_PIECE: u8 = 0x0c;
-    pub const WRITE_PIECE: u8 = 0x0d;
-
-    pub const LEAF: u8 = 0x81;
-    pub const EVIDENCE_REPLY: u8 = 0x82;
-    pub const DOCUMENTS_REPLY: u8 = 0x83;
-    pub const GRANT_REPLY: u8 = 0x85;
-    pub const OFFER_REPLY: u8 = 0x86;
-    pub const STATUS_REPLY: u8 = 0x89;
-    pub const PIECE_REPLY: u8 = 0x8c;
-    pub const DONE: u8 = 0x90;
-    pub const REFUSED: u8 = 0xff;
-}
-
 /// Why a frame does not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
-    /// Shorter than its kind requires.
+    /// Shorter than its message requires.
     Truncated,
     /// Longer than [`MAX_FRAME`].
     Oversized,
     /// Not [`VERSION`].
     Version(u8),
-    /// A kind that this version does not define.
-    UnknownKind(u8),
     /// A byte string longer than its bound.
     FieldTooLong,
     /// Bytes after the last field.
     Trailing,
-    /// A refusal code that this version does not define.
-    UnknownRefusal(u8),
-    /// A field whose value its kind does not allow.
-    BadField,
+    /// Wrong direction byte, unknown variant, or invalid postcard encoding.
+    Malformed,
 }
 
 impl std::fmt::Display for DecodeError {
@@ -116,22 +91,100 @@ impl std::fmt::Display for DecodeError {
             Self::Truncated => write!(f, "truncated frame"),
             Self::Oversized => write!(f, "frame over {MAX_FRAME} bytes"),
             Self::Version(v) => write!(f, "version {v}"),
-            Self::UnknownKind(k) => write!(f, "unknown kind {k:#04x}"),
             Self::FieldTooLong => write!(f, "field over its bound"),
             Self::Trailing => write!(f, "trailing bytes"),
-            Self::UnknownRefusal(c) => write!(f, "unknown refusal {c}"),
-            Self::BadField => write!(f, "field value out of range"),
+            Self::Malformed => write!(f, "malformed frame"),
         }
     }
 }
 
 impl std::error::Error for DecodeError {}
 
+/// Serde adapter for fixed-size byte arrays larger than 32 bytes (encoded as raw fixed bytes).
+mod fixed_bytes {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeTuple as _;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<const N: usize, S: Serializer>(
+        bytes: &[u8; N],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut tup = s.serialize_tuple(N)?;
+        for b in bytes {
+            tup.serialize_element(b)?;
+        }
+        tup.end()
+    }
+
+    pub fn deserialize<'de, const N: usize, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<[u8; N], D::Error> {
+        struct Fixed<const N: usize>;
+        impl<'de, const N: usize> Visitor<'de> for Fixed<N> {
+            type Value = [u8; N];
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "{N} bytes")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<[u8; N], A::Error> {
+                let mut out = [0u8; N];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_tuple(N, Fixed::<N>)
+    }
+}
+
+thread_local! {
+    static FIELD_TOO_LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Serde adapter for length-bounded byte strings. Uses `deserialize_bytes` to borrow the slice in
+/// O(1) and reject fields over `MAX` before copying or allocating.
+mod bounded_bytes {
+    use serde::de::Visitor;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub struct Bounded<const MAX: usize>;
+
+    impl<const MAX: usize> Bounded<MAX> {
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+            struct BytesVisitor<const MAX: usize>;
+            impl<'de, const MAX: usize> Visitor<'de> for BytesVisitor<MAX> {
+                type Value = Vec<u8>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "at most {MAX} bytes")
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                    if v.len() > MAX {
+                        super::FIELD_TOO_LONG.set(true);
+                        return Err(E::custom("field over its bound"));
+                    }
+                    Ok(v.to_vec())
+                }
+            }
+            d.deserialize_bytes(BytesVisitor::<MAX>)
+        }
+    }
+}
+
 /// What the front asks of the key holder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     /// Issue the RA-TLS leaf for this public key. The key holder builds every other field.
-    IssueLeaf { public_key: [u8; PUBLIC_KEY_LEN] },
+    IssueLeaf {
+        #[serde(with = "fixed_bytes")]
+        public_key: [u8; PUBLIC_KEY_LEN],
+    },
     /// A fresh report over this nonce and the binding doc of the issued leaf.
     Evidence { nonce: [u8; NONCE_LEN] },
     /// The static documents: the genesis doc.
@@ -157,12 +210,16 @@ pub enum Request {
     WritePiece {
         snapshot: [u8; SNAPSHOT_LEN],
         index: u64,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_PIECE>::deserialize"
+        )]
         piece: Vec<u8>,
     },
 }
 
 /// Where a VM is in a handoff.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     /// It holds the identity and takes writes.
     #[default]
@@ -176,16 +233,6 @@ pub enum Phase {
 }
 
 impl Phase {
-    fn from_code(code: u8) -> Result<Self, DecodeError> {
-        Ok(match code {
-            1 => Self::Serving,
-            2 => Self::Frozen,
-            3 => Self::Granted,
-            4 => Self::Receiving,
-            _ => return Err(DecodeError::BadField),
-        })
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Serving => "serving",
@@ -197,7 +244,7 @@ impl Phase {
 }
 
 /// The answer to [`Request::Status`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub phase: Phase,
     /// The snapshot of a sender whose data is frozen, or the one whose pieces a receiver holds.
@@ -209,84 +256,66 @@ pub struct Status {
 }
 
 /// What a receiver offers. Its report binds the digest and the key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
     /// The SHA-384 of the encrypted data that it holds.
+    #[serde(with = "fixed_bytes")]
     pub data: [u8; DIGEST_LEN],
     /// Its HPKE key.
+    #[serde(with = "fixed_bytes")]
     pub key: [u8; PUBLIC_KEY_LEN],
     /// The raw report and the DER VCEK that signs it.
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_REPORT>::deserialize"
+    )]
     pub report: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_VCEK_DER>::deserialize"
+    )]
     pub vcek: Vec<u8>,
 }
 
 /// What a sender grants. Its report binds the sealed bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Granted {
     /// The HPKE encapsulated key, then the ciphertext.
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_SEALED>::deserialize"
+    )]
     pub sealed: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_REPORT>::deserialize"
+    )]
     pub report: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_VCEK_DER>::deserialize"
+    )]
     pub vcek: Vec<u8>,
 }
 
 /// The signed part of the trust document and its raw signature. Both are empty for a handoff
 /// between two VMs of one build.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_DOCUMENT>::deserialize"
+    )]
     pub json: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_SIGNATURE>::deserialize"
+    )]
     pub signature: Vec<u8>,
 }
 
-impl Offer {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.data);
-        out.extend_from_slice(&self.key);
-        put(out, &self.report);
-        put(out, &self.vcek);
-    }
-
-    fn take(fields: &mut Fields<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            data: fields.array()?,
-            key: fields.array()?,
-            report: fields.bytes(MAX_REPORT)?,
-            vcek: fields.bytes(MAX_VCEK_DER)?,
-        })
-    }
-}
-
-impl Granted {
-    fn put(&self, out: &mut Vec<u8>) {
-        put(out, &self.sealed);
-        put(out, &self.report);
-        put(out, &self.vcek);
-    }
-
-    fn take(fields: &mut Fields<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            sealed: fields.bytes(MAX_SEALED)?,
-            report: fields.bytes(MAX_REPORT)?,
-            vcek: fields.bytes(MAX_VCEK_DER)?,
-        })
-    }
-}
-
-impl Document {
-    fn put(&self, out: &mut Vec<u8>) {
-        put(out, &self.json);
-        put(out, &self.signature);
-    }
-
-    fn take(fields: &mut Fields<'_>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            json: fields.bytes(MAX_DOCUMENT)?,
-            signature: fields.bytes(MAX_SIGNATURE)?,
-        })
-    }
-}
-
 /// Why the key holder refuses a request that decoded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
     /// The frame did not decode. The key holder closes the channel after this answer.
     Malformed = 1,
@@ -306,130 +335,138 @@ pub enum Refusal {
     Denied = 8,
 }
 
-impl Refusal {
-    fn from_code(code: u8) -> Result<Self, DecodeError> {
-        Ok(match code {
-            1 => Self::Malformed,
-            2 => Self::Unsupported,
-            3 => Self::Busy,
-            4 => Self::Failed,
-            5 => Self::AlreadyIssued,
-            6 => Self::NoLeaf,
-            7 => Self::BadKey,
-            8 => Self::Denied,
-            other => return Err(DecodeError::UnknownRefusal(other)),
-        })
-    }
-}
-
 /// What the key holder answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     /// The leaf and CA certificates (DER) and the canonical binding doc that the leaf's report binds.
     Leaf {
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_LEAF>::deserialize"
+        )]
         leaf: Vec<u8>,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_CA>::deserialize"
+        )]
         ca: Vec<u8>,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_BINDING>::deserialize"
+        )]
         binding: Vec<u8>,
     },
     /// A raw report and the PEM VCEK that signs it.
     Evidence {
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_REPORT>::deserialize"
+        )]
         report: Vec<u8>,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_VCEK_PEM>::deserialize"
+        )]
         vcek_pem: Vec<u8>,
     },
     /// The genesis doc as stored.
     Documents {
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_GENESIS>::deserialize"
+        )]
         genesis: Vec<u8>,
     },
     Granted(Granted),
     Offer(Offer),
     Status(Status),
     /// One encrypted piece of the snapshot.
-    Piece(Vec<u8>),
+    Piece(
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_PIECE>::deserialize"
+        )]
+        Vec<u8>,
+    ),
     /// The request was carried out.
     Done,
     Refused(Refusal),
 }
 
-fn head(kind: u8, id: u32, body_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEAD_LEN + body_len);
+fn check_len(field: &[u8], max: usize) -> Result<(), DecodeError> {
+    if field.len() <= max {
+        Ok(())
+    } else {
+        Err(DecodeError::FieldTooLong)
+    }
+}
+
+impl Offer {
+    fn validate(&self) -> Result<(), DecodeError> {
+        check_len(&self.report, MAX_REPORT)?;
+        check_len(&self.vcek, MAX_VCEK_DER)
+    }
+}
+
+impl Granted {
+    fn validate(&self) -> Result<(), DecodeError> {
+        check_len(&self.sealed, MAX_SEALED)?;
+        check_len(&self.report, MAX_REPORT)?;
+        check_len(&self.vcek, MAX_VCEK_DER)
+    }
+}
+
+impl Document {
+    fn validate(&self) -> Result<(), DecodeError> {
+        check_len(&self.json, MAX_DOCUMENT)?;
+        check_len(&self.signature, MAX_SIGNATURE)
+    }
+}
+
+fn encode_frame<T: Serialize>(dir: u8, id: u32, value: &T) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEAD_LEN + 64);
     out.push(VERSION);
-    out.push(kind);
+    out.push(dir);
     out.extend_from_slice(&id.to_le_bytes());
+    let body = postcard::to_stdvec(value).expect("in-memory postcard encode");
+    out.extend_from_slice(&body);
     out
 }
 
-fn put(out: &mut Vec<u8>, field: &[u8]) {
-    // Every field is bounded far below u32::MAX by the encoder's caller and the decoder.
-    out.extend_from_slice(&(field.len() as u32).to_le_bytes());
-    out.extend_from_slice(field);
-}
-
-/// Splits a frame into its kind, id and body after the version check.
-fn open(frame: &[u8]) -> Result<(u8, u32, &[u8]), DecodeError> {
+fn decode_frame<'a, T: Serialize + Deserialize<'a>>(
+    frame: &'a [u8],
+    expected_dir: u8,
+) -> Result<(u32, T), DecodeError> {
     if frame.len() > MAX_FRAME {
         return Err(DecodeError::Oversized);
     }
-    let Some((&[version, kind, a, b, c, d], body)) = frame.split_first_chunk::<HEAD_LEN>() else {
+    let Some((&[version, dir, a, b, c, d], body)) = frame.split_first_chunk::<HEAD_LEN>() else {
         return Err(DecodeError::Truncated);
     };
     if version != VERSION {
         return Err(DecodeError::Version(version));
     }
-    Ok((kind, u32::from_le_bytes([a, b, c, d]), body))
-}
-
-fn put_piece(out: &mut Vec<u8>, snapshot: &[u8; SNAPSHOT_LEN], index: u64) {
-    out.extend_from_slice(snapshot);
-    out.extend_from_slice(&index.to_le_bytes());
-}
-
-/// Reads fields off the front of a body.
-struct Fields<'a>(&'a [u8]);
-
-impl<'a> Fields<'a> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
-        let Some((field, rest)) = self.0.split_first_chunk::<N>() else {
-            return Err(DecodeError::Truncated);
-        };
-        self.0 = rest;
-        Ok(*field)
+    if dir != expected_dir {
+        return Err(DecodeError::Malformed);
     }
-
-    fn bytes(&mut self, max: usize) -> Result<Vec<u8>, DecodeError> {
-        let Some((len, rest)) = self.0.split_first_chunk::<4>() else {
-            return Err(DecodeError::Truncated);
-        };
-        let len = u32::from_le_bytes(*len) as usize;
-        if len > max {
-            return Err(DecodeError::FieldTooLong);
+    FIELD_TOO_LONG.set(false);
+    let (msg, rest) = postcard::take_from_bytes::<T>(body).map_err(|e| {
+        let too_long = FIELD_TOO_LONG.replace(false);
+        match e {
+            postcard::Error::DeserializeUnexpectedEnd => DecodeError::Truncated,
+            postcard::Error::SerdeDeCustom if too_long => DecodeError::FieldTooLong,
+            _ => DecodeError::Malformed,
         }
-        let Some((field, rest)) = rest.split_at_checked(len) else {
-            return Err(DecodeError::Truncated);
-        };
-        self.0 = rest;
-        Ok(field.to_vec())
+    })?;
+    if !rest.is_empty() {
+        return Err(DecodeError::Trailing);
     }
-
-    fn end(self) -> Result<(), DecodeError> {
-        if self.0.is_empty() {
-            Ok(())
-        } else {
-            Err(DecodeError::Trailing)
-        }
+    // Enforce strict canonical postcard encoding (rejects non-canonical overlong varints).
+    let canonical = postcard::to_stdvec(&msg).map_err(|_| DecodeError::Malformed)?;
+    if canonical.as_slice() != body {
+        return Err(DecodeError::Malformed);
     }
-}
-
-/// A body of exactly `N` bytes.
-fn exact<const N: usize>(body: &[u8]) -> Result<[u8; N], DecodeError> {
-    match body.len().cmp(&N) {
-        std::cmp::Ordering::Less => Err(DecodeError::Truncated),
-        std::cmp::Ordering::Greater => Err(DecodeError::Trailing),
-        std::cmp::Ordering::Equal => {
-            let mut out = [0u8; N];
-            out.copy_from_slice(body);
-            Ok(out)
-        }
-    }
+    Ok((u32::from_le_bytes([a, b, c, d]), msg))
 }
 
 /// The request id of a frame whose head is whole, for the refusal of a frame that does not decode.
@@ -441,238 +478,79 @@ pub fn frame_id(frame: &[u8]) -> u32 {
 }
 
 impl Request {
-    pub fn encode(&self, id: u32) -> Vec<u8> {
+    fn validate(&self) -> Result<(), DecodeError> {
         match self {
-            Self::IssueLeaf { public_key } => {
-                let mut out = head(kind::ISSUE_LEAF, id, PUBLIC_KEY_LEN);
-                out.extend_from_slice(public_key);
-                out
+            Self::IssueLeaf { .. }
+            | Self::Evidence { .. }
+            | Self::Documents
+            | Self::Offer
+            | Self::Status
+            | Self::Freeze
+            | Self::Abort
+            | Self::ReadPiece { .. } => Ok(()),
+            Self::Grant(req) => {
+                req.0.validate()?;
+                req.1.validate()
             }
-            Self::Evidence { nonce } => {
-                let mut out = head(kind::EVIDENCE, id, NONCE_LEN);
-                out.extend_from_slice(nonce);
-                out
+            Self::Accept(req) => {
+                req.0.validate()?;
+                req.1.validate()
             }
-            Self::Documents => head(kind::DOCUMENTS, id, 0),
-            Self::Grant(request) => {
-                let mut out = head(kind::GRANT, id, 0);
-                request.0.put(&mut out);
-                request.1.put(&mut out);
-                out
-            }
-            Self::Offer => head(kind::OFFER, id, 0),
-            Self::Accept(request) => {
-                let mut out = head(kind::ACCEPT, id, 0);
-                request.0.put(&mut out);
-                request.1.put(&mut out);
-                out
-            }
-            Self::Status => head(kind::STATUS, id, 0),
-            Self::Freeze => head(kind::FREEZE, id, 0),
-            Self::Abort => head(kind::ABORT, id, 0),
-            Self::ReadPiece { snapshot, index } => {
-                let mut out = head(kind::READ_PIECE, id, SNAPSHOT_LEN + 8);
-                put_piece(&mut out, snapshot, *index);
-                out
-            }
-            Self::WritePiece {
-                snapshot,
-                index,
-                piece,
-            } => {
-                let mut out = head(kind::WRITE_PIECE, id, SNAPSHOT_LEN + 12 + piece.len());
-                put_piece(&mut out, snapshot, *index);
-                put(&mut out, piece);
-                out
-            }
+            Self::WritePiece { piece, .. } => check_len(piece, MAX_PIECE),
         }
+    }
+
+    /// Encodes request `id`. `None` when a field is over its bound.
+    pub fn encode(&self, id: u32) -> Option<Vec<u8>> {
+        self.validate().ok()?;
+        let frame = encode_frame(DIR_REQUEST, id, self);
+        (frame.len() <= MAX_FRAME).then_some(frame)
     }
 
     /// Whether every field is within its bound. The decoder refuses a frame with one that is not.
     pub fn fits(&self) -> bool {
-        Self::decode(&self.encode(0)).is_ok()
+        self.validate().is_ok()
     }
 
     /// Decodes one request frame into its id and message. Any other byte string is an error.
     pub fn decode(frame: &[u8]) -> Result<(u32, Self), DecodeError> {
-        let (kind, id, body) = open(frame)?;
-        let request = match kind {
-            kind::ISSUE_LEAF => Self::IssueLeaf {
-                public_key: exact(body)?,
-            },
-            kind::EVIDENCE => Self::Evidence {
-                nonce: exact(body)?,
-            },
-            kind::DOCUMENTS => {
-                exact::<0>(body)?;
-                Self::Documents
-            }
-            kind::GRANT => {
-                let mut fields = Fields(body);
-                let request = (Offer::take(&mut fields)?, Document::take(&mut fields)?);
-                fields.end()?;
-                Self::Grant(Box::new(request))
-            }
-            kind::ACCEPT => {
-                let mut fields = Fields(body);
-                let request = (Granted::take(&mut fields)?, Document::take(&mut fields)?);
-                fields.end()?;
-                Self::Accept(Box::new(request))
-            }
-            kind::STATUS | kind::FREEZE | kind::ABORT | kind::OFFER => {
-                exact::<0>(body)?;
-                match kind {
-                    kind::STATUS => Self::Status,
-                    kind::FREEZE => Self::Freeze,
-                    kind::OFFER => Self::Offer,
-                    _ => Self::Abort,
-                }
-            }
-            kind::READ_PIECE => {
-                let mut fields = Fields(body);
-                let (snapshot, index) = (fields.array()?, u64::from_le_bytes(fields.array()?));
-                fields.end()?;
-                Self::ReadPiece { snapshot, index }
-            }
-            kind::WRITE_PIECE => {
-                let mut fields = Fields(body);
-                let (snapshot, index) = (fields.array()?, u64::from_le_bytes(fields.array()?));
-                let piece = fields.bytes(MAX_PIECE)?;
-                fields.end()?;
-                Self::WritePiece {
-                    snapshot,
-                    index,
-                    piece,
-                }
-            }
-            other => return Err(DecodeError::UnknownKind(other)),
-        };
+        let (id, request) = decode_frame::<Self>(frame, DIR_REQUEST)?;
+        request.validate()?;
         Ok((id, request))
     }
 }
 
 impl Response {
-    /// Encodes the answer to request `id`. `None` when a field is over its bound.
-    pub fn encode(&self, id: u32) -> Option<Vec<u8>> {
-        let fits = |field: &[u8], max: usize| (field.len() <= max).then_some(());
-        Some(match self {
+    fn validate(&self) -> Result<(), DecodeError> {
+        match self {
             Self::Leaf { leaf, ca, binding } => {
-                fits(leaf, MAX_LEAF)?;
-                fits(ca, MAX_CA)?;
-                fits(binding, MAX_BINDING)?;
-                let mut out = head(kind::LEAF, id, 12 + leaf.len() + ca.len() + binding.len());
-                put(&mut out, leaf);
-                put(&mut out, ca);
-                put(&mut out, binding);
-                out
+                check_len(leaf, MAX_LEAF)?;
+                check_len(ca, MAX_CA)?;
+                check_len(binding, MAX_BINDING)
             }
             Self::Evidence { report, vcek_pem } => {
-                fits(report, MAX_REPORT)?;
-                fits(vcek_pem, MAX_VCEK_PEM)?;
-                let mut out = head(kind::EVIDENCE_REPLY, id, 8 + report.len() + vcek_pem.len());
-                put(&mut out, report);
-                put(&mut out, vcek_pem);
-                out
+                check_len(report, MAX_REPORT)?;
+                check_len(vcek_pem, MAX_VCEK_PEM)
             }
-            Self::Documents { genesis } => {
-                fits(genesis, MAX_GENESIS)?;
-                let mut out = head(kind::DOCUMENTS_REPLY, id, 4 + genesis.len());
-                put(&mut out, genesis);
-                out
-            }
-            Self::Granted(granted) => {
-                fits(&granted.sealed, MAX_SEALED)?;
-                fits(&granted.report, MAX_REPORT)?;
-                fits(&granted.vcek, MAX_VCEK_DER)?;
-                let mut out = head(kind::GRANT_REPLY, id, 0);
-                granted.put(&mut out);
-                out
-            }
-            Self::Offer(offer) => {
-                fits(&offer.report, MAX_REPORT)?;
-                fits(&offer.vcek, MAX_VCEK_DER)?;
-                let mut out = head(kind::OFFER_REPLY, id, 0);
-                offer.put(&mut out);
-                out
-            }
-            Self::Status(status) => {
-                let mut out = head(kind::STATUS_REPLY, id, 33);
-                out.push(status.phase as u8);
-                put_piece(&mut out, &status.snapshot, status.pieces);
-                out.extend_from_slice(&status.bytes.to_le_bytes());
-                out
-            }
-            Self::Piece(piece) => {
-                fits(piece, MAX_PIECE)?;
-                let mut out = head(kind::PIECE_REPLY, id, 4 + piece.len());
-                put(&mut out, piece);
-                out
-            }
-            Self::Done => head(kind::DONE, id, 0),
-            Self::Refused(why) => {
-                let mut out = head(kind::REFUSED, id, 1);
-                out.push(*why as u8);
-                out
-            }
-        })
+            Self::Documents { genesis } => check_len(genesis, MAX_GENESIS),
+            Self::Granted(g) => g.validate(),
+            Self::Offer(o) => o.validate(),
+            Self::Status(_) | Self::Done | Self::Refused(_) => Ok(()),
+            Self::Piece(piece) => check_len(piece, MAX_PIECE),
+        }
+    }
+
+    /// Encodes the answer to request `id`. `None` when a field is over its bound.
+    pub fn encode(&self, id: u32) -> Option<Vec<u8>> {
+        self.validate().ok()?;
+        let frame = encode_frame(DIR_RESPONSE, id, self);
+        (frame.len() <= MAX_FRAME).then_some(frame)
     }
 
     /// Decodes one answer frame into its id and message. Any other byte string is an error.
     pub fn decode(frame: &[u8]) -> Result<(u32, Self), DecodeError> {
-        let (kind, id, body) = open(frame)?;
-        let mut fields = Fields(body);
-        let response = match kind {
-            kind::LEAF => {
-                let leaf = fields.bytes(MAX_LEAF)?;
-                let ca = fields.bytes(MAX_CA)?;
-                let binding = fields.bytes(MAX_BINDING)?;
-                fields.end()?;
-                Self::Leaf { leaf, ca, binding }
-            }
-            kind::EVIDENCE_REPLY => {
-                let report = fields.bytes(MAX_REPORT)?;
-                let vcek_pem = fields.bytes(MAX_VCEK_PEM)?;
-                fields.end()?;
-                Self::Evidence { report, vcek_pem }
-            }
-            kind::DOCUMENTS_REPLY => {
-                let genesis = fields.bytes(MAX_GENESIS)?;
-                fields.end()?;
-                Self::Documents { genesis }
-            }
-            kind::GRANT_REPLY => {
-                let granted = Granted::take(&mut fields)?;
-                fields.end()?;
-                Self::Granted(granted)
-            }
-            kind::OFFER_REPLY => {
-                let offer = Offer::take(&mut fields)?;
-                fields.end()?;
-                Self::Offer(offer)
-            }
-            kind::STATUS_REPLY => {
-                let [phase] = fields.array()?;
-                let status = Status {
-                    phase: Phase::from_code(phase)?,
-                    snapshot: fields.array()?,
-                    pieces: u64::from_le_bytes(fields.array()?),
-                    bytes: u64::from_le_bytes(fields.array()?),
-                };
-                fields.end()?;
-                Self::Status(status)
-            }
-            kind::PIECE_REPLY => {
-                let piece = fields.bytes(MAX_PIECE)?;
-                fields.end()?;
-                Self::Piece(piece)
-            }
-            kind::DONE => {
-                exact::<0>(body)?;
-                Self::Done
-            }
-            kind::REFUSED => Self::Refused(Refusal::from_code(exact::<1>(body)?[0])?),
-            other => return Err(DecodeError::UnknownKind(other)),
-        };
+        let (id, response) = decode_frame::<Self>(frame, DIR_RESPONSE)?;
+        response.validate()?;
         Ok((id, response))
     }
 }

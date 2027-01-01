@@ -198,3 +198,14 @@ fn a_missing_path_fails_the_build() {
     };
     assert!(matches!(rules.build(), Err(Error::Landlock(m)) if m.contains("/nonexistent/fence")));
 }
+
+#[test]
+fn abi_6_is_hard_enforced_when_requested() {
+    let kernel_abi = abi().unwrap();
+    let result = Rules::default().build_with_abi(&[], 6);
+    if kernel_abi >= 6 {
+        assert!(result.is_ok());
+    } else {
+        assert!(matches!(result, Err(Error::OldAbi(got, 6)) if got == kernel_abi));
+    }
+}

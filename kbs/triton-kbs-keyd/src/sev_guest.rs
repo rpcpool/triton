@@ -122,10 +122,20 @@ impl DerivedKeySource for SevGuest {
             &mut req,
             resp.as_mut(),
         )?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(&resp[0x20..0x40]);
-        Ok(key)
+        key_from_response(&resp)
     }
+}
+
+/// Extracts the 32-byte derived key from a MSG_KEY_RSP, refusing an all-zero key.
+pub fn key_from_response(resp: &[u8; 64]) -> Result<Zeroizing<[u8; 32]>> {
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&resp[0x20..0x40]);
+    if key.iter().all(|&b| b == 0) {
+        return Err(Error::Firmware(
+            "SNP_GET_DERIVED_KEY returned an all-zero key".into(),
+        ));
+    }
+    Ok(key)
 }
 
 impl ReportSource for SevGuest {
@@ -179,5 +189,13 @@ mod tests {
         assert!(report_from_response(&resp[..6]).is_err());
         resp[4..8].copy_from_slice(&(REPORT_LEN as u32).to_le_bytes());
         assert!(report_from_response(&resp[..REPORT_OFFSET + REPORT_LEN - 1]).is_err());
+    }
+
+    #[test]
+    fn all_zero_derived_key_is_refused() {
+        let mut resp = [0u8; 64];
+        assert!(matches!(key_from_response(&resp), Err(Error::Firmware(_))));
+        resp[0x20] = 1;
+        assert_eq!(key_from_response(&resp).unwrap()[0], 1);
     }
 }

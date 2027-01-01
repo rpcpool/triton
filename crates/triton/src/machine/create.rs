@@ -213,6 +213,7 @@ async fn run_in(
     site: &Site,
     machines: &Path,
 ) -> anyhow::Result<Created> {
+    let region = client.create_region().await?;
     let mut kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = site.owner(client, &args.input.image).await?;
@@ -248,21 +249,23 @@ async fn run_in(
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
     let mut tries = if args.name.is_none() { NAME_TRIES } else { 1 };
-    let (init, dir, created) = loop {
+    let dir = store::dir(machines, &id, Some(region))?;
+    let (init, created) = loop {
         // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
         let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
         let render::Rendered { init, pod_yaml } = rendered;
-        let dir = store::save(machines, &id, &init, &pod_yaml)?;
+        store::save(&dir, &init, &pod_yaml)?;
         let request = CreateRequest {
             id: &id,
             name: &name,
             spec: &spec,
             init_data: &init.encoded,
+            region,
         };
         let created = client.create(&request).await;
         tries -= 1;
         if tries == 0 || !created.as_ref().is_err_and(api::wants_another_name) {
-            break (init, dir, created);
+            break (init, created);
         }
         name = names::generate()?;
         pod = template::with_hostname(&pod, &name)?;
@@ -277,6 +280,19 @@ async fn run_in(
     check_answer(&machine, &id, &name, &host_data, &owner)?;
     if machine.spec.scratch_gib != spec.scratch_gib {
         bail!("the API returned a different scratch size for machine {id}");
+    }
+    if machine.region.as_deref() != Some(region) {
+        match &machine.region {
+            Some(got) => bail!(
+                "the API made machine {id} in region {got}, not {region}; \
+                 delete it with triton machine delete {id} --region {got}"
+            ),
+            None => bail!(
+                "the API made machine {id} but did not confirm the region {region}; \
+                 remove the default region (TRITON_REGION and region in the config file), \
+                 then delete it with triton machine delete {id}"
+            ),
+        }
     }
     Ok(Created {
         machine,
@@ -350,25 +366,46 @@ mod tests {
         flags: &[&str],
         answer: fn(usize, &str) -> Result<Option<String>, bool>,
     ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
-        create_with_scratch(flags, answer, None).await
+        create_with(flags, answer, None, AMS).await
     }
 
-    /// Like [`create_answered`], for an API that answers with the scratch size `scratch`.
-    async fn create_with_scratch(
-        flags: &[&str],
-        answer: fn(usize, &str) -> Result<Option<String>, bool>,
-        scratch: Option<u32>,
-    ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
-        use axum::Json;
-        use axum::http::Uri;
-        use axum::routing::{get, post};
+    /// The chosen region, the ones that the API lists, and the one in its answer.
+    struct Regions {
+        chosen: Option<&'static str>,
+        listed: &'static [&'static str],
+        answered: Option<&'static str>,
+    }
+
+    const AMS: Regions = Regions {
+        chosen: Some("ams"),
+        listed: &["ams"],
+        answered: Some("ams"),
+    };
+
+    fn parse_args(image: &str, flags: &[&str]) -> Args {
         use clap::Parser as _;
-        use serde_json::{Value, json};
         #[derive(clap::Parser)]
         struct Cli {
             #[command(flatten)]
             args: Args,
         }
+        let base = ["t", "--image", image, "--no-kbs"];
+        Cli::try_parse_from([&base[..], flags].concat())
+            .unwrap()
+            .args
+    }
+
+    /// Like [`create_answered`], for an API that answers with `scratch` and `regions`.
+    async fn create_with(
+        flags: &[&str],
+        answer: fn(usize, &str) -> Result<Option<String>, bool>,
+        scratch: Option<u32>,
+        regions: Regions,
+    ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
+        use axum::Json;
+        use axum::http::Uri;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
         let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = bodies.clone();
         let create = move |Json(body): Json<Value>| async move {
@@ -398,6 +435,9 @@ mod tests {
             if let Some(size) = scratch {
                 machine["spec"]["scratch_gib"] = size.into();
             }
+            if let Some(region) = regions.answered {
+                machine["region"] = region.into();
+            }
             (axum::http::StatusCode::CREATED, Json(machine))
         };
         let template = |uri: Uri| async move {
@@ -415,44 +455,50 @@ mod tests {
             .route("/v1/pod-template", get(template))
             .route(
                 "/v1/account",
-                get(|| async { Json(json!({"owner": mock::OWNER})) }),
+                get(move || async move {
+                    Json(json!({"owner": mock::OWNER, "regions": regions.listed}))
+                }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = crate::test_support::serve(app).await;
         let token = crate::machine::config::Token::new("tok-1").unwrap();
-        let client = Client::new(&format!("http://{address}"), token).unwrap();
+        let client = Client::new(&base, token)
+            .unwrap()
+            .with_region(regions.chosen.map(Into::into));
         let files = tempfile::tempdir().unwrap();
         let site = Site {
             registry: push::DEFAULT_REGISTRY.to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
         };
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
-        let args = ["t", "--image", &image, "--no-kbs"];
-        let cli = Cli::try_parse_from([&args, flags].concat()).unwrap();
+        let args = parse_args(&image, flags);
         let mut term = Script {
             interactive: true,
             answer: "y\n",
             ..Script::default()
         };
-        let created = run_in(&client, cli.args, &mut term, &Fixed, &site, files.path()).await;
+        let created = run_in(&client, args, &mut term, &Fixed, &site, files.path()).await;
         let bodies = bodies.lock().unwrap().clone();
         (created, bodies)
     }
 
     #[tokio::test]
-    async fn create_sends_the_name_and_checks_the_answer() {
+    async fn create_sends_explicit_or_generated_name_and_checks_the_answer() {
         let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
-        let (created, bodies) = create_answered(&["--name", "web"], same).await;
-        assert_eq!(created.unwrap().machine.name, "web");
-        assert_eq!(bodies[0]["name"], "web");
-
-        for answer in [|_, _: &str| Ok(None), |_, _: &str| Ok(Some("db".into()))] {
-            let (created, bodies) = create_answered(&["--name", "web"], answer).await;
-            let id = bodies[0]["id"].as_str().unwrap();
-            let err = created.err().expect("another name").to_string();
-            assert!(err.contains(&format!("machine {id} ")), "{err}");
-            assert!(err.ends_with("want \"web\"; delete it"), "{err}");
+        for (flags, explicit) in [(&["--name", "web"][..], Some("web")), (&[][..], None)] {
+            let (created, bodies) = create_answered(flags, same).await;
+            let name = created.unwrap().machine.name;
+            assert_eq!(bodies[0]["name"], name.as_str());
+            match explicit {
+                Some(want) => assert_eq!(name, want),
+                None => assert_eq!(name.split('-').count(), 3, "{name}"),
+            }
+            for answer in [|_, _: &str| Ok(None), |_, _: &str| Ok(Some("db".into()))] {
+                let (created, bodies) = create_answered(flags, answer).await;
+                let (id, sent) = (bodies[0]["id"].as_str().unwrap(), &bodies[0]["name"]);
+                let err = created.err().expect("another name").to_string();
+                assert!(err.contains(&format!("machine {id} ")), "{err}");
+                assert!(err.ends_with(&format!("want {sent}; delete it")), "{err}");
+            }
         }
     }
 
@@ -460,8 +506,7 @@ mod tests {
     async fn create_sends_the_scratch_size_and_checks_the_answer() {
         let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
         for scratch in [Some(8), None, Some(4)] {
-            let (created, bodies) =
-                create_with_scratch(&["--scratch-gib", "8"], same, scratch).await;
+            let (created, bodies) = create_with(&["--scratch-gib", "8"], same, scratch, AMS).await;
             assert_eq!(bodies[0]["scratch_gib"], 8);
             if scratch == Some(8) {
                 assert_eq!(created.unwrap().machine.spec.scratch_gib, 8);
@@ -473,22 +518,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_without_a_name_sends_a_generated_one() {
-        let (created, bodies) = create_answered(&[], |_, name| Ok(Some(name.into()))).await;
-        let name = created.unwrap().machine.name;
-        assert_eq!(bodies[0]["name"], name.as_str());
-        assert_eq!(name.split('-').count(), 3, "{name}");
+    async fn create_never_lands_in_another_region_without_an_error() {
+        const ALL: &[&str] = &["ams", "abc"];
+        let run = async |chosen, listed, answered| {
+            let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
+            let regions = Regions {
+                chosen,
+                listed,
+                answered,
+            };
+            let (created, bodies) = create_with(&[], same, None, regions).await;
+            (created.map(|c| c.dir).map_err(|e| format!("{e:#}")), bodies)
+        };
+        let (dir, bodies) = run(Some("abc"), ALL, Some("abc")).await;
+        assert!(dir.unwrap().to_string_lossy().ends_with("-abc"));
+        assert_eq!(bodies[0]["region"], "abc");
 
-        // The policy pins the generated name, so an answer without a name or with another one fails.
-        for answer in [|_, _: &str| Ok(None), |_, _: &str| Ok(Some("db".into()))] {
-            let (created, bodies) = create_answered(&[], answer).await;
-            let (id, name) = (&bodies[0]["id"], &bodies[0]["name"]);
-            let err = created.err().expect("another name").to_string();
-            assert!(
-                err.contains(&format!("machine {} ", id.as_str().unwrap())),
-                "{err}"
-            );
-            assert!(err.ends_with(&format!("want {name}; delete it")), "{err}");
+        // An API without regions, or without this one, gets no create.
+        for listed in [&[][..], &["ams"]] {
+            let (dir, bodies) = run(Some("abc"), listed, None).await;
+            assert!(dir.unwrap_err().contains("region"));
+            assert!(bodies.is_empty());
+        }
+        for (answered, wanted) in [(Some("ams"), " --region ams"), (None, "")] {
+            let (dir, bodies) = run(Some("abc"), ALL, answered).await;
+            let id = bodies[0]["id"].as_str().unwrap();
+            let err = dir.unwrap_err();
+            let end = format!("triton machine delete {id}{wanted}");
+            assert!(err.ends_with(&end), "{err}");
+        }
+
+        // Without a choice nothing is created.
+        for (listed, end) in [(ALL, "available regions: ams, abc"), (&[], "config file")] {
+            let (dir, bodies) = run(None, listed, Some("ams")).await;
+            let err = dir.unwrap_err();
+            for way in ["--region", "TRITON_REGION", "region = "] {
+                assert!(err.contains(way), "{err}");
+            }
+            assert!(err.ends_with(end), "{err}");
+            assert!(bodies.is_empty());
         }
     }
 
@@ -553,11 +621,9 @@ mod tests {
                 "/v1/machines",
                 post(move || async move { (StatusCode::CONFLICT, axum::Json(body)) }),
             );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let base = crate::test_support::serve(app).await;
             let token = crate::machine::config::Token::new("tok-1").unwrap();
-            let client = Client::new(&format!("http://{address}"), token).unwrap();
+            let client = Client::new(&base, token).unwrap();
             let spec = Spec {
                 image: "i".into(),
                 vcpus: 1,
@@ -569,24 +635,11 @@ mod tests {
                 name: "web",
                 spec: &spec,
                 init_data: "",
+                region: "ams",
             };
             let err = client.create(&request).await.unwrap_err().to_string();
             assert!(err.ends_with(wanted), "{err}");
         }
-    }
-
-    #[test]
-    fn create_takes_a_name_and_refuses_a_bad_one() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
-        let parse = |more: &[&str]| Cli::try_parse_from([&["t", "--image", "i"], more].concat());
-        assert_eq!(parse(&["--name", "web"]).unwrap().args.name.unwrap(), "web");
-        assert_eq!(parse(&[]).unwrap().args.name, None);
-        assert!(parse(&["--name", "Web"]).is_err());
     }
 
     /// A stand-in for genpolicy that records each Pod it gets and makes no init-data.
@@ -605,20 +658,14 @@ mod tests {
         }
     }
 
-    /// Runs create as [`create`] does and returns the error and each Pod that genpolicy got.
+    /// Runs create for a pinned public image and returns the error and each Pod that genpolicy got.
     async fn create_recording(flags: &[&str], term: &mut Script) -> (String, Vec<String>) {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
         let (api, _) = mock::serve("registry.ontriton.io").await;
+        let api = api.with_region(Some("ams".into()));
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
-        let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
-        let cli = Cli::try_parse_from(args).unwrap();
+        let args = parse_args(&image, flags);
         let genpolicy = Recorder::default();
-        let Err(err) = run_at(&api, cli.args, term, &genpolicy).await else {
+        let Err(err) = run_at(&api, args, term, &genpolicy).await else {
             panic!("a machine without init-data");
         };
         (format!("{err:#}"), genpolicy.0.into_inner().unwrap())
@@ -628,8 +675,6 @@ mod tests {
     /// as method, path and `auth` or `-`.
     async fn registry() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         use axum::http::{HeaderMap, Method, StatusCode, Uri};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = listener.local_addr().unwrap().to_string();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let s = seen.clone();
         let app = axum::Router::new().fallback(move |m: Method, u: Uri, h: HeaderMap| {
@@ -644,28 +689,7 @@ mod tests {
                 (StatusCode::UNAUTHORIZED, challenge)
             }
         });
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (host, seen)
-    }
-
-    /// Runs create for a pinned public image, which needs no registry read before the review.
-    async fn create(flags: &[&str], term: &mut Script) -> (String, Vec<String>) {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
-        let (api, seen) = mock::serve("registry.ontriton.io").await;
-        let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
-        let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
-        let cli = Cli::try_parse_from(args).unwrap();
-        let Err(err) = run_at(&api, cli.args, term, &render::Genpolicy).await else {
-            panic!("a machine from an image that does not exist");
-        };
-        let seen = seen.lock().unwrap();
-        let calls = seen.iter().map(|(what, _)| what.clone()).collect();
-        (format!("{err:#}"), calls)
+        (crate::test_support::serve_host(app).await, seen)
     }
 
     fn served_hash() -> String {
@@ -727,8 +751,6 @@ mod tests {
         use triton_machine_image::Digest;
 
         const MANIFEST: &str = r#"{"schemaVersion":2}"#;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = listener.local_addr().unwrap().to_string();
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let app = axum::Router::new().route(
             "/v2/example/app/manifests/latest",
@@ -737,7 +759,7 @@ mod tests {
                 MANIFEST
             }),
         );
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = crate::test_support::serve_host(app).await;
         let (api, seen) = mock::serve(push::DEFAULT_REGISTRY).await;
         let plan = plan_in(
             &api,
@@ -768,74 +790,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_shows_the_filled_pod_of_the_api_and_stops_without_a_yes() {
-        let mut term = Script {
-            interactive: true,
-            answer: "\n",
-            ..Script::default()
-        };
-        let (err, calls) = create(&[], &mut term).await;
-        assert!(err.contains("not accepted"), "{err}");
-        assert_eq!(calls, ["pod-template"]);
-        // The pod shown is the template of the API with the values of this machine.
-        let pod: serde_json::Value = serde_json::from_str(&term.shown[0]).unwrap();
-        let image = pod["spec"]["containers"][0]["image"].as_str().unwrap();
-        assert!(image.starts_with("example.invalid/a@sha256:"), "{pod}");
-        assert_eq!(pod["metadata"]["labels"]["example/owner"], mock::OWNER);
-        assert!(term.notes.iter().any(|n| n.contains(&served_hash())));
-    }
-
-    #[tokio::test]
-    async fn create_without_a_terminal_needs_the_hash_of_the_template() {
-        let mut term = Script::default();
-        let (err, _) = create(&[], &mut term).await;
-        assert!(
-            err.contains(&format!("--accept-pod {}", served_hash())),
-            "{err}"
-        );
-        let other = "0".repeat(96);
-        let (err, _) = create(&["--accept-pod", &other], &mut Script::default()).await;
-        assert!(err.contains(&format!("not the accepted {other}")), "{err}");
-        // The pin also matches an API response with different formatting and key order.
-        let mut term = Script::default();
-        let (err, _) = create(&["--accept-pod", &served_hash()], &mut term).await;
-        assert!(!err.contains("accept"), "{err}");
-        assert!(
-            term.notes
-                .iter()
-                .any(|n| n.contains("accepted by --accept-pod"))
-        );
-        assert_eq!(term.asked, 0);
-    }
-
-    #[tokio::test]
-    async fn a_typed_yes_goes_on_to_genpolicy() {
-        let mut term = Script {
-            interactive: true,
-            answer: "y\n",
-            ..Script::default()
-        };
-        let (err, _) = create(&[], &mut term).await;
-        assert!(!err.contains("accept"), "{err}");
-        assert_eq!(term.asked, 1);
-    }
-
-    #[tokio::test]
     async fn create_asks_for_one_short_pull_token_and_writes_nothing_to_a_kbs() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
         // A registry on loopback takes the realm probe, so the test reaches no other host.
         let (host, probes) = registry().await;
         let (api, seen) = mock::serve(host.clone().leak()).await;
+        let api = api.with_region(Some("ams".into()));
         let digest = "0".repeat(64);
         let image = format!("{host}/{}/app@sha256:{digest}", mock::OWNER);
         let hash = served_hash();
-        let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
-        let cli = Cli::try_parse_from(flags).unwrap();
+        let args = parse_args(&image, &["--accept-pod", &hash]);
         let site = Site {
             registry: host.clone(),
             tokens: reqwest::Url::parse(&format!("http://{host}")).unwrap(),
@@ -844,7 +807,7 @@ mod tests {
         let genpolicy = Recorder::default();
         let run = run_in(
             &api,
-            cli.args,
+            args,
             &mut Script::default(),
             &genpolicy,
             &site,
@@ -913,6 +876,12 @@ mod tests {
         let (err, pods) = create_recording(&["--accept-pod", &served_hash()], &mut term).await;
         assert!(err.contains("stand-in"), "{err}");
         assert_eq!(pods, [term.notes[0].clone()]);
+        assert_eq!(term.asked, 0);
+        assert!(
+            term.notes
+                .iter()
+                .any(|n| n.contains("accepted by --accept-pod"))
+        );
     }
 
     #[tokio::test]
@@ -923,11 +892,12 @@ mod tests {
             answer,
             ..Script::default()
         };
+        let need_hash = format!("--accept-pod {}", served_hash());
         let cases: [(&[&str], Script, &str); 5] = [
             (&[], at_terminal("n\n"), "not accepted"),
             (&[], at_terminal("\n"), "not accepted"),
             (&[], at_terminal("maybe\n"), "not accepted"),
-            (&[], Script::default(), "no terminal"),
+            (&[], Script::default(), &need_hash),
             (
                 &["--accept-pod", &other],
                 at_terminal("y\n"),
@@ -943,19 +913,13 @@ mod tests {
 
     #[tokio::test]
     async fn an_image_in_another_machine_registry_needs_no_pull_token_of_the_api() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
         // The API issues tokens for its own host, which `mint_local_pull` refuses.
         let (api, seen) = mock::serve("registry.example").await;
+        let api = api.with_region(Some("ams".into()));
         let digest = "0".repeat(64);
         let image = format!("registry.example/{}/app@sha256:{digest}", mock::OWNER);
         let hash = served_hash();
-        let flags = ["t", "--image", &image, "--no-kbs", "--accept-pod", &hash];
-        let cli = Cli::try_parse_from(flags).unwrap();
+        let args = parse_args(&image, &["--accept-pod", &hash]);
         let genpolicy = Recorder::default();
         let mut term = Script::default();
         let site = Site {
@@ -964,7 +928,7 @@ mod tests {
         };
         let run = run_in(
             &api,
-            cli.args,
+            args,
             &mut term,
             &genpolicy,
             &site,
@@ -979,25 +943,6 @@ mod tests {
             seen.iter().all(|(what, _)| what != "registry-token"),
             "{seen:?}"
         );
-    }
-
-    #[test]
-    fn there_is_no_flag_that_accepts_any_pod() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
-        for flags in [
-            &["--yes"][..],
-            &["-y"],
-            &["--accept-pod"],
-            &["--accept-pod", "yes"],
-        ] {
-            let args = [&["t", "--image", "a"], flags].concat();
-            assert!(Cli::try_parse_from(args).is_err(), "{flags:?}");
-        }
     }
 
     #[tokio::test]

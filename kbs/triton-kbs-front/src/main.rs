@@ -85,7 +85,7 @@ mod linux {
         // SAFETY: prctl takes plain integers here.
         unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0, 0, 0) };
         // This is the one thread so far, and each later thread inherits the rules.
-        sandbox::fence().map_err(Error::Sandbox)?;
+        sandbox::fence_for(receive).map_err(Error::Sandbox)?;
 
         let keyd = Arc::new(keyd::Client::new(Channel::new(channel), stop)?);
         let upstreams = proxy::Upstreams {

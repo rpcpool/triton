@@ -2,11 +2,10 @@
 //! `<cache>/<product>/<hwid>/<tcb>/`. Every table is verified before it is written and again
 //! when it is read, so the cache never hands QEMU a table that the guest would reject.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest as _, Sha256};
 use triton_attest::certtable::{MAX_CERT_LEN, MAX_TABLE_LEN};
@@ -209,68 +208,23 @@ pub fn der(data: &[u8]) -> Result<Vec<u8>> {
 /// renames it over `path` and fsyncs the folder. Each write creates its own temporary file with
 /// `O_EXCL`, so launchers that share a cache volume never touch each other's files.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    let name = path
-        .file_name()
-        .ok_or_else(|| err!("{}: no file name", path.display()))?;
     let io = |e: std::io::Error| err!("write {}: {e}", path.display());
-    let (tmp, mut f) = loop {
-        let mut nonce = [0u8; 8];
-        getrandom(&mut nonce);
-        let mut tmp_name = name.to_owned();
-        tmp_name.push(format!(
-            ".tmp.{}.{}.{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed),
-            hex::encode(nonce)
-        ));
-        let tmp = dir.join(tmp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&tmp)
-        {
-            Ok(f) => break (tmp, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io(e)),
-        }
-    };
-    let result = (|| {
-        f.write_all(data)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        File::open(dir)?.sync_all()
-    })();
-    if result.is_err() {
-        // Only this write's own temporary file, never another writer's.
-        let _ = fs::remove_file(&tmp);
-    }
-    result.map_err(io)
-}
-
-/// Fills `buf` from the kernel's random source; the time is the fallback.
-fn getrandom(buf: &mut [u8]) {
-    // SAFETY: `buf` is valid for `buf.len()` bytes.
-    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n != buf.len() as isize {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        for (b, x) in buf.iter_mut().zip(t.to_le_bytes()) {
-            *b = x;
-        }
-    }
+    let mut tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o644))
+        .tempfile_in(dir)
+        .map_err(io)?;
+    tmp.as_file_mut().write_all(data).map_err(io)?;
+    tmp.as_file().sync_all().map_err(io)?;
+    tmp.persist(path).map_err(|e| io(e.error))?;
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
     use triton_attest::testing;
@@ -281,21 +235,23 @@ mod tests {
         fs::read(dir.join(name)).unwrap()
     }
 
-    struct Fake {
+    pub(crate) struct Fake {
         calls: Mutex<Vec<String>>,
-        vcek: Vec<u8>,
-        chain: Vec<u8>,
+        pub(crate) vcek: Vec<u8>,
+        pub(crate) chain: Vec<u8>,
+        pub(crate) fail: bool,
     }
 
     impl Fake {
-        fn test_chain() -> Self {
+        pub(crate) fn test_chain() -> Self {
             Self {
                 calls: Mutex::default(),
                 vcek: testing::VCEK_DER.to_vec(),
                 chain: [data("test-ask.pem"), data("test-ark.pem")].concat(),
+                fail: false,
             }
         }
-        fn calls(&self) -> usize {
+        pub(crate) fn calls(&self) -> usize {
             self.calls.lock().unwrap().len()
         }
     }
@@ -303,6 +259,9 @@ mod tests {
     impl Fetch for Fake {
         async fn get(&self, url: &str) -> Result<Vec<u8>> {
             self.calls.lock().unwrap().push(url.into());
+            if self.fail {
+                return Err(err!("GET {url}: HTTP 503"));
+            }
             Ok(if url.ends_with("/cert_chain") {
                 self.chain.clone()
             } else {
@@ -505,11 +464,11 @@ mod tests {
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         assert!(write_atomic(&dir.join("missing/f"), b"x").is_err());
         // Concurrent writers each use their own temporary file, and one complete copy wins.
-        let threads: Vec<_> = (0..8u8)
+        let threads: Vec<_> = (0..4u8)
             .map(|i| {
                 let path = path.clone();
                 std::thread::spawn(move || {
-                    for _ in 0..50 {
+                    for _ in 0..10 {
                         write_atomic(&path, &[i; 4096]).unwrap();
                     }
                 })

@@ -1,11 +1,12 @@
 //! INSECURE TEST LAUNCHER, feature `insecure-tcg` only: boots the image under QEMU TCG with no
-//! SEV-SNP and a given certificate table, for the VM image smoke. The release never enables it.
+//! SEV-SNP and a given certificate table, for the handoff test. The release never enables it.
 
 use std::path::PathBuf;
 
+use clap::{Args, Parser, Subcommand};
 use triton_attest::{CertTable, guestvceks};
 
-use crate::args::{Usage, flags, role, take_repeated};
+use crate::args::{Usage, from_clap, parse_bind, resolve_role, resolve_series};
 use crate::qemu::{self, Options, Role};
 use crate::supervise::{self, GRACE, Idle};
 use crate::{Result, app, err, log, shell_join};
@@ -18,15 +19,6 @@ const _: () = assert!(
 /// Printed at every test launch. The release image must not contain it.
 pub const MARKER: &str = "INSECURE TEST LAUNCHER";
 
-pub const USAGE: &str = "\
-usage: triton-kbs-launch-test run --image DIR --certs FILE [--disk FILE] [--memory MIB]
-                              [--host-port PORT] [--bind ADDR] [--handoff-port PORT]
-                              [--qemu PATH]
-                              [--guest-vceks FILE] [--series LABEL] [--receive]
-                              [--test-item NAME=FILE]...
---test-item passes FILE as the fw_cfg item opt/one.triton/test-NAME.
-INSECURE TEST LAUNCHER: QEMU TCG with no SEV-SNP. Never for production.";
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestRun {
     pub image: PathBuf,
@@ -37,17 +29,56 @@ pub struct TestRun {
     pub opts: Options,
 }
 
+#[derive(Parser)]
+#[command(
+    name = "triton-kbs-launch-test",
+    about = "INSECURE TEST LAUNCHER: QEMU TCG with no SEV-SNP. Never for production.",
+    arg_required_else_help = true
+)]
+struct TcgCli {
+    #[command(subcommand)]
+    cmd: TcgCmd,
+}
+
+#[derive(Subcommand)]
+enum TcgCmd {
+    Run(Box<TcgRunArgs>),
+}
+
+#[derive(Args)]
+struct TcgRunArgs {
+    #[arg(long)]
+    image: PathBuf,
+    #[arg(long)]
+    certs: PathBuf,
+    #[arg(long)]
+    disk: Option<PathBuf>,
+    #[arg(long)]
+    receive: bool,
+    #[arg(long, default_value_t = 512)]
+    memory: u32,
+    #[arg(long, default_value_t = 443)]
+    host_port: u16,
+    #[arg(long, default_value_t = 444)]
+    handoff_port: u16,
+    #[arg(long)]
+    bind: Option<String>,
+    #[arg(long, default_value = "qemu-system-x86_64")]
+    qemu: String,
+    #[arg(long)]
+    guest_vceks: Option<PathBuf>,
+    #[arg(long)]
+    series: Option<String>,
+    /// Passes FILE as the fw_cfg item opt/one.triton/test-NAME (NAME=FILE).
+    #[arg(long = "test-item")]
+    test_item: Vec<String>,
+}
+
 pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
-    let (cmd, rest) = args.split_first().ok_or(Usage::Help)?;
-    if cmd != "run" {
-        return Err(if cmd == "-h" || cmd == "--help" {
-            Usage::Help
-        } else {
-            Usage::Bad(format!("unknown command {cmd}"))
-        });
-    }
-    let (items, rest) = take_repeated(rest, "test-item")?;
-    let items = items
+    let cli: TcgCli = from_clap("triton-kbs-launch-test", args)?;
+    let TcgCmd::Run(r) = cli.cmd;
+    let items = r
+        .test_item
         .iter()
         .map(|item| match item.split_once('=') {
             Some((name, file)) if name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') => {
@@ -56,35 +87,21 @@ pub fn parse(args: &[String]) -> Result<TestRun, Usage> {
             _ => Err(Usage::Bad(format!("--test-item {item}: want NAME=FILE"))),
         })
         .collect::<Result<_, _>>()?;
-    let f = flags(
-        &rest,
-        &[
-            ("image", true),
-            ("disk", true),
-            ("receive", false),
-            ("certs", true),
-            ("memory", true),
-            ("host-port", true),
-            ("handoff-port", true),
-            ("bind", true),
-            ("qemu", true),
-            ("guest-vceks", true),
-            ("series", true),
-        ],
-    )?;
+    let disk_env = std::env::var_os("TRITON_KBS_DISK").map(PathBuf::from);
+    let series_env = std::env::var("TRITON_KBS_SERIES").ok();
     Ok(TestRun {
-        image: f.required("image")?.into(),
-        role: role(&f)?,
-        certs: f.required("certs")?.into(),
+        image: r.image,
+        role: resolve_role(r.disk, disk_env, r.receive)?,
+        certs: r.certs,
         items,
         opts: Options {
-            memory: f.number("memory", 512)?,
-            host_port: f.number("host-port", 443)?,
-            handoff_port: f.number("handoff-port", 444)?,
-            bind: f.bind()?,
-            qemu: f.get("qemu").unwrap_or("qemu-system-x86_64").into(),
-            guest_vceks: f.get("guest-vceks").map(PathBuf::from),
-            series: crate::args::series(&f)?,
+            memory: r.memory,
+            host_port: r.host_port,
+            handoff_port: r.handoff_port,
+            bind: parse_bind(r.bind.as_deref())?,
+            qemu: r.qemu,
+            guest_vceks: r.guest_vceks,
+            series: resolve_series(r.series.as_deref(), series_env)?,
         },
     })
 }

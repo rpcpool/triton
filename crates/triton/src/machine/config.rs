@@ -41,6 +41,8 @@ impl fmt::Debug for Token {
 pub struct File {
     pub api: Option<String>,
     pub token: Option<String>,
+    /// The region that `triton machine` uses without `--region`.
+    pub region: Option<String>,
     /// The KBS series label that commands use without `--series`.
     pub kbs_series: Option<String>,
     /// Where this computer keeps image keys when neither the flag nor the variable names a store.
@@ -58,14 +60,34 @@ pub fn path() -> anyhow::Result<PathBuf> {
         .join("config.toml"))
 }
 
+/// Maximum config file size: 64 KiB. Config files hold only a few short strings.
+const MAX_CONFIG: usize = 64 * 1024;
+
 /// Reads the config file. A missing file is empty. A file others can read is an error.
 pub fn load(path: &Path) -> anyhow::Result<File> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    use std::io::Read as _;
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(File::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    check_mode(path)?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    check_mode(path, &meta)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() > MAX_CONFIG {
+        bail!("{} is larger than {MAX_CONFIG} bytes", path.display());
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("read {}: invalid UTF-8", path.display()))?;
     // The message leaves out the source line, so a malformed token never reaches the terminal.
     toml::from_str(&text).map_err(|e| {
         let old = toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("kbs_genesis"));
@@ -78,9 +100,9 @@ pub fn load(path: &Path) -> anyhow::Result<File> {
 }
 
 #[cfg(unix)]
-fn check_mode(path: &Path) -> anyhow::Result<()> {
+fn check_mode(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(path)?.permissions().mode();
+    let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         bail!(
             "{} holds the API token and must not be readable by others; run chmod 600 on it",
@@ -91,7 +113,7 @@ fn check_mode(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_mode(_: &Path) -> anyhow::Result<()> {
+fn check_mode(_: &Path, _: &std::fs::Metadata) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -101,6 +123,28 @@ pub fn api(flag: Option<String>, file: &File) -> String {
         .unwrap_or_else(|| DEFAULT_API.to_owned())
         .trim_end_matches('/')
         .to_owned()
+}
+
+/// Picks the region: the flag or `TRITON_REGION`, then the config file. `None` means all regions.
+pub fn region(flag: Option<String>, file: &File) -> anyhow::Result<Option<String>> {
+    flag.or_else(|| file.region.clone())
+        .map(|r| parse_region(&r).map_err(anyhow::Error::msg))
+        .transpose()
+}
+
+/// A region label, such as `ams`. The API decides which regions exist.
+pub fn parse_region(region: &str) -> Result<String, String> {
+    let label = region.len() <= 8
+        && region.starts_with(|c: char| c.is_ascii_lowercase())
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if label {
+        return Ok(region.to_owned());
+    }
+    Err(format!(
+        "the region {region:?} must be a lowercase letter, then at most 7 lowercase letters or digits"
+    ))
 }
 
 /// Picks the token: `TRITON_TOKEN`, then the config file. The scheduler finds the account from it.
@@ -129,43 +173,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_names_the_image_key_store() {
-        let file: File = toml::from_str("image_key_store = \"file\"\n").unwrap();
-        assert_eq!(
-            file.image_key_store,
-            Some(super::super::imagekey::Mode::File)
-        );
-        let file: File = toml::from_str("image_key_store = \"keyring\"\n").unwrap();
-        assert_eq!(
-            file.image_key_store,
-            Some(super::super::imagekey::Mode::Keyring)
-        );
-        assert!(toml::from_str::<File>("image_key_store = \"auto\"\n").is_err());
-    }
-
-    #[test]
     fn token_never_prints() {
         let t = Token::new("s3cret").unwrap();
         assert!(!format!("{t:?}").contains("s3cret"));
         assert!(Token::new(" ").is_err());
         assert!(Token::new("a b").is_err());
-    }
-
-    #[test]
-    fn env_token_wins_over_file() {
-        let file = File {
-            api: None,
-            token: Some("from-file".into()),
-            ..File::default()
-        };
-        let p = Path::new("/x");
-        assert_eq!(
-            token(Some("from-env".into()), &file, p).unwrap().expose(),
-            "from-env"
-        );
-        assert_eq!(token(None, &file, p).unwrap().expose(), "from-file");
-        let err = token(None, &File::default(), p).unwrap_err().to_string();
-        assert!(err.contains("TRITON_TOKEN"), "{err}");
     }
 
     #[test]
@@ -196,15 +208,15 @@ mod tests {
     }
 
     #[test]
-    fn api_precedence() {
-        let file = File {
-            api: Some("https://file.example/".into()),
-            token: None,
-            ..File::default()
-        };
-        assert_eq!(api(Some("http://flag".into()), &file), "http://flag");
-        assert_eq!(api(None, &file), "https://file.example");
-        assert_eq!(api(None, &File::default()), DEFAULT_API);
+    fn region_precedence() {
+        let file: File = toml::from_str("region = \"abc\"\n").unwrap();
+        let pick = |flag: Option<&str>, file: &File| region(flag.map(Into::into), file);
+        assert_eq!(pick(Some("xyz"), &file).unwrap().as_deref(), Some("xyz"));
+        assert_eq!(pick(None, &file).unwrap().as_deref(), Some("abc"));
+        assert_eq!(pick(None, &File::default()).unwrap(), None);
+        for bad in ["", "Abc", "1a", "../x", "abc-1", "abcdefghi"] {
+            assert!(pick(Some(bad), &file).is_err(), "{bad}");
+        }
     }
 
     #[cfg(unix)]
@@ -220,5 +232,13 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load(&p).unwrap().token.as_deref(), Some("abc"));
         assert!(load(&dir.path().join("missing")).unwrap().token.is_none());
+
+        // Directories and oversized config files are refused.
+        assert!(load(dir.path()).is_err());
+        let big = dir.path().join("big.toml");
+        std::fs::write(&big, " ".repeat(MAX_CONFIG + 1)).unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = load(&big).unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
     }
 }

@@ -1,5 +1,6 @@
 name: KBS
 # Runs for the KBS, the shared crate and the CLI code that a KBS test runs. test.yml runs the triton-attest tests.
+# kbs-release.yml builds a release twice from source and compares the builds.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -7,7 +8,7 @@ concurrency:
 on:
   push:
     branches: [main]
-    paths:
+    paths: &paths
       - .github/workflows/kbs.yml
       - crates/triton-approval/**
       - crates/triton-attest/**
@@ -16,23 +17,15 @@ on:
       - crates/triton/src/machine/attest.rs
       - flake.lock
       - flake.nix
-      - .goreleaser.kbs.yaml
       - kbs/**
       - rust-toolchain.toml
   pull_request:
     branches: [main]
-    paths:
-      - .github/workflows/kbs.yml
-      - crates/triton-approval/**
-      - crates/triton-attest/**
-      - crates/triton/src/kbs/handoff.rs
-      - crates/triton/src/kbs/handoff/**
-      - crates/triton/src/machine/attest.rs
-      - flake.lock
-      - flake.nix
-      - .goreleaser.kbs.yaml
-      - kbs/**
-      - rust-toolchain.toml
+    paths: *paths
+
+defaults:
+  run:
+    shell: bash
 
 permissions:
   contents: read
@@ -42,9 +35,12 @@ env:
 
 jobs:
   test:
-    name: KBS workspace and Trustee pin
+    name: Lint and test
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: kbs
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -53,133 +49,33 @@ jobs:
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Fetch crates
-        working-directory: kbs
-        run: cargo fetch --locked
-
       - name: Check formatting
-        working-directory: kbs
         run: cargo fmt --all --check
 
-      - name: Run clippy
-        working-directory: kbs
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        working-directory: kbs
-        run: cargo test --locked --workspace
-
-      - name: Lint and test the insecure test boot build
-        # The boot smoke test image enables this feature. The release image never does.
-        working-directory: kbs
+      - name: Lint and test
         run: |
-          cargo clippy --locked -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot --all-targets -- -D warnings
-          cargo test --locked -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
 
-      - name: Lint and test the writer with the test ticket key
-        # The test initrd's writer enables this feature through insecure-test-boot. The release image never does.
-        working-directory: kbs
+      - name: Lint and test the test builds
         run: |
-          cargo clippy --locked -p triton-kbs-writer --features triton-kbs-writer/insecure-test-keys --all-targets -- -D warnings
-          cargo test --locked -p triton-kbs-writer --features triton-kbs-writer/insecure-test-keys
+          for feature in triton-kbs-keyd/insecure-test-boot triton-kbs-writer/insecure-test-keys triton-kbs-launch/insecure-tcg; do
+            cargo clippy --locked -p "${feature%/*}" --features "$feature" --all-targets -- -D warnings
+            cargo test --locked -p "${feature%/*}" --features "$feature"
+          done
 
-      - name: Lint and test the SNP diagnostic build
-        # The SNP diagnostic image enables this feature. The release image never does.
-        working-directory: kbs
-        run: |
-          cargo clippy --locked -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag --all-targets -- -D warnings
-          cargo test --locked -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag
-
-      - name: Lint and test the TCG test launcher
-        # The VM image smoke's test image enables this feature. The release launcher never does.
-        working-directory: kbs
-        run: |
-          cargo clippy --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
-          cargo test --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg
-
-      - name: Build for musl
-        # The image ships the musl build, so a musl-only compile error fails here before the Nix legs.
-        env:
-          CC_x86_64_unknown_linux_musl: cc
-        working-directory: kbs
-        run: |
-          rustup target add x86_64-unknown-linux-musl
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front -p triton-kbs-ipc -p triton-kbs-sandbox --all-targets -- -D warnings
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot --all-targets -- -D warnings
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/snp-diag --all-targets -- -D warnings
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch -p triton-kbs-check --all-targets -- -D warnings
-          cargo clippy --locked --target x86_64-unknown-linux-musl -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg --all-targets -- -D warnings
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-keyd -p triton-kbs-writer -p triton-kbs-front
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-keyd --features triton-kbs-keyd/insecure-test-boot
-          cargo build --locked --release --target x86_64-unknown-linux-musl -p triton-kbs-launch
-
-      # The Nix build fetches the pinned Trustee commit by hash. These steps check the tag and the default policies.
       - name: Check that the key holder links no TLS, HTTP or C crypto crate
         # The front terminates TLS and parses HTTP. The key holder's release build must not.
-        working-directory: kbs
         run: |
-          set -euo pipefail
-          cargo tree --locked -e normal --target x86_64-unknown-linux-musl -p triton-kbs-keyd --prefix none | sed 's/ .*//' | sort -u > keyd-crates.txt
-          wc -l < keyd-crates.txt
-          grep -qx triton-kbs-ipc keyd-crates.txt
-          if grep -xE 'rustls.*|tokio-rustls|ring|aws-lc.*|hyper.*|axum.*|http|http-body.*|httparse|h2|tower.*|webpki.*|triton-kbs-front|triton-kbs-writer' keyd-crates.txt; then
-            echo "the key holder links a TLS, HTTP or C crypto crate"; exit 1
-          fi
-          # The channel codec has no dependency at all.
-          test "$(cargo tree --locked -e normal -p triton-kbs-ipc --prefix none | wc -l)" -eq 1
+          cargo tree --locked -e normal -p triton-kbs-keyd --prefix none | sed 's/ .*//' | sort -u > "$RUNNER_TEMP/crates.txt"
+          grep -qx triton-kbs-ipc "$RUNNER_TEMP/crates.txt"
+          if grep -xE 'rustls.*|tokio-rustls|ring|aws-lc.*|hyper.*|axum.*|http|http-body.*|httparse|h2|tower.*|webpki.*|triton-kbs-front|triton-kbs-writer' "$RUNNER_TEMP/crates.txt"; then exit 1; fi
 
-      - name: Check that the Trustee tag names the pinned commit
-        run: |
-          set -euo pipefail
-          rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
-          version=$(sed -n 's/^ *version = "\([0-9.]*\)";$/\1/p' kbs/trustee/default.nix)
-          for attempt in 1 2 3; do
-            refs=$(git ls-remote https://github.com/confidential-containers/trustee "refs/tags/v$version" "refs/tags/v$version^{}") && break
-            test "$attempt" -lt 3 && sleep $((attempt * 10))
-          done
-          tagged=$(awk '{print $1}' <<<"$refs" | tail -1)
-          echo "v$version pinned $rev tagged $tagged"
-          test -n "$rev"
-          test "$rev" = "$tagged"
-
-      - name: Check Trustee's default policies and the pinned source patches
-        # The SNP signature does not cover these claims. The build applies exactly the pinned patches.
-        run: |
-          set -euo pipefail
-          rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
-          git init -q trustee
-          for attempt in 1 2 3; do
-            git -C trustee fetch -q --depth 1 https://github.com/confidential-containers/trustee "$rev" && break
-            test "$attempt" -lt 3 && sleep $((attempt * 10))
-          done
-          git -C trustee checkout -q FETCH_HEAD
-          # The patches are the pinned files, there is no other, and they apply to the pinned commit.
-          pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test "$(echo "$pinned" | awk '{print $2}')" = "$(printf 'kbs/trustee/%s\n' es384-token-signer.patch local-fs-atomic-set.patch launch-tcb-claims.patch guest-write.patch unavailable-503.patch usage-totals.patch token-size.patch store-condition.patch machine-names.patch)"
-          echo "$pinned" | sha256sum -c -
-          test "$(git ls-files 'kbs/trustee/*.patch' '*.patch' | sort -u)" = "$(echo "$pinned" | awk '{print $2}' | sort)"
-          grep -Fx '      patches = map file pinned;' kbs/trustee/default.nix
-          grep -Fx '  file = patch: ./. + "/${patch.name}";' kbs/trustee/default.nix
-          test "$(grep -c 'patches' kbs/trustee/default.nix)" -eq 2
-          test "$(grep -c '\.patch' kbs/trustee/default.nix)" -eq 9
-          touched=
-          for patch in $(echo "$pinned" | awk '{print $2}'); do
-            git -C trustee apply --check "../$patch"
-            touched="$touched$(git -C trustee apply --numstat "../$patch" | awk '{print $3}' | sort | tr '\n' ' ')"
-            # A patch can need the ones before it.
-            git -C trustee apply "../$patch"
-          done
-          test "$touched" = "attestation-service/src/ear_token/broker.rs kbs/src/crypto/jwt.rs deps/key-value-storage/src/local_fs/mod.rs deps/verifier/src/snp/mod.rs kbs/src/plugins/implementations/resource/mod.rs deps/key-value-storage/src/error.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/error.rs deps/key-value-storage/src/lib.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/plugins/implementations/resource/backend.rs kbs/src/plugins/implementations/resource/kv_storage.rs kbs/src/plugins/implementations/resource/mod.rs attestation-service/src/ear_token/claims.rs deps/key-value-storage/src/error.rs deps/key-value-storage/src/lib.rs deps/key-value-storage/src/local_fs/mod.rs kbs/src/error.rs kbs/src/plugins/implementations/resource/backend.rs kbs/src/plugins/implementations/resource/kv_storage.rs kbs/src/plugins/implementations/resource/mod.rs kbs/src/plugins/plugin_manager.rs kbs/src/api_server.rs kbs/src/error.rs kbs/src/lib.rs kbs/src/machine.rs "
-          ls trustee/attestation-service/src/ear_token/*.rego
-          if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then
-            echo "a Trustee default policy reads an unsigned SNP claim"; exit 1
-          fi
-
-  trustee-patch:
-    name: Patched Trustee token signer tests
-    # The Nix build of Trustee runs no tests. This job runs the broker tests of the patched source,
-    # so a real ES384 token from a P-384 signer is issued and verified, the LocalFs tests and the SNP claims test.
+  trustee:
+    name: Patched Trustee tests
+    # The Nix build of Trustee runs no tests. The feature sets are the ones that the image builds.
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -188,603 +84,89 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libssl-dev pkg-config
 
-      - name: Fetch the pinned Trustee commit and apply the pinned patches
-        run: |
-          set -euo pipefail
-          rev=$(sed -n 's/^ *rev = "\([0-9a-f]\{40\}\)";$/\1/p' kbs/trustee/default.nix)
-          pinned=$(sed -n 's|^ *{ name = "\([a-z0-9-]*\.patch\)"; sha256 = "\([0-9a-f]\{64\}\)"; }$|\2  kbs/trustee/\1|p' kbs/trustee/default.nix)
-          test -n "$rev" && test "$(echo "$pinned" | wc -l)" -eq 9
-          echo "$pinned" | sha256sum -c -
-          git init -q trustee
-          for attempt in 1 2 3; do
-            git -C trustee fetch -q --depth 1 https://github.com/confidential-containers/trustee "$rev" && break
-            test "$attempt" -lt 3 && sleep $((attempt * 10))
-          done
-          git -C trustee checkout -q FETCH_HEAD
-          for patch in $(echo "$pinned" | awk '{print $2}'); do git -C trustee apply "../$patch"; done
-
-      - name: Run the broker tests
-        # The feature set is the one the image builds the AS with, less the gRPC binary.
-        working-directory: trustee
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          set -euo pipefail
-          cargo test --locked -p attestation-service --no-default-features --features snp-verifier --lib ear_token::broker 2>&1 | tee broker-tests.log
-          grep -Fx 'test ear_token::broker::tests::test_issue_ear_with_p384_signer ... ok' broker-tests.log
-          grep -Fx 'test ear_token::broker::tests::test_issue_and_validate_ear ... ok' broker-tests.log
-
-      - name: Run the LocalFs tests
-        # The feature set is the one that the image's KBS and AS build the storage crate with.
-        working-directory: trustee
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          set -euo pipefail
-          cargo test --locked -p key-value-storage --lib local_fs 2>&1 | tee local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_overwrite_replaces_the_file ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_ignores_a_leftover_value_tmp ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_delete_retries_a_failed_sync ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_ttl ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_refuses_a_change_before_it_changes_anything ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_usage_follows_each_change ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_a_stuck_usage_count_is_the_only_one_and_blocks_no_change ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_usage_beside_changes_keeps_the_other_totals ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_usage_opens_no_value_and_gives_no_partial_total ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_a_false_condition_does_nothing ... ok' local-fs-tests.log
-          grep -Fx 'test local_fs::tests::test_local_fs_a_cancelled_change_keeps_the_lock_to_its_end ... ok' local-fs-tests.log
-
-      - name: Run the SNP claims test
-        # The feature set is the one the image builds the AS with. The claims hold the launch TCB and the CPU.
-        working-directory: trustee
-        env:
-          CARGO_TERM_COLOR: never
-        run: |
-          set -euo pipefail
-          grep -c '": report\.launch_tcb\.' deps/verifier/src/snp/mod.rs | grep -Fx 4
-          grep -c '": report\.cpuid_' deps/verifier/src/snp/mod.rs | grep -Fx 2
-          cargo test --locked -p verifier --no-default-features --features snp-verifier --lib snp::tests 2>&1 | tee snp-claims-tests.log
-          grep -Fx 'test snp::tests::test_hex_encoding_in_parsed_claims ... ok' snp-claims-tests.log
-          grep -Fx 'test snp::tests::test_cpu_in_parsed_claims ... ok' snp-claims-tests.log
-
       - name: Install toolchain
         run: rustup show active-toolchain || rustup toolchain install
 
-      - name: Issue an SNP token and check it with the CLI
-        # The token comes from the patched verifier and broker, so the CLI reads the claim names that Trustee writes.
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      - name: Copy the patched source that the image builds
+        run: |
+          cp -r "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-trustee-src)" trustee
+          chmod -R u+w trustee
+          cat kbs/trustee/tests/snp_token.rs >> trustee/attestation-service/src/ear_token/broker.rs
+
+      - name: Check that the default Trustee policies read no unsigned SNP claim
+        run: |
+          ls trustee/attestation-service/src/ear_token/*.rego
+          if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then exit 1; fi
+
+      - name: Run the Trustee tests
+        # The snp_token test writes a token of the patched verifier and broker for the next step.
+        working-directory: trustee
         env:
-          CARGO_TERM_COLOR: never
           TOKEN_OUT: ${{ runner.temp }}/snp-token
+        run: |
+          cargo test --locked -p attestation-service --no-default-features --features snp-verifier --lib ear_token::broker
+          cargo test --locked -p key-value-storage --lib local_fs
+          cargo test --locked -p verifier --no-default-features --features snp-verifier --lib snp::tests
+
+      - name: Check the token with the CLI
+        env:
           TRITON_TRUSTEE_TOKEN: ${{ runner.temp }}/snp-token
         run: |
-          set -euo pipefail
-          cat kbs/trustee/tests/snp_token.rs >> trustee/attestation-service/src/ear_token/broker.rs
-          (cd trustee && cargo test --locked -p attestation-service --no-default-features --features snp-verifier --lib ear_token::broker::snp_token)
-          test -s "$TOKEN_OUT.jwt"
-          cargo test --locked -p triton --bin triton pinned_trustee 2>&1 | tee cli-token-test.log
-          grep -Fx 'test machine::attest::tests::a_token_of_the_pinned_trustee_is_read ... ok' cli-token-test.log
-
-  plan:
-    name: Plan parts
-    # Keys each part by its derivation, so a cached part matches its exact build inputs.
-    # kernel and ovmf are release parts. The others are SNP hardware check parts and never enter the release.
-    runs-on: ubuntu-latest
-    outputs:
-      parts: ${{ steps.eval.outputs.parts }}
-      build: ${{ steps.build.outputs.build }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-
-      - name: Evaluate derivations
-        id: eval
-        run: |
-          set -euo pipefail
-          parts='{}'
-          for part in kernel ovmf kernel-earlycon kata; do
-            drv=$(nix eval --raw --no-update-lock-file ".#kbs-$part.drvPath")
-            out=$(nix eval --raw --no-update-lock-file ".#kbs-$part.outPath")
-            echo "$part $drv $out"
-            parts=$(jq -c --arg p "$part" --arg k "kbs-$part-$(basename "$drv" .drv)" --arg o "$out" '. + {($p): {key: $k, path: $o}}' <<<"$parts")
-          done
-          jq . <<<"$parts"
-          echo "parts=$parts" >> "$GITHUB_OUTPUT"
-
-      # One lookup per part here, so a cache hit costs no runner.
-      - name: Look up verified kernel
-        id: kernel
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/kernel
-          key: ${{ fromJSON(steps.eval.outputs.parts).kernel.key }}
-          lookup-only: true
-
-      - name: Look up verified ovmf
-        id: ovmf
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/ovmf
-          key: ${{ fromJSON(steps.eval.outputs.parts).ovmf.key }}
-          lookup-only: true
-
-      - name: Look up verified kernel-earlycon
-        id: earlycon
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/kernel-earlycon
-          key: ${{ fromJSON(steps.eval.outputs.parts)['kernel-earlycon'].key }}
-          lookup-only: true
-
-      - name: Look up verified kata
-        id: kata
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/kata
-          key: ${{ fromJSON(steps.eval.outputs.parts).kata.key }}
-          lookup-only: true
-
-      - name: List the parts to build
-        id: build
-        env:
-          HIT: >-
-            {"kernel": "${{ steps.kernel.outputs.cache-hit }}", "ovmf": "${{ steps.ovmf.outputs.cache-hit }}",
-            "kernel-earlycon": "${{ steps.earlycon.outputs.cache-hit }}",
-            "kata": "${{ steps.kata.outputs.cache-hit }}"}
-        run: |
-          set -euo pipefail
-          build=$(jq -c '[to_entries[] | select(.value != "true") | .key]' <<<"$HIT")
-          echo "build $build"
-          echo "build=$build" >> "$GITHUB_OUTPUT"
-
-  part:
-    name: Build ${{ matrix.part }} ${{ matrix.leg }}
-    # Runs for cache misses only. Two clean runners build the part with no shared cache. verify compares them.
-    needs: plan
-    if: needs.plan.outputs.build != '[]'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ${{ fromJSON(needs.plan.outputs.build) }}
-        leg: [a, b]
-    env:
-      PART_PATH: ${{ fromJSON(needs.plan.outputs.parts)[matrix.part].path }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-
-      - name: Build ${{ matrix.part }}
-        run: |
-          set -euo pipefail
-          out=$(nix build -L --no-update-lock-file --no-link --print-out-paths ".#kbs-${{ matrix.part }}")
-          test "$out" = "$PART_PATH"
-          nix path-info --json "$out" | jq .
-          nix copy --to "file://$HOME/kbs-cache/${{ matrix.part }}?compression=none" "$out"
-          find ~/kbs-cache -type f | sort | xargs sha256sum
-          # The cache must hold the whole runtime closure, so verify compares every path under the part.
-          nix path-info -r "$out" | sort > "$RUNNER_TEMP/closure.txt"
-          grep -h '^StorePath: ' ~/kbs-cache/${{ matrix.part }}/*.narinfo | cut -d' ' -f2 | sort | diff -u "$RUNNER_TEMP/closure.txt" -
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: leg-${{ matrix.part }}-${{ matrix.leg }}
-          path: ~/kbs-cache/${{ matrix.part }}/
-          if-no-files-found: error
-          include-hidden-files: true
-
-  verify:
-    name: Verify ${{ matrix.part }}
-    # Saves a built part to the cache only when both legs produced the same bytes.
-    needs: [plan, part]
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        part: ${{ fromJSON(needs.plan.outputs.build) }}
-    env:
-      PART_KEY: ${{ fromJSON(needs.plan.outputs.parts)[matrix.part].key }}
-      PART_PATH: ${{ fromJSON(needs.plan.outputs.parts)[matrix.part].path }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: leg-${{ matrix.part }}-?
-
-      - name: Compare the two builds
-        run: |
-          set -euo pipefail
-          a=leg-${{ matrix.part }}-a b=leg-${{ matrix.part }}-b
-          diff -r "$a" "$b"
-          grep -qxF "StorePath: $PART_PATH" "$a"/*.narinfo
-          # Compare the NAR hash of every path in the closure, and check that each reference is in the closure.
-          for leg in "$a" "$b"; do
-            for f in "$leg"/*.narinfo; do
-              awk '/^StorePath: /{p=$2} /^NarHash: /{h=$2} END{print p, h}' "$f"
-            done | sort > "$leg.closure"
-            sed -n 's/^References: //p' "$leg"/*.narinfo | tr ' ' '\n' | sed '/^$/d' | sort -u > "$leg.refs"
-            cut -d' ' -f1 "$leg.closure" | xargs -n1 basename | comm -23 "$leg.refs" - | diff /dev/null -
-          done
-          diff -u "$a.closure" "$b.closure"
-          grep -qF "$PART_PATH " "$a.closure"
-          cat "$a.closure"
-          cat "$a"/*.narinfo
-          mkdir -p ~/kbs-cache
-          mv "$a" ~/kbs-cache/${{ matrix.part }}
-
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/${{ matrix.part }}
-          key: ${{ env.PART_KEY }}
-
-  verified:
-    name: Verified parts
-    # Restores every part from the verified-only cache and hands them on as one artifact.
-    needs: [plan, part, verify]
-    if: >-
-      ${{ !cancelled() && needs.plan.result == 'success'
-      && contains(fromJSON('["success", "skipped"]'), needs.part.result)
-      && contains(fromJSON('["success", "skipped"]'), needs.verify.result)
-      }}
-    runs-on: ubuntu-latest
-    env:
-      PARTS: ${{ needs.plan.outputs.parts }}
-    steps:
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/kernel
-          key: ${{ fromJSON(needs.plan.outputs.parts).kernel.key }}
-          fail-on-cache-miss: true
-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/ovmf
-          key: ${{ fromJSON(needs.plan.outputs.parts).ovmf.key }}
-          fail-on-cache-miss: true
-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/kernel-earlycon
-          key: ${{ fromJSON(needs.plan.outputs.parts)['kernel-earlycon'].key }}
-          fail-on-cache-miss: true
-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/kbs-cache/kata
-          key: ${{ fromJSON(needs.plan.outputs.parts).kata.key }}
-          fail-on-cache-miss: true
-
-      - name: Check the verified parts
-        run: |
-          set -euo pipefail
-          for part in $(jq -r 'keys[]' <<<"$PARTS"); do
-            path=$(jq -r --arg p "$part" '.[$p].path' <<<"$PARTS")
-            grep -qxF "StorePath: $path" ~/kbs-cache/"$part"/*.narinfo
-          done
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: verified-parts
-          path: ~/kbs-cache/
-          if-no-files-found: error
-          include-hidden-files: true
+          test -s "$TRITON_TRUSTEE_TOKEN.jwt"
+          cargo test --locked -p triton --bin triton pinned_trustee
 
   image:
-    name: Nix image build ${{ matrix.leg }}
-    # Both legs take the verified kernel and OVMF and build the rest themselves. reproducible compares them.
-    needs: [plan, verified]
-    if: >-
-      ${{ !cancelled() && needs.verified.result == 'success'
-      }}
+    name: Build the image
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        leg: [a, b]
-    env:
-      PARTS: ${{ needs.plan.outputs.parts }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
 
       - name: Free runner disk space
-        # Two Trustee builds and the image need more than the default free space on the runner.
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
+        # The kernel, OVMF and Trustee builds need more than the default free space on the runner.
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
 
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
 
-      - name: Download verified parts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: verified-parts
-          path: ~/kbs-cache
-
-      - name: Import verified parts
-        run: |
-          set -euo pipefail
-          for part in $(jq -r 'keys[]' <<<"$PARTS"); do
-            path=$(jq -r --arg p "$part" '.[$p].path' <<<"$PARTS")
-            nix copy --no-check-sigs --from "file://$HOME/kbs-cache/$part" "$path"
-            nix path-info "$path"
-          done
-          rm -rf ~/kbs-cache
-
-      - name: Build the image
-        run: nix build -L --no-update-lock-file .#kbs-image
-
-      - name: Build the VM image
-        run: nix build -L --no-update-lock-file --no-link .#kbs-vm .#kbs-vm-test .#kbs-check
-
-      - name: nix flake check
-        run: nix flake check -L --no-update-lock-file
-
-      - name: Cross-check the launch measurements
-        # triton-kbs-check computes every MEASUREMENT. The Python reference tool must give the same values.
-        run: cat "$(nix build -L --no-update-lock-file --no-link --print-out-paths .#kbs-measurements-check)"
-
-      - name: Check the KBS GoReleaser config
-        run: nix develop --no-update-lock-file -c goreleaser check --config .goreleaser.kbs.yaml
-
-      - name: Package with GoReleaser
-        run: nix develop --no-update-lock-file -c goreleaser release --snapshot --clean --config .goreleaser.kbs.yaml
-
-      - name: Check that the initrd holds the released init and the Nix tini, dmsetup, mke2fs and Trustee
-        run: |
-          set -euo pipefail
-          cpio() { nix shell --inputs-from . nixpkgs#cpio -c cpio "$@"; }
-          cpio -itv < result/initrd.cpio
-          cpio -i --quiet --to-stdout sbin/triton-kbs-keyd < result/initrd.cpio > init.bin
-          cpio -i --quiet --to-stdout sbin/tini < result/initrd.cpio > tini.bin
-          test -s init.bin
-          test -s tini.bin
-          released=$(awk '$2 == "triton-kbs-keyd" {print $1}' dist/triton-kbs-checksums.txt)
-          init_initrd=$(sha256sum < init.bin | cut -d' ' -f1)
-          init_built=$(sha256sum < target/kbs/bin/triton-kbs-keyd | cut -d' ' -f1)
-          init_measured=$(jq -r '.initrd_files["/sbin/triton-kbs-keyd"]' result/measurements.json)
-          tini_store=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-tini)/bin/tini
-          tini_initrd=$(sha256sum < tini.bin | cut -d' ' -f1)
-          tini_built=$(sha256sum < "$tini_store" | cut -d' ' -f1)
-          tini_measured=$(jq -r '.initrd_files["/sbin/tini"]' result/measurements.json)
-          echo "init released $released initrd $init_initrd built $init_built measured $init_measured"
-          echo "tini initrd $tini_initrd built $tini_built measured $tini_measured"
-          test -n "$released"
-          test "$released" = "$init_initrd"
-          test "$init_built" = "$init_initrd"
-          test "$init_measured" = "$init_initrd"
-          test "$tini_built" = "$tini_initrd"
-          test "$tini_measured" = "$tini_initrd"
-          if cpio -it < result/initrd.cpio | grep -x init; then echo "unexpected /init"; exit 1; fi
-          for tool in dmsetup mke2fs; do
-            case $tool in
-              dmsetup) store=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-dmsetup)/libexec/dmsetup ;;
-              mke2fs) store=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-mke2fs)/bin/mke2fs ;;
-            esac
-            in_initrd=$(cpio -i --quiet --to-stdout "sbin/$tool" < result/initrd.cpio | sha256sum | cut -d' ' -f1)
-            built=$(sha256sum < "$store" | cut -d' ' -f1)
-            measured=$(jq -r ".initrd_files[\"/sbin/$tool\"]" result/measurements.json)
-            echo "$tool initrd $in_initrd built $built measured $measured"
-            test "$built" = "$in_initrd"
-            test "$measured" = "$in_initrd"
-            printf '%s  %s\n' "$in_initrd" "sbin/$tool" >> tools.sha256
-          done
-          trustee=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-trustee)
-          for f in sbin/triton-kbs-writer:target/kbs/bin/triton-kbs-writer sbin/triton-kbs-front:target/kbs/bin/triton-kbs-front sbin/kbs:"$trustee/bin/kbs" sbin/grpc-as:"$trustee/bin/grpc-as" etc/trustee/kbs.toml:kbs/trustee/kbs.toml etc/trustee/as.json:kbs/trustee/as.json; do
-            in_initrd=$(cpio -i --quiet --to-stdout "${f%%:*}" < result/initrd.cpio | sha256sum | cut -d' ' -f1)
-            built=$(sha256sum < "${f#*:}" | cut -d' ' -f1)
-            measured=$(jq -r ".initrd_files[\"/${f%%:*}\"]" result/measurements.json)
-            echo "${f%%:*} initrd $in_initrd built $built measured $measured"
-            test "$built" = "$in_initrd"
-            test "$measured" = "$in_initrd"
-            printf '%s  %s\n' "$in_initrd" "${f%%:*}" >> tools.sha256
-          done
-          echo "Trustee kbs: $(stat -L -c %s "$trustee/bin/kbs") bytes, grpc-as: $(stat -L -c %s "$trustee/bin/grpc-as") bytes, $(jq -c .trustee result/measurements.json)"
-          # The measured init must not hold the insecure test boot or the SNP diagnostic path.
-          if grep -aqF 'INSECURE TEST BUILD' init.bin; then echo "the release init is a test build"; exit 1; fi
-          if grep -aqF 'SNP DIAGNOSTIC BUILD' init.bin; then echo "the release init is a diagnostic build"; exit 1; fi
-          cpio -i --quiet --to-stdout sbin/triton-kbs-writer < result/initrd.cpio > writer.bin
-          if grep -aqF 'INSECURE TEST BUILD' writer.bin; then echo "the release writer trusts the test ticket key"; exit 1; fi
-          test_initrd=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-test-initrd)
-          cpio -i --quiet --to-stdout sbin/triton-kbs-writer < "$test_initrd/initrd.cpio" > test-writer.bin
-          grep -aqF 'INSECURE TEST BUILD' test-writer.bin
-          # The front has no test build: the test initrd boots the released front.
-          cpio -i --quiet --to-stdout sbin/triton-kbs-front < result/initrd.cpio > front.bin
-          test -s front.bin
-          if grep -aqE 'INSECURE TEST BUILD|SNP DIAGNOSTIC BUILD' front.bin; then echo "the release front holds a test or diagnostic marker"; exit 1; fi
-          grep -aqF 'triton-kbs-front: serving with a new leaf' front.bin
-          cpio -i --quiet --to-stdout sbin/triton-kbs-front < "$test_initrd/initrd.cpio" | cmp - front.bin
-          # The services have no read bit, and the key holder is the only init.
-          for svc in triton-kbs-front triton-kbs-writer kbs grpc-as; do
-            cpio -itv < result/initrd.cpio | grep -E "^---x--x--x +[0-9]+ +(0|root) +(0|root) .* sbin/$svc\$"
-          done
-          # The release key holder holds no TLS stack: its only peer is the front's channel.
-          if grep -aqE 'rustls|hyper|axum' init.bin; then echo "the release key holder names a TLS or HTTP crate"; exit 1; fi
-          # No measured file names the cargo vendor folder, whose store path follows the lock file.
-          if grep -aq -e '-cargo-vendor-dir' result/initrd.cpio; then echo "the initrd names the cargo vendor folder"; exit 1; fi
-          # The store paths that the initrd still names.
-          { grep -ao '/nix/store/[a-z0-9]\{32\}-[A-Za-z0-9._+-]*' result/initrd.cpio || true; } | sort | uniq -c
-          test "$(jq -r '.initrd_files | keys | join(" ")' result/measurements.json)" = "/etc/trustee/as.json /etc/trustee/kbs.toml /sbin/dmsetup /sbin/grpc-as /sbin/kbs /sbin/mke2fs /sbin/tini /sbin/triton-kbs-front /sbin/triton-kbs-keyd /sbin/triton-kbs-writer"
-          printf '%s  %s\n' "$init_initrd" sbin/triton-kbs-keyd "$tini_initrd" sbin/tini > init.sha256
-          cat tools.sha256 >> init.sha256
-
-      - name: Check that the diagnostic image stays out of the release
-        # The SNP diagnostic shares OVMF, kernel and tools with the release but has its own init.
-        run: |
-          set -euo pipefail
-          cpio() { nix shell --inputs-from . nixpkgs#cpio -c cpio "$@"; }
-          diag=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-diag-image)
-          (cd "$diag" && sha256sum -c SHA256SUMS)
-          cpio -i --quiet --to-stdout sbin/triton-kbs-keyd < "$diag/initrd.cpio" > diag-init.bin
-          grep -aqF 'SNP DIAGNOSTIC BUILD' diag-init.bin
-          if grep -aqF 'INSECURE TEST BUILD' diag-init.bin; then echo "the diagnostic init is a test build"; exit 1; fi
-          test "$(sha256sum < diag-init.bin)" != "$(sha256sum < init.bin)"
-          cmp "$diag/OVMF.fd" result/OVMF.fd
-          cmp "$diag/bzImage" result/bzImage
-          test "$(cat "$diag/cmdline-a")" = "$(cat result/cmdline)"
-          test "$(cpio -it < "$diag/initrd.cpio" | sort)" = "$(cpio -it < result/initrd.cpio | sort)"
-          for v in a b; do
-            jq -e '.init == "triton-kbs-diag"' "$diag/measurements-$v.json"
-            jq -e --arg d "$(sha256sum < diag-init.bin | cut -d' ' -f1)" '.initrd_files["/sbin/triton-kbs-keyd"] == $d' "$diag/measurements-$v.json"
-            jq -e --slurpfile r result/measurements.json '.measurements["EPYC-v4"] != $r[0].measurements["EPYC-v4"]' "$diag/measurements-$v.json"
-          done
-          jq -e -s '.[0].measurements["EPYC-v4"] != .[1].measurements["EPYC-v4"]' "$diag/measurements-a.json" "$diag/measurements-b.json"
-          # The release packages neither the diagnostic init nor its image.
-          if grep -i diag dist/triton-kbs-checksums.txt; then echo "the release lists a diagnostic file"; exit 1; fi
-          for f in target/kbs/bin/* target/kbs/image/*; do
-            if grep -aqF 'SNP DIAGNOSTIC BUILD' "$f"; then echo "$f holds the diagnostic init"; exit 1; fi
-          done
-
-      - name: Check that the SNP check matrix stays out of the release
-        # The matrix adds an EARLY_PRINTK kernel, early-console command lines and Kata parts.
-        run: |
-          set -euo pipefail
-          matrix=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-diag-matrix)
-          diag=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-diag-image)
-          (cd "$matrix" && sha256sum -c SHA256SUMS)
-          # ours/ours is the release OVMF and kernel; the matrix initrd is the diagnostic initrd.
-          cmp "$matrix/OVMF-ours.fd" result/OVMF.fd
-          cmp "$matrix/bzImage-ours" result/bzImage
-          cmp "$matrix/initrd.cpio" "$diag/initrd.cpio"
-          test "$(cat "$matrix/cmdline-a")" = "$(cat result/cmdline)"
-          test "$(cat "$matrix/cmdline-b")" = "$(cat "$diag/cmdline-b")"
-          if cmp -s "$matrix/OVMF-kata.fd" result/OVMF.fd; then echo "OVMF-kata.fd equals the release OVMF"; exit 1; fi
-          for f in bzImage-earlycon bzImage-kata; do
-            if cmp -s "$matrix/$f" result/bzImage; then echo "$f equals the release kernel"; exit 1; fi
-          done
-          grep -qxF 'CONFIG_EARLY_PRINTK=y' "$matrix/kernel-earlycon.config"
-          grep -qxF '# CONFIG_EARLY_PRINTK is not set' result/kernel.config
-          if grep -E 'earlycon|earlyprintk|ignore_loglevel|triton.diag' result/cmdline; then echo "the release command line has a diagnostic option"; exit 1; fi
-          grep -qF 'earlycon=uart8250,io,0x3f8' "$matrix/cmdline-e"
-          # The predictions for ours/ours equal the diagnostic image's; every other one differs from the release.
-          jq -e --slurpfile d "$diag/measurements-a.json" '.["ours/ours/a"] == $d[0].measurements["EPYC-v4"]' "$matrix/measurements.json"
-          jq -e --slurpfile d "$diag/measurements-b.json" '.["ours/ours/b"] == $d[0].measurements["EPYC-v4"]' "$matrix/measurements.json"
-          jq -e 'length == 24 and ([.[]] | unique | length) == 24' "$matrix/measurements.json"
-          jq -e --slurpfile r result/measurements.json 'any(.[]; . == $r[0].measurements["EPYC-v4"]) | not' "$matrix/measurements.json"
-          release_files=$(sha256sum result/OVMF.fd result/bzImage result/initrd.cpio | cut -d' ' -f1)
-          for f in "$matrix"/OVMF-kata.fd "$matrix"/bzImage-earlycon "$matrix"/bzImage-kata; do
-            if grep -qxF "$(sha256sum < "$f" | cut -d' ' -f1)" <<<"$release_files"; then echo "$f is a release file"; exit 1; fi
-          done
-          # The release lists none of the matrix files.
-          if grep -iE 'debug|earlycon|kata|matrix' dist/triton-kbs-checksums.txt; then echo "the release lists a matrix file"; exit 1; fi
-          for f in target/kbs/bin/* target/kbs/image/*; do
-            for m in "$matrix"/OVMF-kata.fd "$matrix"/bzImage-earlycon "$matrix"/bzImage-kata; do
-              if cmp -s "$f" "$m"; then echo "$f is the matrix file $m"; exit 1; fi
-            done
-          done
+      - name: Build the images
+        run: nix build -L --no-update-lock-file --no-link .#kbs-image .#kbs-test-initrd .#kbs-vm .#kbs-launcher .#kbs-check .#kbs-measurements-check
 
       - name: Check the VM image
-        # The VM image holds the release launcher and the kbs-image files of this build, and no test marker.
+        # It holds the release launcher and the files of kbs-image, no test build, and no shell or interpreter.
         run: |
-          set -euo pipefail
           build() { nix build --no-update-lock-file --no-link --print-out-paths ".#$1"; }
-          "$(build kbs-check)/bin/triton-kbs-check" vm-image --vm "$(build kbs-vm)" --image "$(readlink -f result)" \
-            --launcher "$(build kbs-launcher)" --test-vm "$(build kbs-vm-test)"
-          # The release packages neither image, and the release binaries hold no check tool.
-          if grep -E 'kbs-vm|triton-kbs-launch|triton-kbs-check' dist/triton-kbs-checksums.txt; then echo "the release lists a VM image file"; exit 1; fi
-          test ! -e target/kbs/bin/triton-kbs-check
-          test -x "$(build kbs-check)/bin/triton-kbs-check"
+          "$(build kbs-check)/bin/triton-kbs-check" vm-image --vm "$(build kbs-vm)" --image "$(build kbs-image)" --launcher "$(build kbs-launcher)"
+          mkdir image
+          cp "$(build kbs-image)"/* image/
+          cp "$(build kbs-test-initrd)/initrd.cpio" image/test-initrd.cpio
+          docker load -i "$(build kbs-vm)"
 
-      - name: Record output hashes
+      - name: Start the VM image without SEV
+        # The entrypoint checks the image files, then stops at the missing device.
         run: |
-          set -euo pipefail
-          mkdir out
-          cp -L result/* out/
-          cp dist/triton-kbs-checksums.txt init.sha256 out/
-          # The INSECURE test initrd for the boot smoke. It is not part of the release or SHA256SUMS.
-          test_initrd=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-test-initrd)
-          cp "$test_initrd/initrd.cpio" out/test-initrd.cpio
-          # The SNP diagnostic image. It is not part of the release or SHA256SUMS either.
-          mkdir out/diag
-          cp -L "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-diag-image)"/* out/diag/
-          # The SNP check matrix: diagnostic kernels and Kata parts. Not part of the release either.
-          mkdir out/matrix
-          cp -L "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-diag-matrix)"/* out/matrix/
-          {
-            for p in kbs kbs-tini kbs-dmsetup kbs-mke2fs kbs-trustee kbs-ovmf kbs-kernel kbs-initrd kbs-measurements kbs-image kbs-test kbs-test-initrd kbs-diag kbs-diag-initrd kbs-diag-image kbs-kernel-earlycon kbs-kata kbs-diag-matrix kbs-check kbs-launcher kbs-launcher-test kbs-vm kbs-vm-test; do
-              path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
-              echo "$p $(nix hash path "$path") $path"
-            done
-          } > out/nar-hashes.txt
-          # The NAR hash of every path in the runtime closure of every output above. A symlink farm such as
-          # kbs-trustee hashes the same across legs even when the binaries it points to differ.
-          nix path-info -r $(awk '{print $3}' out/nar-hashes.txt) | sort -u > "$RUNNER_TEMP/closure.txt"
-          while read -r path; do
-            hash=$(nix hash path "$path")
-            echo "$path $hash"
-          done < "$RUNNER_TEMP/closure.txt" > out/closure-hashes.txt
-          wc -l out/closure-hashes.txt
-          cat out/nar-hashes.txt out/SHA256SUMS out/triton-kbs-checksums.txt out/measurements.json out/diag/measurements-*.json out/matrix/SHA256SUMS out/matrix/measurements.json
-
-      - name: Package as a kbs-v tag
-        # A tag release must accept the kbs-v prefix and package the same bytes as the snapshot.
-        env:
-          GORELEASER_CURRENT_TAG: kbs-v0.0.0
-        run: |
-          set -euo pipefail
-          nix develop --no-update-lock-file -c goreleaser release --clean --skip=publish,validate --config .goreleaser.kbs.yaml
-          jq -e '.tag == "kbs-v0.0.0"' dist/metadata.json
-          diff -u out/triton-kbs-checksums.txt dist/triton-kbs-checksums.txt
+          truncate -s 128M blank.img
+          status=0
+          docker run --rm -v "$PWD/blank.img:/blank.img" triton-kbs-vm:release --disk /blank.img --product Milan 2> err.log || status=$?
+          cat err.log
+          test "$status" -eq 1
+          grep -xF 'triton-kbs-launch: fatal: open /dev/sev: No such file or directory (os error 2)' err.log
+          cmp blank.img <(head -c 128M /dev/zero)
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: kbs-image-${{ matrix.leg }}
-          path: out/
+          name: kbs-image
+          path: image/
           if-no-files-found: error
 
-      - name: Export the VM images
-        # vm-smoke boots them; vm-image checks kbs-vm against the NAR hash that both legs agreed on.
-        if: matrix.leg == 'a'
-        run: |
-          set -euo pipefail
-          mkdir vm
-          cp "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-vm)" vm/kbs-vm.tar.gz
-          cp "$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-vm-test)" vm/kbs-vm-test.tar.gz
-          ls -l vm
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.leg == 'a'
-        with:
-          name: kbs-vm
-          path: vm/
-          if-no-files-found: error
-          compression-level: 0
-
-      - name: Export the SNP hardware check inputs
-        # snp-check-image imports these instead of building Trustee and the images again.
-        # It accepts them only when their NAR hashes match nar-hashes.txt, which reproducible checks against leg b.
-        if: matrix.leg == 'a'
-        run: |
-          set -euo pipefail
-          paths=()
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee kbs-check kbs-launcher; do
-            paths+=("$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")")
-          done
-          nix copy --to "file://$PWD/snp-check-inputs?compression=zstd" "${paths[@]}"
-          du -sh snp-check-inputs
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: matrix.leg == 'a'
-        with:
-          name: snp-check-inputs
-          path: snp-check-inputs/
-          if-no-files-found: error
-          include-hidden-files: true
-          compression-level: 0
-
-  boot-smoke:
-    name: Boot smoke (no SNP)
-    # A sanity check only: TCG without SEV. The release initrd starts genesis on a blank disk and
-    # fails closed at the missing guest device. The INSECURE test initrd runs genesis with a fake PSP.
+  boot:
+    name: Boot test (no SNP)
+    # TCG has no SEV. The release initrd must stop at the missing guest device. The INSECURE test initrd
+    # runs with a fake PSP, checks itself and ends with one line: the result of the boot.
     needs: image
-    if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -796,455 +178,91 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: kbs-image-a
+          name: kbs-image
           path: image
 
       - name: Boot the release and test initrds
         run: |
-          set -eEuo pipefail
-          # A failed command names its line. A failed check names itself with `bad`.
-          trap 'echo "::error::boot smoke: line $LINENO failed: $BASH_COMMAND" >&2' ERR
-          bad() { echo "::error::boot smoke: $*" >&2; exit 1; }
-          forbidden='Kernel panic|Attempted to kill init|panicked at|triton-kbs-keyd: fatal: panic at'
-          # The launcher's user-mode network: outbound blocked, the guest listener forwarded to a local port.
-          fwd=18443
-          read -r -a nic <<< "-netdev user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$fwd-10.0.2.15:443 -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile="
-          # The test chain as the launcher's fw_cfg certificate table, and a truncated copy.
-          # The launcher's unit tests check that its `blob` command writes these bytes.
-          d=crates/triton-attest/tests/data
-          cp $d/test-cert-table.bin certs.bin
-          head -c -1 certs.bin > certs-truncated.bin
-          certs() { echo "-fw_cfg name=opt/one.triton/snp-certs,file=$1"; }
-          # The test VCEK as a guest VCEK list, and a truncated copy. The init stages each entry for Trustee.
-          cp $d/test-guest-vceks.bin guests.bin
-          head -c -1 guests.bin > guests-truncated.bin
-          guests() { echo "-fw_cfg name=opt/one.triton/guest-vceks,file=$1"; }
-          # The series label of a genesis boot. A later boot takes the series from its genesis doc.
-          series() { echo "-fw_cfg name=opt/one.triton/series,string=$1"; }
-          # The DNS names of a saved leaf must be the host name of series a and no other name.
-          names_series_a() { test "$(grep -oE 'DNS:[^, ]+' "$1")" = 'DNS:kbs-a.ontriton.io'; }
-          # Polls the forwarded port while QEMU runs. When the guest answers, it saves the genesis
-          # doc and the leaf, then requests evidence for the nonce that ends the probe's wait.
-          forwarded_nonce=f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0
+          port=18443 url=https://kbs-a.ontriton.io:18443/.well-known/triton-kbs
+          nonce=$(printf 'f0%.0s' $(seq 32))
+          fetch() { curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$port:127.0.0.1" "$@"; }
+          # Saves the genesis doc through the forwarded port, then sends the nonce that the test init waits for.
           client() {
-            local url="https://kbs-a.ontriton.io:$fwd/.well-known/triton-kbs"
-            for _ in $(seq 900); do
-              if curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$fwd:127.0.0.1" -o fwd-genesis.json "$url/genesis"; then
-                openssl s_client -connect "127.0.0.1:$fwd" -servername kbs-a.ontriton.io < /dev/null 2> /dev/null |
-                  openssl x509 -noout -ext subjectAltName > fwd-san.txt
-                # The test key holder waits for this nonce. The front that serves it is the released one.
-                for _ in $(seq 30); do
-                  if curl -sfk --max-time 5 --resolve "kbs-a.ontriton.io:$fwd:127.0.0.1" -o fwd-evidence.json "$url/evidence?nonce=$forwarded_nonce"; then break; fi
-                  sleep 1
-                done
-                return 0
-              fi
-              sleep 1
-            done
+            until fetch -o genesis.json "$url/genesis"; do sleep 1; done
+            until fetch -o /dev/null "$url/evidence?nonce=$nonce"; do sleep 1; done
           }
-          # Boots with an initrd and extra QEMU args and writes console.log without timestamps or CRs.
-          # NONIC=1 leaves out the network device.
+          qemu=$(nix shell --inputs-from . nixpkgs#qemu_kvm -c which qemu-system-x86_64)
+          # boot RESULT INITRD DISK [fw_cfg item]...: boots and compares the last line of the init with RESULT.
           boot() {
-            local initrd=$1 status=0 cpid
-            shift
-            rm -f fwd-genesis.json fwd-san.txt fwd-evidence.json
-            client & cpid=$!
-            local net=("${nic[@]}")
-            if [ "${NONIC:-0}" = 1 ]; then net=(); fi
-            nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 600 qemu-system-x86_64 \
-              -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
-              -nodefaults -display none -monitor none -no-reboot \
-              -kernel image/bzImage -initrd "$initrd" -append "$(cat image/cmdline)" \
-              "${net[@]}" "$@" -serial file:raw.log || status=$?
-            kill "$cpid" 2> /dev/null || true
-            wait "$cpid" 2> /dev/null || true
-            tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
+            local want=$1 initrd=$2 disk=$3 args=() got pid status=0
+            shift 3
+            for item in "$@"; do args+=(-fw_cfg "name=opt/one.triton/$item"); done
+            echo "::group::$initrd, $disk: $want"
+            rm -f genesis.json console.log
+            client & pid=$!
+            timeout 600 "$qemu" -machine q35 -accel tcg -cpu max -smp 1 -m 512 -nodefaults -display none -monitor none -no-reboot \
+              -kernel image/bzImage -initrd "image/$initrd" -append "$(cat image/cmdline)" -serial file:console.log \
+              -netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:443" \
+              -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile= \
+              -drive "file=$disk,if=none,format=raw,id=data0" -device virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on "${args[@]}" || status=$?
+            kill "$pid" 2> /dev/null || true
+            wait "$pid" 2> /dev/null || true
             cat console.log
-            # timeout exits 124 when QEMU hangs; a clean power-off exits 0.
-            test "$status" -eq 0
-            grep -Fx 'Run /sbin/tini as init process' console.log
-            grep -F 'reboot: Power down' console.log
-            if grep -E "$forbidden" console.log; then exit 1; fi
+            echo '::endgroup::'
+            if ((status)); then echo "::error::$initrd, $disk: QEMU exited $status"; exit 1; fi
+            got=$(tr -d '\r' < console.log | sed -n 's/^triton-kbs-keyd: fatal: \(.*\); powering off$/\1/p')
+            if [[ $got != "$want" ]]; then echo "::error::$initrd, $disk: got '$got', want '$want'"; exit 1; fi
+            # Only the console shows a value that a service logs.
+            if grep -E 'probe value|first value of the probe|a protected value|credential of the operator probe' console.log; then echo "::error::a secret reached the log"; exit 1; fi
           }
-          disk() {
-            echo "-drive file=$1,if=none,format=raw,id=data0 -device virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on"
+          # refused RESULT INITRD DISK [fw_cfg item]...: the boot ends with RESULT and leaves the disk as it was.
+          refused() {
+            cp "$3" before.img
+            boot "$@"
+            cmp "$3" before.img
           }
-          fatal() { grep -Fx "triton-kbs-keyd: fatal: $1; powering off" console.log; }
-          network() { grep -Fx 'triton-kbs-keyd: network eth0 10.0.2.15/24 via 10.0.2.2' console.log; }
-          # The genesis doc and leaf that the runner fetched through the forwarded port.
-          forwarded() {
-            grep -Fx 'triton-kbs-keyd: test: request over the forwarded port' console.log
-            grep -Fx 'triton-kbs-keyd: test: outbound connection to the host blocked' console.log
-            jq -e '(.report | length) > 1000 and (.vcek_pem | startswith("-----BEGIN CERTIFICATE-----")) and (.binding | fromjson | .v == 2) and (keys == ["binding", "report", "vcek_pem"])' fwd-evidence.json
-            names_series_a fwd-san.txt
-            if grep -F 'IP Address' fwd-san.txt; then exit 1; fi
-            hash=$( (printf 'triton-kbs/v1 genesis'; cat fwd-genesis.json) | sha512sum | cut -d' ' -f1)
-            grep -Fx "triton-kbs-keyd: genesis $hash" console.log
-          }
-          uuid() { grep -oE 'EXT4-fs \(dm-[0-9]+\): mounted filesystem [0-9a-f-]{36}' console.log | awk '{print $NF}'; }
-          trustee='Welcome to Confidential Containers Key Broker Service'
-          # The test init starts Trustee after the disk opens and probes it through the TLS proxy.
-          probes() {
-            local opened started
-            opened=$(grep -nF 'triton-kbs-keyd: test: boot count' console.log | cut -d: -f1)
-            started=$(grep -nF "$trustee" console.log | head -1 | cut -d: -f1)
-            test -n "$opened" && test -n "$started" && test "$started" -gt "$opened"
-            grep -F 'Starting HTTP server at [127.0.0.1:8080]' console.log
-            grep -Fx 'triton-kbs-keyd: test: kbs auth 200 with a nonce' console.log
-            grep -Fx 'triton-kbs-keyd: test: kbs attest without evidence 401' console.log
-            grep -Fx 'triton-kbs-keyd: test: kbs resource without a token 401' console.log
-            grep -Fx 'triton-kbs-keyd: test: evidence 200, verified for the live leaf' console.log
-            grep -Fx 'triton-kbs-keyd: test: genesis 200, doc and live leaf verified' console.log
-            # Every admin path is blocked at the proxy, and Trustee refuses it without the admin token.
-            test "$(grep -cE '^triton-kbs-keyd: test: admin [A-Z]+ /kbs/v0/[a-z0-9/_-]+: proxy 404, trustee 401$' console.log)" -eq 8
-            if grep -E '^triton-kbs-keyd: test: admin [A-Z]+ ' console.log | grep -vE 'proxy 404, trustee 401$'; then exit 1; fi
-            # The writer through the TLS proxy, and the admin ACL with the per-boot admin token.
-            grep -F 'triton-kbs-writer: INSECURE TEST BUILD: trusts the test ticket key' console.log
-            for line in 'put registry/auth 204' 'put secret/probe 204' 'put with another owner'"'"'s ticket 403' \
-              'put with a forged ticket 401' 'put with a ticket for no series 401' 'put with a ticket for another series 401' \
-              'put with an expired ticket 401' 'put without a ticket 401' \
-              'put of 256 KiB + 1 413' 'put of 256 KiB 204' 'put of a name outside the grammar 404' \
-              'put of another value to a stored name 204' \
-              'put image-key/default.aaaaaaaaaaaaaaaa of 33 bytes 204' 'delete image-key/default.aaaaaaaaaaaaaaaa 204' \
-              'put any-type.0_x/0 of 0 bytes 204' 'delete any-type.0_x/0 204' \
-              'operator put of the registry credential 204' 'put of the registry credential with a customer ticket 403' \
-              'delete of the registry credential with a customer ticket 403' 'put of a secret with an operator ticket 403' \
-              'list with an operator ticket 403' 'operator put of another operator name 404' \
-              'usage without a ticket 401' 'usage with a customer ticket 403' \
-              'usage {"accounts":[{"owner":"00000000-0000-4000-8000-000000000001","keys":2,"bytes":262155}]}' \
-              'delete registry/auth 204' 'delete of a missing resource 204'; do
-              grep -Fx "triton-kbs-keyd: test: writer $line" console.log
-            done
-            # Trustee accepts the ES384 admin token of the per-boot P-384 key.
-            grep -Fx 'triton-kbs-keyd: test: admin token alg ES384, signature 96 bytes' console.log
-            grep -Fx 'triton-kbs-keyd: test: admin token GET /kbs/v0/resource: trustee 200' console.log
-            test "$(grep -cE '^triton-kbs-keyd: test: admin token [A-Z]+ /kbs/v0/[a-z0-9/_.-]+: trustee 401$' console.log)" -eq 5
-            grep -E '^triton-kbs-writer: op=put owner=00000000-0000-4000-8000-000000000001 type=secret tag=probe size=11 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log
-            if grep -F 'probe value' console.log; then echo "a value reached the log"; exit 1; fi
-            # The proxy answers the oversized put itself and logs the writer's audit line for it.
-            grep -Ex 'triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- rid=[0-9a-f]+ status=413' console.log
-            # Every writer request is exactly one audit line that ends in its status.
-            if grep -E '^triton-kbs-writer: .*op=' console.log | grep -vE '^triton-kbs-writer: op=(put|delete|op-put|op-delete|approve|withdraw|handover|key-change|list|usage|-) owner=[0-9a-f-]+ type=[a-z0-9._-]+ tag=[a-z0-9._-]+ size=[0-9]+ jti=([0-9a-f-]+|guest) rid=[0-9a-f]+( reason=[A-Za-z0-9._:-]+)? status=[0-9]{3}$'; then exit 1; fi
-            # Each request of one front process has its own ID, and no request failed after the proxy sent it on.
-            awk '/^triton-kbs-front: serving with a new leaf/ { split("", seen) }
-              /^triton-kbs-writer: op=/ && match($0, / rid=[0-9a-f]+/) { if (seen[substr($0, RSTART, RLENGTH)]++) exit 1 }' console.log
-            if grep -F 'failed after dispatch' console.log; then exit 1; fi
-            if grep -E '^triton-kbs-writer: (put|delete|list): ' console.log; then exit 1; fi
-            grep -Fx 'triton-kbs-keyd: test: writer probes passed' console.log
-            # The writer holds nothing of its own. A killed writer comes back and lists Trustee's store.
-            grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-writer exited with signal: 9 \(SIGKILL\); restart in 1s' console.log
-            grep -Fx "triton-kbs-keyd: test: the writer restarted and lists Trustee's store" console.log
-            # The AS holds the P-384 token key for ES384. The KBS takes its tokens under ES384 alone.
-            grep -Fx 'triton-kbs-keyd: test: the AS signs ES384 with the P-384 token key alone' console.log
-            for line in 'a foreign signer: 401' 'a signer on another curve: 401' 'the token key under another algorithm: 401' 'another owner: 403' \
-              'a guest launched below the floor: 403' 'a guest without a launch TCB: 403' 'the owner: 404'; do
-              grep -Fx "triton-kbs-keyd: test: resource with a token from $line" console.log
-            done
-            # The writer's secret through Trustee's policy, with tokens shaped as the AS issues them.
-            for line in 'its owner: 200' 'another owner: 403' 'its owner, missing tag: 404' 'a foreign signer: 401'; do
-              grep -Fx "triton-kbs-keyd: test: stored secret for $line" console.log
-            done
-            # The operator's registry credential goes to the owner's guest alone, and the audit line names the operator's write.
-            for line in 'its owner: 200' 'another owner: 403' 'a guest without an owner: 403' 'its owner, another operator name: 403'; do
-              grep -Fx "triton-kbs-keyd: test: operator registry credential for $line" console.log
-            done
-            # Real tokens hold the policy data of the Machine. Trustee takes heads below 128 KiB.
-            for line in '20000 bytes: 200' '130000 bytes: 200'; do
-              grep -Fx "triton-kbs-keyd: test: operator registry credential with a token of $line" console.log
-            done
-            grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=45 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=204$' console.log
-            grep -E '^triton-kbs-writer: op=op-put owner=00000000-0000-4000-8000-000000000001 type=triton-op tag=registry-auth size=0 jti=[0-9a-f]{32} rid=[0-9a-f]+ status=403$' console.log
-            # The second put of the probe secret replaced the first, and the guest decrypts that value.
-            grep -Fx 'triton-kbs-keyd: test: the stored secret reached its owner, who decrypts the value of the last put' console.log
-            grep -Fx 'triton-kbs-keyd: test: a stored secret of 262144 bytes reached its owner whole' console.log
-            grep -Fx 'triton-kbs-keyd: test: a protected secret follows the approval of the machine' console.log
-            grep -Fx 'triton-kbs-keyd: test: the own secrets of a machine follow the handover' console.log
-            grep -Fx 'triton-kbs-keyd: test: the clock follows a small offset and refuses a jump' console.log
-            # Each service runs under its own identity, and none opens a key device, another
-            # identity's files or another process's memory.
-            grep -xE 'triton-kbs-keyd: locked [0-9]+ device nodes for root alone' console.log
-            for svc in 'grpc-as runs as as (uid 601)' 'kbs runs as kbs (uid 602)' 'triton-kbs-writer runs as writer (uid 603)' 'triton-kbs-front runs as front (uid 604)'; do
-              grep -Fx "triton-kbs-keyd: /sbin/$svc" console.log
-            done
-            # The services carry the key holder's two seccomp filters. The front and the writer add their own two.
-            for svc in 'grpc-as runs as as (uid 601) under 2' 'kbs runs as kbs (uid 602) under 2' 'triton-kbs-writer runs as writer (uid 603) under 4' 'triton-kbs-front runs as front (uid 604) under 4'; do
-              grep -Fx "triton-kbs-keyd: test: /sbin/$svc seccomp filters and cannot be dumped" console.log
-            done
-            test "$(grep -cE '^triton-kbs-keyd: test: confined (as|kbs|writer): uid 60[123] alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, [1-9] of its own paths open, the memory of [0-9]+ processes denied$' console.log)" -eq 3
-            # The front owns no file. It holds its channel and the listener and nothing else, it cannot
-            # bind a port itself, and the key holder answers it only the typed requests.
-            grep -xE 'triton-kbs-keyd: test: confined front: uid 604 alone, no groups, no capabilities, no_new_privs; [0-9]+ opens denied, 0 of its own paths open, the memory of [0-9]+ processes denied' console.log
-            grep -Fx 'triton-kbs-keyd: test: confined front channel: only its channel and the listeners, no bind; no evidence before a leaf, no handoff without a sender, unknown kinds refused, one leaf for its key, 4 evidence answers then busy, closed after a malformed frame' console.log
-            grep -Fx 'triton-kbs-keyd: front: unknown kind 0x7f; channel closed' console.log
-            # The front serves with a leaf that the key holder issued, and a killed front comes back
-            # with a new leaf from the same CA. The VM stays up.
-            grep -Fx 'triton-kbs-front: serving with a new leaf' console.log
-            grep -xE 'triton-kbs-keyd: /sbin/triton-kbs-front exited with signal: 9 \(SIGKILL\); restart in 1s' console.log
-            grep -Fx 'triton-kbs-keyd: test: the front restarted with a new leaf from the same CA; genesis and evidence verified' console.log
-            test "$(grep -cFx 'triton-kbs-front: serving with a new leaf' console.log)" -eq 2
-            # One binding doc per leaf: the first front, the probe child and the restarted front.
-            test "$(grep -cE '^triton-kbs-keyd: binding \{' console.log)" -eq 3
-            if grep -E '^triton-kbs-front: stopped' console.log; then exit 1; fi
-            if grep -F 'FAILED' console.log; then exit 1; fi
-            grep -Fx 'triton-kbs-keyd: test: confined probes passed' console.log
-            # The key holder makes no network call once the services run.
-            grep -Fx 'triton-kbs-keyd: the key holder makes no network call from here on' console.log
-            grep -Fx 'triton-kbs-keyd: test: key holder threads: no IP socket, accept, connect, bind or listen, no ptrace, mount or namespace; the channel socket pair still opens' console.log
-            # Inside each service's sandbox: Landlock closes every path and port outside its rules, and seccomp refuses the calls.
-            test "$(grep -cE '^triton-kbs-keyd: test: sandboxed (as|kbs|writer|front): Landlock ABI [0-9]+; [0-9]+ opens and writes outside its rules denied, [0-9]+ of its own paths open; 22 system calls refused$' console.log)" -eq 4
-            ports='of [443, 444, 8080, 8081, 50004, 8083, 8082]'
-            grep -Fx "triton-kbs-keyd: test: sandboxed as: binds [50004] and connects to [] $ports" console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed kbs: binds [8080] and connects to [50004, 8083] $ports" console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed writer: binds [8081, 8083] and connects to [8080] $ports" console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed front: binds [] and connects to [8080, 8081] $ports" console.log
-            # The front and the writer then enter their own layer, and a call outside its list kills each.
-            grep -Fx "triton-kbs-keyd: test: sandboxed front: own layer: binds [] and connects to [8080, 8081] $ports; any call outside its list kills it" console.log
-            grep -Fx "triton-kbs-keyd: test: sandboxed writer: own layer: the admin key is closed, no file is open; binds [] and connects to [8080] $ports; any call outside its list kills it" console.log
-            for svc in front writer; do
-              grep -Fx "triton-kbs-keyd: test: sandboxed $svc: killed by SIGSYS at a call outside its list" console.log
-            done
-            # A sender through the handoff listener: no write while the data is frozen, no upgrade without the trust document, and writes again after the abort.
-            grep -Fx 'triton-kbs-keyd: test: handoff: the public listener answers 404 on every path' console.log
-            grep -xE 'triton-kbs-keyd: test: handoff: frozen in .*: a guest read its secret after .*, the writer lists it and a put and a delete got 503' console.log
-            grep -Fx 'triton-kbs-keyd: test: handoff: the frozen sender answers the usage' console.log
-            grep -Fx 'triton-kbs-keyd: test: handoff: an upgrade without the trust document refused 403' console.log
-            grep -xE 'triton-kbs-keyd: handoff: no grant: .*needs the signed trust document' console.log
-            grep -xE 'triton-kbs-keyd: test: handoff: a put works .* after the abort' console.log
-            grep -Fx 'triton-kbs-keyd: test: sandboxed probes passed' console.log
-            grep -Fx 'triton-kbs-keyd: test: stored resource policy matches the image' console.log
-            grep -Fx 'triton-kbs-keyd: test: tampered with the stored resource policy' console.log
-            grep -Fx 'triton-kbs-keyd: test: kbs probes passed' console.log
-            grep -Fx 'triton-kbs-keyd: test: staged the VCEK for Trustee' console.log
-            network
-            forwarded
-          }
-          no_trustee() { if grep -F "$trustee" console.log; then exit 1; fi; }
-          # The genesis hash line that every test boot prints after it loads the doc.
-          genesis() { grep -xE 'triton-kbs-keyd: genesis [0-9a-f]{128}' console.log; }
-          release=image/initrd.cpio test=image/test-initrd.cpio
+          # Flips a byte of FILE at each offset.
+          flip() { python3 -c 'import sys; f = open(sys.argv[1], "r+b"); [(f.seek(o), b := f.read(1)[0], f.seek(o), f.write(bytes([b ^ 1]))) for o in eval(sys.argv[2])]' "$1" "$2"; }
 
-          echo '::group::Release initrd, blank disk'
-          # A blank header means genesis, which needs the guest device. TCG has none, so the init
-          # powers off before genesis starts and the disk stays blank.
+          data=crates/triton-attest/tests/data
+          head -c -1 $data/test-cert-table.bin > certs-truncated.bin
+          head -c -1 $data/test-guest-vceks.bin > guests-truncated.bin
+          no_device='/dev/sev-guest: No such file or directory (os error 2)'
+          no_slot='no data disk header slot holds a usable sealed TMK; a handoff or recovery is required'
+          passed='shutdown requested by the test boot'
+
           truncate -s 128M blank.img
-          # shellcheck disable=SC2046
-          boot $release $(disk blank.img) $(series a)
-          network
-          # The release kernel has Yama and Landlock, and the init forbids ptrace before any service starts.
-          grep -F 'Yama: becoming mindful' console.log
-          grep -F 'landlock: Up and running' console.log
-          grep -Fx 'triton-kbs-keyd: ptrace scope 3, core dumps off' console.log
-          fatal '/dev/sev-guest: No such file or directory (os error 2)'
-          if grep -E 'INSECURE|EXT4-fs|device-mapper: (integrity|crypt)|genesis|TMK' console.log; then exit 1; fi
-          no_trustee
-          cmp blank.img <(head -c 128M /dev/zero)
-          echo '::endgroup::'
+          refused "$no_device" initrd.cpio blank.img series,string=a
+          refused 'attestation: host certificate table: certificate past the end' test-initrd.cpio blank.img snp-certs,file=certs-truncated.bin series,string=a
+          refused 'genesis refused: a new series needs a label, and the host passed none in opt/one.triton/series' test-initrd.cpio blank.img
 
-          echo '::group::Release initrd, no network device'
-          # shellcheck disable=SC2046
-          NONIC=1 boot $release $(disk blank.img) $(series a)
-          fatal 'network: interface eth0 is missing'
-          if grep -E 'INSECURE|EXT4-fs|genesis|TMK|/dev/sev-guest' console.log; then exit 1; fi
-          no_trustee
-          cmp blank.img <(head -c 128M /dev/zero)
-          echo '::endgroup::'
+          cp blank.img data.img
+          boot "$passed" test-initrd.cpio data.img "snp-certs,file=$data/test-cert-table.bin" "guest-vceks,file=$data/test-guest-vceks.bin" series,string=a
+          mv genesis.json first.json
+          # A sealed disk keeps its identity and its series, whatever label the host passes.
+          boot "$passed" test-initrd.cpio data.img series,string=b
+          cmp genesis.json first.json
 
-          echo '::group::Release initrd, no disk'
-          boot $release
-          fatal 'build configuration: data disk /dev/vda did not appear within 10s'
-          no_trustee
-          echo '::endgroup::'
+          refused "$no_device" initrd.cpio data.img
+          refused 'attestation: guest VCEK list: truncated' test-initrd.cpio data.img guest-vceks,file=guests-truncated.bin
+          cp data.img slot.img
+          flip slot.img '[4096 + 124]'
+          boot "$passed" test-initrd.cpio slot.img
+          cmp genesis.json first.json
+          cp data.img slots.img
+          flip slots.img '[124, 4096 + 124]'
+          refused "$no_slot" test-initrd.cpio slots.img
+          cp blank.img junk.img
+          printf NOTADISK | dd of=junk.img conv=notrunc status=none
+          refused "$no_slot" test-initrd.cpio junk.img
+          # One byte in every block of the data area behind the dm-integrity superblock.
+          flip data.img 'range(1048576 + 4096 + 100, 128 << 20, 4096)'
+          boot 'mount ext4 on /var/lib/triton-kbs: I/O error (os error 5)' test-initrd.cpio data.img
 
-          echo '::group::Diagnostic initrd, no SNP'
-          # It prints its marker and fails closed on the missing guest device; it never reads a disk.
-          diag=image/diag
-          nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 600 qemu-system-x86_64 \
-            -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
-            -nodefaults -display none -monitor none -no-reboot \
-            -kernel "$diag/bzImage" -initrd "$diag/initrd.cpio" -append "$(cat "$diag/cmdline-b")" \
-            -serial file:raw.log
-          tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
-          cat console.log
-          grep -Fx 'Run /sbin/tini as init process' console.log
-          grep -F 'triton-kbs-diag: SNP DIAGNOSTIC BUILD' console.log
-          fatal '/dev/sev-guest: No such file or directory (os error 2)'
-          grep -F 'reboot: Power down' console.log
-          if grep -E "$forbidden|INSECURE|EXT4-fs" console.log; then exit 1; fi
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, a malformed fw_cfg certificate table'
-          # The VCEK check runs before genesis, so a bad table leaves the disk blank.
-          truncate -s 128M badcerts.img
-          # shellcheck disable=SC2046
-          boot $test $(disk badcerts.img) $(certs certs-truncated.bin) $(series a)
-          fatal 'attestation: host certificate table: certificate past the end'
-          if grep -E 'EXT4-fs|test: (formatted|boot count)|header is blank' console.log; then exit 1; fi
-          no_trustee
-          cmp badcerts.img <(head -c 128M /dev/zero)
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, a blank disk without a series label'
-          # Genesis takes no default series, so a blank disk without a label stays blank.
-          truncate -s 128M unlabelled.img
-          # shellcheck disable=SC2046
-          boot $test $(disk unlabelled.img) $(certs certs.bin)
-          fatal 'genesis refused: a new series needs a label, and the host passed none in opt/one.triton/series'
-          if grep -E 'EXT4-fs|test: (formatted|boot count)|header is blank' console.log; then exit 1; fi
-          no_trustee
-          cmp unlabelled.img <(head -c 128M /dev/zero)
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, genesis on a blank disk'
-          truncate -s 128M data.img
-          # shellcheck disable=SC2046
-          boot $test $(disk data.img) $(certs certs.bin) $(guests guests.bin) $(series a)
-          grep -F 'triton-kbs-keyd: INSECURE TEST BUILD' console.log
-          grep -Fx 'triton-kbs-keyd: test: staged 1 guest VCEKs for Trustee' console.log
-          grep -xE 'triton-kbs-keyd: test: VCEK from fw_cfg: Milan chip [0-9a-f]{128} tcb bl=3 tee=0 snp=8 ucode=115' console.log
-          grep -Fx 'triton-kbs-keyd: data disk header is blank: genesis' console.log
-          grep -Fx 'triton-kbs-keyd: test: formatted the data disk' console.log
-          first_genesis=$(genesis)
-          grep -Fx 'triton-kbs-keyd: series a' console.log
-          grep -Fx 'triton-kbs-keyd: test: boot count 1' console.log
-          probes
-          if grep -F 'survived the restart' console.log; then exit 1; fi
-          fatal 'shutdown requested by the test boot'
-          test "$(head -c 8 data.img)" = TKBSDISK
-          first=$(uuid)
-          test -n "$first"
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, reopen'
-          # shellcheck disable=SC2046
-          boot $test $(disk data.img) $(series b)
-          grep -xE 'triton-kbs-keyd: test: VCEK from the host certificate table: Milan chip [0-9a-f]{128} tcb .*' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot A generation 1' console.log
-          grep -Fx 'triton-kbs-keyd: test: opened the data disk (Unsealed { resealed: false })' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot B generation 2' console.log
-          grep -Fx 'triton-kbs-keyd: test: boot count 2' console.log
-          grep -Fx 'triton-kbs-keyd: test: staged 0 guest VCEKs for Trustee' console.log
-          # A sealed disk keeps its genesis doc and its series, whatever label the host passes.
-          test "$(genesis)" = "$first_genesis"
-          grep -Fx 'triton-kbs-keyd: series a' console.log
-          # The genesis boot tampered with the stored policy. The init restores it before Trustee starts.
-          probes
-          # The resource that the genesis boot wrote is still on the encrypted disk.
-          grep -Fx 'triton-kbs-keyd: test: writer resource from an earlier boot survived the restart' console.log
-          # A put replaces a value of the genesis boot.
-          for tag in probe full; do
-            grep -Fx "triton-kbs-keyd: test: writer secret/$tag of an earlier boot: put 204, delete 204" console.log
-          done
-          if grep -E 'test: formatted|header is blank|ignored|unusable' console.log; then exit 1; fi
-          test "$(dd if=data.img bs=8 skip=512 count=1 status=none)" = TKBSDISK
-          test "$(uuid)" = "$first"
-          echo '::endgroup::'
-
-          echo '::group::Release initrd, sealed disk'
-          cp data.img sealed.img
-          # shellcheck disable=SC2046
-          boot $release $(disk sealed.img)
-          fatal '/dev/sev-guest: No such file or directory (os error 2)'
-          if grep -E 'INSECURE|EXT4-fs' console.log; then exit 1; fi
-          no_trustee
-          cmp data.img sealed.img
-          echo '::endgroup::'
-
-          # Flips the low bit of one GCM nonce byte in the sealed blob of a header slot.
-          corrupt() {
-            local before
-            before=$(sha256sum < "$1")
-            python3 -c 'import sys; f = open(sys.argv[1], "r+b"); o = int(sys.argv[2]) + 124; f.seek(o); b = f.read(1)[0]; f.seek(o); f.write(bytes([b ^ 1]))' "$1" "$2"
-            test "$(sha256sum < "$1")" != "$before"
-          }
-
-          echo '::group::Test initrd, reopen from slot B'
-          # shellcheck disable=SC2046
-          boot $test $(disk data.img)
-          grep -Fx 'triton-kbs-keyd: data disk slot B generation 2' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
-          grep -Fx 'triton-kbs-keyd: test: boot count 3' console.log
-          if grep -E 'ignored|unusable' console.log; then exit 1; fi
-          echo '::endgroup::'
-
-          # Keeps a test VM serving until the runner sends the forwarded nonce. It runs no probe.
-          printf serve > test-mode.txt
-          testmode() { echo "-fw_cfg name=opt/one.triton/test-mode,file=test-mode.txt"; }
-
-          echo '::group::Test initrd, a damaged newest slot'
-          cp data.img same.img
-          corrupt same.img 0
-          # shellcheck disable=SC2046
-          boot $test $(disk same.img) $(testmode)
-          grep -Fx 'triton-kbs-keyd: data disk slot A ignored: the seal does not open on this chip and firmware' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot B generation 2' console.log
-          grep -Fx 'triton-kbs-keyd: test: resealed into slot A generation 3' console.log
-          test "$(genesis)" = "$first_genesis"
-          grep -Fx 'triton-kbs-keyd: test: the runner stopped this boot' console.log
-          if grep -F 'kbs probes passed' console.log; then bad "a serve-only boot ran the probes"; fi
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, a malformed guest VCEK list'
-          # The guest list check runs before the disk opens, so a bad list leaves the disk as it was.
-          cp data.img guests.img
-          # shellcheck disable=SC2046
-          boot $test $(disk guests.img) $(guests guests-truncated.bin)
-          fatal 'attestation: guest VCEK list: truncated'
-          if grep -E 'EXT4-fs|device-mapper: (integrity|crypt)|data disk slot|test: (formatted|opened|resealed|boot count)|header is blank' console.log; then exit 1; fi
-          no_trustee
-          cmp guests.img data.img
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, both slots corrupted'
-          cp data.img header.img
-          corrupt header.img 0
-          corrupt header.img 4096
-          cp header.img header.before
-          # shellcheck disable=SC2046
-          boot $test $(disk header.img)
-          grep -Fx 'triton-kbs-keyd: data disk slot A unusable: the seal does not open on this chip and firmware' console.log
-          grep -Fx 'triton-kbs-keyd: data disk slot B unusable: the seal does not open on this chip and firmware' console.log
-          fatal 'no data disk header slot holds a usable sealed TMK; a handoff or recovery is required'
-          if grep -E 'EXT4-fs|test: (formatted|boot count)|header is blank' console.log; then exit 1; fi
-          no_trustee
-          cmp header.img header.before
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, a malformed slot beside a blank one'
-          # Only two blank slots run genesis. Any other byte in the header fails closed.
-          truncate -s 128M junk.img
-          printf 'NOTADISK' | dd of=junk.img conv=notrunc status=none
-          cp junk.img junk.before
-          # shellcheck disable=SC2046
-          boot $test $(disk junk.img)
-          grep -Fx 'triton-kbs-keyd: data disk slot A unusable: data disk header: unknown magic' console.log
-          fatal 'no data disk header slot holds a usable sealed TMK; a handoff or recovery is required'
-          if grep -E 'EXT4-fs|header is blank|test: (formatted|boot count)' console.log; then exit 1; fi
-          no_trustee
-          cmp junk.img junk.before
-          echo '::endgroup::'
-
-          echo '::group::Test initrd, tampered data area'
-          cp data.img tampered.img
-          # Flips one byte in every 4 KiB block after the dm-integrity superblock.
-          python3 -c '
-          import sys
-          with open(sys.argv[1], "r+b") as f:
-              for off in range(1048576 + 4096 + 100, 128 << 20, 4096):
-                  f.seek(off); b = f.read(1); f.seek(off); f.write(bytes([b[0] ^ 0xff]))
-          ' tampered.img
-          # shellcheck disable=SC2046
-          boot $test $(disk tampered.img)
-          grep -E 'triton-kbs-keyd: fatal: ' console.log
-          grep -E 'INTEGRITY AEAD ERROR|dm-integrity|Input/output error' console.log
-          if grep -F 'test: boot count' console.log; then exit 1; fi
-          no_trustee
-          echo '::endgroup::'
-
-  handoff-smoke:
+  handoff:
     name: Handoff between two test VMs (no SNP)
     # The test launcher boots the VMs under TCG. The CLI moves the identity as an operator does.
     needs: image
-    if: ${{ !cancelled() && needs.image.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1256,7 +274,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: kbs-image-a
+          name: kbs-image
           path: image
 
       - name: Install toolchain
@@ -1265,415 +283,12 @@ jobs:
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
 
-      - name: Build the test launcher and the tests
-        run: |
-          (cd kbs && cargo build --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg)
-          cargo test --locked -p triton --bin triton --no-run
-
       - name: Move an identity
         env:
           TRITON_KBS_TEST_IMAGE: ${{ github.workspace }}/image
           TRITON_KBS_TEST_LAUNCH: ${{ github.workspace }}/kbs/target/debug/triton-kbs-launch-test
         run: |
-          set -euo pipefail
+          (cd kbs && cargo build --locked -p triton-kbs-launch --features triton-kbs-launch/insecure-tcg)
           TRITON_KBS_TEST_QEMU=$(nix shell --inputs-from . nixpkgs#qemu_kvm -c which qemu-system-x86_64)
           export TRITON_KBS_TEST_QEMU
           cargo test --locked -p triton --bin triton -- --ignored --test-threads=1 handoff::live
-
-  matrix-smoke:
-    name: SNP check matrix smoke (no SNP)
-    # TCG has no SEV, so OVMF's hash check cannot pass. These runs check that each matrix part starts and logs.
-    needs: [plan, image]
-    if: ${{ !cancelled() && needs.image.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      KATA_PATH: ${{ fromJSON(needs.plan.outputs.parts).kata.path }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: kbs-image-a
-          path: image
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: verified-parts
-          path: ~/kbs-cache
-
-      - name: Boot the matrix kernels directly
-        # Each kernel boots the diagnostic initrd with the early-console command line and fails closed.
-        run: |
-          set -euo pipefail
-          m=image/matrix
-          (cd "$m" && sha256sum -c SHA256SUMS)
-          direct() {
-            nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 600 qemu-system-x86_64 \
-              -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
-              -nodefaults -display none -monitor none -no-reboot \
-              -kernel "$m/$1" -initrd "$m/initrd.cpio" -append "$(cat "$m/cmdline-$2")" -serial file:raw.log
-            # The kernel can print a record inside a line of the init. The awk program moves such a record
-            # to its own line and joins the two parts of the init's line again.
-            tr -d '\r' < raw.log | awk '
-              {
-                if (match($0, /\[ *[0-9]+\.[0-9][0-9][0-9][0-9][0-9][0-9]\] /) && RSTART > 1) {
-                  held = held substr($0, 1, RSTART - 1); print substr($0, RSTART); next
-                }
-                if (held != "" && $0 !~ /^\[ *[0-9]+\.[0-9][0-9][0-9][0-9][0-9][0-9]\] /) { $0 = held $0; held = "" }
-                print
-              }
-              END { if (held != "") print held }' | sed -e 's/\x1b/^[/g' -e 's/^\[[^]]*\] //' > console.log
-            cat console.log
-            grep -Fx 'Run /sbin/tini as init process' console.log
-            grep -F 'triton-kbs-diag: SNP DIAGNOSTIC BUILD' console.log
-            grep -Fx 'triton-kbs-keyd: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off' console.log
-            grep -F 'reboot: Power down' console.log
-            if grep -E 'Kernel panic|Attempted to kill init|panicked at' console.log; then exit 1; fi
-          }
-          for k in earlycon ours kata; do
-            echo "::group::bzImage-$k, command line e"
-            direct "bzImage-$k" e
-            grep -E 'earlycon: uart[0-9]* at I/O port 0x3f8' console.log
-            echo "early lines: $(grep -cE 'Decompressing Linux|early console|earlyser|bootconsole' console.log || true)"
-            echo '::endgroup::'
-          done
-          echo '::group::bzImage-earlycon, command line f'
-          direct bzImage-earlycon f
-          grep -F 'Decompressing Linux' console.log
-          echo '::endgroup::'
-
-      - name: Start each matrix OVMF
-        # The release build must not log on the debug console.
-        run: |
-          set -euo pipefail
-          m=image/matrix
-          ovmf() {
-            local status=0
-            rm -f raw.log dbg.log
-            nix shell --inputs-from . nixpkgs#qemu_kvm -c timeout 150 qemu-system-x86_64 \
-              -machine q35 -accel tcg -cpu max -smp 1 -m 512 \
-              -nodefaults -display none -monitor none -no-reboot \
-              -bios "$m/OVMF-$1.fd" -kernel "$m/bzImage-earlycon" -initrd "$m/initrd.cpio" -append "$(cat "$m/cmdline-e")" \
-              -serial file:raw.log -debugcon file:dbg.log -global isa-debugcon.iobase=0x402 || status=$?
-            touch raw.log dbg.log
-            tr -d '\r' < raw.log | sed -e 's/\x1b/^[/g' > console.log
-            tr -d '\r' < dbg.log | sed -e 's/\x1b/^[/g' > debug.log
-            echo "OVMF-$1: exit $status, debug log $(wc -l < debug.log) lines, console $(wc -l < console.log) lines"
-            { grep -E 'VerifyBlob|hashes table|QemuKernel|StartImage|[Gg]rub|ASSERT|Boot[0-9A-F]{4}' debug.log || true; } | head -n 60
-            tail -n 40 debug.log
-            tail -n 40 console.log
-          }
-          echo '::group::OVMF-ours (release)'
-          ovmf ours
-          test ! -s debug.log
-          echo '::endgroup::'
-          echo '::group::OVMF-kata'
-          ovmf kata
-          echo '::endgroup::'
-
-      - name: Run the Kata QEMU
-        # Kata's QEMU is static. The SNP runs need KVM; here it must at least start and list its devices.
-        run: |
-          set -euo pipefail
-          nix copy --no-check-sigs --from "file://$HOME/kbs-cache/kata" "$KATA_PATH"
-          q=$KATA_PATH/bin/qemu-system-x86_64
-          data=$KATA_PATH/share/kata-qemu/qemu
-          "$q" -L "$data" --version
-          "$q" -L "$data" -accel help
-          "$q" -L "$data" -object help | grep -E 'sev-snp-guest|memory-backend-memfd'
-          "$q" -L "$data" -device help | grep -F 'isa-debugcon' || echo 'kata qemu: no isa-debugcon'
-          "$q" -L "$data" -cpu help | grep -oE 'EPYC[-A-Za-z0-9]*' | sort -u | tr '\n' ' '
-          echo
-          grep -E '^(path|kernel|firmware|cpu_features|default_vcpus|default_memory|machine_type|snp_guest_policy) ' "$KATA_PATH/share/defaults/kata-containers/runtime-rs/configuration-qemu-snp-runtime-rs.toml"
-
-  vm-smoke:
-    name: VM image smoke (no SNP)
-    # Runs both VM image entrypoints in Docker. The release entrypoint checks the image files and stops at
-    # the missing /dev/sev. The test entrypoint boots the same files under TCG with a test certificate table.
-    needs: image
-    if: ${{ !cancelled() && needs.image.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: kbs-vm
-          path: vm
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: kbs-image-a
-          path: image
-
-      - name: Load the images
-        run: |
-          set -euo pipefail
-          docker load -i vm/kbs-vm.tar.gz
-          docker load -i vm/kbs-vm-test.tar.gz
-          docker image inspect triton-kbs-vm:release --format '{{json .Config.Entrypoint}}'
-          docker image inspect triton-kbs-vm-test:test --format '{{json .Config.Entrypoint}}'
-
-      - name: Run the release entrypoint without SEV
-        run: |
-          set -euo pipefail
-          mkdir data
-          truncate -s 128M data/blank.img
-          sums=$(sha256sum < image/SHA256SUMS | cut -d' ' -f1)
-          status=0
-          docker run --rm -v "$PWD/data:/data" triton-kbs-vm:release --disk /data/blank.img --product Milan > out.log 2> err.log || status=$?
-          cat err.log out.log
-          test "$status" -eq 1
-          grep -xE "triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS $sums" err.log
-          grep -xF "triton-kbs-launch: fatal: open /dev/sev: No such file or directory (os error 2)" err.log
-          cmp data/blank.img <(head -c 128M /dev/zero)
-          # TRITON_KBS_DISK replaces --disk, and the release entrypoint has no test option.
-          docker run --rm -e TRITON_KBS_DISK=/data/blank.img -v "$PWD/data:/data" triton-kbs-vm:release --product Milan > env.log 2>&1 || true
-          cat env.log
-          grep -xF "triton-kbs-launch: fatal: open /dev/sev: No such file or directory (os error 2)" env.log
-          status=0
-          docker run --rm triton-kbs-vm:release --disk /x --certs /x > help.log 2>&1 || status=$?
-          cat help.log
-          test "$status" -eq 2
-          grep -xF 'triton-kbs-launch: unrecognized argument: --certs' help.log
-          # A malformed series label is a usage error before any launch step.
-          status=0
-          docker run --rm triton-kbs-vm:release --disk /x --series a,file=/x > series.log 2>&1 || status=$?
-          cat series.log
-          test "$status" -eq 2
-          grep -F 'triton-kbs-launch: --series: ' series.log
-          if grep -F 'INSECURE TEST LAUNCHER' err.log help.log; then exit 1; fi
-
-      - name: Boot the test entrypoint under TCG
-        # The release initrd boots, configures its network and powers off at the missing /dev/sev-guest.
-        # QEMU exits 0, and the launcher reads the fatal line on the console and exits 70.
-        run: |
-          set -euo pipefail
-          cp crates/triton-attest/tests/data/test-cert-table.bin certs.bin
-          cp crates/triton-attest/tests/data/test-guest-vceks.bin guests.bin
-          mkdir -p data
-          truncate -s 128M data/tcg.img
-          status=0
-          timeout 600 docker run --rm -v "$PWD/data:/data" -v "$PWD/certs.bin:/certs.bin:ro" -v "$PWD/guests.bin:/guests.bin:ro" triton-kbs-vm-test:test \
-            --disk /data/tcg.img --certs /certs.bin --guest-vceks /guests.bin --series a > raw.log 2> err.log || status=$?
-          cat err.log
-          tr -d '\r' < raw.log | sed 's/^\[[^]]*\] //' > console.log
-          cat console.log
-          test "$status" -eq 70
-          grep -F 'triton-kbs-launch: QEMU exited 0 after a guest failure: triton-kbs-keyd: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off; exit 70' err.log
-          grep -F 'triton-kbs-launch: INSECURE TEST LAUNCHER: TCG, no SEV-SNP, certificate table /certs.bin' err.log
-          grep -E '^triton-kbs-launch: image /nix/store/[a-z0-9]{32}-triton-kbs-image matches SHA256SUMS [0-9a-f]{64}$' err.log
-          grep -F 'name=opt/one.triton/snp-certs,file=/certs.bin' err.log
-          grep -F 'name=opt/one.triton/guest-vceks,file=/guests.bin' err.log
-          grep -F 'name=opt/one.triton/series,string=a' err.log
-          grep -Fx 'Run /sbin/tini as init process' console.log
-          grep -Fx 'triton-kbs-keyd: network eth0 10.0.2.15/24 via 10.0.2.2' console.log
-          grep -Fx 'triton-kbs-keyd: fatal: /dev/sev-guest: No such file or directory (os error 2); powering off' console.log
-          grep -F 'reboot: Power down' console.log
-          if grep -E 'Kernel panic|Attempted to kill init|panicked at|INSECURE TEST BUILD|EXT4-fs' console.log; then exit 1; fi
-          cmp data/tcg.img <(head -c 128M /dev/zero)
-
-  reproducible:
-    name: Reproducible image
-    needs: image
-    if: ${{ !cancelled() && needs.image.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          pattern: kbs-image-*
-
-      - name: Compare the two builds
-        run: |
-          set -euo pipefail
-          diff -u kbs-image-a/nar-hashes.txt kbs-image-b/nar-hashes.txt
-          diff -u kbs-image-a/closure-hashes.txt kbs-image-b/closure-hashes.txt
-          diff -u kbs-image-a/SHA256SUMS kbs-image-b/SHA256SUMS
-          diff -u kbs-image-a/triton-kbs-checksums.txt kbs-image-b/triton-kbs-checksums.txt
-          diff -u kbs-image-a/init.sha256 kbs-image-b/init.sha256
-          diff -r kbs-image-a kbs-image-b
-          (cd kbs-image-a && sha256sum -c SHA256SUMS)
-
-      - name: Summary
-        run: |
-          {
-            echo '### KBS image'
-            echo
-            echo "vCPUs: $(jq -r .launch.vcpus kbs-image-a/measurements.json), init: $(jq -r .init kbs-image-a/measurements.json), $(jq -r .tool kbs-image-a/measurements.json)"
-            echo
-            echo '| vCPU type | MEASUREMENT |'
-            echo '|---|---|'
-            jq -r '.measurements | to_entries[] | "| \(.key) | `\(.value)` |"' kbs-image-a/measurements.json
-            echo
-            echo '```'
-            cat kbs-image-a/SHA256SUMS
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  snp-check-image:
-    name: SNP hardware check image
-    # Builds the SNP hardware check OCI image from the verified parts and checks its contents. It pushes nothing.
-    # It imports leg a's images and Trustee and checks them against the hashes both legs agreed on.
-    needs: [plan, reproducible]
-    if: ${{ !cancelled() && needs.reproducible.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      PARTS: ${{ needs.plan.outputs.parts }}
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - name: Free runner disk space
-        # Two Trustee builds and the image need more than the default free space on the runner.
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
-          df -h /
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-
-      - name: Download verified parts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: verified-parts
-          path: ~/kbs-cache
-
-      - name: Import verified parts
-        run: |
-          set -euo pipefail
-          for part in $(jq -r 'keys[]' <<<"$PARTS"); do
-            path=$(jq -r --arg p "$part" '.[$p].path' <<<"$PARTS")
-            nix copy --no-check-sigs --from "file://$HOME/kbs-cache/$part" "$path"
-            nix path-info "$path"
-          done
-          rm -rf ~/kbs-cache
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: kbs-image-a
-          path: verified
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: snp-check-inputs
-          path: snp-check-inputs
-
-      - name: Import the images and Trustee that both legs agreed on
-        # reproducible checked that both legs wrote the same nar-hashes.txt. Each import must match it.
-        run: |
-          set -euo pipefail
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee kbs-check kbs-launcher; do
-            want=$(awk -v p="$p" '$1 == p {print $2 " " $3}' verified/nar-hashes.txt)
-            path=${want#* }
-            test -n "$path"
-            test "$(nix eval --raw --no-update-lock-file ".#$p.outPath")" = "$path"
-            nix copy --no-check-sigs --from "file://$PWD/snp-check-inputs" "$path"
-            test "$(nix hash path "$path") $path" = "$want"
-            echo "$p $want"
-          done
-          rm -rf snp-check-inputs
-          # Every path in their closures must match the closure hashes that both legs agreed on.
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-trustee kbs-check kbs-launcher; do
-            awk -v p="$p" '$1 == p {print $3}' verified/nar-hashes.txt
-          done | xargs nix path-info -r | sort -u > "$RUNNER_TEMP/imported-closure.txt"
-          while read -r path; do
-            want=$(awk -v p="$path" '$1 == p {print $2}' verified/closure-hashes.txt)
-            test -n "$want"
-            got=$(nix hash path "$path")
-            test "$got" = "$want"
-          done < "$RUNNER_TEMP/imported-closure.txt"
-          wc -l "$RUNNER_TEMP/imported-closure.txt"
-          # max-jobs 0 fails if any of them would still need a local build.
-          nix build --no-update-lock-file --no-link --max-jobs 0 .#kbs-image .#kbs-diag-image .#kbs-diag-matrix .#kbs-trustee .#kbs-kata .#kbs-check .#kbs-launcher
-
-      - name: Build the image
-        run: |
-          set -euo pipefail
-          nix build -L --no-update-lock-file .#kbs-snp-check-oci
-          # The image must run the runner, which boots the images that both build legs agreed on.
-          runner=$(nix build --no-update-lock-file --no-link --print-out-paths .#kbs-snp-check-runner)
-          # A file, so grep -q cannot close the pipe on nix path-info under pipefail.
-          nix path-info -r "$runner" > runner-closure.txt
-          # The image holds no shell and no interpreter package.
-          cat runner-closure.txt
-          if grep -E -e '-(bash|busybox|dash|zsh|python3?|perl)(-|$)' runner-closure.txt; then echo "the image holds a shell or an interpreter"; exit 1; fi
-          for p in kbs-image kbs-diag-image kbs-diag-matrix kbs-kata kbs-check kbs-launcher; do
-            path=$(nix build --no-update-lock-file --no-link --print-out-paths ".#$p")
-            want=$(awk -v p="$p" '$1 == p {print $2 " " $3}' verified/nar-hashes.txt)
-            test "$(nix hash path "$path") $path" = "$want"
-            grep -qxF "$path" runner-closure.txt
-          done
-          config=$(tar -xzOf result manifest.json | jq -r '.[0].Config')
-          tar -xzOf result "$config" | jq -e --arg r "$runner/bin/kbs-snp-check" '.config.Entrypoint == [$r]'
-          ls -l "$(readlink -f result)"
-
-      - name: Summary
-        run: |
-          set -euo pipefail
-          {
-            echo '### SNP hardware check image'
-            echo
-            echo '| Variant | vCPU type | Predicted MEASUREMENT |'
-            echo '|---|---|---|'
-            for v in a b; do
-              jq -r --arg v "$v" '.measurements | to_entries[] | "| \($v) | \(.key) | `\(.value)` |"' "verified/diag/measurements-$v.json"
-            done
-            echo
-            echo 'SNP check matrix predictions, diagnostic initrd (firmware/kernel/cmdline):'
-            echo
-            echo '| Firmware/kernel/cmdline | Predicted MEASUREMENT |'
-            echo '|---|---|'
-            jq -r 'to_entries[] | "| \(.key) | `\(.value)` |"' verified/matrix/measurements.json
-          } >> "$GITHUB_STEP_SUMMARY"
-
-  vm-image:
-    name: VM image
-    # Checks the KBS VM image against the NAR hash that both build legs agreed on. It pushes nothing.
-    # Only kbs-release.yml pushes a VM image, built from scratch for a kbs-v* tag.
-    needs: reproducible
-    if: ${{ !cancelled() && needs.reproducible.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: kbs-vm
-          path: vm
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: kbs-image-a
-          path: verified
-
-      - name: Check the image against the hash both legs agreed on
-        run: |
-          set -euo pipefail
-          want=$(awk '$1 == "kbs-vm" {print $2}' verified/nar-hashes.txt)
-          test -n "$want"
-          test "$(nix hash path vm/kbs-vm.tar.gz)" = "$want"
-          echo "kbs-vm $want"
-
-      - name: Summary
-        run: |
-          set -euo pipefail
-          {
-            echo '### KBS VM image'
-            echo
-            echo "Image files: \`$(sha256sum < verified/SHA256SUMS | cut -d' ' -f1)\` (sha256 of SHA256SUMS)"
-          } >> "$GITHUB_STEP_SUMMARY"

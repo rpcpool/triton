@@ -9,7 +9,7 @@ fail() {
 }
 
 download() {
-    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o "$2" "$1"
+    curl -q --tlsv1.2 --proto '=https' --proto-redir '=https' -fsSL --retry 2 -o "$2" "$1"
 }
 
 # Digests from https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign_checksums.txt
@@ -61,7 +61,7 @@ install_triton() {
 
     # The KBS and CLI prerelease workflows both set --latest=false.
     releases=https://github.com/rpcpool/triton/releases
-    url=$(curl -q --proto '=https' --proto-redir '=https' -fsSLI --retry 2 \
+    url=$(curl -q --tlsv1.2 --proto '=https' --proto-redir '=https' -fsSLI --retry 2 \
         -o /dev/null -w '%{url_effective}' "$releases/latest")
     tag=${url#"$releases/tag/"}
     case "$tag" in *[!v0-9.]*) fail "Expected a stable CLI release" ;; esac
@@ -72,7 +72,8 @@ install_triton() {
     download "$base/$asset" "$tmp/triton"
     download "$base/$asset.sigstore.json" "$tmp/bundle"
 
-    if command -v cosign >/dev/null 2>&1 && version=$(cosign version 2>/dev/null) &&
+    if [ "${TRITON_USE_SYSTEM_COSIGN:-0}" = 1 ] && command -v cosign >/dev/null 2>&1 &&
+        version=$(cosign version 2>/dev/null) &&
         printf '%s\n' "$version" | grep -Eq '^GitVersion:[[:space:]]+v?3\.[0-9]+\.[0-9]+'; then
         verifier=cosign
     else
@@ -80,7 +81,9 @@ install_triton() {
     fi
     "$verifier" verify-blob "$tmp/triton" --bundle "$tmp/bundle" \
         --certificate-identity "https://github.com/rpcpool/triton/.github/workflows/release.yml@refs/tags/$tag" \
-        --certificate-oidc-issuer https://token.actions.githubusercontent.com
+        --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+        --certificate-github-workflow-trigger push \
+        --certificate-github-workflow-repository rpcpool/triton
 
     chmod 755 "$tmp/triton"
     actual=$("$tmp/triton" --version)

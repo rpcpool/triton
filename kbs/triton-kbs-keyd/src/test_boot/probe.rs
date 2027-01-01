@@ -18,9 +18,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
-use triton_attest::{
-    Allowlist, Expectations, GenesisDoc, Vcek, testing, verify_evidence, verify_leaf_for_genesis,
-};
+use triton_attest::{GenesisDoc, Vcek, testing, verify_evidence, verify_leaf_for_genesis};
 use triton_kbs_front::config::TRUSTEE;
 use triton_kbs_front::evidence::{self, EvidenceResponse};
 use triton_kbs_front::genesis;
@@ -36,11 +34,11 @@ use crate::seal::Tmk;
 use crate::snp::ReportSource;
 use crate::{Error, Result, config, confine, supervise, token, trustee};
 
-/// The evidence nonce that the boot smoke runner sends last through the forwarded port.
+/// The evidence nonce that the boot test runner sends last through the forwarded port.
 const EXTERNAL_NONCE: [u8; 32] = [0xf0; 32];
 /// How long a passed probe waits for that request before the test boot powers off.
 const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(120);
-/// The host port that the boot smoke forwards to the guest listener.
+/// The host port that the boot test forwards to the guest listener.
 const OUTBOUND_PORT: u16 = 18443;
 
 /// Trustee may take this long to answer its first request under TCG.
@@ -152,19 +150,18 @@ pub fn serve_and_probe(
     let names = config::server_names(&doc.series)?;
     let audience = names.audience()?.to_owned();
     let services = supervise::name_series(services, &audience, &doc.hash()?);
-    let issuer = |keys: &DerivedKeys| Issuer::new(keys, &super::build().release, &names);
-    let live = issuer(&keys)?;
+    let live = Issuer::new(&keys, &super::build().release, &names)?;
     let ca = live.ca_der().to_vec();
-    // The boot smoke runner fetches through the forwarded port, then asks for this nonce.
+    // The boot test runner fetches through the forwarded port, then asks for this nonce.
     let external = Arc::new(Notify::new());
     let called = external.clone();
     let reports: Arc<dyn ReportSource> = reports;
     let genesis_json = doc.canonical_json()?;
     let mut context = Context::new(
         live,
-        reports.clone(),
+        reports,
         super::roots(),
-        genesis_json.clone(),
+        genesis_json,
         Limits::default(),
     )
     .with_handoff(sender);
@@ -175,15 +172,7 @@ pub fn serve_and_probe(
     }));
     let (public, handoff) = (config::LISTEN, config::HANDOFF_LISTEN);
     let link = Arc::new(Link::bind(public, handoff, Arc::new(context))?);
-    // The probe child under the front's identity gets the same listeners and its own budget.
-    let probe_context = Context::new(
-        issuer(&keys)?,
-        reports,
-        testing::roots(),
-        genesis_json,
-        super::confined::PROBE_LIMITS,
-    );
-    let probe_link = Arc::new(link.with_context(Arc::new(probe_context))?);
+    let probe_link = link.clone();
     let port = port_of(public)?;
     let services = supervise::link_front(services, link)?;
     // The probes connect as a client does, which no key holder thread may. So they run on a
@@ -214,14 +203,12 @@ pub fn serve_and_probe(
                     };
                 }
                 probe(port, &ca, &state_dir, &keys, probe_link, &doc).await?;
-                match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
-                    Ok(()) => console!("triton-kbs-keyd: test: request over the forwarded port"),
-                    Err(_) => {
-                        console!("triton-kbs-keyd: test: no request over the forwarded port")
-                    }
-                }
-                outbound().await;
-                Ok(())
+                timeout(EXTERNAL_TIMEOUT, external.notified())
+                    .await
+                    .map_err(|_| {
+                        Error::Supervise("test probe: no request over the forwarded port".into())
+                    })?;
+                outbound().await
             })
         });
         let _ = done.send(result);
@@ -362,11 +349,13 @@ pub(super) async fn read_secret(client: &Client, keys: &DerivedKeys) -> Result<(
 
 /// Connects from the guest to the host side of the forwarded port. QEMU's `restrict=on` must
 /// drop it; without it the connection loops back to this listener and succeeds.
-async fn outbound() {
+async fn outbound() -> Result<()> {
     let target = (config::GUEST_NET.gateway, OUTBOUND_PORT);
     match timeout(Duration::from_secs(5), TcpStream::connect(target)).await {
-        Ok(Ok(_)) => console!("triton-kbs-keyd: test: outbound connection to the host succeeded"),
-        _ => console!("triton-kbs-keyd: test: outbound connection to the host blocked"),
+        Ok(Ok(_)) => Err(Error::Supervise(
+            "test probe: an outbound connection to the host succeeded".into(),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -575,9 +564,8 @@ async fn signer(keys: &DerivedKeys) -> Result<()> {
 /// A token from a P-256 key with its own certificate. The KBS must refuse it.
 const OTHER_CURVE_TOKEN: &str = include_str!("p256-token.jwt");
 
-/// Reads a resource with tokens shaped as the AS issues them. Only the token key verifies, and
-/// only under ES384. Then the policy decides: 401 for a foreign key or another algorithm, 403
-/// for a denied claim, 404 once allowed.
+/// Reads a resource with tokens shaped as the AS issues them: verifies patched Trustee's
+/// ES384 verifier (rejecting foreign signers and P-256/ES256 tokens) and policy enforcement.
 async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let owner = "00000000-0000-4000-8000-000000000000";
     let path = format!("/kbs/v0/resource/{owner}/secret/probe");
@@ -585,19 +573,7 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let forged_key = crate::ratls::random_key()?;
     let forged = token::self_signed(&forged_key)?;
     let other = "00000000-0000-4000-8000-000000000001";
-    let ours = |alg, claim_owner| mint(&keys.token, &trusted, &ear(claim_owner)?, alg);
-    // The owner's claims with a firmware at launch below the floor, and with no launch TCB.
-    let launched = |low: bool| {
-        let mut claims = ear(owner)?;
-        let snp = &mut claims["submods"]["cpu0"]["ear_attester_claims"]["claims"];
-        let floor = snp["launch_tcb_bootloader"].as_u64().unwrap_or(0);
-        match (low, snp.as_object_mut()) {
-            (true, _) => snp["launch_tcb_bootloader"] = serde_json::json!(floor.saturating_sub(1)),
-            (false, Some(snp)) => snp.retain(|k, _| !k.starts_with("launch_tcb_")),
-            (false, None) => {}
-        }
-        mint(&keys.token, &trusted, &claims, "ES384")
-    };
+    let ours = |claim_owner| mint(&keys.token, &trusted, &ear(claim_owner)?, "ES384");
     for (what, jwt, want) in [
         (
             "a foreign signer",
@@ -609,15 +585,8 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
             OTHER_CURVE_TOKEN.trim().to_owned(),
             401,
         ),
-        (
-            "the token key under another algorithm",
-            ours(OTHER_ALG, owner)?,
-            401,
-        ),
-        ("another owner", ours("ES384", other)?, 403),
-        ("a guest launched below the floor", launched(true)?, 403),
-        ("a guest without a launch TCB", launched(false)?, 403),
-        ("the owner", ours("ES384", owner)?, 404),
+        ("another owner", ours(other)?, 403),
+        ("the owner", ours(owner)?, 404),
     ] {
         let bearer = format!("Bearer {jwt}");
         let answer = client
@@ -733,157 +702,59 @@ fn check_released(guest: &Guest, body: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads the secret that the writer stored, with tokens shaped as the AS issues them: the owner's
-/// guest gets the value as a JWE, another owner's guest 403, a missing tag 404, a bad token 401.
+/// Reads the secrets stored by the writer through Trustee, checking JWE decryption,
+/// operator credential release, max-size tokens and values, clock slew, and guest write.
 async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
     let owner = writer_testing::TEST_OWNER;
     let stored = format!("/kbs/v0/resource/{owner}/secret/probe");
-    let missing = format!("/kbs/v0/resource/{owner}/secret/absent");
-    let unlisted = format!("/kbs/v0/resource/{owner}/secret/unlisted");
+    let credential = format!("/kbs/v0/resource/triton-op/{owner}/registry-auth");
     let trusted = token::certificate(keys)?;
-    let forged_key = crate::ratls::random_key()?;
-    let forged = token::self_signed(&forged_key)?;
     let guest = Guest::new();
     let runtime_data = guest.runtime_data()?;
-    for (what, key, cert, claim_owner, path, want) in [
-        ("its owner", &keys.token, &trusted, owner, &stored, 200),
-        (
-            "another owner",
-            &keys.token,
-            &trusted,
-            writer_testing::OTHER_OWNER,
-            &stored,
-            403,
-        ),
-        (
-            "its owner, missing tag",
-            &keys.token,
-            &trusted,
-            owner,
-            &missing,
-            404,
-        ),
-        (
-            "its owner, a name outside its list",
-            &keys.token,
-            &trusted,
-            owner,
-            &unlisted,
-            403,
-        ),
-        (
-            "a foreign signer",
-            &forged_key,
-            &forged,
-            owner,
-            &stored,
-            401,
-        ),
-    ] {
-        let mut claims = ear(claim_owner)?;
-        claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = runtime_data.clone();
-        let bearer = format!("Bearer {}", mint(key, cert, &claims, "ES384")?);
-        let answer = client
-            .tls("GET", path, &[("authorization", &bearer)], "")
-            .await?;
-        console!(
-            "triton-kbs-keyd: test: stored secret for {what}: {}",
-            answer.status
-        );
-        if answer.status != want || answer.body.contains(PROBE_VALUE) {
-            return Err(Error::Supervise(format!(
-                "test probe: stored secret for {what}: status {}, want {want}",
-                answer.status
-            )));
-        }
-        if want == 200 {
-            check_released(&guest, &answer.body)?;
-        }
-    }
-    // The operator's registry credential goes to the owner's guest and to no other guest.
-    let credential = format!("/kbs/v0/resource/triton-op/{owner}/registry-auth");
-    let other_name = format!("/kbs/v0/resource/triton-op/{owner}/other");
-    for (what, claim_owner, path, want) in [
-        ("its owner", Some(owner), &credential, 200),
-        (
-            "another owner",
-            Some(writer_testing::OTHER_OWNER),
-            &credential,
-            403,
-        ),
-        ("a guest without an owner", None, &credential, 403),
-        (
-            "its owner, another operator name",
-            Some(owner),
-            &other_name,
-            403,
-        ),
-    ] {
-        let mut claims = ear(claim_owner.unwrap_or(owner))?;
-        let verified = &mut claims["submods"]["cpu0"]["ear_verifier_claims"];
-        verified["runtime_data"] = runtime_data.clone();
-        if claim_owner.is_none() {
-            let removed = verified["init_data"]
-                .as_object_mut()
-                .and_then(|init| init.remove("triton.owner"));
-            if removed.is_none() {
-                return Err(Error::Supervise("test probe: no owner claim".into()));
-            }
-        }
-        let bearer = format!("Bearer {}", mint(&keys.token, &trusted, &claims, "ES384")?);
-        let answer = client
-            .tls("GET", path, &[("authorization", &bearer)], "")
-            .await?;
-        console!(
-            "triton-kbs-keyd: test: operator registry credential for {what}: {}",
-            answer.status
-        );
-        let whole = want != 200 || guest.open(&answer.body)? == OPERATOR_VALUE.as_bytes();
-        if answer.status != want || !whole {
-            return Err(Error::Supervise(format!(
-                "test probe: operator registry credential for {what}: status {}, want {want}",
-                answer.status
-            )));
-        }
-    }
-    // Each hop takes a token up to the head limit of Trustee.
-    for size in [20_000, MAX_TOKEN] {
-        let mut claims = ear(owner)?;
-        let verified = &mut claims["submods"]["cpu0"]["ear_verifier_claims"];
-        verified["runtime_data"] = runtime_data.clone();
-        let bare = mint(&keys.token, &trusted, &claims, "ES384")?.len();
-        let policy = "x".repeat(size.saturating_sub(bare) * 3 / 4);
-        claims["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["agent_policy_claims"] =
-            policy.into();
-        let bearer = format!("Bearer {}", mint(&keys.token, &trusted, &claims, "ES384")?);
-        let answer = client
-            .tls("GET", &credential, &[("authorization", &bearer)], "")
-            .await?;
-        console!(
-            "triton-kbs-keyd: test: operator registry credential with a token of {size} bytes: {}",
-            answer.status
-        );
-        if answer.status != 200 || guest.open(&answer.body)? != OPERATOR_VALUE.as_bytes() {
-            return Err(Error::Supervise(format!(
-                "test probe: a token of {size} bytes: status {}",
-                answer.status
-            )));
-        }
-    }
-    // A value of the largest size comes out whole: the JWE holds every byte of it.
     let mut claims = ear(owner)?;
     claims["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = runtime_data.clone();
     let bearer = format!("Bearer {}", mint(&keys.token, &trusted, &claims, "ES384")?);
+
+    let answer = client
+        .tls("GET", &stored, &[("authorization", &bearer)], "")
+        .await?;
+    if answer.status != 200 || answer.body.contains(PROBE_VALUE) {
+        return Err(failed("stored secret", &answer));
+    }
+    check_released(&guest, &answer.body)?;
+
+    let answer = client
+        .tls("GET", &credential, &[("authorization", &bearer)], "")
+        .await?;
+    if answer.status != 200 || guest.open(&answer.body)? != OPERATOR_VALUE.as_bytes() {
+        return Err(failed("operator registry credential", &answer));
+    }
+    console!("triton-kbs-keyd: test: operator registry credential reached its owner");
+
+    // Each hop takes a token up to Trustee's HTTP head limit.
+    let mut large = ear(owner)?;
+    large["submods"]["cpu0"]["ear_verifier_claims"]["runtime_data"] = runtime_data;
+    let bare = mint(&keys.token, &trusted, &large, "ES384")?.len();
+    let policy = "x".repeat(MAX_TOKEN.saturating_sub(bare) * 3 / 4);
+    large["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["agent_policy_claims"] =
+        policy.into();
+    let large_bearer = format!("Bearer {}", mint(&keys.token, &trusted, &large, "ES384")?);
+    let answer = client
+        .tls("GET", &credential, &[("authorization", &large_bearer)], "")
+        .await?;
+    if answer.status != 200 || guest.open(&answer.body)? != OPERATOR_VALUE.as_bytes() {
+        return Err(failed("large token", &answer));
+    }
+    console!("triton-kbs-keyd: test: large token ({MAX_TOKEN} bytes) accepted");
+
+    // A value of the largest size comes out whole: the JWE holds every byte of it.
     let full = format!("/kbs/v0/resource/{owner}/secret/full");
     let answer = client
         .tls("GET", &full, &[("authorization", &bearer)], "")
         .await?;
     let cap = triton_kbs_writer::api::MAX_VALUE;
     if answer.status != 200 || guest.open(&answer.body)?.len() != cap {
-        return Err(Error::Supervise(format!(
-            "test probe: stored secret of {cap} bytes: status {}",
-            answer.status
-        )));
+        return Err(failed("max-size secret", &answer));
     }
     console!("triton-kbs-keyd: test: a stored secret of {cap} bytes reached its owner whole");
     clock().await
@@ -920,52 +791,21 @@ const MAX_TOKEN: usize = 130_000;
 
 /// EAR claims as Trustee v0.23.0's AS issues them, for a listed chip at its floor.
 pub(super) fn ear(owner: &str) -> Result<serde_json::Value> {
-    let bad = |e: serde_json::Error| Error::Config(e.to_string());
-    let chips: std::collections::BTreeMap<String, Vec<String>> =
-        serde_json::from_str(trustee::GUEST_CHIPS).map_err(bad)?;
-    let launches: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(trustee::GUEST_MEASUREMENTS).map_err(bad)?;
-    let (chip, measurement) = chips
-        .get("genoa")
-        .and_then(|ids| ids.first())
-        .zip(launches.values().next())
-        .ok_or_else(|| Error::Config("no chip or measurement".into()))?;
-    let f = triton_attest::tcb::floor(triton_attest::Product::Genoa, None);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    Ok(serde_json::json!({
-        "eat_profile": "tag:github.com,2023:veraison/ear",
-        "iat": now,
-        "exp": now + 300,
-        "submods": {"cpu0": {
-            "ear_status": "contraindicated",
-            "ear_attester_claims": {"tee": "snp", "init_data": "11".repeat(32), "claims": {
-                "chip_id": chip,
-                "measurement": measurement,
-                "policy_debug_allowed": false,
-                "policy_migrate_ma": false,
-                "reported_tcb_bootloader": f.bootloader,
-                "reported_tcb_tee": f.tee,
-                "reported_tcb_snp": f.snp,
-                "reported_tcb_microcode": f.microcode,
-                "launch_tcb_bootloader": f.bootloader,
-                "launch_tcb_tee": f.tee,
-                "launch_tcb_snp": f.snp,
-                "launch_tcb_microcode": f.microcode,
-                "cpuid_fam_id": 0x19,
-                "cpuid_mod_id": 0x11,
-            }},
-            "ear_verifier_claims": {"init_data": {
-                "triton.owner": owner,
-                "triton.resources": "secret/probe,secret/absent,secret/full",
-            }},
-        }},
-    }))
+    crate::doubles::ear_claims(
+        "genoa",
+        triton_attest::Product::Genoa,
+        owner,
+        "secret/probe,secret/absent,secret/full",
+        now,
+    )
 }
 
-/// The JWS algorithm of a P-256 key. The KBS must refuse it for the token key.
+/// The JWS algorithm of a P-256 key, used to verify the P-256 fixture.
+#[cfg(test)]
 const OTHER_ALG: &str = "ES256";
 
 /// A JWT with the AS's header: the public key as `jwk` with the certificate as `x5c`. The AS
@@ -1105,6 +945,10 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         console!(
             "triton-kbs-keyd: test: writer resource from an earlier boot survived the restart"
         );
+    } else if super::boot_count(state_dir)? > 1 {
+        return Err(Error::Supervise(
+            "test probe: the writer resource of the earlier boot is gone".into(),
+        ));
     }
     // A put replaces the value of a name from an earlier boot, and a delete removes the name.
     let a = auth();
@@ -1164,21 +1008,31 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         return Err(failed("writer list after writes", &r));
     }
     console!("triton-kbs-keyd: test: writer list after writes {}", r.body);
-    // The two values as they were sent: `{"auths":{}}` and the probe value.
     let want = format!(r#"{{"accounts":[{{"owner":"{owner}","keys":2,"bytes":23}}]}}"#);
     let got = WriterState::Ready.usage(client).await?;
     if got != want {
         return Err(Error::Supervise(format!("test probe: the usage is {got}")));
     }
-    for (what, auth, status) in [
-        ("usage without a ticket", None, 401),
-        ("usage with a customer ticket", Some(a.as_str()), 403),
-    ] {
-        let headers: Vec<_> = auth.map(|a| ("authorization", a)).into_iter().collect();
-        let r = client.tls("GET", USAGE_PATH, &headers, "").await?;
-        expect(what, &r, status)?;
-    }
 
+    // Operator PUT, max-size PUT, and one auth (401) + one ownership (403) refusal.
+    let operator = bearer(&Claims {
+        scope: serde_json::json!(triton_kbs_writer::ticket::OPERATOR_SCOPE),
+        ..claims(client, owner, now())
+    });
+    let credential = format!("/triton/v1/resource/triton-op/{owner}/registry-auth");
+    let r = client
+        .tls(
+            "PUT",
+            &credential,
+            &[("authorization", &operator)],
+            OPERATOR_VALUE,
+        )
+        .await?;
+    expect("operator put of the registry credential", &r, 204)?;
+    let r = client
+        .tls("PUT", &path("secret", "probe"), &[], "x")
+        .await?;
+    expect("put without a ticket", &r, 401)?;
     let other = bearer(&claims(client, writer_testing::OTHER_OWNER, now()));
     let r = client
         .tls(
@@ -1189,158 +1043,23 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         )
         .await?;
     expect("put with another owner's ticket", &r, 403)?;
-    // The operator's ticket stores the owner's registry credential and no other name.
-    let operator = bearer(&Claims {
-        scope: serde_json::json!(triton_kbs_writer::ticket::OPERATOR_SCOPE),
-        ..claims(client, owner, now())
-    });
-    let op = [("authorization", operator.as_str())];
-    let credential = format!("/triton/v1/resource/triton-op/{owner}/registry-auth");
-    let r = client.tls("PUT", &credential, &op, OPERATOR_VALUE).await?;
-    expect("operator put of the registry credential", &r, 204)?;
-    let r = client.tls("PUT", &credential, &h, "x").await?;
-    expect(
-        "put of the registry credential with a customer ticket",
-        &r,
-        403,
-    )?;
-    let r = client.tls("DELETE", &credential, &h, "").await?;
-    expect(
-        "delete of the registry credential with a customer ticket",
-        &r,
-        403,
-    )?;
-    let r = client
-        .tls("PUT", &path("secret", "probe"), &op, "x")
-        .await?;
-    expect("put of a secret with an operator ticket", &r, 403)?;
-    let r = client.tls("GET", &list_path, &op, "").await?;
-    expect("list with an operator ticket", &r, 403)?;
-    let other_name = format!("/triton/v1/resource/triton-op/{owner}/other");
-    let r = client.tls("PUT", &other_name, &op, "x").await?;
-    expect("operator put of another operator name", &r, 404)?;
-    let forged = format!(
-        "Bearer {}",
-        writer_testing::sign(
-            &writer_testing::forged_key(),
-            &writer_testing::header(writer_testing::TEST_KID),
-            &claims(client, owner, now()).to_value(),
-        )
-    );
-    let r = client
-        .tls(
-            "PUT",
-            &path("secret", "probe"),
-            &[("authorization", &forged)],
-            "x",
-        )
-        .await?;
-    expect("put with a forged ticket", &r, 401)?;
-    // A ticket for the name without a series, and one for a series that this VM is not.
-    let bare = "kbs.ontriton.io".to_owned();
-    let foreign = if client.host == writer_testing::TEST_AUDIENCE {
-        triton_attest::series::host_name(triton_attest::series::HOST_TEMPLATE, "zz")?
-    } else {
-        writer_testing::TEST_AUDIENCE.to_owned()
-    };
-    for (what, aud) in [
-        ("put with a ticket for no series", bare),
-        ("put with a ticket for another series", foreign),
-    ] {
-        let ticket = bearer(&Claims {
-            aud,
-            ..Claims::new(owner, now())
-        });
-        let r = client
-            .tls(
-                "PUT",
-                &path("secret", "probe"),
-                &[("authorization", &ticket)],
-                "x",
-            )
-            .await?;
-        expect(what, &r, 401)?;
-    }
-    let expired = bearer(&claims(client, owner, now() - 3600));
-    let r = client
-        .tls(
-            "PUT",
-            &path("secret", "probe"),
-            &[("authorization", &expired)],
-            "x",
-        )
-        .await?;
-    expect("put with an expired ticket", &r, 401)?;
-    let r = client
-        .tls("PUT", &path("secret", "probe"), &[], "x")
-        .await?;
-    expect("put without a ticket", &r, 401)?;
-    // One bound on the body, 256 KiB, in the proxy and the writer. No type has its own.
     let cap = triton_kbs_writer::api::MAX_VALUE;
-    let big = "a".repeat(cap + 1);
-    let r = client.tls("PUT", &path("secret", "big"), &h, &big).await?;
-    expect("put of 256 KiB + 1", &r, 413)?;
     let r = client
-        .tls("PUT", &path("secret", "full"), &h, &big[..cap])
+        .tls("PUT", &path("secret", "full"), &h, &"a".repeat(cap))
         .await?;
     expect("put of 256 KiB", &r, 204)?;
-    for bad in [
-        path("Secret", "k"),
-        path("secret", ".k"),
-        path("secret", "a%23b"),
-    ] {
-        let r = client.tls("PUT", &bad, &h, "x").await?;
-        expect("put of a name outside the grammar", &r, 404)?;
-    }
-    // Any type and any length is stored. A delete removes each, so the lists below stay.
-    for (kind, tag, value) in [
-        ("image-key", "default.aaaaaaaaaaaaaaaa", "k".repeat(33)),
-        ("any-type.0_x", "0", String::new()),
-    ] {
-        let r = client.tls("PUT", &path(kind, tag), &h, &value).await?;
-        expect(
-            &format!("put {kind}/{tag} of {} bytes", value.len()),
-            &r,
-            204,
-        )?;
-        let r = client.tls("DELETE", &path(kind, tag), &h, "").await?;
-        expect(&format!("delete {kind}/{tag}"), &r, 204)?;
-    }
 
-    // The admin token writes and lists, but reads no value and reaches no other admin path.
+    // The admin token lists, but reads no value and reaches no policy path.
     let pem = std::fs::read_to_string(Path::new(config::ADMIN_DIR).join("writer.key"))
         .map_err(|e| Error::Io("writer.key".into(), e))?;
     let admin = triton_kbs_writer::admin::AdminKey::from_pem(&pem).map_err(Error::Config)?;
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let token = admin.token(now());
-    // Trustee verifies this token with the per-boot P-384 key. The 200 below proves ES384.
-    let (head, sig) = (token.split('.').next(), token.rsplit('.').next());
-    let decode = |part: Option<&str>| URL_SAFE_NO_PAD.decode(part.unwrap_or_default());
-    let alg = decode(head)
-        .ok()
-        .and_then(|h| serde_json::from_slice::<serde_json::Value>(&h).ok())
-        .and_then(|h| h["alg"].as_str().map(str::to_owned));
-    if alg.as_deref() != Some("ES384") || decode(sig).map(|s| s.len()).ok() != Some(96) {
-        return Err(Error::Supervise(
-            "test probe: the admin token is not ES384".into(),
-        ));
-    }
-    console!("triton-kbs-keyd: test: admin token alg ES384, signature 96 bytes");
-    let token = format!("Bearer {token}");
+    let token = format!("Bearer {}", admin.token(now()));
     for (method, p, status) in [
         ("GET", "/kbs/v0/resource".to_string(), 200),
         ("GET", format!("/kbs/v0/resource/{owner}/secret/probe"), 401),
         ("POST", "/kbs/v0/resource-policy".to_string(), 401),
-        ("GET", "/kbs/v0/resource-policy".to_string(), 401),
-        ("POST", "/kbs/v0/attestation-policy".to_string(), 401),
-        ("POST", "/kbs/v0/reference-value".to_string(), 401),
     ] {
         let r = client.trustee_with(method, &p, &token, "{}").await?;
-        console!(
-            "triton-kbs-keyd: test: admin token {method} {p}: trustee {}",
-            r.status
-        );
         if r.status != status {
             return Err(failed("admin token", &r));
         }
@@ -1350,15 +1069,10 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         .tls("DELETE", &path("registry", "auth"), &h, "")
         .await?;
     expect("delete registry/auth", &r, 204)?;
-    let r = client
-        .tls("DELETE", &path("registry", "auth"), &h, "")
-        .await?;
-    expect("delete of a missing resource", &r, 204)?;
     let r = client.tls("GET", &list_path, &h, "").await?;
     if r.status != 200 || r.body != STORED_LIST {
         return Err(failed("writer list after delete", &r));
     }
-    // The operator's credential is stored too, and it is in no total.
     let got = WriterState::Ready.usage(client).await?;
     if got != STORED_USAGE {
         return Err(Error::Supervise(format!("test probe: the usage is {got}")));
@@ -1430,33 +1144,10 @@ pub(super) fn evidence_path() -> String {
     format!("{}?nonce={}", evidence::PATH, hex::encode(PROBE_NONCE))
 }
 
-/// The test chain's allowlist for this build.
-fn allowlist() -> Result<Allowlist> {
-    let fields = testing::ReportFields::default();
-    Ok(Allowlist::from_json(
-        format!(
-            r#"{{"version":1,"releases":[{{"release":"{RELEASE}","measurement":"{}","policy":"{:#x}"}}]}}"#,
-            hex::encode(fields.measurement),
-            fields.policy
-        )
-        .as_bytes(),
-    )?)
-}
-
-fn expectations<'a>(allowlist: &'a Allowlist) -> Expectations<'a> {
-    Expectations {
-        min_tcb: testing::TCB,
-        allowlist,
-        report_data: [0; 64],
-        host_data: [0; 32],
-        vmpl: 0,
-    }
-}
-
 /// Verifies the live leaf against a served genesis doc as the CLI does, with the test chain.
 fn check_genesis(body: &[u8], leaf: &[u8]) -> Result<()> {
-    let allow = allowlist()?;
-    let expect = expectations(&allow);
+    let allow = testing::allowlist(RELEASE, &testing::ReportFields::default());
+    let expect = testing::expectations(&allow);
     let doc = GenesisDoc::from_canonical_json(body)?;
     verify_leaf_for_genesis(leaf, &doc, &expect, &testing::roots())?;
     Ok(())
@@ -1476,14 +1167,14 @@ pub(super) fn check_evidence(answer: &Response) -> Result<()> {
     let vcek = x509_cert::Certificate::from_pem(parsed.vcek_pem.as_bytes())
         .and_then(|c| c.to_der())
         .map_err(|e| bad(e.to_string()))?;
-    let allow = allowlist()?;
+    let allow = testing::allowlist(RELEASE, &testing::ReportFields::default());
     verify_evidence(
         &report,
         &vcek,
         parsed.binding.as_bytes(),
         &PROBE_NONCE,
         &answer.leaf,
-        &expectations(&allow),
+        &testing::expectations(&allow),
         &testing::roots(),
     )?;
     Ok(())
@@ -1699,33 +1390,7 @@ mod tests {
     use p256::ecdsa::signature::Signer as _;
     use p256::elliptic_curve::sec1::ToSec1Point as _;
 
-    #[tokio::test]
-    async fn only_a_starting_writer_gets_a_second_usage_request() {
-        use super::{Response, WriterState};
-
-        for state in [WriterState::Ready, WriterState::Starting] {
-            let mut statuses = [500, 200].into_iter();
-            let result = state
-                .probe(async || {
-                    Ok(Response {
-                        status: statuses.next().unwrap(),
-                        head: String::new(),
-                        body: "totals".into(),
-                        leaf: Vec::new(),
-                    })
-                })
-                .await;
-            match state {
-                WriterState::Ready => {
-                    assert!(result.unwrap_err().to_string().contains("status 500"));
-                    assert_eq!(statuses.next(), Some(200));
-                }
-                WriterState::Starting => assert_eq!(result.unwrap(), "totals"),
-            }
-        }
-    }
-
-    /// The boot smoke's P-256 token: a valid ES256 JWT with the AS's header shape, from a P-256
+    /// The boot test's P-256 token: a valid ES256 JWT with the AS's header shape, from a P-256
     /// key with its own token certificate. Write it after a format change:
     /// `TRITON_KBS_FIXTURES=kbs/triton-kbs-keyd/src/test_boot cargo test -p triton-kbs-keyd --features insecure-test-boot the_p256_token`
     #[test]

@@ -200,7 +200,8 @@ impl Snapshot {
             .buffered(8)
             .try_collect()
             .await?;
-        let machines = client.list().await.context("list machines")?;
+        // All regions share the registry, so a machine in any of them keeps its image.
+        let machines = client.list_all_regions().await.context("list machines")?;
         let graph = Graph::build(
             &registry.owner,
             DEFAULT_REGISTRY,
@@ -287,7 +288,7 @@ impl Snapshot {
             pins
         }
         let machines = client
-            .list()
+            .list_all_regions()
             .await
             .context("recheck machines before deleting")?;
         ensure!(

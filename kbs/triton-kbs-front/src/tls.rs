@@ -72,7 +72,8 @@ pub fn server_config(key: &LeafKey, leaf_der: &[u8], ca_der: &[u8]) -> Result<Se
         .0
         .to_pkcs8_der()
         .map_err(|e| Error::Tls(e.to_string()))?;
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.as_bytes().to_vec()));
+    let der = p384::elliptic_curve::zeroize::Zeroizing::new(key.as_bytes().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der.as_slice()).clone_key());
     let provider = provider();
     let signer = provider
         .key_provider
@@ -122,7 +123,7 @@ impl Default for Limits {
             max_connections: 1024,
             handshake_timeout: Duration::from_secs(30),
             header_timeout: Duration::from_secs(30),
-            max_head: 1024 * 1024,
+            max_head: 256 * 1024,
             connection_timeout: Duration::from_secs(300),
         }
     }

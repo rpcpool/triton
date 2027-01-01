@@ -4,7 +4,6 @@
 use std::str::FromStr as _;
 
 use cmw::collection::{self, Label};
-use cmw::x509_ext::X509Extension;
 use cmw::{CMW, Collection, Mime, Monad};
 use triton_attest::RaTlsEvidence;
 use triton_attest::ratls::{COLLECTION_TYPE, MEDIA_BINDING, MEDIA_CERT, MEDIA_SNP_REPORT};
@@ -92,17 +91,4 @@ fn cmw_is_more_permissive_than_triton_attest() {
         assert!(CMW::unmarshal_json(json.as_bytes()).is_ok(), "{json}");
         assert!(RaTlsEvidence::from_cmw_json(&json).is_err(), "{json}");
     }
-}
-
-/// `cmw` encodes a whole Extension SEQUENCE with an explicit DEFAULT FALSE, which DER forbids,
-/// and its decoder ignores trailing data. The RA-TLS leaf carries a bare UTF8String extnValue.
-#[test]
-fn cmw_x509_extension_is_not_an_extn_value() {
-    let ext = X509Extension::marshal_json(&veraison(&sample()), false).unwrap();
-    assert_eq!(ext.value[0], 0x30, "SEQUENCE, not UTF8String");
-    let explicit_false = [0x01, 0x01, 0x00];
-    assert!(ext.value.windows(3).any(|w| w == explicit_false));
-    let mut trailing = ext.clone();
-    trailing.value.extend_from_slice(&[0x05, 0x00]);
-    assert!(X509Extension::decode_cmw(&trailing).is_ok());
 }

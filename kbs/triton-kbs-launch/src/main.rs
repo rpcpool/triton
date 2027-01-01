@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use triton_kbs_launch::args::{self, Command, USAGE, Usage};
+use triton_kbs_launch::args::{self, Command, Usage};
 use triton_kbs_launch::{app, cpus, log};
 
 fn main() -> ExitCode {
@@ -19,13 +19,12 @@ fn main() -> ExitCode {
     };
     let cmd = match args::parse(&argv) {
         Ok(cmd) => cmd,
-        Err(Usage::Help) => {
-            println!("{USAGE}");
+        Err(Usage::Help(text)) => {
+            print!("{text}");
             return ExitCode::SUCCESS;
         }
         Err(Usage::Bad(msg)) => {
             log(&msg);
-            eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };

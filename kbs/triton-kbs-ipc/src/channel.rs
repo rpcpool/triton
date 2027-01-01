@@ -21,6 +21,27 @@ impl Channel {
         }
     }
 
+    /// Creates a connected `SOCK_SEQPACKET` pair with `SOCK_CLOEXEC` on both ends.
+    #[cfg(target_os = "linux")]
+    pub fn pair_fds() -> io::Result<(OwnedFd, OwnedFd)> {
+        use std::os::fd::{FromRawFd as _, RawFd};
+        let mut fds: [RawFd; 2] = [-1; 2];
+        let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+        // SAFETY: socketpair writes two descriptors into the live array.
+        if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both descriptors are new and owned by nothing else.
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+
+    /// Creates a connected `SOCK_SEQPACKET` channel pair.
+    #[cfg(target_os = "linux")]
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (a, b) = Self::pair_fds()?;
+        Ok((Self::new(a), Self::new(b)))
+    }
+
     /// Bounds each `recv` and `send`. A peer that stops reading or answering then fails the call.
     pub fn set_timeouts(&self, recv: Option<Duration>, send: Option<Duration>) -> io::Result<()> {
         self.socket.set_read_timeout(recv)?;

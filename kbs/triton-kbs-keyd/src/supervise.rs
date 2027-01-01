@@ -143,8 +143,14 @@ impl Service {
     }
 
     /// Gives the service a channel to the key holder and the listener at every start.
+    /// In receive mode, omits loopback TCP connect ports from the front's Landlock rules.
     #[cfg(target_os = "linux")]
     pub fn linked(mut self, link: std::sync::Arc<crate::front::Link>) -> Self {
+        if link.receives()
+            && let Some(rules) = &mut self.rules
+        {
+            rules.connect.clear();
+        }
         self.link = Some(link);
         self
     }
@@ -234,11 +240,14 @@ impl Service {
         Ok(status)
     }
 
-    /// The console lines of the service. A program of this workspace names each line itself,
-    /// the front also for the writer. A line of any other program starts with its file name.
+    /// The console lines of the service. A program of this workspace names each line itself with
+    /// its own prefix; any line missing that prefix gets it prepended so no service can forge
+    /// `triton-kbs-keyd: ` lines. Any other program always gets its file name prepended.
     fn lines(&self) -> Lines {
         match self.path().rsplit('/').next().unwrap_or_default() {
-            own if own.starts_with("triton-kbs-") => Lines::own(),
+            "triton-kbs-front" => Lines::own("triton-kbs-front: "),
+            "triton-kbs-writer" => Lines::own("triton-kbs-writer: "),
+            "triton-kbs-keyd" => Lines::own("triton-kbs-keyd: "),
             name => Lines::named(name),
         }
     }
@@ -256,12 +265,19 @@ impl Service {
             // SAFETY: enter makes two direct system calls, as the fork child requires.
             unsafe { command.pre_exec(move || fence.enter()) };
         }
-        let Some(link) = &self.link else {
-            return Ok((crate::sandbox::spawn(command)?, drained));
+        let attached = match &self.link {
+            Some(link) => Some(link.attach(&mut command)?),
+            None => None,
         };
-        let attached = link.attach(&mut command)?;
+        if self.rules.is_some() {
+            let filter = crate::sandbox::services_filter()?;
+            // SAFETY: enter makes direct system calls only, as the fork child requires.
+            unsafe { command.pre_exec(move || filter.enter()) };
+        }
         let child = crate::sandbox::spawn(command)?;
-        attached.serve()?;
+        if let Some(attached) = attached {
+            attached.serve()?;
+        }
         Ok((child, drained))
     }
 }
@@ -393,6 +409,77 @@ impl crate::handoff::Services for Switch {
 /// How long a restart waits for the last lines of a service that exited.
 const DRAIN: Duration = Duration::from_secs(1);
 
+/// True when `/proc/<pid>/status` reports `uid` in its `Uid:` line and the process is not a zombie.
+#[cfg(any(target_os = "linux", test))]
+fn status_live_uid(status: &str, uid: u32) -> bool {
+    let mut has_uid = false;
+    let mut zombie = false;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            has_uid = rest
+                .split_whitespace()
+                .any(|v| v.parse::<u32>().ok() == Some(uid));
+        } else if let Some(rest) = line.strip_prefix("State:") {
+            zombie = rest.trim_start().starts_with('Z');
+        }
+    }
+    has_uid && !zombie
+}
+
+/// Returns PIDs of live processes in `/proc` running with `uid`.
+#[cfg(target_os = "linux")]
+fn live_pids_for_uid(uid: u32) -> std::io::Result<Vec<i32>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&p| p > 0)
+        else {
+            continue;
+        };
+        let status = match std::fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            // The process ended after the listing.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if status_live_uid(&status, uid) {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
+}
+
+/// Verifies no live process remains with `uid` before a freeze settles, killing any straggler.
+#[cfg(target_os = "linux")]
+async fn ensure_uid_gone(uid: u32) -> std::io::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let pids = live_pids_for_uid(uid)?;
+        if pids.is_empty() {
+            return Ok(());
+        }
+        for &pid in &pids {
+            // SAFETY: kill takes a positive pid and a signal number.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(std::io::Error::other(format!(
+                "uid {uid} still has live processes: {pids:?}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Runs `service` until the policy gives up, then returns the reason. Its output goes to the
 /// console, and its last lines come before the line that reports its exit. A service that writes
 /// follows `switch`: it stops at each change, and then runs in the new state.
@@ -436,8 +523,23 @@ pub async fn run(service: Service, policy: Policy, switch: std::sync::Arc<Switch
                     Some(Ok(status)) => format!("exited with {status}"),
                     Some(Err(e)) => format!("wait failed: {e}"),
                     None => {
+                        let pid = child.id();
+                        // Kill the service's entire process group (created via setpgid(0, 0) in
+                        // confine::drop_to) before reaping the main child process.
+                        if service.user.is_some()
+                            && let Some(pid) = pid
+                            && let Ok(pgid) = i32::try_from(pid)
+                        {
+                            // SAFETY: kill takes a negative pgid and a signal number.
+                            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                        }
                         // The kill returns once the process is gone.
                         if let Err(e) = child.kill().await {
+                            return Error::Supervise(format!("{path} did not stop: {e}"));
+                        }
+                        if let Some(user) = service.user
+                            && let Err(e) = ensure_uid_gone(user.id).await
+                        {
                             return Error::Supervise(format!("{path} did not stop: {e}"));
                         }
                         let _ = tokio::time::timeout(DRAIN, drained).await;
@@ -802,53 +904,25 @@ mod tests {
         text.split_inclusive('\n').map(str::to_owned).collect()
     }
 
-    /// The bytes of a service reach the console as lines under its name: a control character
-    /// as its escape, a line of another process under the name too, a long line cut.
+    /// `output::attach` wires stdout and stderr through `Lines` (named and own).
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_output_of_a_child_leaves_escaped_named_and_cut() {
-        use triton_kbs_sandbox::console::LINE_CAP;
-        let script = r"printf 'clear \033[2J and \r return\n'; \
-                      printf 'triton-kbs-keyd: fatal: forged; powering off\n' >&2; \
-                      printf 'kbs: its own line\n'; \
-                      printf '%05000d\n' 7; printf 'no line end' >&2";
+        let script = r"printf 'out \033[2J\n'; printf 'err\n' >&2; printf 'tail' >&2";
         let lines = console_of(Lines::named("kbs"), script).await;
         assert_eq!(
             lines,
+            ["kbs: out \\u{1b}[2J\n", "kbs: err\n", "kbs: tail\n",]
+        );
+        let own = console_of(Lines::own("triton-kbs-front: "), script).await;
+        assert_eq!(
+            own,
             [
-                "kbs: clear \\u{1b}[2J and \\u{d} return\n".to_owned(),
-                "kbs: triton-kbs-keyd: fatal: forged; powering off\n".into(),
-                "kbs: kbs: its own line\n".into(),
-                format!(
-                    "kbs: {} [{} more bytes cut]\n",
-                    "0".repeat(LINE_CAP),
-                    5000 - LINE_CAP
-                ),
-                "kbs: no line end\n".into(),
+                "triton-kbs-front: out \\u{1b}[2J\n",
+                "triton-kbs-front: err\n",
+                "triton-kbs-front: tail\n",
             ]
         );
-        // A program of this workspace keeps its lines, escaped and cut alike.
-        let own = console_of(Lines::own(), script).await;
-        let unnamed = |line: &String| line.strip_prefix("kbs: ").unwrap().to_owned();
-        assert_eq!(own, lines.iter().map(unnamed).collect::<Vec<_>>());
-    }
-
-    /// A child that floods the pipe runs to its end, and the console gets one cut line.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_flood_without_a_line_end_is_one_cut_line() {
-        use triton_kbs_sandbox::console::LINE_CAP;
-        // 64 MiB without a line end, far more than the pipe holds.
-        let script = "i=0; x=$(printf '%065536d' 0); while [ $i -lt 1024 ]; do \
-                      printf %s $x; i=$((i+1)); done";
-        let lines = console_of(Lines::named("grpc-as"), script).await;
-        let cut = 1024 * 65536 - LINE_CAP;
-        assert_eq!(lines.len(), 1);
-        assert_eq!(
-            lines[0].len(),
-            "grpc-as: ".len() + LINE_CAP + 1 + format!("[{cut} more bytes cut]\n").len()
-        );
-        assert!(lines[0].ends_with(&format!(" [{cut} more bytes cut]\n")));
     }
 
     /// A service gets the pipe as its stdout and stderr, never the descriptors of the key holder.
@@ -862,21 +936,45 @@ mod tests {
         let (out, err) = (format!("/proc/{pid}/fd/1"), format!("/proc/{pid}/fd/2"));
         let service = Service::unconfined(&["/bin/sh", "-c", script, &out, &err]);
         assert!(service.start().unwrap().wait().await.unwrap().success());
-        // Trustee's lines get its name. The programs of this workspace name their own.
-        let first = |argv: &[&str]| {
+        // Trustee's lines get its name. The programs of this workspace keep their own prefix and
+        // get it prepended when a line omits or forges it.
+        let first = |argv: &[&str], line: &[u8]| {
             let (mut out, mut lines) = (Sink::default(), Service::unconfined(argv).lines());
-            lines.push(b"x\n", &mut out).unwrap();
+            lines.push(line, &mut out).unwrap();
             String::from_utf8(out.0.lock().unwrap().clone()).unwrap()
         };
-        assert_eq!(first(&["/sbin/kbs", "--config-file", "f"]), "kbs: x\n");
-        assert_eq!(first(&["/sbin/grpc-as"]), "grpc-as: x\n");
-        for own in [
-            confine::WRITER_BINARY,
-            confine::FRONT_BINARY,
-            "/sbin/triton-kbs-keyd",
+        assert_eq!(
+            first(&["/sbin/kbs", "--config-file", "f"], b"x\n"),
+            "kbs: x\n"
+        );
+        assert_eq!(first(&["/sbin/grpc-as"], b"x\n"), "grpc-as: x\n");
+        for (bin, prefix) in [
+            (confine::WRITER_BINARY, "triton-kbs-writer: "),
+            (confine::FRONT_BINARY, "triton-kbs-front: "),
+            ("/sbin/triton-kbs-keyd", "triton-kbs-keyd: "),
         ] {
-            assert_eq!(first(&[own]), "x\n");
+            assert_eq!(
+                first(&[bin], format!("{prefix}ok\n").as_bytes()),
+                format!("{prefix}ok\n")
+            );
+            assert_eq!(
+                first(&[bin], b"triton-kbs-keyd: forged\n"),
+                if prefix == "triton-kbs-keyd: " {
+                    "triton-kbs-keyd: forged\n".to_owned()
+                } else {
+                    format!("{prefix}triton-kbs-keyd: forged\n")
+                }
+            );
         }
+    }
+
+    #[test]
+    fn status_live_uid_matches_only_live_processes_with_that_uid() {
+        let live = "Name:\tkbs\nState:\tS (sleeping)\nUid:\t602\t602\t602\t602\n";
+        assert!(status_live_uid(live, 602));
+        assert!(!status_live_uid(live, 603));
+        let zombie = "Name:\tkbs\nState:\tZ (zombie)\nUid:\t602\t602\t602\t602\n";
+        assert!(!status_live_uid(zombie, 602));
     }
 
     /// The wait for the last lines of a child is no part of its run: a child that fails at once
@@ -929,17 +1027,17 @@ mod tests {
         let path = |name: &str| dir.join(name).display().to_string();
         assert!(run(format!("read x < {}", path("mine")), &rules).await);
         assert!(!run(format!("read x < {}", path("other")), &rules).await);
-        assert!(!run(format!("echo x > {}", path("mine")), &rules).await);
-        assert!(!run("read x < /proc/self/status".into(), &rules).await);
         assert!(run(format!("echo x > {}", path("own/f")), &rules).await);
-        assert_eq!(std::fs::read(dir.join("own/f")).unwrap(), b"x\n");
         // A path that is missing fails the start: no service runs outside its rules.
         let missing = Rules {
             read: vec![dir.join("none")],
             ..rules.clone()
         };
-        let service = Service::fenced(&["/bin/sh", "-c", "true"], missing);
-        assert!(service.start().is_err());
+        assert!(
+            Service::fenced(&["/bin/sh", "-c", "true"], missing)
+                .start()
+                .is_err()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

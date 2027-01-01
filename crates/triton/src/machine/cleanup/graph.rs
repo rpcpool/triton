@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Context as _, bail, ensure};
+use oci_spec::image::Descriptor;
 use serde::Deserialize;
 use triton_machine_image::Digest;
 use triton_machine_image::encrypt::{ANNOTATION_KEY_PACKET, OCI_MANIFEST};
@@ -51,22 +52,13 @@ struct Manifest {
     config: Option<Descriptor>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Descriptor {
-    digest: String,
-    size: u64,
-    media_type: String,
-    #[serde(default)]
-    annotations: BTreeMap<String, String>,
-}
-
-impl Descriptor {
-    fn check(&self) -> anyhow::Result<()> {
-        self.digest.parse::<Digest>()?;
-        ensure!(!self.media_type.is_empty(), "empty descriptor media type");
-        Ok(())
-    }
+fn check_descriptor(d: &Descriptor) -> anyhow::Result<()> {
+    d.digest().as_ref().parse::<Digest>()?;
+    ensure!(
+        !d.media_type().as_ref().is_empty(),
+        "empty descriptor media type"
+    );
+    Ok(())
 }
 
 #[derive(Default)]
@@ -144,10 +136,10 @@ impl Graph {
                 m.media_type.as_deref(),
             )?;
             if let Some(subject) = m.subject {
-                subject.check()?;
+                check_descriptor(&subject)?;
                 // An explicit removal can leave a referrer whose subject is already gone.
                 if let Some(&j) =
-                    lookup.get(&(images[i].repository.as_str(), subject.digest.as_str()))
+                    lookup.get(&(images[i].repository.as_str(), subject.digest().as_ref()))
                 {
                     graph.nodes[i].subject = Some(j);
                     referrers[j].push(i);
@@ -156,14 +148,14 @@ impl Graph {
             match (kind, m.manifests, m.config, m.layers) {
                 (inspect::OCI_INDEX | inspect::DOCKER_LIST, Some(children), None, None) => {
                     for child in children {
-                        child.check()?;
+                        check_descriptor(&child)?;
                         let &j = lookup
-                            .get(&(images[i].repository.as_str(), child.digest.as_str()))
+                            .get(&(images[i].repository.as_str(), child.digest().as_ref()))
                             .with_context(|| {
                                 format!("missing child manifest of {}", graph.refs[i])
                             })?;
                         ensure!(
-                            manifests[j].len() as u64 == child.size,
+                            manifests[j].len() as u64 == child.size(),
                             "index entry size mismatch"
                         );
                         graph.nodes[i].children.push(j);
@@ -172,15 +164,16 @@ impl Graph {
                     }
                 }
                 (OCI_MANIFEST | inspect::DOCKER_MANIFEST, None, Some(config), Some(layers)) => {
-                    config.check()?;
+                    check_descriptor(&config)?;
                     for layer in layers {
-                        layer.check()?;
-                        if !layer.media_type.ends_with("+encrypted") {
+                        check_descriptor(&layer)?;
+                        if !layer.media_type().as_ref().ends_with("+encrypted") {
                             continue;
                         }
                         let packets = layer
-                            .annotations
-                            .get(ANNOTATION_KEY_PACKET)
+                            .annotations()
+                            .as_ref()
+                            .and_then(|a| a.get(ANNOTATION_KEY_PACKET))
                             .context("encrypted layer without an image key")?;
                         for packet in packets.split(',') {
                             let key = inspect::recognize_key(packet)
@@ -357,6 +350,7 @@ fn needs_key(key: &str, resource: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{oci_descriptor as descriptor, oci_index, oci_manifest, serve_host};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use serde_json::{Value, json};
     use triton_machine_image::encrypt::LAYER_TAR_ENCRYPTED;
@@ -365,16 +359,8 @@ mod tests {
     const OTHER: &str = "87654321-4321-4321-4321-abcdef123456";
     const HOST: &str = "registry.example.org";
 
-    fn descriptor(kind: &str, bytes: &[u8]) -> Value {
-        json!({"mediaType": kind, "size": bytes.len(), "digest": Digest::of(bytes).to_string()})
-    }
-
     fn manifest(config: &[u8]) -> Value {
-        json!({
-            "schemaVersion": 2, "mediaType": OCI_MANIFEST,
-            "config": descriptor("application/vnd.oci.image.config.v1+json", config),
-            "layers": []
-        })
+        oci_manifest(config, vec![])
     }
 
     fn index(children: &[&[u8]]) -> Vec<u8> {
@@ -385,9 +371,7 @@ mod tests {
                 descriptor(doc["mediaType"].as_str().unwrap(), child)
             })
             .collect();
-        json!({"schemaVersion": 2, "mediaType": inspect::OCI_INDEX, "manifests": descriptors})
-            .to_string()
-            .into_bytes()
+        oci_index(descriptors).to_string().into_bytes()
     }
 
     fn image(raw: &[u8]) -> Image {
@@ -612,15 +596,13 @@ mod tests {
         let amd = index.to_string().into_bytes();
         index["manifests"][0]["platform"]["architecture"] = json!("arm64");
         let arm = index.to_string().into_bytes();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let mut app = axum::Router::new().fallback(|| async { StatusCode::NOT_FOUND });
         for doc in [&leaf, &amd, &arm, &malformed] {
             let path = format!("/v2/team/app/manifests/{}", Digest::of(doc));
             let bytes = doc.clone();
             app = app.route(&path, get(move || async move { bytes }));
         }
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addr = serve_host(app).await;
         let external = |bytes: &[u8]| {
             let mut m = machine(&image(bytes), "bbbbbbbbbbbbbbbb", "stopped");
             m.spec.image = format!("{addr}/team/app@{}", Digest::of(bytes));

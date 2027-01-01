@@ -200,7 +200,10 @@ async fn setup(case: Case) -> (Client, Registry, Calls) {
         }
     });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = Client::new(&base, Token::new("test").unwrap()).unwrap();
+    // Every exact `GET /v1/machines` below shows that a chosen region does not limit cleanup.
+    let client = Client::new(&base, Token::new("test").unwrap())
+        .unwrap()
+        .with_region(Some("abc".into()));
     let registry = Registry::mock(base.parse().unwrap(), OWNER, &client);
     (client, registry, calls)
 }
@@ -311,43 +314,6 @@ async fn names_require_a_tag_or_digest_and_identify_one_own_manifest() {
         "team/app:a@sha256:bad",
     ] {
         assert!(snapshot.plan(Some(name)).is_err());
-    }
-}
-
-#[test]
-fn scripts_need_explicit_confirmation_and_flags_parse() {
-    use clap::Parser;
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        assert!(Confirm { yes: false }.ask("delete?").is_err());
-    }
-    Confirm { yes: true }.ask("delete?").unwrap();
-    for bad in [
-        "key rm demo --legacy --fingerprint 0123456789abcdef",
-        "rm demo:v1 --all-repositories",
-    ] {
-        assert!(
-            crate::Cli::try_parse_from(
-                ["triton", "machine", "image"]
-                    .into_iter()
-                    .chain(bad.split_whitespace())
-            )
-            .is_err()
-        );
-    }
-    for args in [
-        "ls --json",
-        "rm team/app:latest -y",
-        "prune --yes",
-        "prune --all-repositories --yes",
-        "key rm demo --legacy",
-        "key rm demo --fingerprint 0123456789abcdef --image-key-store file --series b -y",
-    ] {
-        crate::Cli::try_parse_from(
-            ["triton", "machine", "image"]
-                .into_iter()
-                .chain(args.split_whitespace()),
-        )
-        .unwrap();
     }
 }
 
@@ -535,23 +501,6 @@ async fn removal_accepts_the_registry_alias_grammar_but_reserves_exact_digests()
         let name = format!("{host}/{OWNER}/team/app:a=b:c");
         assert!(snapshot.plan(Some(&name)).is_err());
     }
-    for bad in [
-        "",
-        "x/y",
-        "x@y",
-        "a b",
-        ".",
-        "+tag",
-        &"t".repeat(256),
-        &format!("sha256:{}", "b".repeat(64)),
-    ] {
-        assert!(validate_alias(bad).is_err(), "{bad}");
-    }
-    assert!(snapshot.plan(Some("team/app@sha256:canary")).is_err());
-}
-
-#[test]
-fn only_canonical_sha256_references_are_reserved_among_valid_aliases() {
     for suffix in [
         "",
         "bad",
@@ -563,7 +512,20 @@ fn only_canonical_sha256_references_are_reserved_among_valid_aliases() {
     ] {
         validate_alias(&format!("sha256:{suffix}")).unwrap();
     }
-    assert!(validate_alias(&format!("sha256:{}", "0a".repeat(32))).is_err());
+    for bad in [
+        "",
+        "x/y",
+        "x@y",
+        "a b",
+        ".",
+        "+tag",
+        &"t".repeat(256),
+        &format!("sha256:{}", "b".repeat(64)),
+        &format!("sha256:{}", "0a".repeat(32)),
+    ] {
+        assert!(validate_alias(bad).is_err(), "{bad}");
+    }
+    assert!(snapshot.plan(Some("team/app@sha256:canary")).is_err());
 }
 
 #[tokio::test]

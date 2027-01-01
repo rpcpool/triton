@@ -31,7 +31,8 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(status: Status) -> Self {
+    pub fn new(mut status: Status) -> Self {
+        status.server = crate::status::redact_server_url(&status.server);
         Self {
             status: Mutex::new(status),
             metrics: Metrics::new(),
@@ -410,5 +411,15 @@ mod tests {
         };
         assert!(!poll_once(&monitor, &shared, true));
         assert!(!shared.status().healthy);
+    }
+
+    #[test]
+    fn shared_redacts_server_userinfo() {
+        let shared = Shared::new(Status {
+            server: "https://user:pass@aegis.example:8443/v1".into(),
+            ..Default::default()
+        });
+        let server = shared.status().server;
+        assert_eq!(server, "https://aegis.example:8443/v1");
     }
 }

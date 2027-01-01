@@ -1,16 +1,22 @@
 //! The CPUs that the launcher and QEMU run on.
 
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::mem::{size_of, zeroed};
 
 use crate::{Result, err};
 
+#[cfg(target_os = "linux")]
+const MAX_CPUS: usize = 8 * size_of::<libc::cpu_set_t>();
+#[cfg(not(target_os = "linux"))]
+const MAX_CPUS: usize = 1024;
+
 /// Parses a CPU list such as `4-7,12`.
 pub fn parse(list: &str) -> Result<BTreeSet<usize>> {
     let number = |s: &str| {
-        s.parse::<usize>().ok().filter(|&n| {
-            n < 8 * size_of::<libc::cpu_set_t>() && s.bytes().all(|b| b.is_ascii_digit())
-        })
+        s.parse::<usize>()
+            .ok()
+            .filter(|&n| n < MAX_CPUS && s.bytes().all(|b| b.is_ascii_digit()))
     };
     let mut cpus = BTreeSet::new();
     for part in list.split(',') {
@@ -28,6 +34,7 @@ pub fn parse(list: &str) -> Result<BTreeSet<usize>> {
 }
 
 /// Restricts the calling thread to `cpus`. Threads and processes that it starts later inherit this.
+#[cfg(target_os = "linux")]
 pub fn pin(cpus: &BTreeSet<usize>) -> Result<()> {
     // SAFETY: an all-zero cpu_set_t is the empty set.
     let (mut want, mut got): (libc::cpu_set_t, libc::cpu_set_t) = unsafe { zeroed() };
@@ -59,6 +66,11 @@ pub fn pin(cpus: &BTreeSet<usize>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pin(_cpus: &BTreeSet<usize>) -> Result<()> {
+    Err(err!("--cpus is only supported on Linux"))
 }
 
 #[cfg(test)]

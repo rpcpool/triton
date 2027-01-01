@@ -193,6 +193,7 @@ fn open(
     min_tcb: &Tcb,
     blank: Blank<'_>,
 ) -> Result<Booted> {
+    me.check_tcb(min_tcb)?;
     let (contents, origin) = match (header, blank) {
         (Header::Sealed(slots), _) => return boot(disk, slots, psp, me, min_tcb),
         (Header::Blank, Blank::Genesis(None)) => {
@@ -308,6 +309,7 @@ pub fn change(
     apply: &mut dyn FnMut(&Role) -> Result<Role>,
 ) -> std::result::Result<(), NoChange> {
     let refused = NoChange::Refused;
+    me.check_tcb(min_tcb).map_err(refused)?;
     let Header::Sealed(slots) = read_header(disk).map_err(refused)? else {
         return Err(NoChange::Refused(Error::NoUsableSlot));
     };
@@ -331,6 +333,7 @@ pub fn boot(
     me: &Identity,
     min_tcb: &Tcb,
 ) -> Result<Booted> {
+    me.check_tcb(min_tcb)?;
     let (mut slot, unsealed, ignored) = newest(slots, psp, me, min_tcb)?;
     for (slot, reason) in &ignored {
         console!("triton-kbs-keyd: data disk slot {slot} ignored: {reason}");
@@ -387,12 +390,7 @@ fn format(
     if !slots.iter().all(|s| matches!(s.parsed, Ok(None))) {
         return Err(Error::Genesis("a header slot is not blank".into()));
     }
-    let committed = Tcb::from_raw(me.committed_tcb, me.turin)?;
-    if !committed.meets(min_tcb) {
-        return Err(Error::Seal(format!(
-            "committed TCB {committed} is below the minimum {min_tcb}"
-        )));
-    }
+    me.check_tcb(min_tcb)?;
     let sector = header::encode(1, &seal::seal(psp, me, contents, 1)?)?;
     disk.open(&disk_key(&contents.disk), true)?;
     if let Some(doc) = genesis {
@@ -492,6 +490,16 @@ pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// Writes through a synced temporary file and a rename. Without `replace`, an existing file
 /// is an error.
 pub(crate) fn write_atomic(path: &Path, data: &[u8], replace: bool) -> Result<()> {
+    write_atomic_mode(path, data, replace, None)
+}
+
+/// Like [`write_atomic`], setting the file mode when `mode` is `Some`.
+pub(crate) fn write_atomic_mode(
+    path: &Path,
+    data: &[u8],
+    replace: bool,
+    mode: Option<u32>,
+) -> Result<()> {
     let io = |e| Error::Io(path.display().to_string(), e);
     if !replace && path.exists() {
         return Err(io(std::io::ErrorKind::AlreadyExists.into()));
@@ -501,7 +509,20 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8], replace: bool) -> Result<()
         .and_then(|n| n.to_str())
         .ok_or_else(|| io(std::io::ErrorKind::InvalidInput.into()))?;
     let tmp = path.with_file_name(tmp_name(name));
-    let mut file = fs::File::create(&tmp).map_err(io)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(m);
+    }
+    let mut file = opts.open(&tmp).map_err(io)?;
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(m))
+            .map_err(io)?;
+    }
     file.write_all(data).map_err(io)?;
     file.sync_all().map_err(io)?;
     crash_point()?;

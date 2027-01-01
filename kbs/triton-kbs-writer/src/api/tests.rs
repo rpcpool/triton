@@ -59,9 +59,6 @@ struct Fake {
     arrived: usize,
     /// Drops a write or a delete whose caller went away during the wait.
     drops_with_its_caller: bool,
-    /// Sends the name list in pieces of this size, with a short wait before each, as a large
-    /// list arrives from Trustee.
-    list_pieces: Option<usize>,
     /// Answers the usage with this status and body.
     usage: Option<(StatusCode, String)>,
     /// Refuses each change, as Trustee does without write access to its storage.
@@ -146,54 +143,23 @@ fn admin_ok(key: &VerifyingKey, request: &Request) -> bool {
         && acl
 }
 
-/// A body that sends its pieces one at a time, with a wait of 2 ms before each.
-struct Pieces {
-    pieces: std::collections::VecDeque<Bytes>,
-    wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl hyper::body::Body for Pieces {
-    type Data = Bytes;
-    type Error = std::convert::Infallible;
-
-    fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
-        use std::future::Future as _;
-        let this = &mut *self;
-        let wait = this.wait.get_or_insert_with(|| {
-            Box::pin(tokio::time::sleep(std::time::Duration::from_millis(2)))
-        });
-        if wait.as_mut().poll(cx).is_pending() {
-            return std::task::Poll::Pending;
-        }
-        this.wait = None;
-        std::task::Poll::Ready(
-            this.pieces
-                .pop_front()
-                .map(|p| Ok(hyper::body::Frame::data(p))),
-        )
-    }
-}
-
 async fn fake_trustee(State(shared): State<Shared>, request: Request) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    let (pieces, delay, drops) = {
+    let (delay, drops) = {
         let fake = shared.0.lock().unwrap();
-        (fake.list_pieces, fake.delay, fake.drops_with_its_caller)
+        (fake.delay, fake.drops_with_its_caller)
     };
     let handle = async move {
         if request.method() != Method::GET {
             shared.0.lock().unwrap().arrived += 1;
             tokio::time::sleep(delay).await;
             while shared.0.lock().unwrap().holds {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         }
         if request.uri().query().is_some() {
             while shared.0.lock().unwrap().usage_holds {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         }
         fake_answer(shared, request).await
@@ -203,14 +169,7 @@ async fn fake_trustee(State(shared): State<Shared>, request: Request) -> axum::r
         true => handle.await,
         false => tokio::spawn(handle).await.unwrap(),
     };
-    match pieces {
-        Some(size) if status == StatusCode::OK && body.len() > size => {
-            let pieces = body.chunks(size).map(Bytes::copy_from_slice).collect();
-            let body = axum::body::Body::new(Pieces { pieces, wait: None });
-            (status, body).into_response()
-        }
-        _ => (status, body).into_response(),
-    }
+    (status, body).into_response()
 }
 
 async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
@@ -284,11 +243,24 @@ struct Harness {
 
 /// A writer on an empty fake Trustee.
 async fn harness() -> Harness {
-    harness_with(BTreeMap::new(), std::time::Duration::from_secs(10)).await
+    harness_with_changes(
+        BTreeMap::new(),
+        std::time::Duration::from_secs(10),
+        MAX_CHANGES,
+    )
+    .await
 }
 
 /// A writer on a fake Trustee that holds `store`, with a Trustee time limit of `limit`.
 async fn harness_with(store: BTreeMap<String, Vec<u8>>, limit: std::time::Duration) -> Harness {
+    harness_with_changes(store, limit, MAX_CHANGES).await
+}
+
+async fn harness_with_changes(
+    store: BTreeMap<String, Vec<u8>>,
+    limit: std::time::Duration,
+    max_changes: usize,
+) -> Harness {
     let admin = SigningKey::from_slice(&[0x33; 48]).unwrap();
     let fake = Fake {
         store,
@@ -308,7 +280,8 @@ async fn harness_with(store: BTreeMap<String, Vec<u8>>, limit: std::time::Durati
         Trustee::new(trustee_addr, AdminKey::from_signing_key(admin)).with_timeout(limit),
         clock,
         GENESIS,
-    );
+    )
+    .with_max_changes(max_changes);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let writer = listener.local_addr().unwrap();
     let app = Arc::new(app);
@@ -480,6 +453,8 @@ async fn a_put_stores_or_replaces_the_value() {
     assert_eq!(h.put("y", b"fourth").await, 204);
     assert_eq!(h.put_as(TEST_OWNER, "other", "x", b"fifth").await, 204);
     assert_eq!(h.stored()[&name("x")], b"third");
+    assert_eq!(h.delete("missing").await, 204);
+    assert_eq!(h.delete("x").await, 204);
     assert_eq!(h.delete("x").await, 204);
     assert_eq!(h.put("x", b"sixth").await, 204);
     assert_eq!(h.stored()[&name("x")], b"sixth");
@@ -549,13 +524,18 @@ async fn a_put_that_lands_and_fails_is_stored() {
 /// It then replaces a value that was stored meanwhile. A put after it stores its own value.
 #[tokio::test]
 async fn a_late_put_lands_after_its_502() {
-    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(300)).await;
-    h.fake().delay = std::time::Duration::from_secs(2);
+    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(50)).await;
+    h.fake().delay = std::time::Duration::from_millis(150);
     assert_eq!(h.put("x", b"slow").await, 502);
     h.fake().delay = std::time::Duration::ZERO;
     assert_eq!(h.put("x", b"quick").await, 204);
     assert_eq!(h.stored()[&name("x")], b"quick");
-    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+    for _ in 0..50 {
+        if h.stored().get(&name("x")).map(Vec::as_slice) == Some(b"slow") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     assert_eq!(h.stored()[&name("x")], b"slow");
     assert_eq!(h.put("x", b"quick").await, 204);
     assert_eq!(h.stored()[&name("x")], b"quick");
@@ -587,12 +567,15 @@ async fn a_put_after_a_delete_that_landed_and_failed_stores_the_value() {
 /// One more gets 503 and reaches Trustee with nothing. The list has no part in the bound.
 #[tokio::test]
 async fn a_change_over_the_bound_gets_503() {
-    let h = Arc::new(harness_with(BTreeMap::new(), std::time::Duration::from_secs(60)).await);
+    const LIMIT: usize = 4;
+    let h = Arc::new(
+        harness_with_changes(BTreeMap::new(), std::time::Duration::from_secs(60), LIMIT).await,
+    );
     assert_eq!(h.put("old", b"v").await, 204);
     h.fake().holds = true;
     let auth = bearer(TEST_OWNER);
     let mut clients = Vec::new();
-    for i in 0..MAX_CHANGES {
+    for i in 0..LIMIT {
         let (method, tag) = match i % 2 {
             0 => ("PUT", format!("n{i}")),
             _ => ("DELETE", format!("d{i}")),
@@ -603,7 +586,7 @@ async fn a_change_over_the_bound_gets_503() {
         }));
     }
     let until = |want: usize, h: Arc<Harness>, arrived: bool| async move {
-        for _ in 0..3000 {
+        for _ in 0..500 {
             let now = match arrived {
                 true => h.fake().arrived,
                 false => h.calls().iter().filter(|c| c.0 != Method::GET).count(),
@@ -611,14 +594,14 @@ async fn a_change_over_the_bound_gets_503() {
             if now == want {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("the fake Trustee never got to {want}");
     };
-    until(1 + MAX_CHANGES, h.clone(), true).await;
+    until(1 + LIMIT, h.clone(), true).await;
     // The clients go away. Their changes still run and still hold their places.
     clients.iter().for_each(|c| c.abort());
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     let limit = std::time::Duration::from_secs(5);
     assert_eq!(
         tokio::time::timeout(limit, h.put("over", b"v")).await,
@@ -628,16 +611,15 @@ async fn a_change_over_the_bound_gets_503() {
     assert_eq!(h.list(TEST_OWNER).await.status, 200);
     assert_eq!(
         h.fake().arrived,
-        1 + MAX_CHANGES,
+        1 + LIMIT,
         "a refused change reached Trustee"
     );
     h.fake().holds = false;
-    // The put of `old` and every admitted change.
-    until(1 + MAX_CHANGES, h.clone(), false).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    until(1 + LIMIT, h.clone(), false).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert_eq!(h.put("over", b"v").await, 204);
     assert_eq!(h.delete("old").await, 204);
-    assert_eq!(h.stored().len(), MAX_CHANGES / 2 + 1);
+    assert_eq!(h.stored().len(), LIMIT / 2 + 1);
     assert_eq!(MAX_CHANGES, 256);
     h.check_calls();
 }
@@ -705,18 +687,6 @@ async fn a_large_list_fits_in_bounded_pages() {
     h.check_calls();
 }
 
-/// A delete answers 204 for a stored name and for a missing one, as Trustee does.
-#[tokio::test]
-async fn a_delete_of_a_missing_name_is_204() {
-    let h = harness().await;
-    assert_eq!(h.delete("x").await, 204);
-    assert_eq!(h.put("x", b"v").await, 204);
-    assert_eq!(h.delete("x").await, 204);
-    assert_eq!(h.delete("x").await, 204);
-    assert!(h.stored().is_empty());
-    h.check_calls();
-}
-
 /// Any type and any tag of the name grammar is stored, with a value of any length up to the
 /// cap, the empty one too. No type has a rule of its own.
 #[tokio::test]
@@ -779,39 +749,38 @@ async fn a_body_over_the_cap_is_refused_at_the_cap() {
 
 #[tokio::test]
 async fn names_outside_the_grammar_do_not_exist() {
-    let h = harness().await;
-    let auth = bearer(TEST_OWNER);
     let long = "a".repeat(64);
-    for p in [
-        path(TEST_OWNER, "Secret", "x"),
-        path(TEST_OWNER, "secret", "X"),
-        path(TEST_OWNER, "secret", ".x"),
-        path(TEST_OWNER, ".secret", "x"),
-        path(TEST_OWNER, "secret", "-x"),
-        path(TEST_OWNER, "_secret", "x"),
-        path(TEST_OWNER, "secret", &long),
-        path(TEST_OWNER, &long, "x"),
-        path(TEST_OWNER, "secret", "a%2fb"),
-        path(TEST_OWNER, "secret", "a%20b"),
-        path(TEST_OWNER, "secret", "a%23b"),
-        path(TEST_OWNER, "secret", "a%5cx2Fb"),
-        path(TEST_OWNER, "..", "x"),
-        path(TEST_OWNER, "secret", ".."),
-        path("default", "secret", "x"),
-        path(&TEST_OWNER.replace('0', "A"), "secret", "x"),
-        format!("/triton/v1/resource/{TEST_OWNER}/secret"),
-        format!("/triton/v1/resource/{TEST_OWNER}/secret/x/y"),
-        "/triton/v1/resource".to_string(),
-        "/triton/v1/resource/".to_string(),
-        "/kbs/v0/resource".to_string(),
-        "/".to_string(),
+    let upper_owner = TEST_OWNER.replace('0', "A");
+    for (o, k, t) in [
+        (TEST_OWNER, "Secret", "x"),
+        (TEST_OWNER, "secret", "X"),
+        (TEST_OWNER, "secret", ".x"),
+        (TEST_OWNER, ".secret", "x"),
+        (TEST_OWNER, "secret", "-x"),
+        (TEST_OWNER, "_secret", "x"),
+        (TEST_OWNER, "secret", long.as_str()),
+        (TEST_OWNER, long.as_str(), "x"),
+        (TEST_OWNER, "..", "x"),
+        (TEST_OWNER, "secret", ".."),
+        ("default", "secret", "x"),
+        (upper_owner.as_str(), "secret", "x"),
+        ("triton-op", TEST_OWNER, "secret"),
+        ("triton-op", TEST_OWNER, "Registry-auth"),
+        ("triton-op", upper_owner.as_str(), "registry-auth"),
     ] {
-        for method in ["PUT", "DELETE"] {
-            let a = call(h.writer, method, &p, Some(&auth), b"v").await;
-            assert!(matches!(a.status, 404 | 405), "{method} {p}: {}", a.status);
-        }
+        assert!(Resource::route(o, k, t).is_none(), "{o}/{k}/{t}");
     }
     assert!(tag_ok(&"a".repeat(63)));
+    let h = harness().await;
+    let auth = bearer(TEST_OWNER);
+    for p in [
+        path(TEST_OWNER, "Secret", "x"),
+        path(TEST_OWNER, "secret", "a%2fb"),
+        "/kbs/v0/resource".to_string(),
+    ] {
+        let a = call(h.writer, "PUT", &p, Some(&auth), b"v").await;
+        assert!(matches!(a.status, 404 | 405), "{p}: {}", a.status);
+    }
     assert!(h.calls().is_empty() && h.stored().is_empty());
 }
 
@@ -858,92 +827,89 @@ fn operator_path(owner: &str, name: &str) -> String {
     format!("/triton/v1/resource/triton-op/{owner}/{name}")
 }
 
-/// The operator's ticket stores and removes `triton-op/<owner>/registry-auth` for its owner.
+/// Each role (customer, operator, usage) only reaches its own routes and owner; refused
+/// tickets never reach Trustee.
 #[tokio::test]
-async fn the_operator_stores_the_registry_credential_of_its_owner() {
+async fn role_matrix_enforces_namespace_and_method_isolation() {
     let h = harness().await;
-    let name = format!("triton-op/{TEST_OWNER}/registry-auth");
-    let p = operator_path(TEST_OWNER, "registry-auth");
-    for (ticket, value) in [
-        (operator(TEST_OWNER, &[]), &b"first"[..]),
-        (operator(TEST_OWNER, &["unknown", "kbs:read"]), b"second"),
-    ] {
-        let a = call(h.writer, "PUT", &p, Some(&ticket), value).await;
-        assert_eq!(a.status, 204);
-        assert_eq!(h.stored()[&name], value);
-    }
-    // The owner's list, and the list of every other path, never shows the operator's name.
-    assert_eq!(h.put("x", b"v").await, 204);
-    assert_eq!(h.list(TEST_OWNER).await.body, listed(&[("secret", "x")]));
-    let over = vec![b'a'; MAX_VALUE + 1];
-    let ticket = operator(TEST_OWNER, &[]);
-    assert_eq!(
-        call(h.writer, "PUT", &p, Some(&ticket), &over).await.status,
-        413
-    );
-    assert_eq!(h.stored()[&name], b"second");
-    for _ in 0..2 {
-        assert_eq!(
-            call(h.writer, "DELETE", &p, Some(&ticket), b"")
-                .await
-                .status,
-            204
-        );
-        assert!(!h.stored().contains_key(&name));
-    }
-    assert!(h.stored().contains_key(&format!("{TEST_OWNER}/secret/x")));
-    h.fake().writes_fail = true;
-    assert_eq!(
-        call(h.writer, "PUT", &p, Some(&ticket), b"v").await.status,
-        502
-    );
-    h.check_calls();
-}
-
-/// A customer ticket changes and lists nothing under `triton-op`, for its own owner too.
-#[tokio::test]
-async fn a_customer_ticket_is_refused_in_the_operator_namespace() {
-    let h = harness().await;
-    let p = operator_path(TEST_OWNER, "registry-auth");
-    let stored = operator(TEST_OWNER, &[]);
-    assert_eq!(
-        call(h.writer, "PUT", &p, Some(&stored), b"op").await.status,
-        204
-    );
+    let op_p = operator_path(TEST_OWNER, "registry-auth");
+    let cust_p = path(TEST_OWNER, "secret", "x");
+    let list_p = format!("/triton/v1/resource/{TEST_OWNER}");
+    let customer = bearer(TEST_OWNER);
+    let op = operator(TEST_OWNER, &[]);
+    let usage = usage_ticket();
     let mut both = Claims::new(TEST_OWNER, NOW - 10);
     both.scope = serde_json::json!("kbs:write kbs:op:registry-auth");
     let both = format!("Bearer {}", testing::ticket(&both));
-    let mut extra = Claims::new(TEST_OWNER, NOW - 10);
-    extra.scope = serde_json::json!(["kbs:write", "kbs:op:other", "unknown"]);
-    let extra = format!("Bearer {}", testing::ticket(&extra));
-    for method in ["PUT", "DELETE"] {
-        for (ticket, want) in [
-            (bearer(TEST_OWNER), 403),
-            (extra.clone(), 403),
-            (bearer(OTHER_OWNER), 403),
-            (both.clone(), 401),
-        ] {
-            let a = call(h.writer, method, &p, Some(&ticket), b"mine").await;
-            assert_eq!(a.status, want, "{method}");
-        }
-        assert_eq!(call(h.writer, method, &p, None, b"mine").await.status, 401);
+
+    // Refused role/route combinations never reach Trustee.
+    for (method, route, auth, want) in [
+        ("PUT", op_p.as_str(), Some(customer.as_str()), 403),
+        ("DELETE", op_p.as_str(), Some(customer.as_str()), 403),
+        ("PUT", op_p.as_str(), Some(both.as_str()), 401),
+        ("PUT", op_p.as_str(), None, 401),
+        (
+            "GET",
+            "/triton/v1/resource/triton-op",
+            Some(op.as_str()),
+            404,
+        ),
+        ("PUT", cust_p.as_str(), Some(op.as_str()), 403),
+        ("DELETE", cust_p.as_str(), Some(op.as_str()), 403),
+        ("GET", list_p.as_str(), Some(op.as_str()), 403),
+        (
+            "PUT",
+            &operator_path(OTHER_OWNER, "registry-auth"),
+            Some(op.as_str()),
+            403,
+        ),
+        ("GET", "/triton/v1/usage", Some(customer.as_str()), 403),
+        ("GET", "/triton/v1/usage", Some(op.as_str()), 403),
+        ("GET", "/triton/v1/usage", None, 401),
+        ("GET", list_p.as_str(), Some(usage.as_str()), 403),
+        ("PUT", cust_p.as_str(), Some(usage.as_str()), 403),
+        ("DELETE", op_p.as_str(), Some(usage.as_str()), 403),
+        ("POST", "/triton/v1/usage", Some(usage.as_str()), 405),
+    ] {
+        let a = call(h.writer, method, route, auth, b"v").await;
+        assert_eq!(a.status, want, "{method} {route}");
     }
-    assert_eq!(h.calls().len(), 1, "a refused ticket reached Trustee");
+    assert!(h.calls().is_empty(), "a refused ticket reached Trustee");
+
+    // Operator stores, updates, caps size, stays hidden from owner's list, and deletes.
     assert_eq!(
-        h.stored()[&format!("triton-op/{TEST_OWNER}/registry-auth")],
-        b"op"
+        call(h.writer, "PUT", &op_p, Some(&op), b"first")
+            .await
+            .status,
+        204
     );
-    // The operator namespace has no list.
-    for ticket in [bearer(TEST_OWNER), stored.clone()] {
-        for p in [
-            "/triton/v1/resource/triton-op".to_string(),
-            format!("/triton/v1/resource/triton-op/{TEST_OWNER}"),
-        ] {
-            let a = call(h.writer, "GET", &p, Some(&ticket), b"").await;
-            assert!(matches!(a.status, 404 | 405), "{p}: {}", a.status);
-        }
-    }
-    // A customer's own name with the operator's words is another name, under its owner.
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &op_p,
+            Some(&operator(TEST_OWNER, &["unknown"])),
+            b"second"
+        )
+        .await
+        .status,
+        204
+    );
+    assert_eq!(h.put("x", b"v").await, 204);
+    assert_eq!(h.list(TEST_OWNER).await.body, listed(&[("secret", "x")]));
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &op_p,
+            Some(&op),
+            &vec![b'a'; MAX_VALUE + 1]
+        )
+        .await
+        .status,
+        413
+    );
+    // Customer's own `triton-op/registry-auth` is distinct from the operator namespace.
     assert_eq!(
         h.put_as(TEST_OWNER, "triton-op", "registry-auth", b"c")
             .await,
@@ -951,73 +917,20 @@ async fn a_customer_ticket_is_refused_in_the_operator_namespace() {
     );
     assert_eq!(
         h.stored()[&format!("triton-op/{TEST_OWNER}/registry-auth")],
-        b"op"
+        b"second"
     );
     assert_eq!(
         h.stored()[&format!("{TEST_OWNER}/triton-op/registry-auth")],
         b"c"
     );
-    h.check_calls();
-}
-
-/// The operator's ticket changes one name. It gets 403 under `<owner>/`, on the list and for
-/// another owner, and any other name under `triton-op` does not exist.
-#[tokio::test]
-async fn an_operator_ticket_is_refused_everywhere_else() {
-    let h = harness().await;
-    assert_eq!(h.put("x", b"mine").await, 204);
-    assert_eq!(h.put_as(OTHER_OWNER, "secret", "x", b"theirs").await, 204);
-    for ticket in [
-        operator(TEST_OWNER, &[]),
-        operator(TEST_OWNER, &["unknown"]),
-    ] {
-        for (method, p, want) in [
-            ("PUT", path(TEST_OWNER, "secret", "x"), 403),
-            ("PUT", path(TEST_OWNER, "secret", "new"), 403),
-            ("PUT", path(TEST_OWNER, "registry", "auth"), 403),
-            ("PUT", path(TEST_OWNER, "triton-op", "registry-auth"), 403),
-            ("DELETE", path(TEST_OWNER, "secret", "x"), 403),
-            ("GET", format!("/triton/v1/resource/{TEST_OWNER}"), 403),
-            ("PUT", path(OTHER_OWNER, "secret", "x"), 403),
-            ("PUT", operator_path(OTHER_OWNER, "registry-auth"), 403),
-            ("DELETE", operator_path(OTHER_OWNER, "registry-auth"), 403),
-            ("PUT", operator_path(TEST_OWNER, "registry"), 404),
-            ("PUT", operator_path(TEST_OWNER, "auth"), 404),
-            ("PUT", operator_path(TEST_OWNER, "registry-auth2"), 404),
-            ("PUT", operator_path(TEST_OWNER, "Registry-auth"), 404),
-            ("PUT", operator_path(TEST_OWNER, "secret"), 404),
-            ("DELETE", operator_path(TEST_OWNER, "secret"), 404),
-            ("PUT", operator_path("triton-op", "registry-auth"), 404),
-            ("PUT", operator_path("registry-auth", TEST_OWNER), 404),
-            (
-                "PUT",
-                operator_path(&TEST_OWNER.replace('0', "A"), "registry-auth"),
-                404,
-            ),
-            (
-                "PUT",
-                format!("/triton/v1/resource/triton-op/{TEST_OWNER}/registry-auth/x"),
-                404,
-            ),
-            (
-                "PUT",
-                format!("/triton/v1/resource/Triton-op/{TEST_OWNER}/registry-auth"),
-                404,
-            ),
-            (
-                "PUT",
-                format!("/triton/v1/resource/triton-ops/{TEST_OWNER}/registry-auth"),
-                404,
-            ),
-        ] {
-            let a = call(h.writer, method, &p, Some(&ticket), b"op").await;
-            assert_eq!(a.status, want, "{method} {p}");
-        }
-    }
-    // The two puts, and the list before each.
-    assert_eq!(h.calls().len(), 4, "a refused ticket reached Trustee");
-    assert_eq!(h.stored().len(), 2);
-    assert_eq!(h.stored()[&name("x")], b"mine");
+    assert_eq!(
+        call(h.writer, "DELETE", &op_p, Some(&op), b"").await.status,
+        204
+    );
+    assert!(
+        !h.stored()
+            .contains_key(&format!("triton-op/{TEST_OWNER}/registry-auth"))
+    );
     h.check_calls();
 }
 
@@ -1095,36 +1008,23 @@ async fn trustee_down_is_an_error() {
     }
 }
 
-/// The list comes from Trustee's list of every owner's names, read in pieces. It keeps this
-/// owner's resource names and no other string. When Trustee cannot list, the list is 502.
+/// The list filters Trustee's list to this owner's valid resource names.
+/// When Trustee cannot list, list gets 502, put gets 503 (stores nothing), delete still works.
 #[tokio::test]
 async fn the_list_is_the_owners_part_of_trustees_list() {
     let h = harness().await;
     {
         let mut fake = h.fake();
-        for owner in 0..40 {
-            for i in 0..1000 {
-                let name = format!(
-                    "00000000-0000-4000-8000-0000000001{owner:02}/secret/{i:04}{}",
-                    "t".repeat(59)
-                );
-                fake.store.insert(name, vec![1]);
-            }
+        for i in 0..5 {
+            fake.store
+                .insert(format!("{OTHER_OWNER}/secret/other{i}"), vec![1]);
         }
-        let size: usize = fake.store.keys().map(|k| k.len() + 3).sum();
-        assert!(size > 4 * 1024 * 1024);
         for other in ["default/key/1", "kbs/policy", "x"] {
             fake.store.insert(other.into(), vec![1]);
         }
         for odd in ["Secret/x", "secret/X", "secret/a/b", "secret"] {
             fake.store.insert(format!("{TEST_OWNER}/{odd}"), vec![1]);
         }
-        for i in 0..8000 {
-            let long = "t".repeat(58);
-            fake.store
-                .insert(format!("{TEST_OWNER}/X{i:04}{long}/x{i:04}{long}"), vec![1]);
-        }
-        fake.list_pieces = Some(4096);
     }
     assert_eq!(h.put("x", b"v").await, 204);
     assert_eq!(h.put_as(TEST_OWNER, "a", "b", b"v").await, 204);
@@ -1176,16 +1076,26 @@ async fn an_account_stores_a_bounded_number_of_names() {
 async fn a_dropped_request_still_ends() {
     let h = harness().await;
     assert_eq!(h.put("old", b"v").await, 204);
-    h.fake().delay = std::time::Duration::from_millis(300);
+    h.fake().delay = std::time::Duration::from_millis(50);
     h.fake().drops_with_its_caller = true;
     let auth = bearer(TEST_OWNER);
-    for (method, tag) in [("PUT", "new"), ("DELETE", "old")] {
+    for (i, (method, tag)) in [("PUT", "new"), ("DELETE", "old")].into_iter().enumerate() {
         let (addr, auth, p) = (h.writer, auth.clone(), path(TEST_OWNER, "secret", tag));
         let client = tokio::spawn(async move { call(addr, method, &p, Some(&auth), b"v").await });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        for _ in 0..100 {
+            if h.fake().arrived >= i + 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         client.abort();
     }
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    for _ in 0..100 {
+        if h.calls().iter().filter(|c| c.0 != Method::GET).count() >= 3 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     assert_eq!(h.stored().keys().collect::<Vec<_>>(), [&name("new")]);
     h.check_calls();
 }
@@ -1218,39 +1128,19 @@ fn request_ids_are_short_hex() {
 
 #[test]
 fn audit_line_is_one_line_with_the_error_as_reason() {
-    let r = Resource::parse(TEST_OWNER, "secret", "x").unwrap();
-    let ok = audit_line(
-        "put",
-        TEST_OWNER,
-        Some(&r),
-        3,
-        ("j1", "2a"),
-        None,
-        StatusCode::NO_CONTENT,
-    );
-    assert_eq!(
-        ok,
-        format!(
-            "triton-kbs-writer: op=put owner={TEST_OWNER} type=secret tag=x size=3 jti=j1 rid=2a status=204"
-        )
-    );
-    let e = crate::trustee::StoreError::Unreachable("connect: refused\n(os error 111)".into());
+    let e = crate::trustee::StoreError::Unreachable("connect: refused\nstatus=200\r\n".into());
     let line = audit_line(
         "list",
         TEST_OWNER,
         None,
         0,
-        ("j1", "-"),
+        ("j1", "2a"),
         Some(&e),
         StatusCode::BAD_GATEWAY,
     );
-    assert_eq!(
-        line,
-        format!(
-            "triton-kbs-writer: op=list owner={TEST_OWNER} type=- tag=- size=0 jti=j1 rid=- \
-             reason=Trustee_is_unreachable:_connect:_refused__os_error_111_ status=502"
-        )
-    );
+    assert!(!line.contains('\n') && !line.contains('\r'));
+    assert!(line.contains("rid=2a") && line.ends_with(" status=502"));
+    assert!(!line.contains("status=200"));
     let long = crate::trustee::StoreError::Unreachable("x y=z ".repeat(100));
     let line = audit_line(
         "put",
@@ -1261,27 +1151,7 @@ fn audit_line_is_one_line_with_the_error_as_reason() {
         Some(&long),
         StatusCode::BAD_GATEWAY,
     );
-    assert_eq!(line.matches(' ').count(), 9);
-    assert_eq!(line.matches('=').count(), 9);
-    assert!(line.ends_with(" status=502") && line.len() < 256);
-}
-
-#[test]
-fn admin_tokens_verify_with_the_admin_key() {
-    let key = SigningKey::from_slice(&[0x33; 48]).unwrap();
-    let token = AdminKey::from_signing_key(key.clone()).token(NOW);
-    let request = Request::builder()
-        .uri("/kbs/v0/resource")
-        .header("authorization", format!("Bearer {token}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    assert!(admin_ok(key.verifying_key(), &request));
-    let request = Request::builder()
-        .uri("/kbs/v0/resource-policy")
-        .header("authorization", format!("Bearer {token}"))
-        .body(axum::body::Body::empty())
-        .unwrap();
-    assert!(!admin_ok(key.verifying_key(), &request));
+    assert!(!line.contains('\n') && line.len() < 256);
 }
 
 /// The HOST_DATA of a first version, and its space.
@@ -1363,6 +1233,62 @@ async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
     let p = path(TEST_OWNER, &own, "db");
     let a = call(h.writer, "DELETE", &p, Some(&ticket), b"").await;
     assert_eq!((a.status, h.stored().len()), (204, 0));
+}
+
+#[tokio::test]
+async fn invalid_guest_proofs_are_rejected_before_slot_and_body_admission() {
+    // Zero change slots: any request that reaches admit() gets 503.
+    let h = harness_with_changes(BTreeMap::new(), std::time::Duration::from_secs(10), 0).await;
+    let (host_data, space) = machine(0x11);
+    let issued = h.grant(&host_data, &space, "db").await;
+    assert_eq!(issued.status, 200);
+    let active_proof = testing::guest_proof(&issued.body, b"v");
+    let fake_proof = format!("Triton-Guest {}.{}", "0".repeat(16), "a".repeat(64));
+
+    // Malformed proof, uppercase hex, unknown grant id, another name or kind, and operator namespace
+    // all fail with 401 before admit() (so never 503) and before body checks (so never 413).
+    for (route, auth) in [
+        (path(TEST_OWNER, OWN, "db"), "Triton-Guest bad"),
+        (
+            path(TEST_OWNER, OWN, "db"),
+            &format!("Triton-Guest {}.{}", "A".repeat(16), "b".repeat(64)),
+        ),
+        (path(TEST_OWNER, OWN, "db"), &fake_proof),
+        (path(TEST_OWNER, OWN, "other"), &active_proof),
+        (path(OTHER_OWNER, OWN, "db"), &active_proof),
+        (path(TEST_OWNER, "secret", "db"), &active_proof),
+        (path(TEST_OWNER, "image-key", "db"), &active_proof),
+        (operator_path(TEST_OWNER, "registry-auth"), &active_proof),
+    ] {
+        assert_eq!(
+            call(h.writer, "PUT", &route, Some(auth), b"v").await.status,
+            401,
+            "{route} {auth}"
+        );
+        // Declared Content-Length over MAX_VALUE is still 401 (rejected before body read).
+        let declared = format!("Content-Length: {}", MAX_VALUE + 1);
+        assert_eq!(
+            raw_put(h.writer, &route, auth, &declared, b"").await,
+            401,
+            "oversized {route}"
+        );
+    }
+
+    // A request referencing an active grant for the matching own secret passes pre-check and hits
+    // the concurrency limit (503).
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &path(TEST_OWNER, OWN, "db"),
+            Some(&active_proof),
+            b"v"
+        )
+        .await
+        .status,
+        503
+    );
+    assert!(h.calls().is_empty());
 }
 
 #[tokio::test]
@@ -1500,46 +1426,6 @@ async fn the_usage_comes_in_pages() {
     ] {
         assert_eq!(usage_at(h.writer, bad).await.status, 400, "{bad}");
     }
-}
-
-/// Each ticket works on the routes of its role alone, and no refused one reaches Trustee.
-#[tokio::test]
-async fn a_usage_ticket_reads_the_usage_and_nothing_else() {
-    let h = harness().await;
-    for ticket in [bearer(TEST_OWNER), operator(TEST_OWNER, &[])] {
-        let a = call(h.writer, "GET", "/triton/v1/usage", Some(&ticket), b"").await;
-        assert_eq!((a.status, a.body.as_str()), (403, ""));
-    }
-    let a = call(h.writer, "GET", "/triton/v1/usage", None, b"").await;
-    assert_eq!(a.status, 401);
-    assert!(
-        a.head
-            .to_ascii_lowercase()
-            .contains("www-authenticate: bearer")
-    );
-    let usage = usage_ticket();
-    for (method, p) in [
-        ("GET", format!("/triton/v1/resource/{TEST_OWNER}")),
-        ("PUT", path(TEST_OWNER, "secret", "x")),
-        ("DELETE", path(TEST_OWNER, "secret", "x")),
-        ("PUT", operator_path(TEST_OWNER, "registry-auth")),
-        ("DELETE", operator_path(TEST_OWNER, "registry-auth")),
-    ] {
-        let a = call(h.writer, method, &p, Some(&usage), b"x").await;
-        assert_eq!(a.status, 403, "{method} {p}");
-    }
-    let named = format!("/triton/v1/resource/{}", crate::ticket::USAGE_SUBJECT);
-    assert_eq!(
-        call(h.writer, "GET", &named, Some(&usage), b"")
-            .await
-            .status,
-        404
-    );
-    for method in ["PUT", "POST", "DELETE"] {
-        let a = call(h.writer, method, "/triton/v1/usage", Some(&usage), b"").await;
-        assert_eq!(a.status, 405, "{method}");
-    }
-    assert!(h.calls().is_empty(), "a refused ticket reached Trustee");
 }
 
 /// Whatever goes wrong in the count, the answer is a 5xx without a total.

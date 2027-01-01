@@ -124,7 +124,7 @@ impl CustomerKey {
     }
 
     pub fn text(&self) -> String {
-        let point = self.0.verifying_key().to_encoded_point(true);
+        let point = self.0.verifying_key().to_sec1_point(true);
         format!("piv-p384:{}", hex::encode(point.as_bytes()))
     }
 

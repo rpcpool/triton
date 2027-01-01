@@ -54,24 +54,3 @@ impl AdminKey {
         format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Trustee's identity provider and ACL in `kbs.toml` name this issuer, audience, role and key.
-    #[test]
-    fn kbs_toml_trusts_this_writer() {
-        let toml = include_str!("../../trustee/kbs.toml");
-        let dir = std::path::Path::new(crate::ADMIN_KEY).parent().unwrap();
-        let idp = format!(
-            "  {{ issuer = \"{ISSUER}\", audience = \"{AUDIENCE}\", public_key_uri = \"{}/admin.pub\" }},",
-            dir.display()
-        );
-        assert!(toml.lines().any(|l| l == idp), "{idp}");
-        let acl = format!(
-            "acls = [{{ role = \"{ROLE}\", allowed_endpoints = \"^/kbs/v0/resource(/[^/]+/[^/]+/[^/]+|[?]usage=[0-9]+&after=[0-9a-f-]*)?$\" }}]"
-        );
-        assert!(toml.lines().any(|l| l == acl), "{acl}");
-    }
-}

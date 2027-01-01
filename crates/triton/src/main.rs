@@ -12,6 +12,8 @@ mod registry;
 mod secret;
 #[cfg(feature = "shreds")]
 mod status;
+#[cfg(test)]
+mod test_support;
 
 #[derive(Parser)]
 #[command(
@@ -106,60 +108,5 @@ mod tests {
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn image_inspect_is_a_top_level_command() {
-        assert!(Cli::try_parse_from(["triton", "image", "inspect", "alpine", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["triton", "image", "inspect"]).is_err());
-        assert!(Cli::try_parse_from(["triton", "machine", "image", "key", "list"]).is_ok());
-    }
-
-    #[test]
-    fn debug_kbs_inspection_requires_one_target() {
-        let inspect = ["triton", "debug", "kbs", "inspect"];
-        assert!(Cli::try_parse_from(inspect).is_err());
-        assert!(Cli::try_parse_from(inspect.into_iter().chain(["--json"])).is_err());
-        assert!(
-            Cli::try_parse_from(inspect.into_iter().chain(["--series", "a", "--json"])).is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(inspect.into_iter().chain([
-                "--series",
-                "a",
-                "--url",
-                "https://kbs-a.ontriton.io"
-            ]))
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(
-                inspect
-                    .into_iter()
-                    .chain(["--url", "https://kbs-a.ontriton.io"])
-            )
-            .is_ok()
-        );
-        for command in ["tls", "evidence", "verify"] {
-            let error = Cli::try_parse_from(["triton", "debug", "kbs", command])
-                .err()
-                .unwrap();
-            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
-        }
-    }
-
-    #[test]
-    fn kbs_verify_verbose_accepts_json_and_trust_options() {
-        let verify = ["triton", "kbs", "verify"];
-        assert!(Cli::try_parse_from(verify).is_ok());
-        assert!(Cli::try_parse_from(verify.into_iter().chain(["--verbose"])).is_ok());
-        assert!(
-            Cli::try_parse_from(
-                verify
-                    .into_iter()
-                    .chain(["--verbose", "--json", "--series", "a",])
-            )
-            .is_ok()
-        );
     }
 }

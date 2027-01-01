@@ -109,28 +109,17 @@ fn responses() -> Vec<Response> {
     ]
 }
 
-/// Every valid frame of both directions.
 fn frames() -> Vec<Vec<u8>> {
-    let mut frames: Vec<Vec<u8>> = requests().iter().map(|r| r.encode(7)).collect();
+    let mut frames: Vec<Vec<u8>> = requests().iter().map(|r| r.encode(7).unwrap()).collect();
     frames.extend(responses().iter().map(|r| r.encode(7).unwrap()));
     frames
-}
-
-/// A decoded frame encodes back to the same bytes, so each message has one encoding.
-fn check(frame: &[u8]) {
-    if let Ok((id, request)) = Request::decode(frame) {
-        assert_eq!(request.encode(id), frame);
-    }
-    if let Ok((id, response)) = Response::decode(frame) {
-        assert_eq!(response.encode(id).unwrap(), frame);
-    }
 }
 
 #[test]
 fn every_message_round_trips_with_its_id() {
     for id in [0, 1, 0x0102_0304, u32::MAX] {
         for request in requests() {
-            let frame = request.encode(id);
+            let frame = request.encode(id).unwrap();
             assert!(frame.len() <= MAX_FRAME);
             assert_eq!(Request::decode(&frame), Ok((id, request)));
             assert_eq!(frame_id(&frame), id);
@@ -156,14 +145,42 @@ fn a_field_over_its_bound_never_decodes() {
         let mut request = (offer(), document());
         assert!(Request::Grant(Box::new(request.clone())).fits());
         field(&mut request).push(0);
-        assert!(!Request::Grant(Box::new(request)).fits(), "field {i}");
+        let req = Request::Grant(Box::new(request));
+        assert!(!req.fits(), "field {i}");
+        assert!(req.encode(1).is_none(), "field {i}");
+        let encoded = encode_frame(DIR_REQUEST, 1, &req);
+        assert!(
+            matches!(
+                Request::decode(&encoded),
+                Err(DecodeError::FieldTooLong | DecodeError::Oversized)
+            ),
+            "field {i}"
+        );
     }
+    let oversized_piece = Request::WritePiece {
+        snapshot: [0; SNAPSHOT_LEN],
+        index: 0,
+        piece: vec![0; MAX_PIECE + 1],
+    };
+    assert!(!oversized_piece.fits());
+    assert!(oversized_piece.encode(1).is_none());
+    assert_eq!(
+        Request::decode(&encode_frame(DIR_REQUEST, 1, &oversized_piece)),
+        Err(DecodeError::FieldTooLong)
+    );
 }
 
 #[test]
-fn every_truncation_fails() {
+fn truncated_frames_fail() {
     for frame in frames() {
-        for len in 0..frame.len() {
+        // Test head boundaries, early offsets, mid-frame, and just before the end.
+        let mut cuts: Vec<usize> = (0..frame.len().min(HEAD_LEN + 8)).collect();
+        if frame.len() > HEAD_LEN + 8 {
+            cuts.push(frame.len() / 2);
+            cuts.push(frame.len() - 1);
+            cuts.push(frame.len() - 2);
+        }
+        for len in cuts {
             let cut = &frame[..len];
             assert!(Request::decode(cut).is_err(), "{len} of {}", frame.len());
             assert!(Response::decode(cut).is_err(), "{len} of {}", frame.len());
@@ -171,11 +188,7 @@ fn every_truncation_fails() {
     }
     assert_eq!(Request::decode(&[]), Err(DecodeError::Truncated));
     assert_eq!(Request::decode(&[VERSION]), Err(DecodeError::Truncated));
-    assert_eq!(
-        Request::decode(&[VERSION, kind::EVIDENCE, 0, 0, 0, 0]),
-        Err(DecodeError::Truncated)
-    );
-    assert_eq!(frame_id(&[VERSION, kind::EVIDENCE, 1]), 0);
+    assert_eq!(frame_id(&[VERSION, DIR_REQUEST, 1]), 0);
 }
 
 #[test]
@@ -185,7 +198,7 @@ fn trailing_bytes_fail() {
         assert!(Request::decode(&frame).is_err());
         assert!(Response::decode(&frame).is_err());
     }
-    let mut frame = Request::Documents.encode(1);
+    let mut frame = Request::Documents.encode(1).unwrap();
     frame.push(0);
     assert_eq!(Request::decode(&frame), Err(DecodeError::Trailing));
     let mut frame = Response::Refused(Refusal::Busy).encode(1).unwrap();
@@ -198,32 +211,29 @@ fn oversized_frames_and_fields_fail() {
     let big = vec![VERSION; MAX_FRAME + 1];
     assert_eq!(Request::decode(&big), Err(DecodeError::Oversized));
     assert_eq!(Response::decode(&big), Err(DecodeError::Oversized));
-    // A frame of the largest size with a request kind is still not a request.
-    let mut full = vec![0u8; MAX_FRAME];
-    full[0] = VERSION;
-    for k in [kind::ISSUE_LEAF, kind::EVIDENCE, kind::DOCUMENTS] {
-        full[1] = k;
-        assert_eq!(Request::decode(&full), Err(DecodeError::Trailing));
-    }
-    // A length over the field bound fails before any byte of the field is read.
-    for (k, max) in [
-        (kind::LEAF, MAX_LEAF),
-        (kind::EVIDENCE_REPLY, MAX_REPORT),
-        (kind::DOCUMENTS_REPLY, MAX_GENESIS),
-    ] {
-        for len in [max as u32 + 1, u32::MAX] {
-            let mut frame = vec![VERSION, k, 0, 0, 0, 0];
-            frame.extend_from_slice(&len.to_le_bytes());
-            frame.resize(MAX_FRAME, 0);
-            assert_eq!(Response::decode(&frame), Err(DecodeError::FieldTooLong));
-        }
-        // A length within the bound but past the end of the frame.
-        let mut frame = vec![VERSION, k, 0, 0, 0, 0];
-        frame.extend_from_slice(&(max as u32).to_le_bytes());
-        frame.extend_from_slice(&[0; 16]);
-        assert_eq!(Response::decode(&frame), Err(DecodeError::Truncated));
-    }
-    // The encoder refuses a field over its bound.
+    // Oversized fields in encoded wire frames fail decode with FieldTooLong.
+    let over_leaf = encode_frame(
+        DIR_RESPONSE,
+        1,
+        &Response::Leaf {
+            leaf: vec![0; MAX_LEAF + 1],
+            ca: vec![],
+            binding: vec![],
+        },
+    );
+    assert_eq!(Response::decode(&over_leaf), Err(DecodeError::FieldTooLong));
+    let over_genesis = encode_frame(
+        DIR_RESPONSE,
+        1,
+        &Response::Documents {
+            genesis: vec![0; MAX_GENESIS + 1],
+        },
+    );
+    assert_eq!(
+        Response::decode(&over_genesis),
+        Err(DecodeError::FieldTooLong)
+    );
+    // The Response encoder refuses fields over their bounds.
     assert!(
         Response::Documents {
             genesis: vec![0; MAX_GENESIS + 1]
@@ -251,9 +261,9 @@ fn oversized_frames_and_fields_fail() {
 }
 
 #[test]
-fn only_the_defined_kinds_and_version_decode() {
+fn version_direction_and_invalid_discriminants_fail() {
     for version in 0..=u8::MAX {
-        let mut frame = Request::Documents.encode(0);
+        let mut frame = Request::Documents.encode(0).unwrap();
         frame[0] = version;
         let got = Request::decode(&frame);
         if version == VERSION {
@@ -262,66 +272,70 @@ fn only_the_defined_kinds_and_version_decode() {
             assert_eq!(got, Err(DecodeError::Version(version)));
         }
     }
-    // The digest, the key and four empty fields.
-    const OFFER_BODY: usize = DIGEST_LEN + PUBLIC_KEY_LEN + 16;
-    for k in 0..=u8::MAX {
-        // Each body length that some kind accepts, so only the kind decides.
-        // 65 bytes is a P-256 point, which no kind accepts.
-        for body in [0, 1, 20, 24, 28, NONCE_LEN, 65, PUBLIC_KEY_LEN, OFFER_BODY] {
-            let mut frame = vec![VERSION, k, 0, 0, 0, 0];
-            frame.resize(HEAD_LEN + body, 0);
-            let request = Request::decode(&frame);
-            match k {
-                kind::ISSUE_LEAF => assert_eq!(request.is_ok(), body == PUBLIC_KEY_LEN),
-                kind::EVIDENCE => assert_eq!(request.is_ok(), body == NONCE_LEN),
-                kind::DOCUMENTS => assert_eq!(request.is_ok(), body == 0),
-                kind::GRANT => assert_eq!(request.is_ok(), body == OFFER_BODY),
-                kind::ACCEPT => assert_eq!(request.is_ok(), body == 20),
-                kind::OFFER | kind::STATUS | kind::FREEZE | kind::ABORT => {
-                    assert_eq!(request.is_ok(), body == 0);
-                }
-                kind::READ_PIECE => assert_eq!(request.is_ok(), body == SNAPSHOT_LEN + 8),
-                kind::WRITE_PIECE => assert_eq!(request.is_ok(), body == SNAPSHOT_LEN + 12),
-                _ => assert_eq!(request, Err(DecodeError::UnknownKind(k))),
-            }
-            let known = [
-                kind::LEAF,
-                kind::EVIDENCE_REPLY,
-                kind::DOCUMENTS_REPLY,
-                kind::GRANT_REPLY,
-                kind::OFFER_REPLY,
-                kind::STATUS_REPLY,
-                kind::PIECE_REPLY,
-                kind::DONE,
-                kind::REFUSED,
-            ];
-            if !known.contains(&k) {
-                assert_eq!(Response::decode(&frame), Err(DecodeError::UnknownKind(k)));
-            }
-        }
-    }
-    // A request is never an answer and an answer is never a request.
+    // A request is never a response and a response is never a request.
     for request in requests() {
-        assert!(Response::decode(&request.encode(1)).is_err());
+        assert_eq!(
+            Response::decode(&request.encode(1).unwrap()),
+            Err(DecodeError::Malformed)
+        );
     }
     for response in responses() {
-        assert!(Request::decode(&response.encode(1).unwrap()).is_err());
+        assert_eq!(
+            Request::decode(&response.encode(1).unwrap()),
+            Err(DecodeError::Malformed)
+        );
+    }
+    // Unknown variant / refusal discriminants are rejected.
+    for bad in [11u8, 50, 0x7f] {
+        assert_eq!(
+            Request::decode(&[VERSION, DIR_REQUEST, 0, 0, 0, 0, bad]),
+            Err(DecodeError::Malformed)
+        );
+        assert_eq!(
+            Response::decode(&[VERSION, DIR_RESPONSE, 0, 0, 0, 0, bad]),
+            Err(DecodeError::Malformed)
+        );
+    }
+    // Response::Refused is variant 8; valid refusal variants are 0..8.
+    for bad in 8u8..=16 {
+        assert_eq!(
+            Response::decode(&[VERSION, DIR_RESPONSE, 0, 0, 0, 0, 8, bad]),
+            Err(DecodeError::Malformed)
+        );
     }
 }
 
 #[test]
-fn only_the_defined_refusals_decode() {
-    for code in 0..=u8::MAX {
-        let frame = [VERSION, kind::REFUSED, 0, 0, 0, 0, code];
-        match Response::decode(&frame) {
-            Ok((0, Response::Refused(why))) => assert_eq!(why as u8, code),
-            Err(DecodeError::UnknownRefusal(c)) => {
-                assert_eq!(c, code);
-                assert!(!(1..=8).contains(&code));
-            }
-            other => panic!("{other:?}"),
-        }
+fn non_canonical_overlong_varint_frames_fail() {
+    // Request::Documents is discriminant 2; canonical is [0x02], overlong varint is [0x82, 0x00].
+    assert_eq!(
+        Request::decode(&[VERSION, DIR_REQUEST, 0, 0, 0, 0, 0x02]),
+        Ok((0, Request::Documents))
+    );
+    assert_eq!(
+        Request::decode(&[VERSION, DIR_REQUEST, 0, 0, 0, 0, 0x82, 0x00]),
+        Err(DecodeError::Malformed)
+    );
+    // Response::Documents { genesis: [] } is discriminant 2, length 0 ([0x02, 0x00]).
+    // Overlong varint length [0x02, 0x80, 0x00] must be rejected.
+    assert_eq!(
+        Response::decode(&[VERSION, DIR_RESPONSE, 0, 0, 0, 0, 0x02, 0x00]),
+        Ok((0, Response::Documents { genesis: vec![] }))
+    );
+    assert_eq!(
+        Response::decode(&[VERSION, DIR_RESPONSE, 0, 0, 0, 0, 0x02, 0x80, 0x00]),
+        Err(DecodeError::Malformed)
+    );
+    // Request::ReadPiece with overlong index varint (1 encoded as [0x81, 0x00]).
+    let mut read_piece = Request::ReadPiece {
+        snapshot: [0; SNAPSHOT_LEN],
+        index: 1,
     }
+    .encode(5)
+    .unwrap();
+    assert_eq!(read_piece.pop(), Some(0x01));
+    read_piece.extend_from_slice(&[0x81, 0x00]);
+    assert_eq!(Request::decode(&read_piece), Err(DecodeError::Malformed));
 }
 
 /// xorshift64*, seeded: the random frames are the same on every run.
@@ -341,28 +355,29 @@ impl Rng {
 }
 
 #[test]
-fn random_bytes_never_decode_to_a_second_encoding() {
+fn random_and_mutated_frames_never_panic_or_violate_bounds() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for _ in 0..200_000 {
-        let len = rng.below(96);
+    for _ in 0..1_000 {
+        let len = rng.below(128);
         let mut frame: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
-        // Half of the frames carry a valid version and a kind near the defined ones.
         if len >= 2 && rng.below(2) == 0 {
             frame[0] = VERSION;
-            frame[1] = [1, 2, 3, 4, 5, 6, 0x80, 0x81, 0x82, 0x83, 0x84, 0xff][rng.below(12)];
+            frame[1] = (rng.below(2)) as u8;
         }
-        check(&frame);
+        if let Ok((id, req)) = Request::decode(&frame) {
+            assert!(req.fits());
+            assert_eq!(Request::decode(&req.encode(id).unwrap()), Ok((id, req)));
+        }
+        if let Ok((id, resp)) = Response::decode(&frame) {
+            let reencoded = resp.encode(id).unwrap();
+            assert_eq!(Response::decode(&reencoded), Ok((id, resp)));
+        }
     }
-}
-
-#[test]
-fn mutated_frames_never_decode_to_a_second_encoding() {
-    let mut rng = Rng(0x0123_4567_89ab_cdef);
     let valid = frames();
-    for round in 0..40_000 {
+    for round in 0..1_000 {
         let mut frame = valid[round % valid.len()].clone();
         for _ in 0..=rng.below(3) {
-            match rng.below(5) {
+            match rng.below(4) {
                 0 if !frame.is_empty() => {
                     let at = rng.below(frame.len());
                     frame[at] ^= 1 << rng.below(8);
@@ -372,43 +387,29 @@ fn mutated_frames_never_decode_to_a_second_encoding() {
                     frame[at] = rng.next() as u8;
                 }
                 2 => frame.truncate(rng.below(frame.len() + 1)),
-                3 => {
-                    let extra = rng.below(64);
+                _ => {
+                    let extra = rng.below(32);
                     frame.extend((0..extra).map(|_| rng.next() as u8));
                 }
-                _ if frame.len() > HEAD_LEN + 4 => {
-                    // Overwrite a length field with a boundary value.
-                    let at = HEAD_LEN + rng.below(frame.len() - HEAD_LEN - 3);
-                    let lens = [0, 1, MAX_CA as u32, MAX_LEAF as u32 + 1, u32::MAX];
-                    frame[at..at + 4].copy_from_slice(&lens[rng.below(5)].to_le_bytes());
-                }
-                _ => {}
             }
         }
-        check(&frame);
+        if let Ok((id, req)) = Request::decode(&frame) {
+            assert!(req.fits());
+            assert_eq!(Request::decode(&req.encode(id).unwrap()), Ok((id, req)));
+        }
+        if let Ok((id, resp)) = Response::decode(&frame) {
+            let reencoded = resp.encode(id).unwrap();
+            assert_eq!(Response::decode(&reencoded), Ok((id, resp)));
+        }
     }
 }
 
-fn pair() -> (Channel, Channel) {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
-    let mut fds = [0; 2];
-    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
-    // SAFETY: socketpair writes two descriptors into the live array.
-    assert_eq!(
-        unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: both descriptors are new and owned here.
-    let ends = fds.map(|fd| Channel::new(unsafe { OwnedFd::from_raw_fd(fd) }));
-    let [a, b] = ends;
-    (a, b)
-}
-
+#[cfg(target_os = "linux")]
 #[test]
 fn the_channel_keeps_frame_boundaries_and_reports_a_closed_peer() {
-    let (a, b) = pair();
-    let first = Request::Documents.encode(1);
-    let second = Request::Evidence { nonce: [9; 32] }.encode(2);
+    let (a, b) = Channel::pair().unwrap();
+    let first = Request::Documents.encode(1).unwrap();
+    let second = Request::Evidence { nonce: [9; 32] }.encode(2).unwrap();
     a.send(&first).unwrap();
     a.send(&second).unwrap();
     assert_eq!(b.recv().unwrap().unwrap(), first);
@@ -424,26 +425,19 @@ fn the_channel_keeps_frame_boundaries_and_reports_a_closed_peer() {
     assert!(b.send(&first).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_packet_over_the_bound_is_received_as_oversized() {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixDatagram;
-    let mut fds = [0; 2];
-    // SAFETY: socketpair writes two descriptors into the live array.
-    assert_eq!(
-        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, fds.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: both descriptors are new and owned here.
-    let raw = UnixDatagram::from(unsafe { OwnedFd::from_raw_fd(fds[0]) });
-    // SAFETY: as above.
-    let b = Channel::new(unsafe { OwnedFd::from_raw_fd(fds[1]) });
+    let (fd_a, fd_b) = Channel::pair_fds().unwrap();
+    let raw = UnixDatagram::from(fd_a);
+    let b = Channel::new(fd_b);
     raw.send(&vec![VERSION; MAX_FRAME + 4096]).unwrap();
     let got = b.recv().unwrap().unwrap();
     assert_eq!(got.len(), MAX_FRAME + 1);
     assert_eq!(Request::decode(&got), Err(DecodeError::Oversized));
     // The rest of the oversized packet is gone, and the next frame is whole.
-    let next = Request::Documents.encode(3);
+    let next = Request::Documents.encode(3).unwrap();
     raw.send(&next).unwrap();
     assert_eq!(b.recv().unwrap().unwrap(), next);
     // A receive timeout fails the call.

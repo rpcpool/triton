@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
 use triton_approval::{GroupId, KeySet, Scope, Signed, Space, Statement};
 
+use crate::guest::Grants;
 use crate::records::{Condition, Stored, group_type, host_data_ok};
 use crate::ticket::{Keys, Role, Ticket, TicketError, USAGE_SUBJECT, owner_ok};
 use crate::trustee::{StoreError, Trustee};
@@ -200,7 +201,7 @@ pub struct Usage {
 
 pub struct App {
     pub keys: Keys,
-    pub(crate) grants: crate::guest::Grants,
+    pub(crate) grants: Grants,
     pub trustee: Trustee,
     pub clock: fn() -> i64,
     /// The genesis hash of this KBS series. Each signed statement names it.
@@ -254,6 +255,12 @@ impl App {
     ) -> Result<(), StoreError> {
         let now = (self.clock)();
         self.trustee.delete(resource, condition, now).await
+    }
+
+    #[cfg(test)]
+    pub fn with_max_changes(mut self, max: usize) -> Self {
+        self.changes = Arc::new(Semaphore::new(max));
+        self
     }
 }
 
@@ -740,6 +747,12 @@ async fn store_own(
             Err(denied) => denied.respond(op, &owner, Some(&asked)),
         };
     };
+    let known = Grants::parse_proof(proof)
+        .is_some_and(|(id, _)| app.grants.has_active(id, &owner, &asked.tag));
+    if !known {
+        let refused = Refused::new(StatusCode::UNAUTHORIZED, "no such grant");
+        return finish(op, &asked, 0, jti, Err(refused));
+    }
     let Some(permit) = admit(&app) else {
         return busy(op, &asked, jti);
     };

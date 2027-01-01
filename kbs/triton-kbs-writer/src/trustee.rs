@@ -224,40 +224,44 @@ impl Trustee {
             .map_err(|e| err(&e))?;
         let connecting = hyper::client::conn::http1::handshake(TokioIo::new(tcp));
         let (mut sender, conn) = step(limit, connecting).await?.map_err(|e| err(&e))?;
-        let conn = tokio::spawn(conn);
-        let result = async {
-            let response = step(limit, sender.send_request(request))
-                .await?
-                .map_err(|e| err(&e))?;
-            if response.status() != StatusCode::OK {
-                return Err(StoreError::Status(response.status()));
-            }
-            let mut body = response.into_body();
-            let filter = match sink {
-                Sink::Names(filter) => filter,
-                Sink::Drop => {
-                    let read = to_bytes(Body::new(body), MAX_REPLY).await;
-                    return read.map(drop).map_err(|e| err(&e));
-                }
-                Sink::Whole(whole) => {
-                    *whole = to_bytes(Body::new(body), MAX_LIST)
-                        .await
-                        .map_err(|e| err(&e))?;
-                    return Ok(());
-                }
-            };
-            while let Some(frame) =
-                step(limit, poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))).await?
-            {
-                if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
-                    filter.feed(data)?;
-                }
-            }
-            Ok(())
+        let _conn = AbortOnDrop(tokio::spawn(conn));
+        let response = step(limit, sender.send_request(request))
+            .await?
+            .map_err(|e| err(&e))?;
+        if response.status() != StatusCode::OK {
+            return Err(StoreError::Status(response.status()));
         }
-        .await;
-        conn.abort();
-        result
+        let mut body = response.into_body();
+        let filter = match sink {
+            Sink::Names(filter) => filter,
+            Sink::Drop => {
+                let read = to_bytes(Body::new(body), MAX_REPLY).await;
+                return read.map(drop).map_err(|e| err(&e));
+            }
+            Sink::Whole(whole) => {
+                *whole = to_bytes(Body::new(body), MAX_LIST)
+                    .await
+                    .map_err(|e| err(&e))?;
+                return Ok(());
+            }
+        };
+        while let Some(frame) =
+            step(limit, poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))).await?
+        {
+            if let Some(data) = frame.map_err(|e| err(&e))?.data_ref() {
+                filter.feed(data)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Aborts a spawned connection driver when dropped (including on timeout or cancellation).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
