@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail, ensure};
 use toml::Table;
 use triton_approval::{GroupId, Handover, Space, Statement};
 
-use super::api::{self, Client};
+use super::api::{self, Client, Machine};
 use super::initdata::{self, InitData};
 use super::{kbs, store};
 use crate::kbs::protect::{Approval, Approve, Holder, Move, NotMoved, PAUSES};
@@ -114,6 +114,28 @@ fn find(wanted: &str, listed: &[Resource], groups: &Groups) -> anyhow::Result<Na
     }
 }
 
+/// The record of the Machine `id`. A Machine in another region than the chosen one is an error,
+/// so "not found" means that no region has it.
+async fn record(client: &Client, id: &str) -> anyhow::Result<Machine> {
+    let found = client.get(id).await;
+    if let (Err(e), Some(chosen)) = (&found, client.region())
+        && api::not_found(e)
+    {
+        let other = client.clone().with_region(None).get(id).await;
+        match other {
+            Ok(m) => bail!(
+                "machine {id} is in region {}, not {chosen}",
+                m.region.as_deref().unwrap_or("unknown")
+            ),
+            Err(e) if !api::not_found(&e) => {
+                return Err(e).context("look for the machine in the other regions");
+            }
+            Err(_) => {}
+        }
+    }
+    found
+}
+
 /// A Machine as its init-data describes it.
 #[derive(Debug)]
 pub struct Version {
@@ -130,6 +152,8 @@ pub struct Version {
     pub kbs_url: Option<String>,
     /// Whether `create` saved this HOST_DATA on this computer.
     local: bool,
+    /// The region of the Machine, when it is known.
+    region: Option<String>,
 }
 
 impl Version {
@@ -160,11 +184,12 @@ impl Version {
             kbs_url: url.map(str::to_owned),
             init,
             local,
+            region: None,
         })
     }
 
-    /// Reads the init-data of `id` from the files of this computer, or else from the API. The
-    /// text from the API must have the hash in the local files when there is one.
+    /// Finds the region of `id`, and reads its init-data from the files of this computer, or else
+    /// from the API. That text must have the hash in the local files when there is one.
     pub async fn load(
         root: &Path,
         client: &Client,
@@ -175,17 +200,27 @@ impl Version {
             api::valid_id(id),
             "machine ID must be 16 lowercase hex characters"
         );
-        let read = |name| std::fs::read_to_string(root.join(id).join(name)).ok();
+        let record = record(client, id).await;
+        let region = match &record {
+            Ok(machine) => machine.region.clone(),
+            Err(e) if !api::not_found(e) => return record.map(|_| None),
+            Err(_) => match client.region() {
+                Some(region) => Some(region.to_owned()),
+                None => store::local_region(root, id)?,
+            },
+        };
+        let dir = store::dir(root, id, region.as_deref())?;
+        let located = |version| Self { region, ..version };
+        let read = |name| std::fs::read_to_string(dir.join(name)).ok();
         let hash = read(store::HOST_DATA).map(|h| h.trim().to_owned());
         let fits = |init: &InitData| hash.as_ref().is_none_or(|h| init.host_data_hex() == *h);
         if hash.is_some()
             && let Some(init) = read(store::INIT_DATA).and_then(|t| initdata::check(&t).ok())
             && fits(&init)
         {
-            return Self::parse(id, owner, init, true).map(Some);
+            return Self::parse(id, owner, init, true).map(|v| Some(located(v)));
         }
-        let machine = client.get(id).await?;
-        let Some(text) = machine.init_data else {
+        let Some(text) = record?.init_data else {
             return Ok(None);
         };
         let init = initdata::check(&text).context("the machine's init-data")?;
@@ -193,7 +228,12 @@ impl Version {
             fits(&init),
             "the API has other init-data for machine {id} than this computer saved"
         );
-        Self::parse(id, owner, init, hash.is_some()).map(Some)
+        Self::parse(id, owner, init, hash.is_some()).map(|v| Some(located(v)))
+    }
+
+    /// `client` for the region of this Machine.
+    fn client(&self, client: &Client) -> Client {
+        client.clone().with_region(self.region.clone())
     }
 
     fn host_data(&self) -> String {
@@ -278,6 +318,17 @@ impl Take {
         })
     }
 
+    /// Stops the old Machine in its region. Returns the arguments that start it again, or None
+    /// when the API does not know it.
+    pub async fn stop_old(&self, client: &Client) -> anyhow::Result<Option<String>> {
+        let Version { id, region, .. } = &self.old;
+        let known = stop(&self.old.client(client), id).await?;
+        Ok(known.then(|| match region {
+            Some(region) => format!("{id} --region {region}"),
+            None => id.clone(),
+        }))
+    }
+
     /// Whether there is anything to hand over. Call it after the old Machine has stopped, which
     /// can write until then.
     pub async fn has_secrets(&self, s: &Session) -> anyhow::Result<bool> {
@@ -344,14 +395,14 @@ async fn read_back(
     }
 }
 
-/// Adds the next step to the error of a handover. `stopped` is the old Machine when it can start
-/// again, and `unknown` is the step when the new Machine can hold the secrets.
+/// Adds the next step to the error of a handover. `stopped` comes from [`Take::stop_old`], and
+/// `unknown` is the step when the new Machine can hold the secrets.
 pub fn next_step(e: anyhow::Error, stopped: Option<&str>, unknown: String) -> anyhow::Error {
     match (e.downcast_ref::<Left>(), stopped) {
         (Some(Left::Unknown(_)), _) => e.context(unknown),
         (Some(Left::Other), _) | (_, None) => e,
         (_, Some(id)) => e.context(format!(
-            "machine {id} is stopped. `triton machine start {id}` starts it again"
+            "the old machine is stopped. `triton machine start {id}` starts it again"
         )),
     }
 }
@@ -529,7 +580,7 @@ pub async fn handover(
         .map(|g| groups.get(g))
         .collect::<Result<_, _>>()?;
     desk.ready(needs.iter().chain([&take.group]))?;
-    let stopped = stop(client, &take.old.id).await?;
+    let stopped = take.stop_old(client).await?;
     let done = async {
         s.renew(client).await?;
         ensure!(
@@ -543,7 +594,7 @@ pub async fn handover(
     if let Err(e) = done {
         offer_withdrawal(s, desk, &e, &new.host_data()).await;
         let again = "run the same handover again".to_owned();
-        return Err(next_step(e, stopped.then_some(&args.id), again));
+        return Err(next_step(e, stopped.as_deref(), again));
     }
     Ok(new.host_data())
 }
@@ -593,6 +644,7 @@ pub async fn delete(
     let Some((version, mut s)) = held else {
         return client.delete(id).await;
     };
+    let client = &version.client(client);
     let known = stop(client, id).await?;
     let cleaned = async {
         s.renew(client).await?;

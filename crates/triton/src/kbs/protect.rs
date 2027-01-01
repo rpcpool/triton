@@ -8,6 +8,7 @@ use reqwest::{Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use triton_approval::{GroupId, KeySet, Signed, Space};
+use zeroize::Zeroizing;
 
 use super::http;
 use super::write::{
@@ -147,7 +148,7 @@ impl Writer {
         body: Option<&serde_json::Value>,
         what: &str,
     ) -> anyhow::Result<(StatusCode, Vec<u8>, bool)> {
-        let bytes = body.map(|b| b.to_string().into_bytes());
+        let bytes = body.map(|b| Zeroizing::new(b.to_string().into_bytes()));
         self.settle(what, async || {
             self.send(method.clone(), path, ticket, bytes.clone()).await
         })
@@ -245,7 +246,7 @@ impl Writer {
         owner: &str,
         group: &GroupId,
         name: &str,
-        value: Vec<u8>,
+        value: Zeroizing<Vec<u8>>,
         keys: &KeySet,
         by: &Signed,
     ) -> anyhow::Result<()> {

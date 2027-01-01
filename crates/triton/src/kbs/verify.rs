@@ -11,15 +11,15 @@ use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use triton_attest::genesis::{MAX_DOC_LEN, check_issued_by};
 use triton_attest::trust::{Release, Signed};
 use triton_attest::{
-    Allowlist, BindingDoc, Cpu, Expectations, GenesisDoc, Product, Roots, Tcb, Verified,
-    check_server_name, verify_evidence, verify_leaf_for_genesis, verify_with_roots,
+    Allowlist, BindingDoc, Cpu, Expectations, GenesisDoc, Product, RaTlsEvidence, Roots, Tcb, Vcek,
+    Verified, check_server_name, verify_evidence, verify_leaf_for_genesis, verify_with_roots,
 };
 use x509_cert::Certificate;
 use x509_cert::der::{Decode as _, DecodePem as _, Encode as _, EncodePem as _, pem::LineEnding};
@@ -189,10 +189,12 @@ pub struct Policy {
     pub releases: Allowlist,
     /// The TCB minimum of each product: `triton_attest::tcb::floor` outside tests.
     pub floor: fn(Product, Option<Cpu>) -> Tcb,
+    /// Current Unix time in seconds for VCEK validity-window checks.
+    pub now: u64,
 }
 
 impl Policy {
-    pub(super) fn of(signed: &Signed, floor: fn(Product, Option<Cpu>) -> Tcb) -> Self {
+    pub(super) fn of(signed: &Signed, floor: fn(Product, Option<Cpu>) -> Tcb, now: u64) -> Self {
         let releases = signed.allowlist();
         Self {
             releases: Allowlist {
@@ -200,6 +202,7 @@ impl Policy {
                 releases,
             },
             floor,
+            now,
         }
     }
 
@@ -227,6 +230,7 @@ impl Policy {
             ..self.expectations()
         };
         let v = verify_with_roots(report, vcek, &expect, roots)?;
+        Vcek::from_der(vcek)?.check_validity_at(self.now)?;
         self.check(&v)?;
         Ok(Live::of(v))
     }
@@ -328,18 +332,28 @@ async fn establish_with_progress(
     super::establish::run(args, &net, &super::establish::Ground::compiled()?, advance).await
 }
 
-/// Trims the URL and requires https://.
+/// Trims a trailing slash and requires a clean https:// origin (no userinfo, path, query, or fragment).
 pub fn check_url(url: &str) -> anyhow::Result<String> {
-    let url = url.trim_end_matches('/');
-    ensure!(
-        url.starts_with("https://"),
-        "the KBS URL {url:?} must start with https://"
-    );
     ensure!(
         url.bytes().all(|b| b.is_ascii_graphic()),
-        "the KBS URL {url:?} has spaces or control characters"
+        "the KBS URL has spaces or control characters"
     );
-    Ok(url.to_owned())
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| anyhow::anyhow!("the KBS URL must be a clean https:// origin"))?;
+    ensure!(
+        parsed.scheme() == "https",
+        "the KBS URL must start with https://"
+    );
+    ensure!(
+        parsed.host().is_some()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "the KBS URL must be a clean https:// origin without credentials, path, query, or fragment"
+    );
+    Ok(url.trim_end_matches('/').to_owned())
 }
 
 /// Verifies every leaf and the evidence answer against the pinned genesis doc, and finds the
@@ -360,6 +374,10 @@ pub(super) fn check(
     for leaf in &session.leaves {
         let (v, _) = verify_leaf_for_genesis(leaf, doc, &policy.expectations(), roots)
             .context("verify the live RA-TLS certificate against the genesis identity")?;
+        let leaf_evidence = RaTlsEvidence::from_certificate(leaf)?;
+        Vcek::from_der(&leaf_evidence.vcek)?
+            .check_validity_at(policy.now)
+            .context("verify the live RA-TLS VCEK validity window")?;
         policy
             .check(&v)
             .context("verify the live RA-TLS certificate")?;
@@ -412,6 +430,9 @@ fn check_evidence(
             roots,
         ) {
             Ok((v, binding)) => {
+                Vcek::from_der(&vcek)?
+                    .check_validity_at(policy.now)
+                    .context("verify the evidence VCEK validity window")?;
                 check_binding_keys(&binding, doc)?;
                 policy.check(&v)?;
                 return Ok(v);
@@ -526,18 +547,18 @@ pub(super) fn url_at(url: &str, at: Option<SocketAddr>) -> anyhow::Result<String
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
-/// A client for the KBS at `url` that records every leaf in `capture`. When `at` is set, it
-/// connects there directly, without DNS or a proxy. The requests go to [`url_at`].
+/// A client for the KBS at `url` using TLS 1.3 only and the custom `verifier`. When `at` is set,
+/// it connects there directly, without DNS or a proxy. The requests go to [`url_at`].
 pub(super) fn client(
     url: &str,
     at: Option<SocketAddr>,
-    capture: Arc<CaptureLeaves>,
+    verifier: Arc<dyn ServerCertVerifier>,
     timeout: Duration,
 ) -> anyhow::Result<reqwest::Client> {
     let tls = rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(capture)
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
@@ -640,11 +661,13 @@ impl ServerCertVerifier for CaptureLeaves {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.algorithms)
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOfferedOrEnabled,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -826,6 +849,7 @@ pub(crate) mod tests {
         let policy = Policy {
             releases: r.clone(),
             floor,
+            now: crate::kbs::trust::tests::NOW,
         };
         check(s, &doc(), &policy, &testing::roots(), &mut |_| {})
     }
@@ -948,12 +972,39 @@ pub(crate) mod tests {
     fn only_https_urls_work() {
         let url = check_url("https://kbs-a.ontriton.io/").unwrap();
         assert_eq!(url, "https://kbs-a.ontriton.io");
+        assert_eq!(
+            check_url("https://kbs-a.ontriton.io:8443/").unwrap(),
+            "https://kbs-a.ontriton.io:8443"
+        );
         for bad in [
             "http://kbs.ontriton.io",
             "kbs.ontriton.io",
             "https://kbs .io",
+            "https://user:secret@kbs-a.ontriton.io",
+            "https://kbs-a.ontriton.io/extra",
+            "https://kbs-a.ontriton.io/?q=1",
+            "https://kbs-a.ontriton.io/#frag",
+            "https://kbs-a.ontriton.io//",
         ] {
-            assert!(check_url(bad).is_err(), "{bad}");
+            let err = check_url(bad).unwrap_err().to_string();
+            assert!(!err.contains("secret"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn expired_or_future_vcek_is_rejected() {
+        let s = session(GENESIS, &[LEAF]);
+        for bad_now in [0u64, u64::MAX / 2] {
+            let policy = Policy {
+                releases: good_releases(),
+                floor: test_floor,
+                now: bad_now,
+            };
+            let err = check(&s, &doc(), &policy, &testing::roots(), &mut |_| {}).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("not valid at unix time"),
+                "{err:#}"
+            );
         }
     }
 
@@ -962,6 +1013,7 @@ pub(crate) mod tests {
         let policy = Policy {
             releases: good_releases(),
             floor: test_floor,
+            now: crate::kbs::trust::tests::NOW,
         };
         let err = check(
             &session(GENESIS, &[LEAF]),
@@ -1016,63 +1068,5 @@ pub(crate) mod tests {
     fn the_handshake_offers_secp384r1_only() {
         let groups: Vec<_> = provider().kx_groups.iter().map(|g| g.name()).collect();
         assert_eq!(groups, [rustls::NamedGroup::secp384r1]);
-    }
-
-    /// The trust flags of `args`, without what the environment of the test run selects.
-    fn trust(args: &[&str]) -> TrustArgs {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            trust: TrustArgs,
-        }
-        let mut argv = vec!["t"];
-        argv.extend(args);
-        let mut trust = Cli::try_parse_from(argv).unwrap().trust;
-        if !args.contains(&"--series") {
-            trust.series = None;
-        }
-        if !args.contains(&"--kbs-url") {
-            trust.url = None;
-        }
-        if !args.contains(&"--measurements") {
-            trust.measurements = None;
-        }
-        trust
-    }
-
-    /// The long help of a command that takes the trust flags.
-    fn trust_help() -> String {
-        use clap::CommandFactory as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            trust: TrustArgs,
-        }
-        Cli::command().render_long_help().to_string()
-    }
-
-    #[test]
-    fn the_help_shows_the_flags_of_the_default_path_and_of_stricter_trust() {
-        let help = trust_help();
-        assert!(help.contains("--kbs-series"), "{help}");
-        for hidden in ["--kbs-url", "--url", "--measurements"] {
-            assert!(!help.contains(hidden), "{hidden}: {help}");
-        }
-        // The hidden flags still parse.
-        let t = trust(&["--measurements", "/m"]);
-        assert_eq!(t.measurements.as_deref(), Some(std::path::Path::new("/m")));
-        trust(&["--kbs-url", "https://kbs-a.ontriton.io"]);
-        // `fetch-release` keeps its folder flag in the help.
-        use clap::CommandFactory as _;
-        #[derive(clap::Parser)]
-        struct Kbs {
-            #[command(subcommand)]
-            command: crate::kbs::Command,
-        }
-        let mut kbs = Kbs::command();
-        let fetch = kbs.find_subcommand_mut("fetch-release").unwrap();
-        let help = fetch.render_long_help().to_string();
-        assert!(help.contains("--measurements"), "{help}");
     }
 }

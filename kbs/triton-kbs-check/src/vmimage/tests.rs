@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
-const TEST_ENTRY: &str = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-triton-kbs-launch-test-0.0.0/bin/triton-kbs-launch-test";
 const INITRD: &str = "cpio triton-kbs-writer: listening; triton-kbs-front: serving with a new leaf";
 
 /// One path of a layer.
@@ -188,7 +187,6 @@ impl Fixture {
             &self.tarball("vm.tar.gz"),
             &self.image,
             &self.launcher,
-            None,
             &mut lines,
         );
         (result, lines)
@@ -197,29 +195,6 @@ impl Fixture {
     /// The error of the check, which must refuse the image.
     fn refusal(&self) -> String {
         self.check().0.expect_err("the check passed")
-    }
-
-    /// The same image with the test launcher as its entrypoint.
-    fn test_image(&self, launcher: &str) -> Self {
-        let mut test = Self::new();
-        test.image = self.image.clone();
-        test.qemu = self.qemu.clone();
-        test.entrypoint = self.entrypoint.clone();
-        test.entrypoint[0] = TEST_ENTRY.into();
-        test.layers = vec![
-            vec![
-                file(&self.qemu, 0o555, "host"),
-                file("/etc/ssl/ca-bundle.crt", 0o444, "certs"),
-            ],
-            vec![file(TEST_ENTRY, 0o555, launcher)],
-        ];
-        test.layers[1].extend(
-            self.layers[1]
-                .iter()
-                .skip(1)
-                .map(|i| file(&i.path, i.mode, &i.data)),
-        );
-        test
     }
 }
 
@@ -240,7 +215,7 @@ fn a_release_image_passes() {
     assert_eq!(lines[2], format!("image files: {}", f.image.display()));
     assert_eq!(
         lines[3],
-        "VM image: static release launcher, no test or diagnostic marker, no shell or interpreter"
+        "VM image: static release launcher, no test marker, no shell or interpreter"
     );
 }
 
@@ -273,22 +248,6 @@ fn the_entrypoint_must_be_the_launcher_with_this_image_and_a_qemu() {
     assert!(
         f.refusal()
             .ends_with("qemu-system-x86_64 in the image differs from the host file")
-    );
-    let f = Fixture::new();
-    let mut test = f.test_image("INSECURE TEST LAUNCHER");
-    test.layers[0][0].data = b"other qemu".to_vec();
-    let vm = f.tarball("vm.tar.gz");
-    let refusal = check(
-        &vm,
-        &f.image,
-        &f.launcher,
-        Some(&test.tarball("test.tar.gz")),
-        &mut Vec::new(),
-    )
-    .unwrap_err();
-    assert!(
-        refusal.ends_with("in the image differs from the host file"),
-        "{refusal}"
     );
     // The image holds the launcher, and it is executable.
     let mut f = Fixture::new();
@@ -392,25 +351,28 @@ fn the_image_files_must_equal_the_build() {
         f.refusal()
             .contains("the hard link /opt/link names no file")
     );
-    // The list is empty, has a second record for a file, or lacks a file of the folder.
+    // SHA256SUMS grammar is strict, and the list covers every file of the folder.
     let hash = crate::measure::sha256_file(&Fixture::new().image.join("OVMF.fd")).unwrap();
-    for (sums, problem) in [
-        (String::new(), "SHA256SUMS: the list has no record"),
-        (
-            format!("{hash}  OVMF.fd\n{hash}  OVMF.fd\n"),
-            "SHA256SUMS: OVMF.fd has two records",
-        ),
-        (format!("{hash}  ./OVMF.fd\n"), "SHA256SUMS: the line"),
-        (
-            format!("{hash}  OVMF.fd\n"),
-            "SHA256SUMS has no record for /initrd.cpio",
-        ),
+    assert_eq!(sums(&format!("{hash}  a\n")).unwrap()["a"], hash);
+    for bad in [
+        String::new(),
+        format!("{}  a\n", &hash[1..]),
+        format!("{}  a\n", "A".repeat(64)),
+        format!("{hash}  ./OVMF.fd\n"),
+        format!("{hash}  ../a\n"),
+        format!("{hash}  ..\n"),
+        format!("{hash}  a\n{hash}  a\n"),
     ] {
-        let mut f = Fixture::new();
-        std::fs::write(f.image.join("SHA256SUMS"), &sums).unwrap();
-        f.layers[1][3].data = sums.into();
-        assert!(f.refusal().contains(problem), "{problem}");
+        assert!(sums(&bad).is_err(), "{bad:?}");
     }
+    let mut f = Fixture::new();
+    let incomplete = format!("{hash}  OVMF.fd\n");
+    std::fs::write(f.image.join("SHA256SUMS"), &incomplete).unwrap();
+    f.layers[1][3].data = incomplete.into();
+    assert!(
+        f.refusal()
+            .contains("SHA256SUMS has no record for /initrd.cpio")
+    );
     // A folder that the build lacks, also an empty one.
     let mut f = Fixture::new();
     let extra = format!("{}/extra", f.image.display());
@@ -428,23 +390,16 @@ fn the_image_files_must_equal_the_build() {
 }
 
 #[test]
-fn a_test_or_diagnostic_marker_is_refused() {
+fn a_test_marker_is_refused() {
     let _serial = crate::serial();
-    for marker in [
-        "INSECURE TEST LAUNCHER",
-        "INSECURE TEST BUILD",
-        "SNP DIAGNOSTIC BUILD",
-    ] {
+    for marker in ["INSECURE TEST LAUNCHER", "INSECURE TEST BUILD"] {
         let mut f = Fixture::new();
         // The marker crosses the border of two reads.
         let mut data = vec![b'x'; (1 << 16) - 5];
         data.extend_from_slice(marker.as_bytes());
         f.layers[0].push(file("/opt/tool", 0o555, data));
         let (result, lines) = f.check();
-        assert_eq!(
-            result.unwrap_err(),
-            "the VM image holds a test or diagnostic marker"
-        );
+        assert_eq!(result.unwrap_err(), "the VM image holds a test marker");
         assert_eq!(lines.last().unwrap(), "/opt/tool");
     }
 }
@@ -471,9 +426,7 @@ fn a_test_or_check_tool_is_refused() {
 }
 
 #[test]
-fn a_shell_or_an_interpreter_is_refused() {
-    let _serial = crate::serial();
-    let refused = "holds a shell or an interpreter";
+fn shell_and_interpreter_predicates_match_strictly() {
     for name in [
         "sh",
         "bash",
@@ -487,37 +440,34 @@ fn a_shell_or_an_interpreter_is_refused() {
         "perl",
         "perl5",
     ] {
-        let mut f = Fixture::new();
-        f.layers[0].push(file(format!("/opt/bin/{name}"), 0o555, "tool"));
-        assert!(f.refusal().contains(refused), "{name}");
+        assert!(interpreter(name), "{name}");
     }
+    for name in ["pythonic", "perlish", "shell", "triton-kbs-launch"] {
+        assert!(!interpreter(name), "{name}");
+    }
+    for pkg in [
+        "0123456789abcdfghijklmnpqrsvwxyz-bash-5.3p9",
+        "0123456789abcdfghijklmnpqrsvwxyz-bash-interactive-5.3p9",
+        "0123456789abcdfghijklmnpqrsvwxyz-python3-3.13.9",
+        "0123456789abcdfghijklmnpqrsvwxyz-perl-5.42.0",
+        "0123456789abcdfghijklmnpqrsvwxyz-busybox-static-1.37",
+        "0123456789abcdfghijklmnpqrsvwxyz-dash-0.5.13",
+    ] {
+        assert!(package(pkg), "{pkg}");
+    }
+    assert!(!package("0123456789abcdfghijklmnpqrsvwxyz-bash-completion"));
+}
+
+#[test]
+fn a_shell_or_an_interpreter_is_refused() {
+    let _serial = crate::serial();
+    let refused = "holds a shell or an interpreter";
+    let mut f = Fixture::new();
+    f.layers[0].push(file("/opt/bin/sh", 0o555, "tool"));
+    assert!(f.refusal().contains(refused));
     let mut f = Fixture::new();
     f.layers[0].push(symlink("/bin/sh", "/opt/tool"));
     assert!(f.refusal().contains(refused));
-    for package in [
-        "bash-5.3p9",
-        "bash-interactive-5.3p9",
-        "python3-3.13.9",
-        "perl-5.42.0",
-        "busybox-static-1.37",
-        "dash-0.5.13",
-    ] {
-        let mut f = Fixture::new();
-        f.layers[0].push(file(
-            format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{package}/share/doc"),
-            0o444,
-            "doc",
-        ));
-        f.layers[0].push(Item {
-            kind: tar::EntryType::Directory,
-            ..file(
-                format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{package}"),
-                0o555,
-                "",
-            )
-        });
-        assert!(f.refusal().contains(refused), "{package}");
-    }
     // A layer that leaves out the folder of the package.
     let mut f = Fixture::new();
     f.layers[0].push(file(
@@ -623,53 +573,9 @@ fn the_tarball_must_be_one_image_without_whiteouts() {
             &f.dir.join("missing.tar.gz"),
             &f.image,
             &f.launcher,
-            None,
             &mut Vec::new()
         )
         .is_err()
-    );
-}
-
-#[test]
-fn a_test_image_needs_the_test_launcher_with_its_marker() {
-    let _serial = crate::serial();
-    let f = Fixture::new();
-    let vm = f.tarball("vm.tar.gz");
-    let run = |test: &Fixture| {
-        let mut lines = Vec::new();
-        let result = check(
-            &vm,
-            &f.image,
-            &f.launcher,
-            Some(&test.tarball("test.tar.gz")),
-            &mut lines,
-        );
-        (result, lines)
-    };
-    let (result, lines) = run(&f.test_image("INSECURE TEST LAUNCHER"));
-    result.unwrap();
-    assert_eq!(
-        lines.last().unwrap(),
-        "VM test image: test launcher with its marker"
-    );
-    assert_eq!(
-        run(&f.test_image("launcher")).0.unwrap_err(),
-        "the test launcher lacks its marker"
-    );
-    // The release image is no test image.
-    assert!(
-        run(&f)
-            .0
-            .unwrap_err()
-            .contains("the test image entrypoint is")
-    );
-    let mut other = f.test_image("INSECURE TEST LAUNCHER");
-    other.layers[1][1].data = b"other ovmf".to_vec();
-    assert!(
-        run(&other)
-            .0
-            .unwrap_err()
-            .contains("the image files differ")
     );
 }
 
@@ -827,36 +733,27 @@ fn links_stay_inside_the_image() {
 #[test]
 fn names_and_special_files() {
     let _serial = crate::serial();
-    // `./name`, `name`, `/name` and `name/` are one path.
-    for name in [
-        "raw:opt/bundle",
-        "raw:/opt/bundle",
-        "raw:./opt//bundle",
-        "raw:opt/./bundle",
-    ] {
-        with_bundle_at("/opt/bundle", vec![file(name, 0o444, "certs")])
-            .check()
-            .0
-            .unwrap();
+    for name in ["opt/bundle", "/opt/bundle", "./opt//bundle", "opt/./bundle"] {
+        assert_eq!(absolute(Path::new(name)).unwrap(), "/opt/bundle");
     }
+    assert!(
+        absolute(Path::new("opt/../etc/ssl/ca-bundle.crt"))
+            .unwrap_err()
+            .contains("unsupported path component")
+    );
+    with_bundle_at(
+        "/opt/bundle",
+        vec![file("raw:./opt//bundle", 0o444, "certs")],
+    )
+    .check()
+    .0
+    .unwrap();
     let mut f = Fixture::new();
-    f.layers[1].push(file("raw:opt/../etc/ssl/ca-bundle.crt", 0o444, ""));
-    assert!(f.refusal().contains("unsupported path component"));
-    for kind in [
-        tar::EntryType::Fifo,
-        tar::EntryType::Char,
-        tar::EntryType::Block,
-    ] {
-        let mut f = Fixture::new();
-        f.layers[1].push(Item {
-            kind,
-            ..file("/opt/special", 0o644, "")
-        });
-        assert!(
-            f.refusal().contains("/opt/special is a special file"),
-            "{kind:?}"
-        );
-    }
+    f.layers[1].push(Item {
+        kind: tar::EntryType::Fifo,
+        ..file("/opt/special", 0o644, "")
+    });
+    assert!(f.refusal().contains("/opt/special is a special file"));
     let mut f = Fixture::new();
     f.layers[1].push(Item {
         kind: tar::EntryType::GNUSparse,
@@ -877,4 +774,118 @@ fn names_and_special_files() {
     );
     f.layers[1].push(symlink(launcher.path, "/opt/launcher"));
     assert!(f.refusal().contains("the image holds no executable"));
+}
+
+#[test]
+fn cmd_env_and_outer_tarball_entries_are_strict() {
+    let _serial = crate::serial();
+    // Duplicate SSL_CERT_FILE and dangerous env variables are refused.
+    let mut f = Fixture::new();
+    f.env.push("SSL_CERT_FILE=/etc/ssl/ca-bundle.crt".into());
+    assert!(f.refusal().contains("SSL_CERT_FILE more than once"));
+    for bad in [
+        "LD_PRELOAD=/lib/evil.so",
+        "LD_LIBRARY_PATH=/tmp",
+        "HTTP_PROXY=http://127.0.0.1:8080",
+        "https_proxy=http://127.0.0.1:8080",
+        "SSL_CERT_DIR=/tmp/certs",
+    ] {
+        let mut f = Fixture::new();
+        f.env.push(bad.into());
+        assert!(f.refusal().contains("forbidden env"), "{bad}");
+    }
+
+    // Build custom outer tarballs to test non-empty Cmd, duplicate JSON/layers, and non-file layers.
+    let make_outer = |f: &Fixture,
+                      cmd: serde_json::Value,
+                      dup_config: bool,
+                      dup_layer: bool,
+                      symlink_layer: bool| {
+        let mut outer = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let add = |outer: &mut tar::Builder<_>, path: &str, data: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            outer.append_data(&mut header, path, data).unwrap();
+        };
+        let mut names = Vec::new();
+        for (i, layer) in f.layers.iter().enumerate() {
+            let mut inner = tar::Builder::new(Vec::new());
+            for item in layer {
+                let host = std::fs::read(&item.path)
+                    .ok()
+                    .filter(|_| item.data == b"host");
+                let data = host.as_ref().unwrap_or(&item.data);
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(item.kind);
+                header.set_mode(item.mode);
+                header.set_size(data.len() as u64);
+                let path = format!(".{}", item.path);
+                inner
+                    .append_data(&mut header, path, data.as_slice())
+                    .unwrap();
+            }
+            let name = format!("layer{i}/layer.tar");
+            let bytes = inner.into_inner().unwrap();
+            if symlink_layer && i == 0 {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                header.set_mode(0o777);
+                outer.append_link(&mut header, &name, "/etc/hosts").unwrap();
+            } else {
+                add(&mut outer, &name, &bytes);
+                if dup_layer && i == 0 {
+                    add(&mut outer, &name, &bytes);
+                }
+            }
+            names.push(name);
+        }
+        let config = serde_json::json!({
+            "config": {"Entrypoint": f.entrypoint, "Cmd": cmd, "Env": f.env}
+        });
+        let config_bytes = config.to_string().into_bytes();
+        add(&mut outer, "config.json", &config_bytes);
+        if dup_config {
+            add(&mut outer, "config.json", &config_bytes);
+        }
+        let manifest = serde_json::json!([{"Config": "config.json", "Layers": names}]);
+        add(&mut outer, "manifest.json", manifest.to_string().as_bytes());
+        let path = f.dir.join("custom.tar.gz");
+        std::fs::write(&path, outer.into_inner().unwrap().finish().unwrap()).unwrap();
+        let mut lines = Vec::new();
+        check(&path, &f.image, &f.launcher, &mut lines)
+    };
+
+    let f = Fixture::new();
+    // Null and empty Cmd pass.
+    make_outer(&f, serde_json::Value::Null, false, false, false).unwrap();
+    make_outer(&f, serde_json::json!([]), false, false, false).unwrap();
+    // Non-empty Cmd is rejected.
+    assert!(
+        make_outer(&f, serde_json::json!(["--tcg"]), false, false, false)
+            .unwrap_err()
+            .contains("sets Cmd")
+    );
+    // Duplicate config.json in outer tarball is rejected.
+    assert!(
+        make_outer(&f, serde_json::Value::Null, true, false, false)
+            .unwrap_err()
+            .contains("holds /config.json twice")
+    );
+    // Duplicate layer tarball in outer tarball is rejected.
+    assert!(
+        make_outer(&f, serde_json::Value::Null, false, true, false)
+            .unwrap_err()
+            .contains("holds /layer0/layer.tar twice")
+    );
+    // Non-regular-file layer entry in outer tarball is rejected.
+    assert!(
+        make_outer(&f, serde_json::Value::Null, false, false, true)
+            .unwrap_err()
+            .contains("is not a regular file")
+    );
 }

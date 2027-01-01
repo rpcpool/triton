@@ -57,21 +57,7 @@ impl Ring {
 
     /// Reads the keys. A missing file holds none.
     pub fn open_at(path: &Path) -> anyhow::Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
-        };
-        #[cfg(unix)]
-        if !text.is_empty() {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = std::fs::metadata(path)?.permissions().mode();
-            ensure!(
-                mode & 0o077 == 0,
-                "{} must not be open to others; run chmod 600 on it",
-                path.display()
-            );
-        }
+        let text = config::read_private(path)?.unwrap_or_default();
         let bad = || format!("parse {}", path.display());
         let file: File = toml::from_str(&text).with_context(bad)?;
         let mut ring = Self {

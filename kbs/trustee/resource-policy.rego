@@ -1,5 +1,6 @@
 # The KBS resource policy: a guest reads `triton-op/<owner>/registry-auth` of the owner in its
-# init-data, and each `<owner>/<type>/<tag>` that the init-data lists in `triton.resources`.
+# init-data, reads each `<owner>/<type>/<tag>` listed in `triton.resources`, and requests a write
+# key for each secret listed in `triton.write-resources`.
 # It checks signed SNP claims and AS-checked init-data directly, never the EAR status.
 # triton-kbs-keyd appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
 package policy
@@ -19,6 +20,10 @@ owner := cpu.ear_verifier_claims.init_data["triton.owner"]
 # prefix. Without this string no name is listed.
 resources := cpu.ear_verifier_claims.init_data["triton.resources"]
 
+# `<type>/<tag>` names that the guest may write (`secret/<tag>` or `secret/<prefix>*`).
+# Without this string no write key is released.
+write_resources := cpu.ear_verifier_claims.init_data["triton.write-resources"]
+
 path := data["resource-path"]
 
 allow if {
@@ -29,15 +34,23 @@ allow if {
 	path_ok
 }
 
-# A listed chip at its generation's floor now and at launch, a listed Kata launch, no debug
-# and no migration agent.
+# A listed chip at its generation's floor now and at launch, a listed Kata launch at the floor of
+# the init-data, no debug and no migration agent.
 platform_ok if {
 	floor := min_tcb[row]
 	tcb_ok(floor, snp.reported_tcb_bootloader, snp.reported_tcb_tee, snp.reported_tcb_snp, snp.reported_tcb_microcode)
 	tcb_ok(floor, snp.launch_tcb_bootloader, snp.launch_tcb_tee, snp.launch_tcb_snp, snp.launch_tcb_microcode)
-	snp.measurement in measurements
+	measurements[snp.measurement] >= min_kata
 	snp.policy_debug_allowed == false
 	snp.policy_migrate_ma == false
+}
+
+# The oldest Kata version that the init-data accepts, as three numbers. `measurements` gives the
+# version of a launch in the same form. Without this string the guest gets nothing.
+min_kata := [to_number(n) | some n in split(text, ".")] if {
+	text := cpu.ear_verifier_claims.init_data["triton.min-kata"]
+	is_string(text)
+	regex.match(`^(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}$`, text)
 }
 
 # The row of a chip in `min_tcb`. Zen 4c chips count as Genoa, with microcode numbers of their own.
@@ -65,9 +78,11 @@ owner_ok if {
 	regex.match(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, owner)
 }
 
-listed(type, tag) if {
-	is_string(resources)
-	some entry in split(resources, ",")
+listed(type, tag) if listed_in(resources, type, tag)
+
+listed_in(list, type, tag) if {
+	is_string(list)
+	some entry in split(list, ",")
 	covers(entry, concat("/", [type, tag]))
 }
 
@@ -101,11 +116,11 @@ path_ok if {
 	path[2] == "registry-auth"
 }
 
-# Release one short-lived write key for a listed secret through the guest's encrypted channel.
+# Release one short-lived write key for a listed writable secret through the guest's encrypted channel.
 path_ok if {
 	count(path) == 3
 	path[0] == "triton-guest"
 	path[1] == owner
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
-	listed("secret", path[2])
+	listed_in(write_resources, "secret", path[2])
 }

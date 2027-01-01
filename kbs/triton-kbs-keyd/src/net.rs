@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn a_missing_interface_names_it() {
-        let err = wait_for("nosuchnic0", Duration::from_millis(200)).unwrap_err();
+        let err = wait_for("nosuchnic0", Duration::ZERO).unwrap_err();
         assert_eq!(err.to_string(), "network: interface nosuchnic0 is missing");
     }
 }

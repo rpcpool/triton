@@ -53,6 +53,26 @@ fn the_service_filter_refuses_the_dangerous_calls_and_passes_the_rest() {
         assert_eq!(raw(libc::SYS_clone3, 0, 0, 0), -i64::from(libc::ENOSYS));
         let newns = libc::CLONE_NEWNET as u64 | libc::SIGCHLD as u64;
         assert_eq!(raw(libc::SYS_clone, newns, 0, 0), EPERM);
+        // Process creation, process-group/session changes, memfd_create and execveat are refused.
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(raw(libc::SYS_fork, 0, 0, 0), EPERM);
+            assert_eq!(raw(libc::SYS_vfork, 0, 0, 0), EPERM);
+        }
+        assert_eq!(raw(libc::SYS_clone, libc::SIGCHLD as u64, 0, 0), EPERM);
+        assert_eq!(
+            raw(
+                libc::SYS_clone,
+                (libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD) as u64,
+                0,
+                0
+            ),
+            EPERM
+        );
+        assert_eq!(raw(libc::SYS_setsid, 0, 0, 0), EPERM);
+        assert_eq!(raw(libc::SYS_setpgid, 0, 0, 0), EPERM);
+        assert_eq!(raw(libc::SYS_memfd_create, 0, 0, 0), EPERM);
+        assert_eq!(raw(libc::SYS_execveat, 0, 0, 0), EPERM);
 
         // Ordinary sockets and threads still work.
         let stream = (libc::SOCK_STREAM | libc::SOCK_CLOEXEC) as u64;

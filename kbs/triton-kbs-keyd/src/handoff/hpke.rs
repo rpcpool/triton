@@ -91,20 +91,19 @@ fn shared_secret(
     Ok(out)
 }
 
+type KeyNonce = (Zeroizing<[u8; KEY_LEN]>, Zeroizing<[u8; NONCE_LEN]>);
+
 /// The AEAD key and nonce of a base mode context for `info`.
-fn schedule(
-    shared: &[u8; SECRET_LEN],
-    info: &[u8],
-) -> Result<(Zeroizing<[u8; KEY_LEN]>, [u8; NONCE_LEN])> {
+fn schedule(shared: &[u8; SECRET_LEN], info: &[u8]) -> Result<KeyNonce> {
     let suite = hpke_suite();
     let psk_id_hash = labeled_extract(&suite, b"", b"psk_id_hash", b"");
     let info_hash = labeled_extract(&suite, b"", b"info_hash", info);
     let context = [&[0u8][..], &psk_id_hash, &info_hash].concat();
     let secret = labeled_extract(&suite, shared, b"secret", b"");
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    let mut nonce = [0u8; NONCE_LEN];
+    let mut nonce = Zeroizing::new([0u8; NONCE_LEN]);
     labeled_expand(&suite, &secret, b"key", &context, key.as_mut())?;
-    labeled_expand(&suite, &secret, b"base_nonce", &context, &mut nonce)?;
+    labeled_expand(&suite, &secret, b"base_nonce", &context, nonce.as_mut())?;
     Ok((key, nonce))
 }
 
@@ -122,7 +121,7 @@ pub(crate) fn seal_with(
     let (key, nonce) = schedule(&shared, info)?;
     let ciphertext = Aes256Gcm::new(key.as_ref().into())
         .encrypt(
-            Nonce::from_slice(&nonce),
+            Nonce::from_slice(nonce.as_ref()),
             Payload {
                 msg: plaintext,
                 aad,
@@ -154,7 +153,7 @@ pub fn open(
     let (key, nonce) = schedule(&shared, info)?;
     Aes256Gcm::new(key.as_ref().into())
         .decrypt(
-            Nonce::from_slice(&nonce),
+            Nonce::from_slice(nonce.as_ref()),
             Payload {
                 msg: ciphertext,
                 aad,

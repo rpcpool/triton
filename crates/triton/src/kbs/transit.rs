@@ -9,6 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Certificate, Client, Url};
+use zeroize::{Zeroize as _, Zeroizing};
 
 const MAX_TOKEN: usize = 16 * 1024;
 const MAX_CA_BUNDLE: usize = 1024 * 1024;
@@ -73,6 +74,7 @@ impl Transit {
             let roots = Certificate::from_pem_bundle(ca)
                 .map_err(|_| anyhow!("invalid PEM certificate bundle in VAULT_CACERT"))?;
             ensure!(!roots.is_empty(), "VAULT_CACERT contains no certificates");
+            builder = builder.tls_built_in_root_certs(false);
             for root in roots {
                 builder = builder.add_root_certificate(root);
             }
@@ -155,16 +157,23 @@ fn https_origin(address: &str) -> anyhow::Result<Url> {
 fn session_token(
     env: Result<String, std::env::VarError>,
     home_dir: impl FnOnce() -> Option<PathBuf>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Zeroizing<String>> {
     match env {
-        Ok(token) if !token.is_empty() => Ok(token),
+        Ok(token) if !token.is_empty() => Ok(Zeroizing::new(token)),
         Ok(_) | Err(std::env::VarError::NotPresent) => {
             let path = home_dir()
                 .context("can't locate the home directory for ~/.vault-token")?
                 .join(".vault-token");
             let bytes = read_file(&path, MAX_TOKEN)
                 .context("read the cached session in ~/.vault-token or set VAULT_TOKEN")?;
-            String::from_utf8(bytes).map_err(|_| anyhow!("~/.vault-token is not UTF-8"))
+            match String::from_utf8(bytes) {
+                Ok(token) => Ok(Zeroizing::new(token)),
+                Err(err) => {
+                    let mut raw = err.into_bytes();
+                    raw.zeroize();
+                    bail!("~/.vault-token is not UTF-8");
+                }
+            }
         }
         Err(std::env::VarError::NotUnicode(_)) => bail!("VAULT_TOKEN is not UTF-8"),
     }
@@ -202,16 +211,21 @@ mod tests {
     #[test]
     fn ca_bundle_must_contain_certificates() {
         let address = https_origin("https://signer.example").unwrap();
-        let error = Transit::with_origin(address, "fixture-token", None, Some(b"invalid-pem"))
-            .err()
-            .unwrap();
+        let error =
+            Transit::with_origin(address.clone(), "fixture-token", None, Some(b"invalid-pem"))
+                .err()
+                .unwrap();
         assert!(error.to_string().contains("VAULT_CACERT"));
+
+        // A valid PEM bundle builds cleanly with built-in roots disabled.
+        let ca_pem = include_bytes!("../../../triton-attest/tests/data/test-ark.pem");
+        assert!(Transit::with_origin(address, "fixture-token", None, Some(ca_pem)).is_ok());
     }
 
     #[test]
     fn the_session_uses_the_environment_before_the_bounded_cache_file() {
         let token = session_token(Ok("env-fixture".into()), || panic!("read the cache"));
-        assert_eq!(token.unwrap(), "env-fixture");
+        assert_eq!(token.unwrap().as_str(), "env-fixture");
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".vault-token");
@@ -221,7 +235,7 @@ mod tests {
             })
         };
         std::fs::write(&path, "cache-fixture").unwrap();
-        assert_eq!(from_cache().unwrap(), "cache-fixture");
+        assert_eq!(from_cache().unwrap().as_str(), "cache-fixture");
         std::fs::write(&path, vec![b'a'; MAX_TOKEN + 1]).unwrap();
         assert!(format!("{:#}", from_cache().unwrap_err()).contains("file exceeds"));
     }
@@ -248,11 +262,7 @@ mod tests {
                     StatusCode::FORBIDDEN
                 }),
             );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap())
-            .parse()
-            .unwrap();
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let address = crate::test_support::serve(app).await.parse().unwrap();
         let transit = Transit::at_fixture(address, "fixture-token", "test-namespace").unwrap();
         let err = transit
             .sign("example-approval", 1, b"fixture")

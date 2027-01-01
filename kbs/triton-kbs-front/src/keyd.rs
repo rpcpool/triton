@@ -98,7 +98,10 @@ impl Client {
         link.channel
             .set_timeouts(Some(answer), Some(SEND_TIMEOUT))
             .map_err(io)?;
-        link.channel.send(&request.encode(id)).map_err(io)?;
+        let frame = request
+            .encode(id)
+            .ok_or_else(|| Error::Keyd("request over its bound".into()))?;
+        link.channel.send(&frame).map_err(io)?;
         let frame = link
             .channel
             .recv()
@@ -199,20 +202,6 @@ mod tests {
 
     use super::*;
 
-    fn pair() -> (Channel, Channel) {
-        use std::os::fd::{FromRawFd as _, OwnedFd};
-        let mut fds = [0; 2];
-        let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
-        // SAFETY: socketpair writes two descriptors into the live array.
-        assert_eq!(
-            unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) },
-            0
-        );
-        // SAFETY: both descriptors are new and owned here.
-        let [a, b] = fds.map(|fd| Channel::new(unsafe { OwnedFd::from_raw_fd(fd) }));
-        (a, b)
-    }
-
     static BROKEN: AtomicUsize = AtomicUsize::new(0);
 
     fn count_broken(_: &Error) {
@@ -222,7 +211,7 @@ mod tests {
     /// A key holder that answers each request with the next scripted frame, made from the
     /// request's id.
     fn scripted(answers: Vec<Box<dyn Fn(u32) -> Vec<u8> + Send>>) -> Client {
-        let (ours, theirs) = pair();
+        let (ours, theirs) = Channel::pair().unwrap();
         std::thread::spawn(move || {
             for answer in answers {
                 let Ok(Some(frame)) = theirs.recv() else {

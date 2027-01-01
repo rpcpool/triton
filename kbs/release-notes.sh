@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Writes VERIFY.md into the release assets folder and the release notes for a kbs-v* tag.
-# Usage: kbs/release-notes.sh <tag> <assets-dir> <notes-file>. KBS_VM_IMAGE and KBS_SNP_CHECK_IMAGE name the release images.
+# Usage: kbs/release-notes.sh <tag> <assets-dir> <notes-file>. KBS_VM_IMAGE names the release image.
 set -euo pipefail
 
 tag=$1 assets=$2 notes=$3
 repo=${GITHUB_REPOSITORY:-rpcpool/triton}
 vm_image=${KBS_VM_IMAGE:-<release image repository>/triton-kbs-vm}
-snp_image=${KBS_SNP_CHECK_IMAGE:-<release image repository>/triton-kbs-snp-check}
 nix_file=$(dirname "$0")/image/default.nix
 workflow=.github/workflows/kbs-release.yml
 identity="https://github.com/$repo/$workflow@refs/tags/$tag"
@@ -53,7 +52,7 @@ sha256sum -c SHA256SUMS
 sha256sum -c --ignore-missing triton-kbs-checksums.txt
 \`\`\`
 
-\`SHA256SUMS\` covers the image files. \`triton-kbs-checksums.txt\` adds \`triton-kbs-keyd\` and \`SHA256SUMS\`. The provenance in step 3 covers every asset, including this file and the image digest files.
+\`SHA256SUMS\` covers the image files. \`triton-kbs-checksums.txt\` adds \`triton-kbs-keyd\` and \`SHA256SUMS\`. The provenance in step 3 covers every asset, including this file and the image digest file.
 
 ## 2. Signatures
 
@@ -106,21 +105,20 @@ $(measurements_table)
 
 Launch parameters: $vcpus vCPUs, guest features \`$features\`, guest policy \`$policy\`, \`HOST_DATA\` \`$host_data\`, VMM $vmm. The policy and \`HOST_DATA\` are checked separately from \`MEASUREMENT\`.
 
-## 6. Images
+## 6. Image
 
-The VM image \`$vm_image\` runs the KBS. The SNP hardware check image \`$snp_image\` checks the KBS on an SNP host. \`kbs-vm-image.txt\` and \`kbs-snp-check-image.txt\` hold their digests. Pull and run them by digest.
+The VM image \`$vm_image\` runs the KBS. \`kbs-vm-image.txt\` holds its digest. Pull and run it by digest.
 
 Use cosign v3.1.6 or later. An older \`cosign verify\` can accept the provenance attestation alone as an image signature ([GHSA-8984-84r5-8mvx](https://github.com/sigstore/cosign/security/advisories/GHSA-8984-84r5-8mvx)).
 
 \`\`\`bash
-for ref in '$vm_image'@\$(cat kbs-vm-image.txt) '$snp_image'@\$(cat kbs-snp-check-image.txt); do
-  cosign verify "\$ref" \\
-    --certificate-identity '$identity' \\
-    --certificate-oidc-issuer '$issuer' \\
-    --certificate-github-workflow-trigger push
-  gh attestation verify "oci://\$ref" --repo $repo \\
-    --signer-workflow $repo/$workflow --source-ref refs/tags/$tag
-done
+ref='$vm_image'@\$(cat kbs-vm-image.txt)
+cosign verify "\$ref" \\
+  --certificate-identity '$identity' \\
+  --certificate-oidc-issuer '$issuer' \\
+  --certificate-github-workflow-trigger push
+gh attestation verify "oci://\$ref" --repo $repo \\
+  --signer-workflow $repo/$workflow --source-ref refs/tags/$tag
 \`\`\`
 
 To check that the VM image holds these release files, unpack it with [crane](https://github.com/google/go-containerregistry/tree/main/cmd/crane):
@@ -132,7 +130,7 @@ dir=vm-root\$(crane config "\$ref" | jq -r '.config.Entrypoint[3]')
 for f in SHA256SUMS \$(awk '{print \$2}' SHA256SUMS); do cmp "\$dir/\$f" "\$f"; done
 \`\`\`
 
-A rebuild of \`.#kbs-vm\` or \`.#kbs-snp-check-oci\` at the tag gives the same image config and layers (\`crane config\`).
+A rebuild of \`.#kbs-vm\` at the tag gives the same image config and layers (\`crane config\`).
 EOF
 
 cat > "$notes" <<EOF

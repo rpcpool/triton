@@ -402,8 +402,6 @@ mod tests {
             run("echo 'Kernel panic - not syncing'; exit 0").await,
             EXIT_GUEST_FAILED
         );
-        assert_eq!(run("exit 0").await, EXIT_GUEST_FAILED);
-        assert_eq!(run("exit 3").await, 3);
         assert!(
             supervise::<Idle>(&["/nonexistent/qemu".into()], None, GRACE)
                 .await

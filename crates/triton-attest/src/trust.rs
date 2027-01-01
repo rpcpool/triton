@@ -79,10 +79,16 @@ pub struct Release {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signed {
+    /// The default series label when clients do not select one locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_series: Option<String>,
     /// Unix seconds. Clients refuse the document after it. A VM has no trusted clock.
     pub not_after: u64,
     /// The approved releases by tag.
     pub releases: BTreeMap<String, Release>,
+    /// Monotonic sequence number for replay protection in handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     /// The genesis hash of each series, 128 hex characters, by label.
     pub series: BTreeMap<String, String>,
     pub v: u64,
@@ -95,11 +101,23 @@ impl Signed {
         series: BTreeMap<String, String>,
     ) -> Self {
         Self {
+            default_series: None,
             not_after,
             releases,
+            seq: None,
             series,
             v: VERSION,
         }
+    }
+
+    pub fn with_default_series(mut self, series: String) -> Self {
+        self.default_series = Some(series);
+        self
+    }
+
+    pub fn with_seq(mut self, seq: u64) -> Self {
+        self.seq = Some(seq);
+        self
     }
 
     fn validate(&self) -> Result<()> {
@@ -120,6 +138,19 @@ impl Signed {
         for (label, genesis) in &self.series {
             crate::series::check_label(label)?;
             crate::genesis::parse_pin(genesis)?;
+        }
+        if let Some(ref default) = self.default_series {
+            crate::series::check_label(default)?;
+            if !self.series.contains_key(default) {
+                return bad(format!(
+                    "default_series {default:?} is not listed in series"
+                ));
+            }
+        }
+        if let Some(seq) = self.seq
+            && seq < 1
+        {
+            return bad("sequence number must be at least 1");
         }
         Ok(())
     }
@@ -191,8 +222,22 @@ pub fn check_move(
     signature: &[u8],
     key: &VerifyingKey,
 ) -> Result<()> {
+    check_move_seq(from, to, json, signature, key, None).map(|_| ())
+}
+
+/// Like [`check_move`], and when `min_seq` is set requires the signed trust document to carry a
+/// `seq` at least `min_seq`. Returns the verified document's `seq` on a cross-build move, or
+/// `None` when `from == to`.
+pub fn check_move_seq(
+    from: &Release,
+    to: &Release,
+    json: &[u8],
+    signature: &[u8],
+    key: &VerifyingKey,
+    min_seq: Option<u64>,
+) -> Result<Option<u64>> {
     if from == to {
-        return Ok(());
+        return Ok(None);
     }
     if json.is_empty() {
         return bad("a handoff to another build needs the signed trust document");
@@ -201,7 +246,15 @@ pub fn check_move(
     if signed.tag_of(to)?.precedence(&signed.tag_of(from)?) != Ordering::Greater {
         return bad("the receiver's release is not newer than the sender's");
     }
-    Ok(())
+    if let Some(min) = min_seq
+        && !signed.seq.is_some_and(|s| s >= min)
+    {
+        return bad(format!(
+            "trust document sequence {:?} is below the required minimum {min}",
+            signed.seq
+        ));
+    }
+    Ok(signed.seq)
 }
 
 #[cfg(test)]
@@ -353,5 +406,91 @@ mod tests {
         ] {
             assert!(ApprovalKey::parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn default_series_and_seq_are_canonical_and_validated() {
+        let doc = signed().with_default_series("a".into()).with_seq(42);
+        let json = doc.canonical_json().unwrap();
+        let text = String::from_utf8(json.clone()).unwrap();
+        assert!(
+            text.starts_with(r#"{"default_series":"a","not_after":"#),
+            "{text}"
+        );
+        assert!(text.contains(r#","seq":42,"series":{"#), "{text}");
+        assert_eq!(verify(&json, &sign(&json)).unwrap(), doc);
+
+        // default_series must be a valid label and present in series.
+        assert!(
+            signed()
+                .with_default_series("b".into())
+                .canonical_json()
+                .is_err()
+        );
+        assert!(
+            signed()
+                .with_default_series("A".into())
+                .canonical_json()
+                .is_err()
+        );
+
+        // seq must be at least 1.
+        assert!(signed().with_seq(0).canonical_json().is_err());
+        assert!(signed().with_seq(1).canonical_json().is_ok());
+    }
+
+    #[test]
+    fn check_move_seq_enforces_monotonic_sequence_numbers() {
+        let (old, new) = (release(0x11), release(0x22));
+        let no_seq = signed().canonical_json().unwrap();
+        let no_seq_sig = sign(&no_seq);
+        let seq5 = signed().with_seq(5).canonical_json().unwrap();
+        let seq5_sig = sign(&seq5);
+
+        // Same-build move returns Ok(None) regardless of min_seq.
+        assert_eq!(
+            check_move_seq(&old, &old, &[], &[], key().verifying_key(), Some(10)).unwrap(),
+            None
+        );
+        // Without min_seq, documents with or without seq are accepted and return their seq.
+        assert_eq!(
+            check_move_seq(
+                &old,
+                &new,
+                &no_seq,
+                &no_seq_sig,
+                key().verifying_key(),
+                None
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            check_move_seq(&old, &new, &seq5, &seq5_sig, key().verifying_key(), None).unwrap(),
+            Some(5)
+        );
+        // With min_seq, missing or lower seq is rejected; equal or higher succeeds.
+        assert!(
+            check_move_seq(
+                &old,
+                &new,
+                &no_seq,
+                &no_seq_sig,
+                key().verifying_key(),
+                Some(1)
+            )
+            .is_err()
+        );
+        assert!(
+            check_move_seq(&old, &new, &seq5, &seq5_sig, key().verifying_key(), Some(6)).is_err()
+        );
+        assert_eq!(
+            check_move_seq(&old, &new, &seq5, &seq5_sig, key().verifying_key(), Some(5)).unwrap(),
+            Some(5)
+        );
+        assert_eq!(
+            check_move_seq(&old, &new, &seq5, &seq5_sig, key().verifying_key(), Some(4)).unwrap(),
+            Some(5)
+        );
     }
 }

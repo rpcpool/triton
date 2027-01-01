@@ -7,10 +7,8 @@ use p384::elliptic_curve::sec1::ToSec1Point as _;
 use p384::pkcs8::EncodePublicKey as _;
 use sha2::{Digest as _, Sha256};
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Expectations, verify_evidence, verify_leaf};
-use triton_kbs_ipc::{
-    Channel, DecodeError, MAX_FRAME, PUBLIC_KEY_LEN, Refusal, Request, Response, VERSION, kind,
-};
+use triton_attest::{verify_evidence, verify_leaf};
+use triton_kbs_ipc::{DecodeError, MAX_FRAME, PUBLIC_KEY_LEN, Refusal, Request, Response, VERSION};
 use x509_cert::der::{DecodePem as _, Encode as _};
 
 use super::*;
@@ -51,7 +49,7 @@ fn sec1(key: &p384::SecretKey) -> [u8; PUBLIC_KEY_LEN] {
 
 /// One request through the session, decoded. The channel must stay open.
 fn ask(session: &mut Session, request: &Request, now: Instant) -> Response {
-    let step = session.handle(&request.encode(9), now);
+    let step = session.handle(&request.encode(9).unwrap(), now);
     assert_eq!(step.close, None);
     let (id, response) = Response::decode(&step.answer).unwrap();
     assert_eq!(id, 9);
@@ -65,25 +63,6 @@ fn issue(session: &mut Session, key: &p384::SecretKey) -> Response {
     ask(session, &request, Instant::now())
 }
 
-fn allowlist() -> Allowlist {
-    let fields = ReportFields::default();
-    let json = format!(
-        r#"{{"version":1,"releases":[{{"release":"{RELEASE}","measurement":"{}","policy":"0x30000"}}]}}"#,
-        hex::encode(fields.measurement)
-    );
-    Allowlist::from_json(json.as_bytes()).unwrap()
-}
-
-fn expect<'a>(allow: &'a Allowlist) -> Expectations<'a> {
-    Expectations {
-        min_tcb: testing::TCB,
-        allowlist: allow,
-        report_data: [0; 64],
-        host_data: [0; 32],
-        vmpl: 0,
-    }
-}
-
 #[test]
 fn the_leaf_and_its_report_bind_the_key_that_the_front_sent() {
     let mut session = Session::new(context());
@@ -91,10 +70,11 @@ fn the_leaf_and_its_report_bind_the_key_that_the_front_sent() {
     let Response::Leaf { leaf, ca, binding } = issue(&mut session, &key) else {
         panic!("no leaf");
     };
-    let allow = allowlist();
+    let allow = testing::allowlist(RELEASE, &ReportFields::default());
     // The verifier that the CLI uses accepts the leaf: the report binds the binding doc, and
     // the binding doc names the leaf's key.
-    let (verified, doc) = verify_leaf(&leaf, &expect(&allow), &testing::roots()).unwrap();
+    let (verified, doc) =
+        verify_leaf(&leaf, &testing::expectations(&allow), &testing::roots()).unwrap();
     assert_eq!(verified.release, RELEASE);
     assert_eq!(doc.canonical_json().unwrap(), binding);
     let spki = key.public_key().to_public_key_der().unwrap();
@@ -132,7 +112,7 @@ fn the_leaf_and_its_report_bind_the_key_that_the_front_sent() {
         &binding,
         &nonce,
         &leaf,
-        &expect(&allow),
+        &testing::expectations(&allow),
         &roots,
     )
     .unwrap();
@@ -144,7 +124,7 @@ fn the_leaf_and_its_report_bind_the_key_that_the_front_sent() {
             &binding,
             &other,
             &leaf,
-            &expect(&allow),
+            &testing::expectations(&allow),
             &roots
         )
         .is_err()
@@ -186,14 +166,14 @@ fn a_channel_gets_one_leaf_and_evidence_only_for_it() {
         .unwrap()
         .to_der()
         .unwrap();
-    let allow = allowlist();
+    let allow = testing::allowlist(RELEASE, &ReportFields::default());
     let err = verify_evidence(
         &report,
         &vcek,
         &binding_b,
         &nonce,
         &leaf_a,
-        &expect(&allow),
+        &testing::expectations(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -276,20 +256,16 @@ fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_chan
         );
     }
     // A handoff frame outside its format closes the channel like any other.
-    for body in [1usize, 32, 4096] {
-        let mut frame = vec![VERSION, kind::FREEZE, 7, 0, 0, 0];
-        frame.resize(6 + body, 0x41);
+    for extra in [1usize, 32, 4096] {
+        let mut frame = Request::Freeze.encode(7).unwrap();
+        frame.extend(std::iter::repeat_n(0x41, extra));
         let step = Session::new(context()).handle(&frame, Instant::now());
         assert_eq!(step.close, Some(DecodeError::Trailing));
     }
-    let step = Session::new(context())
-        .handle(&[VERSION, kind::GRANT, 7, 0, 0, 0, 1, 2, 3], Instant::now());
-    assert!(step.close.is_some());
-    let evidence = Request::Evidence { nonce: [0; 32] }.encode(3);
+    let evidence = Request::Evidence { nonce: [0; 32] }.encode(3).unwrap();
     let mut long = evidence.clone();
     long.push(0);
-    let mut answer_kind = evidence.clone();
-    answer_kind[1] = kind::LEAF;
+    let answer_frame = Response::Done.encode(3).unwrap();
     let mut version = evidence.clone();
     version[0] = VERSION + 1;
     for (frame, why) in [
@@ -297,9 +273,9 @@ fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_chan
         (vec![VERSION], DecodeError::Truncated),
         (evidence[..20].to_vec(), DecodeError::Truncated),
         (long, DecodeError::Trailing),
-        (answer_kind, DecodeError::UnknownKind(kind::LEAF)),
+        (answer_frame, DecodeError::Malformed),
         (version, DecodeError::Version(VERSION + 1)),
-        (vec![VERSION, 0, 3, 0, 0, 0], DecodeError::UnknownKind(0)),
+        (vec![VERSION, 0, 3, 0, 0, 0, 0x7f], DecodeError::Malformed),
         (vec![VERSION; MAX_FRAME + 1], DecodeError::Oversized),
     ] {
         let step = session.handle(&frame, Instant::now());
@@ -398,23 +374,10 @@ fn a_firmware_failure_is_a_refusal_and_no_leaf() {
     );
 }
 
-fn pair() -> (Channel, Channel) {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
-    let mut fds = [0; 2];
-    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
-    // SAFETY: socketpair writes two descriptors into the live array.
-    assert_eq!(
-        unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: both descriptors are new and owned here.
-    let [a, b] = fds.map(|fd| Channel::new(unsafe { OwnedFd::from_raw_fd(fd) }));
-    (a, b)
-}
-
+#[cfg(target_os = "linux")]
 #[test]
 fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
-    let (ours, theirs) = pair();
+    let (ours, theirs) = triton_kbs_ipc::Channel::pair().unwrap();
     let context = context();
     let server = std::thread::spawn(move || serve(&ours, context));
     let call = |frame: &[u8]| {
@@ -422,11 +385,11 @@ fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
         Response::decode(&theirs.recv().unwrap().unwrap()).unwrap()
     };
     assert!(matches!(
-        call(&Request::Documents.encode(1)),
+        call(&Request::Documents.encode(1).unwrap()),
         (1, Response::Documents { .. })
     ));
     assert_eq!(
-        call(&Request::Freeze.encode(2)),
+        call(&Request::Freeze.encode(2).unwrap()),
         (2, Response::Refused(Refusal::Unsupported))
     );
     assert_eq!(
@@ -436,12 +399,13 @@ fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
     // The key holder closed its end: no further answer, and its thread is done.
     assert!(theirs.recv().unwrap().is_none());
     server.join().unwrap();
-    assert!(theirs.send(&Request::Documents.encode(4)).is_err());
+    assert!(theirs.send(&Request::Documents.encode(4).unwrap()).is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_served_channel_ends_when_the_front_goes_away() {
-    let (ours, theirs) = pair();
+    let (ours, theirs) = triton_kbs_ipc::Channel::pair().unwrap();
     let server = std::thread::spawn(move || serve(&ours, context()));
     drop(theirs);
     server.join().unwrap();

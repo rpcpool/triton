@@ -663,3 +663,15 @@ fn canonical_json_sorts_keys() {
     );
     assert_eq!(out, br#"{"a":[{"c":"x\"y","d":2}],"b":1,"e":null}"#);
 }
+
+#[test]
+fn refuses_symlink_blobs() {
+    let (dir, md) = source(OCI_MANIFEST, OCI_CONFIG, &[(OCI_TAR, b"layer")], |_| {});
+    let src = dir.path().join("src");
+    let layer_path = blob_path(&src, &Digest::of(b"layer"));
+    let outside = dir.path().join("outside");
+    fs::write(&outside, b"layer").unwrap();
+    fs::remove_file(&layer_path).unwrap();
+    std::os::unix::fs::symlink(&outside, &layer_path).unwrap();
+    assert!(matches!(run(&dir, &md), Err(EncryptError::Io { .. })));
+}

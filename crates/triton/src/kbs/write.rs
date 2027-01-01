@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::{Method, StatusCode};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use triton_attest::genesis::check_issued_by;
 use triton_attest::series::host_name;
 use x509_cert::Certificate;
 use x509_cert::der::{DecodePem as _, Encode as _};
+use zeroize::Zeroizing;
 
 use super::http;
 use super::verify::{Checked, check_url};
@@ -272,8 +273,9 @@ impl Writer {
         owner: &str,
         kind: Kind,
         name: &str,
-        value: Vec<u8>,
+        value: impl Into<Zeroizing<Vec<u8>>>,
     ) -> anyhow::Result<()> {
+        let value = value.into();
         ensure!(
             value.len() <= MAX_VALUE,
             "the value is {} bytes; the KBS stores at most {MAX_VALUE} bytes",
@@ -340,9 +342,10 @@ impl Writer {
         &self,
         owner: &str,
         name: &str,
-        value: Vec<u8>,
+        value: impl Into<Zeroizing<Vec<u8>>>,
         proof: &str,
     ) -> anyhow::Result<()> {
+        let value = value.into();
         let path = resource_path(owner, Some((OWN_TYPE, name)))?;
         ensure!(
             (1..=MAX_VALUE).contains(&value.len()),
@@ -377,7 +380,7 @@ impl Writer {
         method: Method,
         path: &str,
         ticket: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Zeroizing<Vec<u8>>>,
     ) -> anyhow::Result<reqwest::Response> {
         check_ticket(ticket, &self.audience)?;
         self.send_authorized(method, path, &format!("Bearer {ticket}"), body)
@@ -390,7 +393,7 @@ impl Writer {
         path: &str,
         ticket: &str,
         signature: &str,
-        value: Vec<u8>,
+        value: Zeroizing<Vec<u8>>,
     ) -> anyhow::Result<reqwest::Response> {
         check_ticket(ticket, &self.audience)?;
         let request = self
@@ -404,7 +407,7 @@ impl Writer {
         method: Method,
         path: &str,
         authorization: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Zeroizing<Vec<u8>>>,
     ) -> anyhow::Result<reqwest::Response> {
         let request = self.request(method.clone(), path, authorization, body)?;
         self.finish(method, path, request).await
@@ -415,7 +418,7 @@ impl Writer {
         method: Method,
         path: &str,
         authorization: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Zeroizing<Vec<u8>>>,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
         let mut auth = reqwest::header::HeaderValue::from_str(authorization)
             .context("the write ticket is not a valid header value")?;
@@ -429,7 +432,9 @@ impl Writer {
                 true => "application/octet-stream",
                 false => "application/json",
             };
-            req = req.header(reqwest::header::CONTENT_TYPE, content).body(b);
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, content)
+                .body(b.as_slice().to_vec());
         }
         Ok(req)
     }
@@ -583,11 +588,11 @@ fn ca_pub(pem: &str) -> anyhow::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(spki))
 }
 
-/// The TLS settings of the writer connection: the provider of the verification connection.
+/// The TLS settings of the writer connection: TLS 1.3 only, with the verification provider.
 fn tls(verifier: GenesisLeaf) -> anyhow::Result<rustls::ClientConfig> {
     Ok(
         rustls::ClientConfig::builder_with_provider(super::verify::provider())
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth(),
@@ -646,11 +651,13 @@ impl ServerCertVerifier for GenesisLeaf {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.algorithms)
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOfferedOrEnabled,
+        ))
     }
 
     fn verify_tls13_signature(
@@ -870,10 +877,7 @@ pub(crate) mod double {
             .layer(DefaultBodyLimit::max(2 * MAX_VALUE))
             .with_state(double.clone())
             .merge(book::routes(double.faults.book, double.store));
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        format!("http://{addr}")
+        crate::test_support::serve(app).await
     }
 
     pub(crate) async fn writer() -> (super::Writer, Store) {
@@ -901,7 +905,7 @@ mod tests {
     use triton_attest::GenesisDoc;
     use x509_cert::der::{Decode as _, EncodePem as _, pem::LineEnding};
 
-    const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    const A: &str = crate::test_support::TEST_OWNER;
     const B: &str = "0b7d3c2a-1e4f-4a8b-9c6d-5e2f1a0b3c4d";
     const AUD: &str = double::AUDIENCE;
 
@@ -955,23 +959,39 @@ mod tests {
         w.put(&t, A, Kind::Secret, "db", b"v2".to_vec())
             .await
             .unwrap();
+        w.put(&t, A, Kind::Secret, "empty", vec![]).await.unwrap();
+        let big = vec![0xAB; 256 * 1024];
+        w.put(&t, A, Kind::Secret, "big", big.clone())
+            .await
+            .unwrap();
         w.put(&t, A, Kind::ImageKey, "wrap", vec![0; 32])
             .await
             .unwrap();
-        assert_eq!(
-            store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
-            b"v2"
-        );
+        {
+            let s = store.lock().unwrap();
+            assert_eq!(s[&(A.into(), "secret".into(), "db".into())], b"v2");
+            assert!(s[&(A.into(), "secret".into(), "empty".into())].is_empty());
+            assert_eq!(s[&(A.into(), "secret".into(), "big".into())], big);
+            assert_eq!(s[&(A.into(), "image-key".into(), "wrap".into())], [0; 32]);
+        }
         let l = w.list(&t, A).await.unwrap();
         let resource = |kind: &str, tag: &str| Resource {
             kind: kind.into(),
             tag: tag.into(),
         };
-        assert_eq!(l, [resource("image-key", "wrap"), resource("secret", "db")]);
+        assert_eq!(
+            l,
+            [
+                resource("image-key", "wrap"),
+                resource("secret", "big"),
+                resource("secret", "db"),
+                resource("secret", "empty"),
+            ]
+        );
         // A delete succeeds whether or not the name exists.
         w.delete(&t, A, Kind::Secret, "db").await.unwrap();
         w.delete(&t, A, Kind::Secret, "db").await.unwrap();
-        assert_eq!(w.list(&t, A).await.unwrap().len(), 1);
+        assert_eq!(w.list(&t, A).await.unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -1007,9 +1027,7 @@ mod tests {
                 "next": format!("a/{tag:05}"),
             }))
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = crate::test_support::serve(app).await;
         let w = Writer::with_client(&base, reqwest::Client::new());
         let e = w.list(&double::ticket(A), A).await.unwrap_err();
         assert!(e.to_string().contains("more than 1024 pages"), "{e}");
@@ -1032,9 +1050,7 @@ mod tests {
             };
             async move { axum::Json(page) }
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = crate::test_support::serve(app).await;
         let writer = Writer::with_client(&base, reqwest::Client::new());
         let ticket = double::ticket(A);
         let resources = writer.list(&ticket, A).await.unwrap();
@@ -1049,9 +1065,7 @@ mod tests {
         let app = axum::Router::new().fallback(|| async {
             axum::Json(json!({"resources": [{"type": "a", "tag": "db"}], "next": "a/db"}))
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = crate::test_support::serve(app).await;
         let writer = Writer::with_client(&base, reqwest::Client::new());
         let error = tokio::time::timeout(Duration::from_secs(5), writer.list(&ticket, A))
             .await
@@ -1111,14 +1125,7 @@ mod tests {
     #[tokio::test]
     async fn a_change_without_an_answer_has_an_unknown_outcome() {
         // This KBS takes the request and never answers.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let silent = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((socket, _)) = l.accept().await {
-                open.push(socket);
-            }
-        });
+        let silent = crate::test_support::silent_listener().await;
         let quick = || {
             let timeout = Duration::from_millis(300);
             reqwest::Client::builder().timeout(timeout).build().unwrap()
@@ -1162,52 +1169,59 @@ mod tests {
         assert!(e.to_string().contains("needs one for kbs-a"), "{e}");
     }
 
-    /// A writer that answers every request with `status`.
-    async fn answering(status: u16) -> Writer {
-        let status = axum::http::StatusCode::from_u16(status).unwrap();
-        let app = axum::Router::new().fallback(move || async move { status });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        Writer::with_client(&format!("http://{addr}"), reqwest::Client::new())
-    }
-
     #[tokio::test]
     async fn writer_statuses_follow_the_contract() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        let code = Arc::new(AtomicU16::new(200));
+        let c = code.clone();
+        let app = axum::Router::new().fallback(move || {
+            let status = axum::http::StatusCode::from_u16(c.load(Ordering::SeqCst)).unwrap();
+            async move { status }
+        });
+        let w = Writer::with_client(
+            &crate::test_support::serve(app).await,
+            reqwest::Client::new(),
+        );
         let t = double::ticket(A);
-        async fn put(w: &Writer) -> anyhow::Result<()> {
-            let t = double::ticket(A);
-            w.put(&t, A, Kind::Secret, "db", b"v".to_vec()).await
+        async fn put(w: &Writer, t: &str) -> anyhow::Result<()> {
+            w.put(t, A, Kind::Secret, "db", b"v".to_vec()).await
         }
-        let w = answering(404).await;
-        let e = put(&w).await.unwrap_err().to_string();
-        assert!(e.contains("lacks the resource write endpoint"), "{e}");
-        let e = put(&answering(409).await).await.unwrap_err();
-        assert!(e.to_string().contains("1000 secrets and image keys"), "{e}");
-        assert!(!e.is::<Unconfirmed>() && !e.is::<Busy>(), "{e:#}");
-        // A 502 leaves the outcome open for a change, and is a plain error for a list.
-        let w = answering(502).await;
-        let e = put(&w).await.unwrap_err();
-        assert!(e.is::<Unconfirmed>(), "{e:#}");
-        assert!(e.to_string().contains("may or may not be stored"), "{e}");
-        let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
-        assert!(e.is::<Unconfirmed>(), "{e:#}");
-        assert!(e.to_string().contains("did not confirm the delete"), "{e}");
-        let e = w.list(&t, A).await.unwrap_err();
-        assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
-        // The front proxy's 504 and 408 leave the outcome open in the same way.
-        for proxy in [504, 408] {
-            let w = answering(proxy).await;
-            let e = put(&w).await.unwrap_err();
-            assert!(e.is::<Unconfirmed>(), "{proxy}: {e:#}");
+
+        // Plain non-retryable PUT statuses.
+        for (status, want) in [
+            (404, "lacks the resource write endpoint"),
+            (409, "1000 secrets and image keys"),
+            (
+                413,
+                "the KBS refused secret db with HTTP 413 (Payload Too Large). The maximum value size is 256 KiB",
+            ),
+            (400, "unexpected status"),
+            (500, "unexpected status"),
+        ] {
+            code.store(status, Ordering::SeqCst);
+            let e = put(&w, &t).await.unwrap_err();
+            assert!(e.to_string().contains(want), "{status}: {e}");
+            assert!(!e.is::<Unconfirmed>() && !e.is::<Busy>(), "{status}: {e:#}");
+        }
+        // 502/504/408 leave the outcome open for a change, and are plain errors for a list.
+        for status in [502, 504, 408] {
+            code.store(status, Ordering::SeqCst);
+            let e = put(&w, &t).await.unwrap_err();
+            assert!(e.is::<Unconfirmed>(), "{status}: {e:#}");
+            if status == 502 {
+                assert!(e.to_string().contains("may or may not be stored"), "{e}");
+            }
             let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
-            assert!(e.is::<Unconfirmed>(), "{proxy}: {e:#}");
+            assert!(e.is::<Unconfirmed>(), "{status}: {e:#}");
+            if status == 502 {
+                assert!(e.to_string().contains("did not confirm the delete"), "{e}");
+            }
             let e = w.list(&t, A).await.unwrap_err();
             assert!(!e.is::<Unconfirmed>() && e.to_string().contains("could not list"));
         }
         // A 503 means nothing happened, for a PUT and for a DELETE.
-        let w = answering(503).await;
-        let e = put(&w).await.unwrap_err();
+        code.store(503, Ordering::SeqCst);
+        let e = put(&w, &t).await.unwrap_err();
         assert!(e.is::<Busy>() && !e.is::<Unconfirmed>(), "{e:#}");
         assert!(e.to_string().contains("busy and stored nothing"), "{e}");
         let e = w.delete(&t, A, Kind::Secret, "db").await.unwrap_err();
@@ -1218,20 +1232,12 @@ mod tests {
             !e.is::<Busy>() && e.to_string().contains("unexpected status"),
             "{e:#}"
         );
-        for other in [400, 500] {
-            let e = put(&answering(other).await).await.unwrap_err().to_string();
-            assert!(e.contains("unexpected status"), "{other}: {e}");
-        }
         // The double stores a value behind a 502 when told to, and a retry then gets 204.
         let (w, store, faults) = double::faulty_writer().await;
-        faults
-            .bad_gateway
-            .store(1, std::sync::atomic::Ordering::Release);
-        faults
-            .lands
-            .store(true, std::sync::atomic::Ordering::Release);
-        assert!(put(&w).await.unwrap_err().is::<Unconfirmed>());
-        put(&w).await.unwrap();
+        faults.bad_gateway.store(1, Ordering::Release);
+        faults.lands.store(true, Ordering::Release);
+        assert!(put(&w, &t).await.unwrap_err().is::<Unconfirmed>());
+        put(&w, &t).await.unwrap();
         assert_eq!(store.lock().unwrap().len(), 1);
         assert_eq!(faults.puts.lock().unwrap().len(), 2);
     }
@@ -1252,54 +1258,6 @@ mod tests {
             let e = w.list(&t, other).await.unwrap_err();
             assert!(e.to_string().contains("lowercase UUID"), "{e}");
         }
-    }
-
-    #[tokio::test]
-    async fn the_writer_stores_an_empty_value_and_an_image_key() {
-        let (w, store) = double::writer().await;
-        let t = double::ticket(A);
-        w.put(&t, A, Kind::Secret, "empty", vec![]).await.unwrap();
-        w.put(&t, A, Kind::ImageKey, "img", b"k".to_vec())
-            .await
-            .unwrap();
-        let store = store.lock().unwrap();
-        let key = |kind: &str, tag: &str| (A.to_owned(), kind.to_owned(), tag.to_owned());
-        assert!(store[&key("secret", "empty")].is_empty());
-        assert_eq!(store[&key("image-key", "img")], b"k");
-    }
-
-    #[tokio::test]
-    async fn put_sends_a_256_kib_value() {
-        let (writer, store) = double::writer().await;
-        let value = vec![0xAB; 256 * 1024];
-        writer
-            .put(&double::ticket(A), A, Kind::Secret, "db", value.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            store.lock().unwrap()[&(A.into(), "secret".into(), "db".into())],
-            value
-        );
-    }
-
-    #[tokio::test]
-    async fn put_reports_the_kbs_http_413() {
-        let app = axum::Router::new().route(
-            "/triton/v1/resource/{owner}/secret/db",
-            axum::routing::put(|| async { StatusCode::PAYLOAD_TOO_LARGE }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let writer = Writer::with_client(&base, reqwest::Client::new());
-        let error = writer
-            .put(&double::ticket(A), A, Kind::Secret, "db", vec![1])
-            .await
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "the KBS refused secret db with HTTP 413 (Payload Too Large). The maximum value size is 256 KiB"
-        );
     }
 
     #[test]

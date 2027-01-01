@@ -249,12 +249,29 @@ pub fn datagram() -> Vec<Call> {
         .collect()
 }
 
-/// The filter of every service. It refuses [`dangerous`] and [`datagram`] with `EPERM`. It
-/// answers `clone3` with `ENOSYS`, so the C library falls back to `clone`, whose flags a filter
-/// can read.
+/// The filter of every service. It refuses [`dangerous`], [`datagram`], process creation
+/// (`fork`, `vfork`, non-thread `clone`), session/process-group changes (`setsid`, `setpgid`),
+/// `memfd_create` and `execveat` with `EPERM`. It answers `clone3` with `ENOSYS`, so the C
+/// library falls back to `clone`, whose flags a filter can read.
 pub fn services() -> Result<Filter> {
     let mut calls = dangerous();
     calls.extend(datagram());
+    #[cfg(target_arch = "x86_64")]
+    calls.extend([libc::SYS_fork, libc::SYS_vfork].map(call));
+    calls.extend(
+        [
+            libc::SYS_setsid,
+            libc::SYS_setpgid,
+            libc::SYS_memfd_create,
+            libc::SYS_execveat,
+        ]
+        .map(call),
+    );
+    // Allow `clone` only for thread creation (matching `runtime()`): every thread must share
+    // address space, thread group and signal handlers, so no service can fork a child process.
+    for flag in [libc::CLONE_VM, libc::CLONE_THREAD, libc::CLONE_SIGHAND] {
+        calls.push(call(libc::SYS_clone).masked(0, flag as u64, 0));
+    }
     Ok(Filter::deny(&calls, libc::EPERM)?.and(Filter::deny(&[clone3()], libc::ENOSYS)?))
 }
 

@@ -18,7 +18,14 @@ use landlock::{
 use crate::{Error, Result};
 
 /// The lowest Landlock ABI that a fence accepts.
-pub const REQUIRED_ABI: i32 = 4;
+/// Release VM images run Linux 6.18 and require ABI 6 (device ioctl, signal, and abstract Unix
+/// socket scoping). Dev and host test builds accept ABI 4 (Linux 6.7+, e.g. Ubuntu 24.04 Linux
+/// 6.8) and apply ABI 5/6 restrictions best-effort when supported by the running kernel.
+pub const REQUIRED_ABI: i32 = if option_env!("TRITON_KBS_RELEASE").is_some() {
+    6
+} else {
+    4
+};
 
 /// What one process may reach. Every list may be empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -78,22 +85,42 @@ impl Rules {
     /// Builds the rule set with `write_dirs` added to the write set. A process that holds a
     /// directory only as a descriptor names it this way.
     pub fn build_with(&self, write_dirs: &[BorrowedFd<'_>]) -> Result<Fence> {
+        self.build_with_abi(write_dirs, REQUIRED_ABI)
+    }
+
+    /// Builds the rule set requiring at least `required_abi` from the kernel.
+    pub fn build_with_abi(
+        &self,
+        write_dirs: &[BorrowedFd<'_>],
+        required_abi: i32,
+    ) -> Result<Fence> {
         let abi = abi().map_err(|e| Error::Landlock(format!("no Landlock: {e}")))?;
-        if abi < REQUIRED_ABI {
-            return Err(Error::OldAbi(abi, REQUIRED_ABI));
+        if abi < required_abi {
+            return Err(Error::OldAbi(abi, required_abi));
         }
         let err = |e: &dyn std::fmt::Display| Error::Landlock(e.to_string());
-        // Every right up to the required ABI must take. The later rights apply where they exist.
-        let ruleset = Ruleset::default()
-            .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(AccessFs::from_all(ABI::V4))
-            .and_then(|r| r.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp))
-            .map_err(|e| err(&e))?
-            .set_compatibility(CompatLevel::BestEffort)
-            .handle_access(AccessFs::from_all(ABI::V6))
-            .and_then(|r| r.scope(Scope::from_all(ABI::V6)))
-            .map_err(|e| err(&e))?
-            .set_compatibility(CompatLevel::HardRequirement);
+        // Every right up to the required ABI must take. In release builds (ABI 6) all V6
+        // filesystem and scope restrictions are hard requirements; on older dev kernels (ABI 4+)
+        // V5/V6 rights apply best-effort when supported.
+        let ruleset = if required_abi >= 6 {
+            Ruleset::default()
+                .set_compatibility(CompatLevel::HardRequirement)
+                .handle_access(AccessFs::from_all(ABI::V6))
+                .and_then(|r| r.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp))
+                .and_then(|r| r.scope(Scope::from_all(ABI::V6)))
+                .map_err(|e| err(&e))?
+        } else {
+            Ruleset::default()
+                .set_compatibility(CompatLevel::HardRequirement)
+                .handle_access(AccessFs::from_all(ABI::V4))
+                .and_then(|r| r.handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp))
+                .map_err(|e| err(&e))?
+                .set_compatibility(CompatLevel::BestEffort)
+                .handle_access(AccessFs::from_all(ABI::V6))
+                .and_then(|r| r.scope(Scope::from_all(ABI::V6)))
+                .map_err(|e| err(&e))?
+                .set_compatibility(CompatLevel::HardRequirement)
+        };
         let mut created = ruleset.create().map_err(|e| err(&e))?;
         for (paths, access) in [
             (&self.execute, AccessFs::Execute | AccessFs::ReadFile),

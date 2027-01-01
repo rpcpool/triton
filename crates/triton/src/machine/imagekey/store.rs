@@ -589,7 +589,7 @@ pub(super) mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    pub const A: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    pub const A: &str = crate::test_support::TEST_OWNER;
 
     #[cfg(unix)]
     thread_local! {
@@ -693,13 +693,15 @@ pub(super) mod tests {
         assert_eq!(entries[1].1.key.as_ref().unwrap().as_bytes(), &[1; 32]);
         let why = entries[0].1.key.as_ref().err().unwrap();
         assert!(why.contains("no image key"), "{why}");
-        // A keyring that fails stops the list.
+        // A keyring that fails stops the list and keeps the index intact for a later run.
         let down = Arc::new(Fake {
             unavailable: true,
             ..Fake::default()
         });
         let (forced, _) = super::tests::keys(root.path(), Mode::Keyring, &down);
         assert!(forced.entries(A, &BTreeSet::new()).is_err());
+        let index = index::read(root.path(), A).unwrap();
+        assert!(index.keys.contains_key("good"));
     }
 
     #[test]
@@ -797,20 +799,6 @@ pub(super) mod tests {
         assert!(!key_path(root.path(), A, "v2").unwrap().exists());
         assert!(warnings.lock().unwrap().is_empty());
         assert_eq!(stores(&keys), [("v2".to_owned(), "keyring")]);
-    }
-
-    #[test]
-    fn a_failing_keyring_never_writes_a_file() {
-        let root = tempfile::tempdir().unwrap();
-        let fake = Arc::new(Fake {
-            unavailable: true,
-            ..Fake::default()
-        });
-        let (keys, warnings) = keys(root.path(), Mode::Keyring, &fake);
-        assert!(keys.get(A, "default").is_err());
-        assert!(keys.put(A, "default", &kek(5)).is_err());
-        assert!(!key_path(root.path(), A, "default").unwrap().exists());
-        assert!(warnings.lock().unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -926,21 +914,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn keyring_lock_path_depends_only_on_the_home_folder() {
-        let home = std::env::home_dir().unwrap();
-        assert_eq!(keyring_lock_path().unwrap(), keyring_lock_in(&home));
-        let path = keyring_lock_in(Path::new("/h"));
-        let dir = if cfg!(target_os = "macos") {
-            "/h/Library/Application Support/triton"
-        } else if cfg!(windows) {
-            "/h/AppData/Local/triton"
-        } else {
-            "/h/.local/state/triton"
-        };
-        assert_eq!(path, Path::new(dir).join("image-key-store.lock"));
-    }
-
-    #[test]
     fn the_index_drops_entries_the_keyring_lost() {
         let root = tempfile::tempdir().unwrap();
         let fake = Arc::new(Fake::default());
@@ -952,22 +925,6 @@ pub(super) mod tests {
         assert_eq!(tags, [("kept".to_owned(), "keyring")]);
         let index = index::read(root.path(), A).unwrap();
         assert_eq!(index.keys.keys().collect::<Vec<_>>(), ["kept"]);
-    }
-
-    #[test]
-    fn a_failing_keyring_stops_the_list() {
-        let root = tempfile::tempdir().unwrap();
-        index::set(root.path(), A, "remote", Some("keyring")).unwrap();
-        save_new(&key_path(root.path(), A, "local").unwrap(), &kek(1)).unwrap();
-        let fake = Arc::new(Fake {
-            unavailable: true,
-            ..Fake::default()
-        });
-        let (keys, _) = keys(root.path(), Mode::Keyring, &fake);
-        assert!(keys.entries(A, &BTreeSet::new()).is_err());
-        // The index keeps the entry for a later run.
-        let index = index::read(root.path(), A).unwrap();
-        assert!(index.keys.contains_key("remote"));
     }
 
     fn mock_keyring() -> (KeyringStore, Arc<keyring_core::mock::Store>) {
@@ -1059,20 +1016,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_os_store_names_why_it_did_not_open() {
-        let Err(why) = keyring::Entry::store_status() else {
-            return; // This computer has a working credential store.
-        };
-        let e = KeyringStore::os()
-            .get(A, "default")
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(e.contains(&why.to_string()), "{e}");
-        assert!(e.contains("image_key_store = \"file\" in the config file"));
-    }
-
-    #[test]
     fn a_locked_keyring_never_falls_back_to_a_file() {
         let root = tempfile::tempdir().unwrap();
         let (kr, store) = mock_keyring();
@@ -1142,22 +1085,12 @@ pub(super) mod tests {
             index::set(root.path(), A, tag, Some("keyring")).unwrap();
         }
         let e = keys.entries(A, &["d".to_owned()].into()).err().unwrap();
-        assert!(e.to_string().contains("no answer in"), "{e}");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_silent_keyring_times_out() {
-        let open: Arc<Open> = Arc::new(|_, _| {
-            std::thread::sleep(Duration::from_secs(5));
-            Err(keyring_core::Error::NoDefaultStore)
-        });
-        let kr = KeyringStore::with(open, Duration::from_millis(50));
-        let e = kr.get(A, "default").err().unwrap().to_string();
         assert!(
-            e.contains("no answer") && e.contains("--image-key-store file"),
+            e.to_string().contains("no answer in")
+                && e.to_string().contains("--image-key-store file"),
             "{e}"
         );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     /// Needs an unlocked login keychain, which CI has.

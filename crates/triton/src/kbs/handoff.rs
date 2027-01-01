@@ -8,10 +8,12 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
-use triton_attest::handoff::offer_report_data;
+use triton_attest::handoff::{grant_report_data, offer_report_data};
 use triton_attest::trust::check_move;
 
-use self::peers::{Document, Failure, Listener, Offer, PIECE_LEN, Phase, Receives, Sends, Status};
+use self::peers::{
+    Document, Failure, Listener, Offer, PIECE_LEN, Phase, Receives, Sends, Status, check_snapshot,
+};
 use super::establish::{self, Ground, Net};
 use super::release;
 use super::trust::Trusted;
@@ -100,22 +102,34 @@ The new VM serves the identity.
 ";
 
 pub async fn run(args: Args) -> anyhow::Result<()> {
-    let sender = Listener::new(args.sender)?;
+    let dir = release::dir_or_default(args.trust.measurements.as_deref())?;
+    let ground = Ground::compiled()?;
+    // The VM that this run verifies is the one that it freezes or aborts.
+    let net = establish::Live::new(dir.clone(), Some(args.sender))?;
     if args.abort {
+        let (checked, _) = establish::run_trusted(&args.trust, &net, &ground, &mut |_| {})
+            .await
+            .context("verify the sender")?;
+        let sender = Listener::new_pinned(args.sender, &checked.url, checked.leaves)?;
         let done = sender.abort().await;
         done.map_err(|why| why.at("the sender", "let its writes go on"))?;
         println!("The sender takes writes again.");
         return Ok(());
     }
     let receiver = args.receiver.context("pass --receiver")?;
-    let dir = release::dir_or_default(args.trust.measurements.as_deref())?;
-    let ground = Ground::compiled()?;
-    // The VM that this run verifies is the one that it freezes.
-    let net = establish::Live::new(dir.clone(), Some(args.sender))?;
     let new = establish::Live::new(dir, Some(receiver))?;
     let receiver = Listener::new(receiver)?;
     let served = async || establish::run(&args.trust, &new, &ground, &mut |_| {}).await;
-    let text = drive(&args, &net, &ground, &sender, &receiver, &served, PACE).await?;
+    let text = drive(
+        &args,
+        &net,
+        &ground,
+        |checked| Listener::new_pinned(args.sender, &checked.url, checked.leaves.clone()),
+        &receiver,
+        &served,
+        PACE,
+    )
+    .await?;
     print!("{text}");
     Ok(())
 }
@@ -160,7 +174,7 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
             bail!("the receiver's offer has another form");
         };
         let ground = self.ground;
-        let vm = Policy::of(&self.trusted.signed, ground.floor)
+        let vm = Policy::of(&self.trusted.signed, ground.floor, ground.now)
             .verify(
                 &offer.report,
                 &offer.vcek,
@@ -184,6 +198,7 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
         frozen.map_err(|why| why.at("the sender", "stop its writes"))?;
         let source = self.from.status().await;
         let source = source.map_err(|why| why.at("the sender", "give its status"))?;
+        check_snapshot(&source.snapshot)?;
         ensure!(
             source.phase != Phase::Serving,
             "the sender takes writes again"
@@ -200,6 +215,13 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
         let mut next = self.position(&source).await;
         loop {
             let step = match &next {
+                Ok(at) if *at > source.pieces => {
+                    bail!(
+                        "the receiver reports {} pieces, more than the sender's {}",
+                        at,
+                        source.pieces
+                    );
+                }
                 Ok(at) if *at == source.pieces => return Ok(()),
                 Ok(at) => self.relay(&source.snapshot, *at).await,
                 Err(_) => Ok(0),
@@ -207,12 +229,20 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
             if let (Ok(at), Ok(done)) = (&next, &step)
                 && *done > 0
             {
+                let end = at
+                    .checked_add(*done)
+                    .context("handoff piece count overflow")?;
+                ensure!(
+                    end <= source.pieces,
+                    "the sender returned more pieces than the snapshot holds ({end} > {})",
+                    source.pieces
+                );
                 // A receiver that lost its pieces takes them again, and that is no progress.
-                if at + done > furthest {
-                    furthest = at + done;
+                if end > furthest {
+                    furthest = end;
                     failed = 0;
                 }
-                next = Ok(at + done);
+                next = Ok(end);
                 continue;
             }
             failed += 1;
@@ -224,6 +254,7 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
             tokio::time::sleep(self.pace.pause).await;
             // A sender that started again takes writes, and its next snapshot is another one.
             if let Ok(now) = self.from.status().await {
+                check_snapshot(&now.snapshot)?;
                 ensure!(
                     now.snapshot == source.snapshot,
                     "the sender started again and takes writes"
@@ -235,8 +266,10 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
 
     /// The first piece that the receiver needs.
     async fn position(&self, source: &Status) -> anyhow::Result<u64> {
+        check_snapshot(&source.snapshot)?;
         let status = self.to.status().await;
         let status = status.map_err(|why| why.at("the receiver", "give its status"))?;
+        check_snapshot(&status.snapshot)?;
         Ok(match status.snapshot == source.snapshot {
             true => status.pieces,
             false => 0,
@@ -254,8 +287,9 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
     }
 
     /// Gets the grant for the data that the receiver holds, and gives it to the receiver. It
-    /// must still run the build `checked`, whose signed files this run checked.
-    async fn grant(&self, checked: &Live) -> anyhow::Result<()> {
+    /// must still run the build `checked`, on the same chip with the same offer key, and the
+    /// sender's grant report must verify before calling `accept`.
+    async fn grant(&self, checked: &Live, offer_key: &[u8]) -> anyhow::Result<()> {
         let (offer, vm) = self.receiver().await?;
         ensure!(
             vm.build == checked.build,
@@ -263,9 +297,32 @@ impl<S: Sends, R: Receives> Move<'_, S, R> {
             vm.release,
             checked.release
         );
+        ensure!(
+            vm.chip_id == checked.chip_id,
+            "the receiver is on another chip now ({}, expected {}). It gets no grant",
+            vm.chip_id,
+            checked.chip_id
+        );
+        ensure!(
+            offer.key == offer_key,
+            "the receiver changed its handoff key. It gets no grant"
+        );
         let document = self.document();
         let granted = self.from.grant(&offer, &document).await;
         let granted = granted.map_err(|why| why.at("the sender", "give the grant"))?;
+        let grant_vm = Policy::of(&self.trusted.signed, self.ground.floor, self.ground.now)
+            .verify(
+                &granted.report,
+                &granted.vcek,
+                grant_report_data(&granted.sealed),
+                &self.ground.roots,
+            )
+            .context("the sender's grant")?;
+        ensure!(
+            grant_vm.build == self.sender.evidence.build
+                && grant_vm.chip_id == self.sender.evidence.chip_id,
+            "the grant report does not match the verified sender"
+        );
         match self.to.accept(&granted, &document).await {
             // The receiver may hold the identity now. Only the new VM can show it.
             Ok(()) | Err(Failure::Unknown(_)) => Ok(()),
@@ -311,11 +368,11 @@ async fn wait_for(
 }
 
 /// Runs one handoff as far as the flags allow. Returns what the operator reads.
-async fn drive(
+async fn drive<S: Sends>(
     args: &Args,
     net: &impl Net,
     ground: &Ground,
-    from: &impl Sends,
+    connect_sender: impl FnOnce(&Checked) -> anyhow::Result<S>,
     to: &impl Receives,
     served: &impl AsyncFn() -> anyhow::Result<Checked>,
     pace: Pace,
@@ -323,16 +380,18 @@ async fn drive(
     let (sender, trusted) = establish::run_trusted(&args.trust, net, ground, &mut |_| {})
         .await
         .context("verify the sender")?;
+    let from = connect_sender(&sender)?;
     let step = Move {
         sender,
         trusted,
         ground,
-        from,
+        from: &from,
         to,
         pace,
     };
     let source = from.status().await;
     let source = source.map_err(|why| why.at("the sender", "give its status"))?;
+    check_snapshot(&source.snapshot)?;
     let granted = match source.phase {
         Phase::Receiving => bail!("the VM at --sender waits for a handoff and holds no identity"),
         Phase::Granted => true,
@@ -344,7 +403,8 @@ async fn drive(
     }
     match to.status().await {
         Ok(target) if target.phase == Phase::Receiving => {
-            let (_, vm) = step.receiver().await?;
+            check_snapshot(&target.snapshot)?;
+            let (planned_offer, vm) = step.receiver().await?;
             establish::check_release(&vm, net)
                 .await
                 .context("verify the receiver")?;
@@ -359,7 +419,7 @@ async fn drive(
             }
             let moved = async {
                 step.copy().await?;
-                step.grant(&vm).await
+                step.grant(&vm, &planned_offer.key).await
             };
             moved.await.context(
                 "The writes of the sender may stay stopped. Run the same command again. If the \
@@ -435,6 +495,14 @@ mod tests {
         looped: Cell<bool>,
         /// Another empty receiver of this build takes the place of the first at the freeze.
         replaced: Cell<Option<u8>>,
+        /// The receiver rotates its offer key at the freeze without changing build.
+        key_rotated: Cell<bool>,
+        /// The receiver swaps to another chip at the freeze without changing build.
+        chip_swapped: Cell<bool>,
+        /// The sender tampers with the grant report before returning it.
+        bad_grant_report: Cell<bool>,
+        /// The receiver lies about holding more pieces than the sender's snapshot.
+        bogus_pieces: Cell<Option<u64>>,
         /// The KBS at `--receiver` has another genesis.
         stranger: Cell<bool>,
         calls: RefCell<Vec<&'static str>>,
@@ -456,6 +524,10 @@ mod tests {
                 forgets: Cell::new(false),
                 looped: Cell::new(false),
                 replaced: Cell::new(None),
+                key_rotated: Cell::new(false),
+                chip_swapped: Cell::new(false),
+                bad_grant_report: Cell::new(false),
+                bogus_pieces: Cell::new(None),
                 stranger: Cell::new(false),
                 calls: RefCell::default(),
             }
@@ -523,8 +595,17 @@ mod tests {
                 }
                 Ok(new)
             };
-            let (from, to) = (From(self), To(self));
-            drive(&args, &self.net, &ground, &from, &to, &served, pace).await
+            let to = To(self);
+            drive(
+                &args,
+                &self.net,
+                &ground,
+                |_| Ok(From(self)),
+                &to,
+                &served,
+                pace,
+            )
+            .await
         }
 
         async fn fails(&self, want: &str) {
@@ -562,6 +643,9 @@ mod tests {
                     self.0.build.set(build);
                     self.0.key.set(2);
                 }
+                if self.0.key_rotated.take() {
+                    self.0.key.set(9);
+                }
                 Ok(())
             })
         }
@@ -587,10 +671,21 @@ mod tests {
                     return Err(Failure::Refused(403));
                 }
                 self.0.phase.set(Phase::Granted);
+                let sealed = vec![offer.key[1]];
+                let mut report_data = grant_report_data(&sealed);
+                if self.0.bad_grant_report.get() {
+                    report_data[0] ^= 1;
+                }
+                let report = testing::signed_report(&testing::ReportFields {
+                    report_data,
+                    measurement: [0x11; 48],
+                    policy: 0x30000,
+                    ..Default::default()
+                });
                 Ok(Granted {
-                    sealed: vec![offer.key[1]],
-                    report: Vec::new(),
-                    vcek: Vec::new(),
+                    sealed,
+                    report,
+                    vcek: testing::VCEK_DER.to_vec(),
                 })
             })
         }
@@ -605,8 +700,16 @@ mod tests {
                     true => Phase::Serving,
                     false => Phase::Receiving,
                 },
-                snapshot: held.0.clone(),
-                pieces: held.1.len().div_ceil(PIECE_LEN) as u64,
+                snapshot: if self.0.bogus_pieces.get().is_some() {
+                    self.0.snapshot()
+                } else {
+                    held.0.clone()
+                },
+                pieces: self
+                    .0
+                    .bogus_pieces
+                    .get()
+                    .unwrap_or_else(|| held.1.len().div_ceil(PIECE_LEN) as u64),
                 bytes: self.0.free.get(),
             })
         }
@@ -633,17 +736,30 @@ mod tests {
             self.0.step("offer", || {
                 let data = Pair::digest(&self.0.held.borrow().1);
                 let key = [self.0.key.get(); 97];
-                let report = testing::signed_report(&testing::ReportFields {
+                let fields = testing::ReportFields {
                     report_data: offer_report_data(data[..].try_into().unwrap(), &key),
                     measurement: [self.0.build.get(); 48],
                     policy: 0x30000,
                     ..Default::default()
-                });
+                };
+                let (report, vcek) =
+                    if self.0.chip_swapped.get() && self.0.phase.get() != Phase::Serving {
+                        (
+                            testing::turin::signed_report(&testing::ReportFields {
+                                reported_tcb: testing::turin::TCB,
+                                committed_tcb: testing::turin::TCB,
+                                ..fields
+                            }),
+                            testing::turin::VCEK_DER.to_vec(),
+                        )
+                    } else {
+                        (testing::signed_report(&fields), testing::VCEK_DER.to_vec())
+                    };
                 Ok(Offer {
                     data,
                     key: key.to_vec(),
                     report,
-                    vcek: testing::VCEK_DER.to_vec(),
+                    vcek,
                 })
             })
         }
@@ -795,5 +911,88 @@ mod tests {
         pair.accepted.set(true);
         pair.fails("needs a blank disk").await;
         assert_eq!(pair.phase.get(), Phase::Serving);
+    }
+
+    #[tokio::test]
+    async fn receiver_key_rotation_bad_grant_report_and_bogus_pieces_are_rejected() {
+        // Rotating the receiver's offer key between plan and grant is refused before grant().
+        let pair = Pair::new();
+        pair.key_rotated.set(true);
+        pair.fails("changed its handoff key").await;
+        assert!(!pair.calls.borrow().contains(&"grant"));
+
+        // Swapping to another chip between plan and grant is refused before grant().
+        let pair = Pair::new();
+        pair.chip_swapped.set(true);
+        let at = "127.0.0.1:1".parse().unwrap();
+        let args = Args {
+            trust: series_a(),
+            sender: at,
+            receiver: Some(at),
+            grant: true,
+            abort: false,
+        };
+        let pace = Pace {
+            pause: Duration::from_millis(1),
+            new_vm: Duration::from_millis(30),
+        };
+        let mut g = ground(pair.dir.path());
+        g.roots = testing::roots().and(testing::turin::roots());
+        g.floor = |product, _| match product {
+            triton_attest::Product::Turin => testing::turin::TCB,
+            _ => testing::TCB,
+        };
+        let served = async || -> anyhow::Result<Checked> { unreachable!() };
+        let err = drive(
+            &args,
+            &pair.net,
+            &g,
+            |_| Ok(From(&pair)),
+            &To(&pair),
+            &served,
+            pace,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("on another chip now"),
+            "{err:#}"
+        );
+        assert!(!pair.calls.borrow().contains(&"grant"));
+
+        // A grant whose report does not bind the sealed payload is refused before accept().
+        let pair = Pair::new();
+        pair.bad_grant_report.set(true);
+        pair.fails("the sender's grant").await;
+        assert!(!pair.calls.borrow().contains(&"accept"));
+
+        // A receiver claiming more pieces than the sender holds fails immediately.
+        let pair = Pair::new();
+        pair.bogus_pieces.set(Some(u64::MAX));
+        pair.fails("more than the sender's").await;
+    }
+
+    #[test]
+    fn snapshot_validation_and_pinned_leaves_reject_bad_inputs() {
+        use super::peers::PinnedLeaves;
+        use crate::kbs::verify::tests::LEAF;
+
+        check_snapshot(&"01".repeat(16)).unwrap();
+        for bad in [
+            "",
+            &"01".repeat(15),
+            &"01".repeat(17),
+            &"AB".repeat(16),
+            "000000000000000000000000000000&x",
+        ] {
+            assert!(check_snapshot(bad).is_err(), "{bad}");
+            let json = format!(r#"{{"phase":"frozen","snapshot":"{bad}","pieces":1,"bytes":1}}"#);
+            assert!(serde_json::from_str::<Status>(&json).is_err(), "{bad}");
+        }
+
+        assert!(PinnedLeaves::new(vec![]).is_err());
+        let pinned = PinnedLeaves::new(vec![LEAF.to_vec()]).unwrap();
+        pinned.check(LEAF).unwrap();
+        assert!(pinned.check(b"other").is_err());
     }
 }

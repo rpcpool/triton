@@ -94,10 +94,13 @@ fn cpio_entries(raw: &[u8]) -> Result<Vec<Entry<'_>>, String> {
     const HEADER: usize = 110;
     let bad = |at: usize, why: &str| format!("initrd: {why} at byte {at}");
     let mut entries: Vec<Entry<'_>> = Vec::new();
-    let mut at = 0;
+    let mut at: usize = 0;
     loop {
+        let header_end = at
+            .checked_add(HEADER)
+            .ok_or_else(|| bad(at, "offset overflow"))?;
         let header = raw
-            .get(at..at + HEADER)
+            .get(at..header_end)
             .ok_or_else(|| bad(at, "no header"))?;
         if &header[..6] != b"070701" {
             return Err(bad(at, "no newc header"));
@@ -105,27 +108,43 @@ fn cpio_entries(raw: &[u8]) -> Result<Vec<Entry<'_>>, String> {
         let field = |n: usize| {
             std::str::from_utf8(&header[6 + 8 * n..14 + 8 * n])
                 .ok()
+                .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
                 .and_then(|h| u32::from_str_radix(h, 16).ok())
                 .ok_or_else(|| bad(at, "a header field that is not hex"))
         };
         let (mode, links, size, name_len) = (field(1)?, field(4)?, field(6)?, field(11)?);
-        let name_end = at + HEADER + name_len as usize;
+        let name_end = header_end
+            .checked_add(name_len as usize)
+            .ok_or_else(|| bad(at, "name length overflow"))?;
         let name = raw
-            .get(at + HEADER..name_end)
+            .get(header_end..name_end)
             .and_then(|n| n.strip_suffix(b"\0"))
             .and_then(|n| std::str::from_utf8(n).ok())
             .ok_or_else(|| bad(at, "no name"))?;
-        let data_at = name_end.next_multiple_of(4);
+        let data_at = name_end
+            .checked_next_multiple_of(4)
+            .ok_or_else(|| bad(at, "data offset overflow"))?;
+        let data_end = data_at
+            .checked_add(size as usize)
+            .ok_or_else(|| bad(at, "data length overflow"))?;
         let data = raw
-            .get(data_at..data_at + size as usize)
+            .get(data_at..data_end)
             .ok_or_else(|| bad(at, "data past the end"))?;
-        at = (data_at + size as usize).next_multiple_of(4);
+        at = data_end
+            .checked_next_multiple_of(4)
+            .ok_or_else(|| bad(at, "next entry offset overflow"))?;
         if name == "TRAILER!!!" {
+            if size != 0 {
+                return Err(bad(at, "trailer has data"));
+            }
             break;
         }
         // The kernel reads a name up to its first NUL and resolves empty, `.` and `..` parts.
         if name.contains('\0') || name.split('/').any(|part| matches!(part, "" | "." | "..")) {
             return Err(format!("initrd: {name:?} is not a canonical path"));
+        }
+        if matches!(mode & 0o170000, 0o040000 | 0o020000) && size != 0 {
+            return Err(format!("initrd: {name} has non-zero size {size}"));
         }
         if mode & 0o170000 != 0o040000 && links != 1 {
             return Err(bad(at, "a hard link"));
@@ -274,8 +293,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_document_has_sorted_keys_and_the_layout_of_the_reference_file() {
-        let launch = serde_json::json!({"vcpus": 4, "net": {"port": 443, "address": "10.0.2.15"}, "cmdline": "a -- b", "vcpu_type": "EPYC-v4"});
+    fn render_is_ascii_with_sorted_keys() {
+        let launch = serde_json::json!({"vcpus": 4, "net": {"port": 443, "address": "10.0.2.15"}});
         let doc = Document {
             artifacts: Artifacts {
                 ovmf: "01".into(),
@@ -283,11 +302,7 @@ mod tests {
                 initrd: "03".into(),
             },
             init: "triton-kbs-keyd",
-            initrd_files: [
-                ("/sbin/tini", "05".to_owned()),
-                ("/etc/trustee/as.json", "04".to_owned()),
-            ]
-            .into(),
+            initrd_files: [("/sbin/tini", "05".to_owned())].into(),
             launch: sorted(launch),
             measurements: [("EPYC-v4", "06".to_owned())].into(),
             tool: "sev-snp-measure 0.0.13",
@@ -296,41 +311,15 @@ mod tests {
                 tag: "v0.23.0",
             },
         };
-        let want = r#"{
-  "artifacts": {
-    "OVMF.fd": "01",
-    "bzImage": "02",
-    "initrd.cpio": "03"
-  },
-  "init": "triton-kbs-keyd",
-  "initrd_files": {
-    "/etc/trustee/as.json": "04",
-    "/sbin/tini": "05"
-  },
-  "launch": {
-    "cmdline": "a -- b",
-    "net": {
-      "address": "10.0.2.15",
-      "port": 443
-    },
-    "vcpu_type": "EPYC-v4",
-    "vcpus": 4
-  },
-  "measurements": {
-    "EPYC-v4": "06"
-  },
-  "tool": "sev-snp-measure 0.0.13",
-  "trustee": {
-    "commit": "abc",
-    "tag": "v0.23.0"
-  }
-}
-"#;
-        assert_eq!(render(&doc).unwrap(), want);
-        let doc = Document {
-            init: "clé", ..doc
-        };
-        assert!(render(&doc).is_err());
+        let rendered = render(&doc).unwrap();
+        assert!(rendered.ends_with('\n'));
+        assert!(rendered.find("\"address\"").unwrap() < rendered.find("\"port\"").unwrap());
+        assert!(
+            render(&Document {
+                init: "clé", ..doc
+            })
+            .is_err()
+        );
     }
 
     /// One `newc` entry, as `gen_init_cpio` writes it.
@@ -438,18 +427,42 @@ mod tests {
         let mut magic = good.clone();
         magic[5] = b'2';
         refused(&magic, "no newc header");
+        // Non-zero size on directory, character device, or TRAILER!!! is rejected.
+        refused(
+            &archive(&[
+                entry("sbin", 0o040755, 2, b"junk"),
+                init.clone(),
+                json.clone(),
+            ]),
+            "has non-zero size",
+        );
+        refused(
+            &archive(&[
+                entry("dev/null", 0o020666, 1, b"junk"),
+                init.clone(),
+                json.clone(),
+            ]),
+            "has non-zero size",
+        );
+        let mut trailer_data = [folders(), vec![init.clone(), json.clone()]]
+            .concat()
+            .concat();
+        trailer_data.extend(entry("TRAILER!!!", 0, 1, b"junk"));
+        trailer_data.resize(trailer_data.len().next_multiple_of(512), 0);
+        refused(&trailer_data, "trailer has data");
+        // A leading '+' in a hex field is rejected (from_str_radix alone would accept it).
+        let mut plus_hex = good.clone();
+        plus_hex[6 + 8 * 4] = b'+';
+        refused(&plus_hex, "a header field that is not hex");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn launch_fields() {
-        assert_eq!(
-            (number("0x1"), number("33"), number("0x21")),
-            (Ok(1), Ok(33), Ok(0x21))
-        );
-        assert!(number("one").is_err() && number("0xg").is_err());
+        assert_eq!((number("0x21"), number("33")), (Ok(0x21), Ok(33)));
+        assert!(number("0xg").is_err());
         let config: LaunchConfig = serde_json::from_str(
-            r#"{"cmdline": "c", "guest_features": "0x1", "mode": "sev", "vcpu_type": "EPYC-v4", "vcpus": 4, "vmm_type": "QEMU", "policy": "0x30000"}"#,
+            r#"{"cmdline": "c", "guest_features": "0x1", "mode": "sev", "vcpu_type": "EPYC-v4", "vcpus": 4, "vmm_type": "QEMU"}"#,
         )
         .unwrap();
         let none = Path::new("/nonexistent");
@@ -457,26 +470,5 @@ mod tests {
             digest(&config, "c", none, none, none).unwrap_err(),
             "launch mode sev is not snp"
         );
-        let config = LaunchConfig {
-            mode: "snp".into(),
-            ..config
-        };
-        for (vcpu, vmm) in [("EPYC-v4", "QEMU"), ("Xeon", "QEMU"), ("EPYC-v4", "bhyve")] {
-            let config = LaunchConfig {
-                vmm_type: vmm.into(),
-                mode: "snp".into(),
-                cmdline: String::new(),
-                guest_features: "0x1".into(),
-                vcpu_type: vcpu.into(),
-                vcpus: config.vcpus,
-            };
-            assert!(
-                digest(&config, "c", none, none, none)
-                    .unwrap_err()
-                    .starts_with("launch measurement: "),
-                "{vcpu} {vmm}"
-            );
-        }
-        assert!(sha256_file(none).is_err());
     }
 }

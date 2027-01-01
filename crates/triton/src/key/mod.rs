@@ -27,7 +27,7 @@ Examples:
 
   # Protect a secret with them, and approve a machine that reads it
   triton secret put db-password --protect --from-file ./db-password.txt
-  triton machine create --secret db-password --image <image>";
+  triton machine create --region <region> --secret db-password --image <image>";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -400,7 +400,7 @@ mod tests {
             url: String::new(),
             series: double::SERIES.into(),
             genesis: hex::encode(GENESIS),
-            ticket: double::ticket(mock::OWNER),
+            ticket: double::ticket(mock::OWNER).into(),
             writer: crate::kbs::write::Writer::with_client(&base, reqwest::Client::new()),
             too_old: None,
         };

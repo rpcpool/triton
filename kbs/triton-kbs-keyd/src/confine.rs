@@ -90,12 +90,15 @@ pub fn rules(user: User, program: &str) -> triton_kbs_sandbox::fence::Rules {
         ];
         rules.bind = vec![AS_PORT];
     } else if user == KBS {
+        let storage = crate::trustee::storage_dir(state);
         rules.read = vec![
             KBS_CONFIG.into(),
             token(crate::token::CERT_FILE),
             crate::admin::public_path(Path::new(ADMIN_DIR)),
+            storage.clone(),
+            storage.join("kbs"),
         ];
-        rules.write = vec![crate::trustee::storage_dir(state)];
+        rules.write = vec![crate::trustee::repository_dir(state)];
         rules.bind = vec![TRUSTEE_PORT];
         rules.connect = vec![AS_PORT, crate::config::GRANT_PORT];
     } else if user == WRITER {
@@ -248,10 +251,13 @@ fn last() -> io::Error {
 
 /// The open files of a service. The front holds one for a connection and one for a request.
 pub const MAX_FILES: libc::rlim_t = 4096;
+/// The processes and threads of a service. Safe for multi-threaded Tokio servers while preventing
+/// fork/thread bombs.
+pub const MAX_PROCS: libc::rlim_t = 256;
 
-/// Turns this process into `user` for good: no groups, no capabilities, `no_new_privs`, no core
-/// dumps, [`MAX_FILES`] and umask 077. It runs between fork and exec, so it makes only direct
-/// system calls.
+/// Turns this process into `user` for good: its own process group, no groups, no capabilities,
+/// `no_new_privs`, no core dumps, [`MAX_FILES`], [`MAX_PROCS`] and umask 077. It runs between
+/// fork and exec, so it makes only direct system calls.
 #[cfg(target_os = "linux")]
 pub fn drop_to(user: User) -> io::Result<()> {
     let id = user.id;
@@ -266,10 +272,16 @@ pub fn drop_to(user: User) -> io::Result<()> {
         rlim_cur: MAX_FILES,
         rlim_max: MAX_FILES,
     };
+    let procs = libc::rlimit {
+        rlim_cur: MAX_PROCS,
+        rlim_max: MAX_PROCS,
+    };
     // SAFETY: each call takes plain integers or a pointer to a live local, and none allocates.
     unsafe {
-        if libc::setrlimit(libc::RLIMIT_CORE, &none) != 0
+        if libc::setpgid(0, 0) != 0
+            || libc::setrlimit(libc::RLIMIT_CORE, &none) != 0
             || libc::setrlimit(libc::RLIMIT_NOFILE, &files) != 0
+            || libc::setrlimit(libc::RLIMIT_NPROC, &procs) != 0
         {
             return Err(last());
         }
@@ -386,7 +398,16 @@ mod tests {
         assert_eq!(of(WRITER).connect, [8080]);
         assert_eq!(of(FRONT).connect, [8080, 8081]);
         assert!(of(FRONT).read.is_empty() && of(FRONT).write.is_empty());
-        // The KBS alone writes a tree, and only the AS reads the token key.
+        // The KBS alone writes a tree (specifically `trustee/repository`, with `trustee` and
+        // `trustee/kbs` read-only), and only the AS reads the token key.
+        let state = Path::new(crate::config::STATE_DIR);
+        assert_eq!(of(KBS).write, [crate::trustee::repository_dir(state)]);
+        assert!(of(KBS).read.contains(&crate::trustee::storage_dir(state)));
+        assert!(
+            of(KBS)
+                .read
+                .contains(&crate::trustee::storage_dir(state).join("kbs"))
+        );
         for (user, rules) in &all {
             assert_eq!(rules.write.is_empty(), *user != KBS, "{}", user.name);
         }

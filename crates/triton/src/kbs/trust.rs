@@ -9,8 +9,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use triton_attest::trust::{ApprovalKey, Signed};
 
-/// The longest time from now to `not_after` that the tool writes: 90 days.
-pub const MAX_VALIDITY: u64 = 90 * 86_400;
+/// The longest time from now to `not_after` that the tool writes: 30 days.
+pub const MAX_VALIDITY: u64 = 30 * 86_400;
 /// The clock difference that a reader allows on top of `MAX_VALIDITY`: one day.
 pub const CLOCK_SLACK: u64 = 86_400;
 
@@ -81,11 +81,20 @@ pub fn read(
             date(now)
         )));
     }
+    let hint = if let Some(default) = &signed.default_series {
+        Some(default.clone())
+    } else if signed.series.len() == 1 {
+        super::series::hint_of(&body)
+            .ok()
+            .filter(|h| signed.series.contains_key(h))
+    } else {
+        None
+    };
     Ok(Trusted {
         signed,
         json,
         signature,
-        hint: super::series::hint_of(&body).ok(),
+        hint,
     })
 }
 
@@ -200,8 +209,29 @@ pub(crate) mod tests {
         signed.not_after = NOW + MAX_VALIDITY + CLOCK_SLACK;
         read_at(body(&signed), NOW).unwrap();
         let err = read_at(body(&signed), NOW - 1).err().unwrap();
-        assert!(err.to_string().contains("more than 91 days"), "{err}");
+        assert!(err.to_string().contains("more than 31 days"), "{err}");
         assert_eq!(date(253_402_300_799), "9999-12-31T23:59:59Z");
         assert_eq!(date(u64::MAX), format!("unix time {}", u64::MAX));
+    }
+
+    #[test]
+    fn signed_default_series_wins_and_multi_series_ignores_unsigned_hint() {
+        let mut multi = one();
+        multi.series.insert("b".into(), "02".repeat(64));
+
+        // Without default_series, a multi-series document ignores the unsigned CDN hint.
+        let got = read_at(body(&multi), NOW).unwrap();
+        assert_eq!(got.hint, None);
+
+        // With signed default_series = "b", it overrides an unsigned CDN hint of "a".
+        let with_default = multi.with_default_series("b".into());
+        let got = read_at(body(&with_default), NOW).unwrap();
+        assert_eq!(got.hint.as_deref(), Some("b"));
+
+        // Single-series without default_series rejects a mismatched unsigned hint.
+        let mut doc: Document = serde_json::from_slice(&body(&one())).unwrap();
+        doc.series = Some("b".into());
+        let got = read_at(serde_json::to_vec(&doc).unwrap(), NOW).unwrap();
+        assert_eq!(got.hint, None);
     }
 }

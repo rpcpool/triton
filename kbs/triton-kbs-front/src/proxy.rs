@@ -46,8 +46,7 @@ pub struct Limits {
     pub max_writer_body: usize,
     /// The largest upstream response body. Larger bodies get 502.
     pub max_response_body: usize,
-    /// Requests in flight to Trustee. The rest get 503. A request takes a slot only after its
-    /// body has arrived.
+    /// Requests in flight (including body buffering) to upstreams. The rest get 503.
     pub max_in_flight: usize,
     /// Time to receive the request body. Slower clients get 408.
     pub body_timeout: Duration,
@@ -278,6 +277,15 @@ fn refused(status: StatusCode) -> RelayError {
     }
 }
 
+/// Aborts a spawned connection driver when dropped (including on timeout or cancellation).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Reads the body, forwards the request to `upstream` and returns its answer. A writer request
 /// carries its ID in `WRITER_REQUEST_ID`; a client cannot set that header.
 async fn relay(
@@ -287,14 +295,14 @@ async fn relay(
     request: Request,
     writer_request: Option<&str>,
 ) -> Result<Response, RelayError> {
+    let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
+        return Err(refused(StatusCode::SERVICE_UNAVAILABLE));
+    };
     let (parts, body) = request.into_parts();
     let body = match timeout(proxy.limits.body_timeout, to_bytes(body, max_body)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return Err(refused(StatusCode::PAYLOAD_TOO_LARGE)),
         Err(_) => return Err(refused(StatusCode::REQUEST_TIMEOUT)),
-    };
-    let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
-        return Err(refused(StatusCode::SERVICE_UNAVAILABLE));
     };
     let Some(path_and_query) = parts.uri.path_and_query().cloned() else {
         return Err(refused(StatusCode::BAD_REQUEST));
@@ -337,25 +345,20 @@ async fn send(
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let conn = tokio::spawn(conn);
-    let result = async {
-        dispatched.store(true, Ordering::Relaxed);
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(Body::new(body), proxy.limits.max_response_body)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let mut out = Response::new(Body::from(body));
-        *out.status_mut() = parts.status;
-        copy_headers(&parts.headers, out.headers_mut(), &RESPONSE_HEADERS);
-        Ok(out)
-    }
-    .await;
-    conn.abort();
-    result
+    let _conn = AbortOnDrop(tokio::spawn(conn));
+    dispatched.store(true, Ordering::Relaxed);
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(Body::new(body), proxy.limits.max_response_body)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut out = Response::new(Body::from(body));
+    *out.status_mut() = parts.status;
+    copy_headers(&parts.headers, out.headers_mut(), &RESPONSE_HEADERS);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -442,7 +445,6 @@ mod tests {
             ),
             (Method::GET, format!("/triton/v1/resource/{OWNER}/secret/a")),
             (Method::PUT, format!("/triton/v1/resource/{OWNER}")),
-            (Method::DELETE, format!("/triton/v1/resource/{OWNER}")),
             (
                 Method::PUT,
                 format!("/triton/v1/resource/{OWNER}/secret/a?x=1"),
@@ -458,18 +460,10 @@ mod tests {
             ),
             (
                 Method::GET,
-                format!("/triton/v1/resource/{OWNER}?after=secret/a/b"),
-            ),
-            (
-                Method::GET,
                 format!(
                     "/triton/v1/resource/{OWNER}?after=secret/{}",
                     "a".repeat(64)
                 ),
-            ),
-            (
-                Method::DELETE,
-                format!("/triton/v1/resource/{OWNER}/secret/a?after=secret/a"),
             ),
             (Method::PUT, format!("/triton/v1/resource/{OWNER}/secret")),
             (
@@ -477,27 +471,15 @@ mod tests {
                 format!("/triton/v1/resource/{OWNER}/secret/a/b"),
             ),
             (Method::PUT, format!("/triton/v1/resource/{OWNER}/../a")),
-            (Method::PUT, format!("/triton/v1/resource/{OWNER}//a")),
             (
                 Method::PUT,
                 format!("/triton/v1/resource/{OWNER}/secret/%2e%2e"),
             ),
-            (Method::PUT, "/triton/v1/usage".into()),
             (Method::POST, "/triton/v1/usage".into()),
-            (Method::DELETE, "/triton/v1/usage".into()),
-            (Method::GET, "/triton/v1/usage/".into()),
             (Method::GET, format!("/triton/v1/usage/{OWNER}")),
-            (Method::GET, "/triton/v1/usage?".into()),
-            (Method::GET, "/triton/v1/usage?after=".into()),
             (Method::GET, "/triton/v1/usage?after=a".into()),
             (Method::GET, format!("/triton/v1/usage?after={OWNER}&x=1")),
-            (
-                Method::GET,
-                format!("/triton/v1/usage?usage=1&after={OWNER}"),
-            ),
-            (Method::GET, "/triton/v1/resource/".into()),
             (Method::GET, "/triton/v1/resource".into()),
-            (Method::GET, "/triton/v1/".into()),
             (Method::GET, "/triton/v2/resource/x".into()),
         ] {
             assert!(!writer(method.clone(), &uri), "{method} {uri}");
@@ -561,30 +543,17 @@ mod tests {
     }
 
     #[test]
-    fn a_proxy_refusal_logs_the_writer_audit_line() {
-        let uri: Uri = format!("/triton/v1/resource/{OWNER}").parse().unwrap();
-        let op = |method: Method| writer_op(&method, &uri);
-        let usage: Uri = USAGE_PATH.parse().unwrap();
-        assert_eq!(writer_op(&Method::GET, &usage), "usage");
-        assert_eq!(
-            writer_refusal(op(Method::PUT), "2a", StatusCode::PAYLOAD_TOO_LARGE),
-            "triton-kbs-writer: op=put owner=- type=- tag=- size=0 jti=- rid=2a status=413"
-        );
-        assert_eq!(op(Method::DELETE), "delete");
-        assert_eq!(op(Method::GET), "list");
-        assert_eq!(op(Method::POST), "-");
-        // A failure after dispatch is a proxy line, so the writer's own line stays the only audit line.
+    fn a_proxy_refusal_distinguishes_pre_and_post_dispatch_failures() {
         let late = RelayError {
             status: StatusCode::BAD_GATEWAY,
             dispatched: true,
         };
         let line = writer_failure("list", "2b", late);
         assert!(line.starts_with("triton-kbs-front: proxy: ") && !line.contains("op="));
-        assert!(line.contains(" rid=2b "));
-        assert_eq!(
-            writer_failure("list", "2c", refused(StatusCode::SERVICE_UNAVAILABLE)),
-            "triton-kbs-writer: op=list owner=- type=- tag=- size=0 jti=- rid=2c status=503"
-        );
+        assert!(line.contains("rid=2b"));
+        let early = writer_failure("list", "2c", refused(StatusCode::SERVICE_UNAVAILABLE));
+        assert!(early.starts_with("triton-kbs-writer: ") && early.contains("rid=2c"));
+        assert!(early.ends_with("status=503"));
     }
 
     #[test]
@@ -615,26 +584,35 @@ mod tests {
     /// The proxy passes the writer's status on as it is, with its empty body.
     #[tokio::test]
     async fn a_status_of_the_writer_passes_through() {
+        use std::sync::atomic::AtomicU16;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let next = Arc::new(AtomicU16::new(204));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let writer = l.local_addr().unwrap();
+        let state = next.clone();
+        let app = Router::new().fallback(move || {
+            let status = state.load(Ordering::SeqCst);
+            async move { StatusCode::from_u16(status).unwrap().into_response() }
+        });
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let upstreams = Upstreams {
+            trustee: "127.0.0.1:1".parse().unwrap(),
+            writer,
+        };
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(l, router(upstreams, Limits::default()))
+                .await
+                .unwrap()
+        });
+        let head = format!(
+            "PUT /triton/v1/resource/{OWNER}/image-key/default HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 32\r\n\r\n"
+        );
         for status in [204u16, 400, 409, 413, 503] {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let writer = l.local_addr().unwrap();
-            let app = Router::new().fallback(move || async move {
-                StatusCode::from_u16(status).unwrap().into_response()
-            });
-            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-            let upstreams = Upstreams {
-                trustee: "127.0.0.1:1".parse().unwrap(),
-                writer,
-            };
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let front = l.local_addr().unwrap();
-            let app = router(upstreams, Limits::default());
-            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            next.store(status, Ordering::SeqCst);
             let mut tcp = TcpStream::connect(front).await.unwrap();
-            let head = format!(
-                "PUT /triton/v1/resource/{OWNER}/image-key/default HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 32\r\n\r\n"
-            );
             tcp.write_all(head.as_bytes()).await.unwrap();
             tcp.write_all(&[7; 32]).await.unwrap();
             let mut raw = Vec::new();

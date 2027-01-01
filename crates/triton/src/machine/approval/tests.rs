@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path as Url, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser as _;
@@ -60,7 +60,7 @@ async fn create(
     }
     let init = initdata::check(body["init_data"].as_str().unwrap()).unwrap();
     let machine = json!({
-        "id": id, "owner": OWNER, "status": "pending", "name": body["name"],
+        "id": id, "owner": OWNER, "status": "pending", "name": body["name"], "region": body["region"],
         "init_data": body["init_data"], "init_data_sha256": init.host_data_hex(),
         "spec": {"image": body["image"], "vcpus": 1, "memory_mb": 1024},
     });
@@ -114,8 +114,10 @@ async fn world() -> World {
         .route(
             "/v1/machines/{id}",
             get(
-                |State((api, ..)): State<Ctx>, Url(id): Url<String>| async move {
+                |State((api, ..)): State<Ctx>, Url(id): Url<String>, uri: Uri| async move {
                     let found = api.lock().unwrap().machines.get(&id).cloned();
+                    let region = uri.query().and_then(|q| q.strip_prefix("region="));
+                    let found = found.filter(|m| region.is_none_or(|r| m["region"] == r));
                     found.map(Json).ok_or(StatusCode::NOT_FOUND)
                 },
             )
@@ -137,7 +139,7 @@ async fn world() -> World {
         )
         .route(
             "/v1/account",
-            get(|| async { Json(json!({"owner": OWNER})) }),
+            get(|| async { Json(json!({"owner": OWNER, "regions": ["ams"]})) }),
         )
         .route(
             "/v1/kbs/ticket",
@@ -150,12 +152,12 @@ async fn world() -> World {
             get(move || async move { manifest }),
         )
         .with_state((api.clone(), faults.book.clone(), store.clone()));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let address = crate::test_support::serve_host(app).await;
     let token = crate::machine::config::Token::new("tok-1").unwrap();
     World {
-        client: Client::new(&format!("http://{address}"), token).unwrap(),
+        client: Client::new(&format!("http://{address}"), token)
+            .unwrap()
+            .with_region(Some("ams".into())),
         api,
         book: faults.book,
         store,
@@ -172,7 +174,7 @@ impl World {
             url: KBS.into(),
             series: double::SERIES.into(),
             genesis: hex::encode(GENESIS),
-            ticket: double::ticket(OWNER),
+            ticket: double::ticket(OWNER).into(),
             writer: crate::kbs::write::Writer::with_client(&self.kbs, reqwest::Client::new()),
             too_old: None,
         }
@@ -462,6 +464,31 @@ async fn a_failed_kbs_cleanup_keeps_the_machine() {
         w.take_log(),
         ["clean db".to_owned(), format!("delete {id}")]
     );
+}
+
+#[tokio::test]
+async fn a_delete_in_another_region_changes_nothing() {
+    let w = world().await;
+    let mut desk = Desk::software(&[1]);
+    let made = w.create(&mut desk, &[]).await.unwrap();
+    let (id, own) = (made.machine.id, own_kind(&made.host_data));
+    w.hold(&own, "db");
+    let approval = ("aa".to_owned(), made.host_data.clone());
+    w.book.lock().unwrap().approvals.insert(approval.clone());
+    w.take_log();
+    // The local files name the chosen region, and the machine runs in another one.
+    let other = Some("abc");
+    let dir = store::dir(w.files.path(), &id, other).unwrap();
+    std::fs::rename(&made.dir, dir).unwrap();
+    let client = w.client.clone().with_region(other.map(Into::into));
+    let open = async |_| Ok(w.session());
+    let deleted = delete(&client, w.files.path(), &id, |_| Ok(true), open).await;
+    let err = format!("{:#}", deleted.unwrap_err());
+    assert!(err.contains("is in region ams, not abc"), "{err}");
+    assert!(w.take_log().is_empty());
+    assert!(w.holds(&own, "db"));
+    assert!(w.book.lock().unwrap().approvals.contains(&approval));
+    assert!(w.api.lock().unwrap().machines.contains_key(&id));
 }
 
 #[tokio::test]

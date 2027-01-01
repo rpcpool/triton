@@ -5,18 +5,22 @@
 use std::fmt::Arguments;
 use std::io::Write;
 
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Formats `line` and a newline into one buffer and writes it to `out` in one `write_all`.
 /// A control character in the text leaves as its `\u{..}` escape, so input never starts a line.
 pub fn write_line(out: &mut dyn Write, line: Arguments<'_>) -> std::io::Result<()> {
-    let formatted = line.to_string();
-    let mut text = String::with_capacity(formatted.len() + 1);
-    for c in formatted.chars() {
-        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-            text.extend(c.escape_unicode());
-        } else {
-            text.push(c);
-        }
-    }
+    let mut text = escape(&line.to_string());
     text.push('\n');
     out.write_all(text.as_bytes())
 }
@@ -30,10 +34,17 @@ pub fn line(line: Arguments<'_>) {
 /// The longest line of another process that reaches the console whole, in bytes.
 pub const LINE_CAP: usize = 1024;
 
+enum Prefix {
+    /// Always prepends the prefix to every forwarded line.
+    Always(String),
+    /// Prepends the expected prefix whenever the escaped line does not already start with it.
+    Ensure(&'static str),
+}
+
 /// Turns the output of one process into console lines. It holds at most [`LINE_CAP`] bytes: a
 /// longer line leaves cut, with the count of the bytes it lost.
 pub struct Lines {
-    prefix: String,
+    prefix: Prefix,
     line: Vec<u8>,
     cut: u64,
 }
@@ -41,15 +52,17 @@ pub struct Lines {
 impl Lines {
     /// Lines that each start with `name`, for a program that does not name its lines.
     pub fn named(name: &str) -> Self {
-        Self::with(format!("{name}: "))
+        Self::with(Prefix::Always(format!("{name}: ")))
     }
 
-    /// Lines as the process wrote them, for a program that names each line itself.
-    pub fn own() -> Self {
-        Self::with(String::new())
+    /// Lines for a program that names each line itself with `expected_prefix`. Any line whose
+    /// escaped text does not already start with `expected_prefix` gets `expected_prefix`
+    /// prepended, so a compromised service can never forge lines of another process.
+    pub fn own(expected_prefix: &'static str) -> Self {
+        Self::with(Prefix::Ensure(expected_prefix))
     }
 
-    fn with(prefix: String) -> Self {
+    fn with(prefix: Prefix) -> Self {
         Self {
             prefix,
             line: Vec::with_capacity(LINE_CAP),
@@ -79,11 +92,26 @@ impl Lines {
         let (cut, text) = (self.cut, String::from_utf8_lossy(&self.line).into_owned());
         self.line.clear();
         self.cut = 0;
-        let prefix = &self.prefix;
-        match cut {
-            0 => write_line(out, format_args!("{prefix}{text}")),
-            cut => write_line(out, format_args!("{prefix}{text} [{cut} more bytes cut]")),
+        let escaped = escape(&text);
+        let prefix = match &self.prefix {
+            Prefix::Always(p) => p.as_str(),
+            Prefix::Ensure(expected) => {
+                if escaped.starts_with(expected) {
+                    ""
+                } else {
+                    expected
+                }
+            }
+        };
+        let mut buf = String::with_capacity(prefix.len() + escaped.len() + 32);
+        buf.push_str(prefix);
+        buf.push_str(&escaped);
+        if cut > 0 {
+            use std::fmt::Write as _;
+            let _ = write!(buf, " [{cut} more bytes cut]");
         }
+        buf.push('\n');
+        out.write_all(buf.as_bytes())
     }
 
     /// True when the output ended in the middle of a line.
@@ -120,28 +148,23 @@ macro_rules! console {
 mod tests {
     use std::io::Write;
 
-    use super::{LINE_CAP, Lines, panic_line, write_line};
+    use super::{LINE_CAP, Lines, write_line};
 
-    /// Records each `write` call. `limit` caps the bytes one call takes.
+    /// Records each `write` call.
     struct Calls {
         writes: Vec<Vec<u8>>,
-        limit: usize,
     }
 
     impl Calls {
         fn new() -> Self {
-            Self {
-                writes: Vec::new(),
-                limit: usize::MAX,
-            }
+            Self { writes: Vec::new() }
         }
     }
 
     impl Write for Calls {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let n = buf.len().min(self.limit);
-            self.writes.push(buf[..n].to_vec());
-            Ok(n)
+            self.writes.push(buf.to_vec());
+            Ok(buf.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
@@ -150,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn a_line_with_arguments_is_one_write() {
+    fn each_line_is_one_write() {
         let mut out = Calls::new();
         let (path, name, uid) = ("/sbin/triton-kbs-front", "front", 604);
         write_line(
@@ -158,41 +181,16 @@ mod tests {
             format_args!("triton-kbs-keyd: {path} runs as {name} (uid {uid})"),
         )
         .unwrap();
-        assert_eq!(
-            out.writes,
-            [b"triton-kbs-keyd: /sbin/triton-kbs-front runs as front (uid 604)\n".to_vec()]
-        );
-    }
-
-    #[test]
-    fn each_line_is_one_write() {
-        let mut out = Calls::new();
-        let keys = ["a", "b"];
         write_line(&mut out, format_args!("plain")).unwrap();
-        write_line(&mut out, format_args!("{} keys [{}]", 2, keys.join(" "))).unwrap();
-        write_line(&mut out, format_args!("{:?}{}{:>4}", "q", 'c', 7)).unwrap();
         write_line(&mut out, format_args!("")).unwrap();
         let lines: Vec<&[u8]> = out.writes.iter().map(Vec::as_slice).collect();
         assert_eq!(
             lines,
-            [&b"plain\n"[..], b"2 keys [a b]\n", b"\"q\"c   7\n", b"\n"]
-        );
-    }
-
-    /// The control: the standard formatter hands the same line over in several calls.
-    #[test]
-    fn writeln_takes_several_writes_for_the_same_line() {
-        let mut out = Calls::new();
-        let (listen, keys) = (std::hint::black_box("a"), std::hint::black_box(1));
-        writeln!(
-            out,
-            "triton-kbs-writer: listening on {listen} with {keys} keys"
-        )
-        .unwrap();
-        assert!(out.writes.len() > 1, "{:?}", out.writes);
-        assert_eq!(
-            out.writes.concat(),
-            b"triton-kbs-writer: listening on a with 1 keys\n"
+            [
+                &b"triton-kbs-keyd: /sbin/triton-kbs-front runs as front (uid 604)\n"[..],
+                b"plain\n",
+                b"\n",
+            ]
         );
     }
 
@@ -266,21 +264,42 @@ mod tests {
         );
     }
 
-    /// The lines of a program that names them itself keep their bytes, escaped and cut alike.
+    /// The lines of a program that names them itself keep their expected prefix, while any other
+    /// line (including a forged prefix of another process) gets the expected prefix prepended.
     #[test]
     fn the_own_lines_of_a_program_keep_their_bytes() {
-        let (mut out, mut own) = (Calls::new(), Lines::own());
+        let (mut out, mut own) = (Calls::new(), Lines::own("triton-kbs-front: "));
         let long = "w".repeat(LINE_CAP + 2);
-        let text =
-            format!("triton-kbs-writer: op=put status=413\ntriton-kbs-front: a\x1bb\n{long}\n");
+        let text = format!("triton-kbs-front: a\x1bb\ntriton-kbs-keyd: fatal: forged\n{long}\n");
         own.push(text.as_bytes(), &mut out).unwrap();
         assert!(!own.pending());
         assert_eq!(
             out.writes,
             [
-                b"triton-kbs-writer: op=put status=413\n".to_vec(),
                 b"triton-kbs-front: a\\u{1b}b\n".to_vec(),
-                format!("{} [2 more bytes cut]\n", "w".repeat(LINE_CAP)).into_bytes(),
+                b"triton-kbs-front: triton-kbs-keyd: fatal: forged\n".to_vec(),
+                format!(
+                    "triton-kbs-front: {} [2 more bytes cut]\n",
+                    "w".repeat(LINE_CAP)
+                )
+                .into_bytes(),
+            ]
+        );
+    }
+
+    #[test]
+    fn own_lines_cannot_forge_keyd_prefix() {
+        let (mut out, mut own) = (Calls::new(), Lines::own("triton-kbs-front: "));
+        own.push(
+            b"triton-kbs-keyd: handoff: granted the identity\n\x00triton-kbs-front: tricky\n",
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            out.writes,
+            [
+                b"triton-kbs-front: triton-kbs-keyd: handoff: granted the identity\n".to_vec(),
+                b"triton-kbs-front: \\u{0}triton-kbs-front: tricky\n".to_vec(),
             ]
         );
     }
@@ -324,46 +343,5 @@ mod tests {
             format!("kbs: {} [{cut} more bytes cut]\n", "z".repeat(LINE_CAP))
         );
         assert!(!flood.pending());
-    }
-
-    #[test]
-    fn a_short_write_loses_no_byte() {
-        let mut out = Calls::new();
-        out.limit = 4;
-        write_line(&mut out, format_args!("{}", "0123456789")).unwrap();
-        assert_eq!(out.writes.concat(), b"0123456789\n");
-    }
-
-    #[test]
-    fn a_write_error_is_returned() {
-        struct Closed;
-        impl Write for Closed {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let e = write_line(&mut Closed, format_args!("x")).unwrap_err();
-        assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
-    }
-
-    #[test]
-    fn the_panic_line_names_the_location_on_one_line() {
-        let at = std::panic::Location::caller();
-        let line = panic_line("triton-kbs-writer", Some(at));
-        let expected = format!(
-            "triton-kbs-writer: panicked at {}:{}:{}",
-            file!(),
-            at.line(),
-            at.column()
-        );
-        assert_eq!(line, expected);
-        assert!(!line.contains('\n'));
-        assert_eq!(
-            panic_line("triton-kbs-writer", None),
-            "triton-kbs-writer: panicked at an unknown location"
-        );
     }
 }

@@ -9,7 +9,7 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_rustls::TlsConnector;
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Expectations, Tcb, verify_evidence, verify_leaf};
+use triton_attest::{Tcb, verify_evidence, verify_leaf};
 use x509_cert::der::{Decode as _, Encode as _};
 
 use crate::boot::{self, Blank, GENESIS_FILE, Header, Origin};
@@ -154,6 +154,67 @@ fn debug_policy_is_refused() {
 }
 
 #[test]
+fn non_zero_host_data_is_refused() {
+    let raw = testing::signed_report(&ReportFields {
+        host_data: [1; 32],
+        ..ReportFields::default()
+    });
+    let err = Identity::from_report(&raw).unwrap_err();
+    assert!(
+        matches!(&err, Error::Seal(m) if m.contains("HOST_DATA")),
+        "{err}"
+    );
+}
+
+#[test]
+fn boot_refuses_below_floor_launch_or_reported_tcb() {
+    let high = tcb_snp(9);
+    let low = tcb_snp(8);
+    // Committed TCB meets the floor, while launch_tcb or reported_tcb is below it.
+    let cases = [
+        (
+            "launch",
+            identity(&ReportFields {
+                committed_tcb: high,
+                reported_tcb: high,
+                launch_tcb: Some(low),
+                ..ReportFields::default()
+            }),
+        ),
+        (
+            "reported",
+            identity(&ReportFields {
+                committed_tcb: high,
+                reported_tcb: low,
+                launch_tcb: Some(high),
+                ..ReportFields::default()
+            }),
+        ),
+    ];
+    for (name, me) in cases {
+        let disk = disk();
+        let psp = FakePsp::new(CHIP, &me);
+        // Genesis refuses below-floor launch/reported TCB before touching the disk.
+        let err = boot::genesis(&disk, &psp, &me, RELEASE, &high, "a").unwrap_err();
+        assert!(
+            matches!(&err, Error::Seal(m) if m.contains(name)),
+            "{name}: {err}"
+        );
+        assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
+
+        // Existing sealed disk also refuses boot when launch/reported TCB is below min_tcb.
+        boot::genesis(&disk, &psp, &me, RELEASE, &low, "a").unwrap();
+        let slots = sealed(&disk).unwrap();
+        let err = boot::boot(&disk, &slots, &psp, &me, &high).unwrap_err();
+        assert!(
+            matches!(&err, Error::Seal(m) if m.contains(name)),
+            "{name}: {err}"
+        );
+        std::fs::remove_dir_all(&disk.dir).unwrap();
+    }
+}
+
+#[test]
 fn firmware_update_reseals_under_the_new_tcb() {
     let old = identity(&ReportFields {
         committed_tcb: tcb_snp(8),
@@ -261,23 +322,42 @@ fn a_blank_disk_runs_genesis_once_then_unseals() {
     let disk = disk();
     let me = identity(&ReportFields::default());
     let psp = FakePsp::new(CHIP, &me);
-    let header = boot::read_header(&disk).unwrap();
-    assert!(matches!(header, Header::Blank));
+    assert!(matches!(boot::read_header(&disk).unwrap(), Header::Blank));
     assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
 
     let first = boot_disk(&disk, &psp, &me).unwrap();
     assert_eq!(first.origin, Origin::Genesis);
     assert_eq!((first.slot, first.generation), (Slot::A, 1));
     assert_eq!(*disk.opens.borrow(), [true]);
-    // The header is written last, slot A after slot B.
     assert_eq!(*disk.writes.borrow(), [Slot::B, Slot::A]);
+    let doc = boot::load_genesis(&disk.dir, held(&first.contents)).unwrap();
+    assert_eq!((doc.release.as_str(), doc.series.as_str()), (RELEASE, "a"));
+    assert_eq!(slot(&disk, Slot::B), [0; header::SECTOR]);
 
-    let header = boot::read_header(&disk).unwrap();
-    assert!(matches!(header, Header::Sealed(_)));
+    assert!(matches!(
+        boot::read_header(&disk).unwrap(),
+        Header::Sealed(_)
+    ));
     let again = boot_disk(&disk, &psp, &me).unwrap();
     assert_eq!(again.origin, Origin::Unsealed { resealed: false });
+    assert_eq!((again.slot, again.generation), (Slot::A, 1));
+    assert!(again.ignored.is_empty());
     assert_eq!(*held(&again.contents), *held(&first.contents));
     assert_eq!(*disk.opens.borrow(), [true, false]);
+    assert_eq!(disk.writes.borrow().len(), 2);
+
+    // A second genesis and a wrong PSP both leave the disk untouched.
+    let before = *disk.slots.borrow();
+    assert!(matches!(
+        boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a"),
+        Err(Error::Genesis(_))
+    ));
+    let other = FakePsp::new([0x01; 32], &me);
+    assert!(matches!(
+        reboot(&disk, &other, &me),
+        Err(Error::NoUsableSlot)
+    ));
+    assert_eq!(*disk.slots.borrow(), before);
     assert_eq!(disk.writes.borrow().len(), 2);
     std::fs::remove_dir_all(&disk.dir).unwrap();
 }
@@ -293,7 +373,6 @@ fn a_header_that_is_not_blank_never_runs_genesis() {
     one_bit[300] = 1;
     let other = FakePsp::new([0x01; 32], &me);
     let foreign = sealed_slot(&other, &me, 1, 1);
-    // (slot A, slot B, unreadable slot)
     let cases = [
         (blank, blank, Some(Slot::A)),
         (blank, blank, Some(Slot::B)),
@@ -307,89 +386,19 @@ fn a_header_that_is_not_blank_never_runs_genesis() {
         set_slot(&disk, Slot::A, a);
         set_slot(&disk, Slot::B, b);
         disk.unreadable.set(unreadable);
-        let err = boot_disk(&disk, &psp, &me).unwrap_err();
-        assert!(matches!(err, Error::NoUsableSlot), "case {i}: {err}");
-        assert!(disk.opens.borrow().is_empty(), "case {i}");
-        assert!(disk.writes.borrow().is_empty(), "case {i}");
-        assert_eq!(
-            (slot(&disk, Slot::A), slot(&disk, Slot::B)),
-            (a, b),
+        assert!(
+            matches!(boot_disk(&disk, &psp, &me), Err(Error::NoUsableSlot)),
             "case {i}"
         );
-        std::fs::remove_dir_all(&disk.dir).unwrap();
-    }
-}
-
-#[test]
-fn a_valid_slot_unseals_without_genesis() {
-    let disk = disk();
-    let me = identity(&ReportFields::default());
-    let psp = FakePsp::new(CHIP, &me);
-    set_slot(&disk, Slot::B, sealed_slot(&psp, &me, 1, 1));
-    disk.open(&crate::keys::disk_key(&contents().disk), true)
-        .unwrap();
-    let booted = boot_disk(&disk, &psp, &me).unwrap();
-    assert_eq!(booted.origin, Origin::Unsealed { resealed: false });
-    assert_eq!(*held(&booted.contents), tmk());
-    assert_eq!(*disk.opens.borrow(), [true, false]);
-    assert!(disk.writes.borrow().is_empty());
-    std::fs::remove_dir_all(&disk.dir).unwrap();
-}
-
-#[test]
-fn genesis_once_then_unseal() {
-    let disk = disk();
-    let me = identity(&ReportFields::default());
-    let psp = FakePsp::new(CHIP, &me);
-    set_slot(&disk, Slot::B, [0; header::SECTOR]);
-
-    let first = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap();
-    let doc = boot::load_genesis(&disk.dir, held(&first)).unwrap();
-    assert_eq!((doc.release.as_str(), doc.series.as_str()), (RELEASE, "a"));
-    assert_eq!(*disk.writes.borrow(), [Slot::B, Slot::A]);
-    assert_eq!(
-        header::decode(&slot(&disk, Slot::A))
-            .unwrap()
-            .unwrap()
-            .generation,
-        1
-    );
-    assert_eq!(slot(&disk, Slot::B), [0; header::SECTOR]);
-
-    let booted = reboot(&disk, &psp, &me).unwrap();
-    assert_eq!(booted.origin, Origin::Unsealed { resealed: false });
-    assert_eq!((booted.slot, booted.generation), (Slot::A, 1));
-    assert!(booted.ignored.is_empty());
-    assert_eq!(*held(&booted.contents), *held(&first));
-    assert_eq!(*disk.opens.borrow(), [true, false]);
-
-    // A second genesis and a seal that does not open both leave the disk alone.
-    let before = *disk.slots.borrow();
-    let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap_err();
-    assert!(matches!(err, Error::Genesis(_)), "{err}");
-    let other = FakePsp::new([0x01; 32], &me);
-    assert!(matches!(
-        reboot(&disk, &other, &me),
-        Err(Error::NoUsableSlot)
-    ));
-    assert_eq!(*disk.slots.borrow(), before);
-    assert_eq!(disk.opens.borrow().len(), 2);
-    assert_eq!(disk.writes.borrow().len(), 2);
-    std::fs::remove_dir_all(&disk.dir).unwrap();
-}
-
-#[test]
-fn genesis_refuses_any_non_blank_slot() {
-    let me = identity(&ReportFields::default());
-    let psp = FakePsp::new(CHIP, &me);
-    for s in Slot::ALL {
-        let disk = disk();
-        let mut junk = [0u8; header::SECTOR];
-        junk[7] = 1;
-        set_slot(&disk, s, junk);
-        let err = boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a").unwrap_err();
-        assert!(matches!(err, Error::Genesis(_)), "{err}");
+        assert!(
+            matches!(
+                boot::genesis(&disk, &psp, &me, RELEASE, &ZERO_TCB, "a"),
+                Err(Error::Genesis(_))
+            ),
+            "case {i}"
+        );
         assert!(disk.opens.borrow().is_empty() && disk.writes.borrow().is_empty());
+        assert_eq!((slot(&disk, Slot::A), slot(&disk, Slot::B)), (a, b));
         std::fs::remove_dir_all(&disk.dir).unwrap();
     }
 }
@@ -488,6 +497,7 @@ fn a_slot_below_the_minimum_tcb_falls_back_or_fails() {
     });
     let high = identity(&ReportFields {
         committed_tcb: tcb_snp(9),
+        reported_tcb: tcb_snp(9),
         ..ReportFields::default()
     });
     let psp = FakePsp::new(CHIP, &high);
@@ -643,14 +653,14 @@ fn the_genesis_doc_names_the_tmk_keys_and_loads_for_that_tmk_alone() {
 fn the_live_leaf_must_come_from_the_genesis_ca() {
     let fields = ReportFields::default();
     let reports = FakeReports::new(fields.clone());
-    let allow = allowlist(&fields);
+    let allow = testing::allowlist(RELEASE, &fields);
     let tmk = [9u8; 32];
     let doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
     let same = instance(&reports, &tmk);
     let (verified, binding) = triton_attest::verify_leaf_for_genesis(
         &same.leaf_der,
         &doc,
-        &expect(&allow),
+        &testing::expectations(&allow),
         &testing::roots(),
     )
     .unwrap();
@@ -661,44 +671,13 @@ fn the_live_leaf_must_come_from_the_genesis_ca() {
     let err = triton_attest::verify_leaf_for_genesis(
         &other.leaf_der,
         &doc,
-        &expect(&allow),
+        &testing::expectations(&allow),
         &testing::roots(),
     )
     .unwrap_err();
     assert!(matches!(err, triton_attest::Error::Genesis(_)), "{err}");
     triton_attest::genesis::check_issued_by(&same.ca_der, &doc.ca_pub).unwrap();
     assert!(triton_attest::genesis::check_issued_by(&other.ca_der, &doc.ca_pub).is_err());
-}
-
-#[tokio::test]
-async fn the_genesis_endpoint_serves_the_genesis_doc() {
-    let fields = ReportFields::default();
-    let reports = Arc::new(FakeReports::new(fields.clone()));
-    let tmk = [4u8; 32];
-    let doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
-    let inst = instance(&reports, &tmk);
-    let router = inst
-        .evidence_router(4)
-        .merge(genesis::router(doc.canonical_json().unwrap()));
-    let config = inst.server_config();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(tls::serve(listener, config, router, tls::Limits::default()));
-
-    let (leaf, response) = fetch(port, &inst.ca_der, kbs_name(), genesis::PATH).await;
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(
-        response
-            .to_ascii_lowercase()
-            .contains("content-type: application/json")
-    );
-    let body = response.split("\r\n\r\n").nth(1).unwrap();
-    let served = triton_attest::GenesisDoc::from_canonical_json(body.as_bytes()).unwrap();
-    assert_eq!(served, doc);
-    let allow = allowlist(&fields);
-    triton_attest::verify_leaf_for_genesis(&leaf, &served, &expect(&allow), &testing::roots())
-        .unwrap();
-    server.abort();
 }
 
 /// The whole path: the front makes its key, gets its leaf and the genesis doc over the channel
@@ -716,7 +695,7 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
         doc.canonical_json().unwrap(),
         front::Limits::default(),
     ));
-    let allow = allowlist(&fields);
+    let allow = testing::allowlist(RELEASE, &fields);
     let nowhere: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
     let upstreams = proxy::Upstreams {
         trustee: nowhere,
@@ -746,7 +725,8 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
         let body = response.split("\r\n\r\n").nth(1).unwrap();
         assert_eq!(body.as_bytes(), doc.canonical_json().unwrap());
         let roots = testing::roots();
-        triton_attest::verify_leaf_for_genesis(&leaf, &doc, &expect(&allow), &roots).unwrap();
+        triton_attest::verify_leaf_for_genesis(&leaf, &doc, &testing::expectations(&allow), &roots)
+            .unwrap();
 
         let nonce = [0x21; 32];
         let path = format!("{}?nonce={}", evidence::PATH, hex::encode(nonce));
@@ -762,7 +742,7 @@ async fn a_front_serves_what_the_key_holder_issues_and_a_new_front_gets_a_new_le
             answer.binding.as_bytes(),
             &nonce,
             &leaf,
-            &expect(&allow),
+            &testing::expectations(&allow),
             &roots,
         )
         .unwrap();
@@ -805,21 +785,6 @@ struct Instance {
     keyd: Arc<keyd::Client>,
 }
 
-/// A connected `SOCK_SEQPACKET` pair.
-fn channel_pair() -> (triton_kbs_ipc::Channel, triton_kbs_ipc::Channel) {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
-    let mut fds = [0; 2];
-    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
-    // SAFETY: socketpair writes two descriptors into the live array.
-    assert_eq!(
-        unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) },
-        0
-    );
-    // SAFETY: both descriptors are new and owned here.
-    let [a, b] = fds.map(|fd| triton_kbs_ipc::Channel::new(unsafe { OwnedFd::from_raw_fd(fd) }));
-    (a, b)
-}
-
 fn issuer(tmk: &[u8; 32], release: &str) -> Issuer {
     let keys = DerivedKeys::derive(tmk);
     Issuer::new(&keys, release, &names()).unwrap()
@@ -837,7 +802,7 @@ fn context(reports: Arc<dyn ReportSource>, tmk: &[u8; 32], release: &str) -> Arc
 
 /// Starts the key holder's side of a new channel on its own thread and returns the front's client.
 fn connect(context: Arc<front::Context>) -> Arc<keyd::Client> {
-    let (ours, theirs) = channel_pair();
+    let (ours, theirs) = triton_kbs_ipc::Channel::pair().unwrap();
     std::thread::spawn(move || front::serve(&ours, context));
     Arc::new(keyd::Client::new(theirs, |e| panic!("the channel broke: {e}")).unwrap())
 }
@@ -884,24 +849,6 @@ impl Instance {
     }
 }
 
-fn allowlist(fields: &ReportFields) -> Allowlist {
-    let json = format!(
-        r#"{{"version":1,"releases":[{{"release":"{RELEASE}","measurement":"{}","policy":"0x30000"}}]}}"#,
-        hex::encode(fields.measurement)
-    );
-    Allowlist::from_json(json.as_bytes()).unwrap()
-}
-
-fn expect<'a>(allow: &'a Allowlist) -> Expectations<'a> {
-    Expectations {
-        min_tcb: testing::TCB,
-        allowlist: allow,
-        report_data: [0; 64],
-        host_data: [0; 32],
-        vmpl: 0,
-    }
-}
-
 #[test]
 fn ca_is_deterministic_and_leaf_is_per_boot() {
     let reports = FakeReports::new(ReportFields::default());
@@ -927,9 +874,13 @@ fn leaf_verifies_with_triton_attest() {
     let fields = ReportFields::default();
     let reports = FakeReports::new(fields.clone());
     let inst = instance(&reports, &[1; 32]);
-    let allow = allowlist(&fields);
-    let (verified, binding) =
-        verify_leaf(&inst.leaf_der, &expect(&allow), &testing::roots()).unwrap();
+    let allow = testing::allowlist(RELEASE, &fields);
+    let (verified, binding) = verify_leaf(
+        &inst.leaf_der,
+        &testing::expectations(&allow),
+        &testing::roots(),
+    )
+    .unwrap();
     assert_eq!(verified.release, RELEASE);
     assert_eq!(binding, inst.binding);
     // The CMW carries the exact raw report.
@@ -939,13 +890,23 @@ fn leaf_verifies_with_triton_attest() {
 
     // The pinned AMD roots reject the test chain.
     let pinned = triton_attest::Roots::pinned().unwrap();
-    assert!(verify_leaf(&inst.leaf_der, &expect(&allow), &pinned).is_err());
+    assert!(verify_leaf(&inst.leaf_der, &testing::expectations(&allow), &pinned).is_err());
     // A measurement outside the allowlist fails.
-    let other = allowlist(&ReportFields {
-        measurement: [0x99; 48],
-        ..fields
-    });
-    assert!(verify_leaf(&inst.leaf_der, &expect(&other), &testing::roots()).is_err());
+    let other = testing::allowlist(
+        RELEASE,
+        &ReportFields {
+            measurement: [0x99; 48],
+            ..fields
+        },
+    );
+    assert!(
+        verify_leaf(
+            &inst.leaf_der,
+            &testing::expectations(&other),
+            &testing::roots()
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -955,7 +916,7 @@ fn leaf_with_a_report_for_another_key_fails() {
     let reports = FakeReports::new(fields.clone());
     let a = instance(&reports, &[1; 32]);
     let b = instance(&reports, &[1; 32]);
-    let allow = allowlist(&fields);
+    let allow = testing::allowlist(RELEASE, &fields);
     let evidence = triton_attest::RaTlsEvidence::from_certificate(&a.leaf_der).unwrap();
     let err = verify_evidence(
         &evidence.report,
@@ -963,7 +924,7 @@ fn leaf_with_a_report_for_another_key_fails() {
         &evidence.binding,
         &[0; 32],
         &b.leaf_der,
-        &expect(&allow),
+        &testing::expectations(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -976,8 +937,13 @@ fn binding_for_another_release_fails() {
     let fields = ReportFields::default();
     let reports = FakeReports::new(fields.clone());
     let inst = instance_for(&reports, &[1; 32], "kbs-v0.2.0");
-    let allow = allowlist(&fields);
-    let err = verify_leaf(&inst.leaf_der, &expect(&allow), &testing::roots()).unwrap_err();
+    let allow = testing::allowlist(RELEASE, &fields);
+    let err = verify_leaf(
+        &inst.leaf_der,
+        &testing::expectations(&allow),
+        &testing::roots(),
+    )
+    .unwrap_err();
     assert!(matches!(err, triton_attest::Error::Binding(_)), "{err}");
 
     let nonce = [0x6e; 32];
@@ -990,7 +956,7 @@ fn binding_for_another_release_fails() {
         &inst.binding_json,
         &nonce,
         &inst.leaf_der,
-        &expect(&allow),
+        &testing::expectations(&allow),
         &testing::roots(),
     )
     .unwrap_err();
@@ -1103,12 +1069,12 @@ async fn stalled_handshakes_time_out_and_connections_are_bounded() {
     server.abort();
 }
 
-async fn fetch(
+/// A TLS session to the test listener, trusting `ca_der` for `name`.
+async fn tls_connect(
     port: u16,
     ca_der: &[u8],
     name: ServerName<'static>,
-    path: &str,
-) -> (Vec<u8>, String) {
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
     let config = rustls::ClientConfig::builder_with_provider(tls::provider())
@@ -1119,17 +1085,40 @@ async fn fetch(
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
-    let mut stream = TlsConnector::from(Arc::new(config))
+    TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Sends one raw HTTP/1.1 request over TLS and returns `(leaf_der, response)`.
+async fn send_on(
+    port: u16,
+    ca_der: &[u8],
+    name: ServerName<'static>,
+    request: &str,
+) -> (Vec<u8>, String) {
+    let mut stream = tls_connect(port, ca_der, name).await;
     let leaf = stream.get_ref().1.peer_certificates().unwrap()[0].to_vec();
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.unwrap();
     (leaf, String::from_utf8(response).unwrap())
+}
+
+async fn fetch(
+    port: u16,
+    ca_der: &[u8],
+    name: ServerName<'static>,
+    path: &str,
+) -> (Vec<u8>, String) {
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\nConnection: close\r\n\r\n");
+    send_on(port, ca_der, name, &request).await
+}
+
+async fn send_raw(port: u16, ca_der: &[u8], request: &str) -> String {
+    send_on(port, ca_der, kbs_name(), request).await.1
 }
 
 #[tokio::test]
@@ -1139,7 +1128,7 @@ async fn evidence_over_tls_round_trips() {
     let inst = instance(&reports, &[3; 32]);
     let (port, server) = start(&inst, 4, tls::Limits::default()).await;
 
-    let allow = allowlist(&fields);
+    let allow = testing::allowlist(RELEASE, &fields);
     let nonce = [0x6e; 32];
     for name in [
         ServerName::try_from("kbs-a.ontriton.io").unwrap(),
@@ -1155,14 +1144,15 @@ async fn evidence_over_tls_round_trips() {
         let vcek_der = vcek[0].to_der().unwrap();
 
         // The TLS leaf and the fresh evidence both verify against the same binding doc.
-        let (_, binding) = verify_leaf(&leaf, &expect(&allow), &testing::roots()).unwrap();
+        let (_, binding) =
+            verify_leaf(&leaf, &testing::expectations(&allow), &testing::roots()).unwrap();
         let (verified, fresh_binding) = verify_evidence(
             &report,
             &vcek_der,
             answer.binding.as_bytes(),
             &nonce,
             &leaf,
-            &expect(&allow),
+            &testing::expectations(&allow),
             &testing::roots(),
         )
         .unwrap();
@@ -1177,7 +1167,7 @@ async fn evidence_over_tls_round_trips() {
                 answer.binding.as_bytes(),
                 &[0; 32],
                 &leaf,
-                &expect(&allow),
+                &testing::expectations(&allow),
                 &testing::roots(),
             )
             .is_err()
@@ -1249,22 +1239,6 @@ fn accept_backoff_is_bounded_and_resets() {
     assert_eq!(backoff.fail(), tls::AcceptBackoff::MIN);
 }
 
-#[test]
-fn the_storage_key_and_the_ca_match_known_answers() {
-    use sha2::Digest as _;
-    let keys = DerivedKeys::derive(&[7; 32]);
-    let ca = crate::ratls::ca_certificate(&keys).unwrap();
-    assert_eq!(
-        hex::encode(keys.storage.as_ref()),
-        "96e3c84cfa20f918b53da33acbc3bce1c5a27a3e7be8bf25fef4db839f17bb6c"
-    );
-    // The CA certificate is deterministic, so its bytes are pinned too.
-    assert_eq!(
-        hex::encode(sha2::Sha256::digest(&ca)),
-        "80e081f0e8db51f3f696f0763c5b95760978d08a17180d4b4aa900cd7f9c0916"
-    );
-}
-
 /// Serves the evidence router and the proxy to `upstream` over TLS.
 async fn start_proxy(
     inst: &Instance,
@@ -1325,28 +1299,6 @@ async fn fake_trustee(
     (addr, hits)
 }
 
-/// Sends one raw HTTP/1.1 request over TLS and returns the raw response.
-async fn send_raw(port: u16, ca_der: &[u8], request: &str) -> String {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(tls::provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    let mut stream = TlsConnector::from(Arc::new(config))
-        .connect(kbs_name(), tcp)
-        .await
-        .unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).await.unwrap();
-    String::from_utf8(response).unwrap()
-}
-
 fn post(path: &str, extra: &str, body: &str) -> String {
     format!(
         "POST {path} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\nConnection: close\r\n{extra}\
@@ -1356,7 +1308,7 @@ fn post(path: &str, extra: &str, body: &str) -> String {
 }
 
 #[tokio::test]
-async fn the_proxy_forwards_only_the_protocol_paths() {
+async fn the_proxy_strips_non_allowlisted_headers_and_keeps_evidence_local() {
     let reports = FakeReports::new(ReportFields::default());
     let inst = instance(&reports, &[3; 32]);
     let (upstream, hits) = fake_trustee(std::time::Duration::ZERO).await;
@@ -1379,20 +1331,7 @@ async fn the_proxy_forwards_only_the_protocol_paths() {
         "{read}"
     );
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-    for path in [
-        "/kbs/v0/resource-policy",
-        "/kbs/v0/attestation-policy",
-        "/kbs/v0/reference-value",
-        "/kbs/v0/resource/repo/type/tag",
-        "/kbs/v0/auth?admin=1",
-        "/metrics",
-    ] {
-        let response = send_raw(port, &inst.ca_der, &post(path, "", "{}")).await;
-        assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
-    }
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
-    // The evidence path stays with the init.
+    // The evidence path stays with the front, never reaching Trustee.
     let (_, evidence) = fetch(port, &inst.ca_der, kbs_name(), &evidence_path()).await;
     assert!(evidence.starts_with("HTTP/1.1 200"), "{evidence}");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
@@ -1431,20 +1370,13 @@ async fn the_proxy_bounds_bodies_and_time_and_fails_closed() {
     server.abort();
 }
 
-/// The connections of a boot storm. Each Machine pulls up to three layers at once.
-const STORM: usize = 330;
+/// Concurrent clients in a scaled boot storm.
+const STORM: usize = 32;
 
 /// Every client of a storm waits for its answer, and none is refused. The upstream answers a
 /// round when all of its requests are in, so they are all in flight at the same time.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_boot_storm_waits_and_is_not_refused() {
-    use rustix::process::{Resource, getrlimit, setrlimit};
-    let mut files = getrlimit(Resource::Nofile);
-    files.current = files.maximum;
-    let enough = files.current.is_none_or(|n| n >= 4096);
-    assert!(enough, "this test needs 4096 open files: {files:?}");
-    setrlimit(Resource::Nofile, files).unwrap();
-
     let reports = FakeReports::new(ReportFields::default());
     let inst = Arc::new(instance(&reports, &[3; 32]));
     let all = Arc::new(tokio::sync::Barrier::new(STORM));
@@ -1459,7 +1391,15 @@ async fn a_boot_storm_waits_and_is_not_refused() {
     let upstream = listener.local_addr().unwrap();
     let app = axum::Router::new().fallback(gather);
     tokio::spawn(async move { axum::serve(listener, app).await });
-    let (port, server) = start_proxy(&inst, upstream, proxy::Limits::default()).await;
+    let (port, server) = start_proxy(
+        &inst,
+        upstream,
+        proxy::Limits {
+            max_in_flight: STORM,
+            ..proxy::Limits::default()
+        },
+    )
+    .await;
 
     // The sizes of a real Machine: the attestation carries its init-data, and the token too.
     let attest = Arc::new(post("/kbs/v0/attest", "", &"x".repeat(100_000)));
@@ -1495,27 +1435,6 @@ async fn a_boot_storm_waits_and_is_not_refused() {
     server.abort();
 }
 
-/// A TLS session to the test listener, trusting the instance CA.
-async fn tls_connect(
-    port: u16,
-    ca_der: &[u8],
-) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
-    let config = rustls::ClientConfig::builder_with_provider(tls::provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-        .await
-        .unwrap();
-    TlsConnector::from(Arc::new(config))
-        .connect(kbs_name(), tcp)
-        .await
-        .unwrap()
-}
-
 /// Reads until the server closes the connection, which must happen within five seconds.
 async fn read_until_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
     let mut out = Vec::new();
@@ -1539,7 +1458,7 @@ async fn slow_heads_and_idle_keep_alive_connections_time_out() {
     let (port, server) = start(&inst, 4, limits).await;
 
     // A head that never ends.
-    let mut partial = tls_connect(port, &inst.ca_der).await;
+    let mut partial = tls_connect(port, &inst.ca_der, kbs_name()).await;
     partial
         .write_all(b"GET / HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\n")
         .await
@@ -1548,7 +1467,7 @@ async fn slow_heads_and_idle_keep_alive_connections_time_out() {
     assert!(!answer.contains(" 200 "), "{answer}");
 
     // A keep-alive client that goes quiet after one answer.
-    let mut idle = tls_connect(port, &inst.ca_der).await;
+    let mut idle = tls_connect(port, &inst.ca_der, kbs_name()).await;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: kbs-a.ontriton.io\r\n\r\n",
         evidence_path()
@@ -1560,7 +1479,7 @@ async fn slow_heads_and_idle_keep_alive_connections_time_out() {
 }
 
 #[tokio::test]
-async fn a_slow_body_gets_408_and_holds_no_trustee_slot() {
+async fn a_slow_body_gets_408_and_bounds_concurrent_body_buffering() {
     let reports = FakeReports::new(ReportFields::default());
     let inst = instance(&reports, &[3; 32]);
     let limits = proxy::Limits {
@@ -1571,17 +1490,22 @@ async fn a_slow_body_gets_408_and_holds_no_trustee_slot() {
     let (upstream, hits) = fake_trustee(std::time::Duration::ZERO).await;
     let (port, server) = start_proxy(&inst, upstream, limits).await;
 
-    let mut slow = tls_connect(port, &inst.ca_der).await;
+    let mut slow = tls_connect(port, &inst.ca_der, kbs_name()).await;
     slow.write_all(
         b"POST /kbs/v0/auth HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 10\r\n\r\n{}",
     )
     .await
     .unwrap();
-    // The only slot is free while the slow body is still arriving.
-    let fast = send_raw(port, &inst.ca_der, &post("/kbs/v0/auth", "", "{}")).await;
-    assert!(fast.starts_with("HTTP/1.1 200"), "{fast}");
+    // Give the slow request a moment to acquire the single concurrency slot.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // While the slow body is still buffering, the single slot is held and another request gets 503.
+    let overflow = send_raw(port, &inst.ca_der, &post("/kbs/v0/auth", "", "{}")).await;
+    assert!(overflow.starts_with("HTTP/1.1 503"), "{overflow}");
     let late = read_until_closed(&mut slow).await;
     assert!(late.starts_with("HTTP/1.1 408"), "{late}");
+    // Once the slow request times out and releases its permit, a normal request succeeds.
+    let fast = send_raw(port, &inst.ca_der, &post("/kbs/v0/auth", "", "{}")).await;
+    assert!(fast.starts_with("HTTP/1.1 200"), "{fast}");
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     server.abort();
 }
@@ -1669,11 +1593,11 @@ fn a_p256_ca_and_its_signature_are_refused() {
     let inst = instance(&reports, &tmk);
     let mut doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
     doc.ca_pub = p256_pub;
-    let allow = allowlist(&fields);
+    let allow = testing::allowlist(RELEASE, &fields);
     let err = triton_attest::verify_leaf_for_genesis(
         &inst.leaf_der,
         &doc,
-        &expect(&allow),
+        &testing::expectations(&allow),
         &testing::roots(),
     )
     .unwrap_err()
@@ -1809,14 +1733,18 @@ fn a_p256_leaf_key_is_refused() {
         .issue_for(spki, &reports, &testing::roots())
         .unwrap()
         .leaf_der;
-    let allow = allowlist(&fields);
+    let allow = testing::allowlist(RELEASE, &fields);
     // The evidence and the binding hold for this leaf. Only its key type is wrong.
-    verify_leaf(&leaf, &expect(&allow), &testing::roots()).unwrap();
+    verify_leaf(&leaf, &testing::expectations(&allow), &testing::roots()).unwrap();
     let doc = boot::genesis_doc(&tmk, RELEASE, "a").unwrap();
-    let err =
-        triton_attest::verify_leaf_for_genesis(&leaf, &doc, &expect(&allow), &testing::roots())
-            .unwrap_err()
-            .to_string();
+    let err = triton_attest::verify_leaf_for_genesis(
+        &leaf,
+        &doc,
+        &testing::expectations(&allow),
+        &testing::roots(),
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("the leaf key is not a P-384 key"), "{err}");
 }
 

@@ -43,8 +43,10 @@ fn main() {
     let keys = Keys::compiled()
         .and_then(|keys| keys.for_audience(&audience))
         .unwrap_or_else(|e| fail("ticket keys", e));
-    let pem = std::fs::read_to_string(triton_kbs_writer::ADMIN_KEY)
-        .unwrap_or_else(|e| fail(triton_kbs_writer::ADMIN_KEY, e));
+    let pem = zeroize::Zeroizing::new(
+        std::fs::read_to_string(triton_kbs_writer::ADMIN_KEY)
+            .unwrap_or_else(|e| fail(triton_kbs_writer::ADMIN_KEY, e)),
+    );
     let admin = AdminKey::from_pem(&pem).unwrap_or_else(|e| fail("admin key", e));
     drop(pem);
     let listener = std::net::TcpListener::bind(triton_kbs_writer::LISTEN)

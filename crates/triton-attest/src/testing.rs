@@ -28,6 +28,27 @@ pub fn roots() -> Roots {
     Roots::unpinned(Product::Milan, ARK_PEM, ASK_PEM).expect("test chain")
 }
 
+/// An allowlist with one entry matching `release` and `fields` (measurement and policy).
+pub fn allowlist(release: &str, fields: &ReportFields) -> crate::Allowlist {
+    let json = format!(
+        r#"{{"version":1,"releases":[{{"release":"{release}","measurement":"{}","policy":"{:#x}"}}]}}"#,
+        hex::encode(fields.measurement),
+        fields.policy,
+    );
+    crate::Allowlist::from_json(json.as_bytes()).expect("valid test allowlist")
+}
+
+/// Default verification expectations for tests using [`TCB`] and `allowlist`.
+pub fn expectations(allowlist: &crate::Allowlist) -> crate::Expectations<'_> {
+    crate::Expectations {
+        min_tcb: TCB,
+        allowlist,
+        report_data: [0; 64],
+        host_data: [0; 32],
+        vmpl: 0,
+    }
+}
+
 /// The 64-byte chip ID in the test VCEK's hwID extension.
 pub fn chip_id() -> [u8; 64] {
     Sha512::digest(b"triton-attest test chip").into()
@@ -253,6 +274,45 @@ fn insert_critical_false(nodes: &mut [Node], oid: &[u8]) -> bool {
 pub fn with_explicit_default(cert_der: &[u8], oid: &[u8]) -> Vec<u8> {
     let mut nodes = parse_nodes(cert_der);
     assert!(insert_critical_false(&mut nodes, oid), "no such extension");
+    let mut out = Vec::new();
+    encode_nodes(&nodes, &mut out);
+    out
+}
+
+fn append_to_extensions(nodes: &mut [Node], extra: &[Node]) -> bool {
+    for node in nodes {
+        if let Node::Constructed(tag, children) = node {
+            if *tag == 0xa3
+                && let Some(Node::Constructed(0x30, exts)) = children.first_mut()
+            {
+                for item in extra {
+                    exts.push(clone_node(item));
+                }
+                return true;
+            }
+            if append_to_extensions(children, extra) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn clone_node(node: &Node) -> Node {
+    match node {
+        Node::Primitive(t, b) => Node::Primitive(*t, b.clone()),
+        Node::Constructed(t, c) => Node::Constructed(*t, c.iter().map(clone_node).collect()),
+    }
+}
+
+/// `cert_der` with an extra DER-encoded X.509 `Extension` appended to TBSCertificate extensions.
+pub fn with_extension(cert_der: &[u8], ext_der: &[u8]) -> Vec<u8> {
+    let mut nodes = parse_nodes(cert_der);
+    let extra = parse_nodes(ext_der);
+    assert!(
+        append_to_extensions(&mut nodes, &extra),
+        "certificate has no extensions"
+    );
     let mut out = Vec::new();
     encode_nodes(&nodes, &mut out);
     out

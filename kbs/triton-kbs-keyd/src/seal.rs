@@ -111,6 +111,8 @@ pub struct Identity {
     pub policy: u64,
     pub measurement: [u8; 48],
     pub committed_tcb: [u8; 8],
+    pub launch_tcb: Tcb,
+    pub reported_tcb: Tcb,
     /// Whether TCB values use the Turin layout.
     pub turin: bool,
     /// The CPU that the report names.
@@ -118,21 +120,46 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Reads the identity from this VM's own raw report. It refuses debug or migratable VMs.
+    /// Reads the identity from this VM's own raw report. It refuses debug, migratable,
+    /// non-VMPL-0, or non-zero HOST_DATA VMs.
     pub fn from_report(raw: &[u8]) -> Result<Self> {
         let report = Report::from_bytes(raw)?;
         report.policy().check_confidential()?;
         if report.vmpl() != 0 {
             return Err(Error::Seal(format!("running at VMPL {}", report.vmpl())));
         }
+        if report.host_data() != &[0; 32] {
+            return Err(Error::Seal("running with non-zero HOST_DATA".into()));
+        }
         report.committed_tcb()?;
+        let launch_tcb = report.launch_tcb()?;
+        let reported_tcb = report.reported_tcb()?;
         Ok(Self {
             policy: report.policy().0,
             measurement: *report.measurement(),
             committed_tcb: report.committed_tcb_raw(),
+            launch_tcb,
+            reported_tcb,
             turin: report.turin_tcb_layout(),
             cpu: report.cpu(),
         })
+    }
+
+    /// Checks that committed, launch, and reported TCBs all meet `min_tcb`.
+    pub fn check_tcb(&self, min_tcb: &Tcb) -> Result<()> {
+        let committed = Tcb::from_raw(self.committed_tcb, self.turin)?;
+        for (name, tcb) in [
+            ("committed", committed),
+            ("launch", self.launch_tcb),
+            ("reported", self.reported_tcb),
+        ] {
+            if !tcb.meets(min_tcb) {
+                return Err(Error::Seal(format!(
+                    "{name} TCB {tcb} is below the minimum {min_tcb}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The build of this VM, as the trust document lists it.

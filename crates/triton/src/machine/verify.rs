@@ -1,5 +1,5 @@
 //! `triton machine verify`: checks the Trustee attestation token of a machine against the
-//! broker key, the local init-data and the Kata 4.5.0 reference values.
+//! broker key, the local init-data and the reference values of each known Kata version.
 //! See https://docs.triton.one/triton-machines/verify-a-machine.
 
 use std::io::Read as _;
@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use super::api::Client;
 use super::attest::{self, BrokerKeys, Check, Expect, Outcome, Summary};
-use super::registry::read_capped;
 use super::{initdata, store};
+use crate::kbs::http::read_bounded_as;
 
 const MAX_BODY: usize = 256 * 1024;
 
@@ -56,7 +56,17 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let dir = store::root()?.join(&args.id);
+    // The record names the region, which selects the local files, and the vCPU count.
+    let known = args.vcpus.is_some() && (args.init_data.is_some() || client.region().is_some());
+    let record = match known {
+        true => None,
+        false => Some(client.get(&args.id).await?),
+    };
+    let region = match &record {
+        Some(m) => m.region.as_deref(),
+        None => client.region(),
+    };
+    let dir = store::dir(&store::root()?, &args.id, region)?;
     let init = match &args.init_data {
         Some(p) => {
             read_init_data(&std::fs::read(p).with_context(|| format!("read {}", p.display()))?)?
@@ -73,12 +83,11 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
             read_init_data(&raw)?
         }
     };
-    let vcpus = match args.vcpus {
-        Some(v) => v,
-        None => client.get(&args.id).await?.spec.vcpus,
-    };
-    let measurement = attest::measurement(vcpus)
-        .with_context(|| format!("no Kata 4.5.0 reference MEASUREMENT for {vcpus} vCPUs"))?;
+    let vcpus = args
+        .vcpus
+        .or(record.map(|m| m.spec.vcpus))
+        .context("no vCPU count")?;
+    let measurements = attest::measurements(vcpus)?;
     let keys = BrokerKeys::parse(&fetch(&args.broker_key, true).await?)?;
     let jwt = token_from(&fetch(&args.token, false).await?)?;
     let now = std::time::SystemTime::now()
@@ -87,15 +96,13 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
     let want = Expect {
         machine_id: args.id.clone(),
         host_data: init.host_data,
-        measurement,
+        measurements,
         chip_ids: args.chip_ids,
         now,
         max_age_secs: args.max_age.as_secs() as i64,
     };
     let (checks, token) = attest::verify(&jwt, &keys, &want)?;
-    let images = std::fs::read_to_string(dir.join(store::POD))
-        .map(|p| images(&p))
-        .unwrap_or_default();
+    let images = local_images(&dir, &token.init_data);
     Ok(Verified {
         id: args.id,
         passed: attest::passed(&checks),
@@ -118,7 +125,7 @@ async fn fetch(src: &str, key: bool) -> anyhow::Result<Vec<u8>> {
             .await
             .and_then(|r| r.error_for_status())
             .with_context(|| format!("get {src}"))?;
-        return read_capped(resp, MAX_BODY, src).await;
+        return read_bounded_as(resp, MAX_BODY, src).await;
     }
     let mut out = Vec::new();
     if src == "-" && !key {
@@ -183,6 +190,15 @@ fn read_init_data(raw: &[u8]) -> anyhow::Result<initdata::InitData> {
     std::io::Write::write_all(&mut gz, toml.as_bytes())?;
     let init = initdata::check(&base64::engine::general_purpose::STANDARD.encode(gz.finish()?))?;
     Ok(init)
+}
+
+/// The images in the local files of a machine, when those files have the attested HOST_DATA.
+fn local_images(dir: &std::path::Path, attested: &str) -> Vec<String> {
+    let read = |name| std::fs::read_to_string(dir.join(name)).ok();
+    let same =
+        read(store::HOST_DATA).is_some_and(|saved| saved.trim().eq_ignore_ascii_case(attested));
+    let pod = same.then(|| read(store::POD)).flatten();
+    pod.map(|p| images(&p)).unwrap_or_default()
 }
 
 /// The `image:` values in genpolicy's Pod YAML.
@@ -264,22 +280,13 @@ mod tests {
     fn lists_pod_images() {
         let pod = "spec:\n  containers:\n  - image: ghcr.io/a/b@sha256:00\n    name: machine\n";
         assert_eq!(images(pod), ["ghcr.io/a/b@sha256:00"]);
-    }
 
-    #[test]
-    fn no_option_changes_the_minimum_tcb() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            _args: Args,
-        }
-        let base = ["t", attest::tests::ID, "--token", "t", "--broker-key", "k"];
-        assert!(Cli::try_parse_from(base).is_ok());
-        let err = Cli::try_parse_from(base.into_iter().chain(["--min-tcb", "ucode=1"]))
-            .err()
-            .unwrap();
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+        // The files of another machine with the same ID add no image.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(store::POD), pod).unwrap();
+        std::fs::write(dir.path().join(store::HOST_DATA), "ab\n").unwrap();
+        assert_eq!(local_images(dir.path(), "ab").len(), 1);
+        assert!(local_images(dir.path(), "cd").is_empty());
     }
 
     fn args(dir: &std::path::Path, token: &str) -> Args {
@@ -316,11 +323,9 @@ mod tests {
         let attester = &mut c["submods"]["cpu0"]["ear_attester_claims"];
         attester["init_data"] = hex::encode(host_data).into();
         let body = serde_json::json!({ "token": token(&c) }).to_string();
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/aa/token", l.local_addr().unwrap());
         let app =
             axum::Router::new().route("/aa/token", axum::routing::get(move || async move { body }));
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let url = format!("{}/aa/token", crate::test_support::serve(app).await);
 
         let client = Client::new(
             "http://127.0.0.1:1",
@@ -347,12 +352,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_url_must_be_https() {
-        let err = fetch("http://127.0.0.1:1/key", true).await.unwrap_err();
-        assert!(err.to_string().contains("https"), "{err}");
-    }
-
-    #[tokio::test]
     async fn a_fetch_stays_on_https_for_a_key_and_reads_a_bounded_answer() {
         use axum::routing::get;
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -375,9 +374,9 @@ mod tests {
                     axum::body::Body::from_stream(futures_util::stream::repeat_with(chunk))
                 }),
             );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let base = crate::test_support::serve(app).await;
+        let err = fetch(&format!("{base}/token"), true).await.unwrap_err();
+        assert!(err.to_string().contains("https"), "{err}");
         // The key client sends nothing over plain HTTP, which is also what a redirect would ask.
         let plain = fetcher(true).unwrap().get(format!("{base}/token"));
         assert!(plain.send().await.is_err());

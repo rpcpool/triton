@@ -4,7 +4,7 @@ pub mod debug;
 mod domain;
 mod establish;
 pub mod handoff;
-mod http;
+pub(crate) mod http;
 pub mod protect;
 pub mod release;
 pub mod series;

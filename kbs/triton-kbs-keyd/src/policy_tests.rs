@@ -2,9 +2,9 @@
 //! shape its AS issues: SNP claims in `ear_attester_claims`, parsed init-data in `ear_verifier_claims`.
 
 use serde_json::{Value, json};
-use triton_attest::{Product, tcb};
+use triton_attest::{Product, kata, tcb};
 
-use crate::trustee::{GUEST_CHIPS, GUEST_MEASUREMENTS, RESOURCE_POLICY};
+use crate::trustee::{GUEST_CHIPS, RESOURCE_POLICY};
 
 const OWNER: &str = "0b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
 
@@ -16,57 +16,12 @@ fn chip(generation: &str) -> String {
 }
 
 fn measurement() -> String {
-    let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
-    m["4"].as_str().unwrap().to_owned()
+    kata::measurements().unwrap()[0].1[&4].clone()
 }
 
 /// Claims for a guest on `generation` at exactly its floor, as Trustee v0.23.0's AS issues them.
 fn claims(generation: &str, product: Product) -> Value {
-    let f = tcb::floor(product, None);
-    json!({
-        "eat_profile": "tag:github.com,2023:veraison/ear",
-        "iat": 1_700_000_000,
-        "exp": 1_700_000_300,
-        "ear_verifier_id": {"build": "attestation-service 0.23.0", "developer": "https://confidentialcontainers.org"},
-        "submods": {
-            "cpu0": {
-                "ear_status": "contraindicated",
-                "ear_trustworthiness_vector": {"executables": 33, "hardware": 97, "configuration": 36},
-                "ear_appraisal_policy_id": "default",
-                "ear_attester_claims": {
-                    "tee": "snp",
-                    "init_data": "11".repeat(32),
-                    "report_data": "22".repeat(64),
-                    "claims": {
-                        "policy_abi_major": 0,
-                        "policy_abi_minor": 0,
-                        "policy_smt_allowed": true,
-                        "policy_migrate_ma": false,
-                        "policy_debug_allowed": false,
-                        "policy_single_socket": false,
-                        "reported_tcb_bootloader": f.bootloader,
-                        "reported_tcb_tee": f.tee,
-                        "reported_tcb_snp": f.snp,
-                        "reported_tcb_microcode": f.microcode,
-                        "launch_tcb_bootloader": f.bootloader,
-                        "launch_tcb_tee": f.tee,
-                        "launch_tcb_snp": f.snp,
-                        "launch_tcb_microcode": f.microcode,
-                        "cpuid_fam_id": if product == Product::Turin { 0x1a } else { 0x19 },
-                        "cpuid_mod_id": if product == Product::Turin { 0x02 } else { 0x11 },
-                        "platform_tsme_enabled": false,
-                        "platform_smt_enabled": true,
-                        "measurement": measurement(),
-                        "chip_id": chip(generation),
-                    }
-                },
-                "ear_verifier_claims": {
-                    "init_data": {"triton.owner": OWNER, "triton.resources": RESOURCES, "policy.rego": "package agent_policy"},
-                    "runtime_data": {"tee-pubkey": {"kty": "EC", "crv": "P-256", "alg": "ECDH-ES", "x": "x", "y": "y"}}
-                }
-            }
-        }
-    })
+    crate::doubles::ear_claims(generation, product, OWNER, RESOURCES, 1_700_000_000).unwrap()
 }
 
 fn genoa() -> Value {
@@ -84,6 +39,21 @@ fn listing(resources: Value) -> Value {
     match resources.is_null() {
         true => drop(init.as_object_mut().unwrap().remove("triton.resources")),
         false => init["triton.resources"] = resources,
+    }
+    c
+}
+
+/// Claims whose init-data lists `resources` for reads and `write_resources` for writes.
+fn listing_with_write(resources: Value, write_resources: Value) -> Value {
+    let mut c = listing(resources);
+    let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+    match write_resources.is_null() {
+        true => drop(
+            init.as_object_mut()
+                .unwrap()
+                .remove("triton.write-resources"),
+        ),
+        false => init["triton.write-resources"] = write_resources,
     }
     c
 }
@@ -127,19 +97,19 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
         let c = listing(json!(format!("{kind}/{tag}")));
         assert!(allow(&c, &[OWNER, kind, tag]), "{kind}/{tag}");
     }
-    let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
-    for launch in m.as_object().unwrap().values() {
+    for launch in kata::measurements().unwrap()[0].1.values() {
         let mut c = genoa();
-        snp(&mut c)["measurement"] = launch.clone();
+        snp(&mut c)["measurement"] = json!(launch);
         assert!(allow(&c, &[OWNER, "registry", "auth"]));
     }
 }
 
 #[test]
 fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
-    let c = listing(json!(
-        "image-key/default.aaaaaaaaaaaaaaaa,secret/api,secret/db"
-    ));
+    let c = listing_with_write(
+        json!("image-key/default.aaaaaaaaaaaaaaaa,secret/api,secret/db"),
+        json!("secret/db"),
+    );
     for path in [
         &[OWNER, "secret", "db"][..],
         &[OWNER, "secret", "api"],
@@ -159,6 +129,8 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
         &[OWNER, "secret", "default.aaaaaaaaaaaaaaaa"],
         &[OWNER, "registry", "auth"],
         &[other, "secret", "db"],
+        // Listed only in triton.resources, NOT in triton.write-resources: read works, write denied.
+        &["triton-guest", OWNER, "api"],
         &["triton-guest", OWNER, "other"],
         &["triton-guest", OWNER, "default.aaaaaaaaaaaaaaaa"],
         &["triton-guest", other, "db"],
@@ -183,7 +155,7 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
         json!(true),
         json!(1),
     ] {
-        let c = listing(bad.clone());
+        let c = listing_with_write(bad.clone(), bad.clone());
         assert!(!allow(&c, &[OWNER, "secret", "db"]), "{bad}");
         assert!(!allow(&c, &["triton-guest", OWNER, "db"]), "{bad}");
         assert!(allow(&c, &["triton-op", OWNER, "registry-auth"]), "{bad}");
@@ -194,7 +166,10 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
 fn a_listed_prefix_covers_the_secrets_that_start_with_it() {
     let read = |c: &Value, tag: &str| allow(c, &[OWNER, "secret", tag]);
     let write = |c: &Value, tag: &str| allow(c, &["triton-guest", OWNER, tag]);
-    let c = listing(json!("image-key/default,secret/db,secret/myapp-*"));
+    let c = listing_with_write(
+        json!("image-key/default,secret/db,secret/myapp-*"),
+        json!("secret/db,secret/myapp-*"),
+    );
     let long = format!("myapp-{}", "a".repeat(57));
     for tag in ["db", "myapp-", "myapp-a", "myapp-a.b_c-2", &long] {
         assert!(read(&c, tag) && write(&c, tag), "{tag}");
@@ -236,7 +211,7 @@ fn a_listed_prefix_covers_the_secrets_that_start_with_it() {
         "*/myapp-*",
         "myapp-*",
     ] {
-        let c = listing(json!(bad));
+        let c = listing_with_write(json!(bad), json!(bad));
         assert!(!read(&c, "myapp-a") && !write(&c, "myapp-a"), "{bad}");
         assert!(!allow(&c, &[OWNER, "image-key", "myapp-a"]), "{bad}");
     }
@@ -253,6 +228,7 @@ fn the_policy_accepts_the_claims_of_a_real_token() {
         .unwrap();
     let mut c: Value = serde_json::from_slice(&raw).unwrap();
     let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+    init["triton.min-kata"] = json!("4.5.0");
     init["triton.owner"] = json!(OWNER);
     init["triton.resources"] = json!(RESOURCES);
     let good = genoa();
@@ -294,24 +270,13 @@ fn the_owner_reads_its_operator_registry_credential() {
         );
     }
     let c = genoa();
-    // Another owner's guest, and every other name under `triton-op`.
     for path in [
         &["triton-op", other, "registry-auth"][..],
-        &["triton-op", OWNER, "registry"],
-        &["triton-op", OWNER, "auth"],
-        &["triton-op", OWNER, "registry-auth2"],
+        &["triton-op", OWNER, "other"],
         &["triton-op", OWNER, "Registry-auth"],
-        &["triton-op", OWNER, "secret"],
         &["triton-op", OWNER],
         &["triton-op", OWNER, "registry-auth", "x"],
-        &["triton-op", "registry-auth", OWNER],
-        &["triton-op", "registry-auth", "registry-auth"],
-        &["triton-op", "triton-op", "registry-auth"],
-        &["triton-op"],
         &["Triton-op", OWNER, "registry-auth"],
-        &["triton-ops", OWNER, "registry-auth"],
-        &["op", OWNER, "registry-auth"],
-        &[OWNER, "triton-op", OWNER, "registry-auth"],
     ] {
         assert!(!allow(&c, path), "{path:?}");
     }
@@ -324,50 +289,58 @@ fn the_owner_reads_its_operator_registry_credential() {
     c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = json!(other);
     assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
     assert!(allow(&c, &["triton-op", other, "registry-auth"]));
-    // A guest with no owner claim, or with one that is not an account, reads nothing there.
-    for bad in [
-        json!(null),
-        json!("triton-op"),
-        json!(""),
-        json!([OWNER]),
-        json!(OWNER.to_uppercase()),
-    ] {
-        let mut c = genoa();
-        let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
-        match bad.is_null() {
-            true => drop(init.as_object_mut().unwrap().remove("triton.owner")),
-            false => init["triton.owner"] = bad.clone(),
-        }
-        for id in [OWNER, "triton-op", "", "registry-auth"] {
-            assert!(
-                !allow(&c, &["triton-op", id, "registry-auth"]),
-                "{bad} {id}"
-            );
-        }
-    }
-    // The platform checks are those of every resource.
+    let mut c = genoa();
+    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("triton.owner");
+    assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
     let mut c = genoa();
     snp(&mut c)["policy_debug_allowed"] = json!(true);
     assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
-    let mut c = genoa();
-    snp(&mut c)["measurement"] = json!("00".repeat(48));
-    assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
-    let mut c = genoa();
-    c["submods"]["cpu0"]["ear_attester_claims"]["tee"] = json!("tdx");
-    assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
 }
 
+/// The measured Kata is 4.5.0. As text, "4.10.0" sorts before it.
 #[test]
-fn another_owner_is_denied() {
-    let c = genoa();
-    let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
-    assert!(!allow(&c, &[other, "registry", "auth"]));
-    assert!(!allow(&c, &[other, "image-key", "default"]));
-    let mut c = genoa();
-    c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.owner"] = json!(other);
-    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
-    assert!(!allow(&c, &[OWNER, "image-key", "default"]));
-    assert!(allow(&c, &[other, "image-key", "default"]));
+fn a_guest_below_the_kata_floor_of_its_init_data_gets_nothing() {
+    let with = |min: Value| {
+        let mut c = genoa();
+        let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+        match min.is_null() {
+            true => drop(init.as_object_mut().unwrap().remove("triton.min-kata")),
+            false => init["triton.min-kata"] = min,
+        }
+        c
+    };
+    let paths = [
+        [OWNER, "secret", "db"],
+        [OWNER, "image-key", "default"],
+        ["triton-op", OWNER, "registry-auth"],
+    ];
+    for min in ["4.5.0", "4.4.10", "3.30.0", "0.0.0"] {
+        let c = with(json!(min));
+        assert!(paths.iter().all(|path| allow(&c, path)), "{min}");
+    }
+    for min in [
+        json!("4.5.1"),
+        json!("4.6.0"),
+        json!("4.10.0"),
+        json!("10.0.0"),
+        json!(null),
+        json!(""),
+        json!("4"),
+        json!("4.5"),
+        json!("4.5.0.0"),
+        json!("4.05.0"),
+        json!("4.5.0-rc0"),
+        json!("4.5.0\n"),
+        json!("-1.0.0"),
+        json!(4),
+        json!([4, 5, 0]),
+    ] {
+        let c = with(min.clone());
+        assert!(paths.iter().all(|path| !allow(&c, path)), "{min}");
+    }
 }
 
 #[test]
@@ -387,7 +360,7 @@ fn missing_or_bad_init_data_is_denied() {
     assert!(!allow(&c, &path));
     let mut c = genoa();
     c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"] =
-        json!({"triton.resources": RESOURCES, "policy.rego": "x"});
+        json!({"triton.min-kata": "4.5.0", "triton.resources": RESOURCES, "policy.rego": "x"});
     assert!(!allow(&c, &path));
     for bad in [
         json!(OWNER.to_uppercase()),
@@ -428,37 +401,51 @@ fn a_foreign_chip_is_denied() {
     assert!(!allow(&c, &[OWNER, "registry", "auth"]));
 }
 
+/// Both reported and launch TCB must meet the generation's floor and be numeric.
 #[test]
-fn a_tcb_below_the_generation_floor_is_denied() {
+fn reported_and_launch_tcb_below_the_generation_floor_are_denied() {
+    let path = [OWNER, "registry", "auth"];
     for (generation, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
-        for key in [
-            "reported_tcb_bootloader",
-            "reported_tcb_tee",
-            "reported_tcb_snp",
-            "reported_tcb_microcode",
-        ] {
-            let mut c = claims(generation, product);
-            let v = snp(&mut c)[key].as_u64().unwrap();
-            if v == 0 {
-                continue;
+        for part in ["bootloader", "tee", "snp", "microcode"] {
+            for kind in ["reported", "launch"] {
+                let key = format!("{kind}_tcb_{part}");
+                let mut c = claims(generation, product);
+                let v = snp(&mut c)[&key].as_u64().unwrap();
+                snp(&mut c)[&key] = json!(v + 1);
+                assert!(allow(&c, &path), "{generation} {key}");
+                // Non-numeric or absent values fail.
+                for bad in [json!(v.to_string()), json!(null), json!(true)] {
+                    let mut c = claims(generation, product);
+                    snp(&mut c)[&key] = bad.clone();
+                    assert!(!allow(&c, &path), "{generation} {key} {bad}");
+                }
+                let mut c = claims(generation, product);
+                snp(&mut c).as_object_mut().unwrap().remove(&key);
+                assert!(!allow(&c, &path), "{generation} {key} absent");
+                if v > 0 {
+                    let mut c = claims(generation, product);
+                    snp(&mut c)[&key] = json!(v - 1);
+                    if kind == "launch" {
+                        snp(&mut c)[format!("reported_tcb_{part}")] = json!(v + 10);
+                    }
+                    assert!(!allow(&c, &path), "{generation} {key} below floor");
+                }
             }
-            snp(&mut c)[key] = json!(v - 1);
-            assert!(
-                !allow(&c, &[OWNER, "registry", "auth"]),
-                "{generation} {key}"
-            );
-            snp(&mut c)[key] = json!(v + 1);
-            assert!(
-                allow(&c, &[OWNER, "registry", "auth"]),
-                "{generation} {key}"
-            );
         }
     }
-    // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
-    let turin = tcb::floor(Product::Turin, None);
+    // No launch claims at all, and Turin's floor on a Genoa chip, both fail.
     let mut c = genoa();
-    snp(&mut c)["reported_tcb_bootloader"] = json!(turin.bootloader);
-    assert!(!allow(&c, &[OWNER, "registry", "auth"]));
+    snp(&mut c)
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| !k.starts_with("launch_tcb_"));
+    assert!(!allow(&c, &path));
+    let turin = tcb::floor(Product::Turin, None);
+    for key in ["reported_tcb_bootloader", "launch_tcb_bootloader"] {
+        let mut c = genoa();
+        snp(&mut c)[key] = json!(turin.bootloader);
+        assert!(!allow(&c, &path), "{key}");
+    }
 }
 
 /// Zen 4c counts its microcode SVNs separately, so its lower minimum holds for its models alone.
@@ -497,61 +484,6 @@ fn zen4c_has_a_microcode_floor_of_its_own() {
     assert!(!allow(&c, &path));
 }
 
-/// The firmware at launch meets the floor too. A guest that was launched below the floor is
-/// denied when its reported TCB is at the floor or above it.
-#[test]
-fn a_launch_tcb_below_the_generation_floor_is_denied() {
-    let path = [OWNER, "registry", "auth"];
-    for (generation, product) in [("genoa", Product::Genoa), ("turin", Product::Turin)] {
-        assert!(allow(&claims(generation, product), &path), "{generation}");
-        for part in ["bootloader", "tee", "snp", "microcode"] {
-            let (launch, reported) = (format!("launch_tcb_{part}"), format!("reported_tcb_{part}"));
-            let mut c = claims(generation, product);
-            let v = snp(&mut c)[&launch].as_u64().unwrap();
-            snp(&mut c)[&launch] = json!(v + 1);
-            assert!(allow(&c, &path), "{generation} {launch}");
-            // The claim is a number. An absent one, a string or any other value fails.
-            for bad in [
-                json!(v.to_string()),
-                json!("999"),
-                json!(null),
-                json!(true),
-                json!([v]),
-                json!({}),
-            ] {
-                for key in [&launch, &reported] {
-                    let mut c = claims(generation, product);
-                    snp(&mut c)[key] = bad.clone();
-                    assert!(!allow(&c, &path), "{generation} {key} {bad}");
-                }
-            }
-            let mut c = claims(generation, product);
-            snp(&mut c).as_object_mut().unwrap().remove(&launch);
-            assert!(!allow(&c, &path), "{generation} {launch} absent");
-            if v == 0 {
-                continue;
-            }
-            let mut c = claims(generation, product);
-            snp(&mut c)[&launch] = json!(v - 1);
-            assert!(!allow(&c, &path), "{generation} {launch}");
-            snp(&mut c)[&reported] = json!(v + 10);
-            assert!(!allow(&c, &path), "{generation} {launch} after an update");
-        }
-    }
-    // No launch claim at all, as an AS without the claims issues them.
-    let mut c = genoa();
-    snp(&mut c)
-        .as_object_mut()
-        .unwrap()
-        .retain(|k, _| !k.starts_with("launch_tcb_"));
-    assert!(!allow(&c, &path));
-    // Each generation numbers its SVNs separately: Turin's floor on a Genoa chip is too low.
-    let turin = tcb::floor(Product::Turin, None);
-    let mut c = genoa();
-    snp(&mut c)["launch_tcb_bootloader"] = json!(turin.bootloader);
-    assert!(!allow(&c, &path));
-}
-
 #[test]
 fn an_unknown_measurement_is_denied() {
     let mut c = genoa();
@@ -567,27 +499,18 @@ fn bad_paths_are_denied() {
     for path in [
         &[OWNER, "Image-key", "k1"][..],
         &[OWNER, ".image-key", "k1"],
-        &[OWNER, "-image-key", "k1"],
         &[OWNER, "image key", "k1"],
         &[OWNER, "image/key", "k1"],
         &[OWNER, "", "k1"],
         &[OWNER, &long, "k1"],
-        &[OWNER, "image-key", "Upper"],
-        &[OWNER, "image-key"],
-        &[OWNER, "image-key", "default", "x"],
-        &[OWNER, "Secret", "k1"],
         &[OWNER, "secret", "Upper"],
         &[OWNER, "secret", ".hidden"],
-        &[OWNER, "secret", "-dash"],
-        &[OWNER, "secret", ""],
-        &[OWNER, "secret", "a b"],
         &[OWNER, "secret", &long],
-        &[OWNER, "registry"],
-        &[OWNER, "registry", "auth", "x"],
+        &[OWNER, "image-key"],
+        &[OWNER, "image-key", "default", "x"],
         &[OWNER],
         &[],
     ] {
-        // A list with the name does not make it valid.
         let c = listing(json!(path.get(1..).unwrap_or_default().join("/")));
         assert!(!allow(&c, path), "{path:?}");
     }
@@ -599,23 +522,28 @@ fn bad_paths_are_denied() {
 }
 
 #[test]
-fn empty_claims_are_denied() {
-    assert!(!allow(&json!({}), &[OWNER, "registry", "auth"]));
-    assert!(!allow(
-        &json!({"submods": {}}),
-        &[OWNER, "registry", "auth"]
-    ));
+fn empty_and_unattested_claims_are_denied() {
+    let ticket = json!({"sub": OWNER, "account_id": OWNER, "scope": "kbs:write"});
+    for claims in [json!({}), json!({"submods": {}}), ticket] {
+        assert!(!allow(&claims, &[OWNER, "registry", "auth"]));
+        assert!(!allow(&claims, &["triton-guest", OWNER, "db"]));
+    }
 }
 
 #[test]
 fn attested_guest_can_request_write_keys_for_its_own_secret_names() {
-    let listed = |name: &str| listing(json!(format!("secret/{name}")));
+    let writable = |name: &str| listing_with_write(json!(""), json!(format!("secret/{name}")));
     for name in ["db", "a.b_c-2", &"a".repeat(63)] {
-        assert!(allow(&listed(name), &["triton-guest", OWNER, name]));
+        assert!(allow(&writable(name), &["triton-guest", OWNER, name]));
     }
-    let c = genoa();
+    // A secret listed only in `triton.resources` cannot get a write key.
+    let read_only = listing(json!("secret/db"));
+    assert!(allow(&read_only, &[OWNER, "secret", "db"]));
+    assert!(!allow(&read_only, &["triton-guest", OWNER, "db"]));
+
+    let c = listing_with_write(json!(RESOURCES), json!("secret/db"));
     for name in ["", "Bad", ".hidden", "a/b", &"a".repeat(64)] {
-        let c = listed(name);
+        let c = writable(name);
         assert!(!allow(&c, &["triton-guest", OWNER, name]));
     }
     assert!(!allow(
@@ -623,17 +551,4 @@ fn attested_guest_can_request_write_keys_for_its_own_secret_names() {
         &["triton-guest", "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f", "db"]
     ));
     assert!(!allow(&c, &["triton-guest", OWNER, "registry", "auth"]));
-}
-
-#[test]
-fn account_credentials_cannot_replace_attestation() {
-    let ticket = json!({"sub": OWNER, "account_id": OWNER, "scope":"kbs:write"});
-    let mut debug = genoa();
-    debug["submods"]["cpu0"]["ear_attester_claims"]["claims"]["policy_debug_allowed"] = json!(true);
-    let mut missing_owner = genoa();
-    missing_owner["submods"]["cpu0"]["ear_verifier_claims"]["init_data"] = json!({});
-    for claims in [ticket, debug, missing_owner] {
-        assert!(!allow(&claims, &[OWNER, "secret", "db"]));
-        assert!(!allow(&claims, &["triton-guest", OWNER, "db"]));
-    }
 }

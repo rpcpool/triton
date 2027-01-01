@@ -6169,6 +6169,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
 name = "simple-bytes"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7041,7 +7047,7 @@ dependencies = [
 
 [[package]]
 name = "triton"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -7052,6 +7058,7 @@ dependencies = [
  "cmw",
  "cryptokit-rs",
  "ctap-hid-fido2",
+ "docker_credential",
  "ear 0.6.0",
  "env_logger",
  "flate2",
@@ -7064,10 +7071,12 @@ dependencies = [
  "jsonwebtoken",
  "keyring",
  "keyring-core",
+ "oci-spec 0.10.0",
  "ocicrypt-rs",
  "openssl",
  "p256 0.14.0",
  "p384 0.14.0",
+ "pem-rfc7468 1.0.0",
  "regorus",
  "reqwest 0.12.28",
  "rpassword",
@@ -7077,6 +7086,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "sha2 0.10.9",
+ "similar",
  "tar",
  "tempfile",
  "tokio",
@@ -7131,7 +7141,7 @@ dependencies = [
 
 [[package]]
 name = "triton-machine-image"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -7163,7 +7173,7 @@ dependencies = [
 
 [[package]]
 name = "triton-shreds"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -7186,14 +7196,14 @@ dependencies = [
 
 [[package]]
 name = "triton-shreds-common"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "triton-shreds-ebpf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aya-ebpf",
  "triton-shreds-common",

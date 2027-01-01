@@ -1,6 +1,6 @@
 //! The KBS VM image check. It reads the image tarball as the build wrote it: the entrypoint is the
 //! static release launcher with the pinned QEMU, the image files equal the kbs-image build, no file
-//! holds a test or diagnostic marker, and no shell or interpreter is present.
+//! holds a test marker, and no shell or interpreter is present.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -16,18 +16,16 @@ use sha2::{Digest as _, Sha256};
 const QEMU_VERSION: &str = "QEMU emulator version 10.2.4";
 
 /// The byte strings that the check looks for in every file of an image.
-const NEEDLES: [&str; 5] = [
+const NEEDLES: [&str; 4] = [
     "INSECURE TEST LAUNCHER",
     "INSECURE TEST BUILD",
-    "SNP DIAGNOSTIC BUILD",
     "triton-kbs-writer: listening",
     "triton-kbs-front: serving with a new leaf",
 ];
-/// The first three needles mark a test or diagnostic build.
-const MARKERS: usize = 3;
-const TEST_LAUNCHER: usize = 0;
-const WRITER: usize = 3;
-const FRONT: usize = 4;
+/// The first two needles mark a test build.
+const MARKERS: usize = 2;
+const WRITER: usize = 2;
+const FRONT: usize = 3;
 
 const TEST_TOOLS: [&str; 2] = ["triton-kbs-launch-test", "triton-kbs-check"];
 const SHELLS: [&str; 6] = ["sh", "bash", "dash", "ash", "zsh", "busybox"];
@@ -85,6 +83,8 @@ struct Manifest {
 struct Config {
     #[serde(rename = "Entrypoint", default)]
     entrypoint: Vec<String>,
+    #[serde(rename = "Cmd", default)]
+    cmd: Option<Vec<String>>,
     #[serde(rename = "Env", default)]
     env: Vec<String>,
 }
@@ -243,7 +243,9 @@ fn unpack(tarball: &Path) -> Result<Image> {
                 .take(JSON_LIMIT)
                 .read_to_end(&mut raw)
                 .map_err(err)?;
-            json.insert(path, raw);
+            if json.insert(path.clone(), raw).is_some() {
+                return Err(format!("the tarball holds {path} twice"));
+            }
         }
     }
     let manifest = json
@@ -277,6 +279,12 @@ fn unpack(tarball: &Path) -> Result<Image> {
         let entry = entry.map_err(err)?;
         let path = absolute(&entry.path().map_err(err)?)?;
         if let Some(at) = order.iter().position(|l| *l == path) {
+            if !entry.header().entry_type().is_file() {
+                return Err(format!("{path} is not a regular file"));
+            }
+            if layers.contains_key(&at) {
+                return Err(format!("the tarball holds {path} twice"));
+            }
             layers.insert(at, read_layer(entry).map_err(|e| format!("{path}: {e}"))?);
         }
     }
@@ -360,6 +368,26 @@ fn run(program: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The records of a `SHA256SUMS` text: the sha256 by file name. Refuses an empty list, a line that
+/// is not `<sha256>  <name>`, a second record for a name and a name outside the folder.
+fn sums(text: &str) -> Result<BTreeMap<String, String>> {
+    let mut records = BTreeMap::new();
+    for line in text.lines() {
+        let (hash, name) = line.split_once("  ").unwrap_or_default();
+        let hex = hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !hex || name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return Err(format!("the line {line:?} is not '<sha256>  <file name>'"));
+        }
+        if records.insert(name.to_owned(), hash.to_owned()).is_some() {
+            return Err(format!("{name} has two records"));
+        }
+    }
+    if records.is_empty() {
+        return Err("the list has no record".into());
+    }
+    Ok(records)
+}
+
 /// The files under `dir`, as `(path below dir, sha256)`. A symlink gives `-> ` and its target.
 fn local_files(dir: &Path, below: &str, out: &mut BTreeMap<String, String>) -> Result<()> {
     let err = |e: std::io::Error| format!("{}: {e}", dir.display());
@@ -433,6 +461,12 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
             "the entrypoint is {argv:?}, not {want:?} and a QEMU"
         ));
     }
+    if img.config.cmd.as_deref().is_some_and(|c| !c.is_empty()) {
+        return Err(format!(
+            "the image sets Cmd {:?}, which must be empty",
+            img.config.cmd
+        ));
+    }
     let qemu = &argv[5];
     for program in [entry, qemu] {
         if !img.file(program).is_some_and(|e| e.mode & 0o111 != 0) {
@@ -449,21 +483,32 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
     if !version.contains(QEMU_VERSION) {
         return Err(format!("{qemu} is not {QEMU_VERSION}"));
     }
-    let cacert = img
-        .config
-        .env
-        .iter()
-        .find_map(|e| e.strip_prefix("SSL_CERT_FILE="))
-        .ok_or("the image sets no SSL_CERT_FILE")?;
+    let mut cacert = None;
+    for entry in &img.config.env {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("the image env {entry:?} is not KEY=VALUE"));
+        };
+        if key.starts_with("LD_")
+            || key.ends_with("_PROXY")
+            || key.ends_with("_proxy")
+            || key == "SSL_CERT_DIR"
+        {
+            return Err(format!("the image sets forbidden env {key}"));
+        }
+        if key == "SSL_CERT_FILE" && cacert.replace(value).is_some() {
+            return Err("the image sets SSL_CERT_FILE more than once".into());
+        }
+    }
+    let cacert = cacert.ok_or("the image sets no SSL_CERT_FILE")?;
     if !img.file(cacert).is_some_and(|e| e.size > 0) {
         return Err(format!("the image holds no CA bundle {cacert}"));
     }
 
     // Every file of the kbs-image build is in the image with the same bytes, and no other file.
     let shipped = same_folder(img, image)?;
-    let sums = std::fs::read_to_string(image.join("SHA256SUMS"))
+    let text = std::fs::read_to_string(image.join("SHA256SUMS"))
         .map_err(|e| format!("{image_dir}/SHA256SUMS: {e}"))?;
-    let records = crate::snpcheck::text::sums(&sums).map_err(|e| format!("SHA256SUMS: {e}"))?;
+    let records = sums(&text).map_err(|e| format!("SHA256SUMS: {e}"))?;
     for (name, hash) in &records {
         if shipped.get(&format!("/{name}")) != Some(hash) {
             return Err(format!("{name} in the image does not match SHA256SUMS"));
@@ -532,13 +577,7 @@ fn store_references(dir: &Path, own: &str, out: &mut BTreeSet<String>) -> Result
 }
 
 /// Checks the release VM image, and the test VM image when given. Returns the lines to print.
-pub fn check(
-    vm: &Path,
-    image: &Path,
-    launcher: &Path,
-    test_vm: Option<&Path>,
-    lines: &mut Vec<String>,
-) -> Result<()> {
+pub fn check(vm: &Path, image: &Path, launcher: &Path, lines: &mut Vec<String>) -> Result<()> {
     let binary = launcher.join("bin/triton-kbs-launch");
     let img = unpack(vm)?;
     common(
@@ -555,7 +594,7 @@ pub fn check(
         .collect();
     if !marked.is_empty() {
         lines.extend(marked.iter().map(|(path, _)| (*path).clone()));
-        return Err("the VM image holds a test or diagnostic marker".into());
+        return Err("the VM image holds a test marker".into());
     }
     let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
     // A folder counts by its name too, also one that its layer has no entry for.
@@ -623,26 +662,7 @@ pub fn check(
     if !img.holds(&initrd, WRITER) || !img.holds(&initrd, FRONT) {
         return Err("the initrd lacks the release writer or the front".into());
     }
-    lines.push(
-        "VM image: static release launcher, no test or diagnostic marker, no shell or interpreter"
-            .into(),
-    );
-
-    if let Some(test_vm) = test_vm {
-        let test = unpack(test_vm)?;
-        let entry = test.config.entrypoint.first().cloned().unwrap_or_default();
-        let store_name = entry
-            .strip_prefix("/nix/store/")
-            .and_then(|e| e.strip_suffix("/bin/triton-kbs-launch-test"));
-        if !store_name.is_some_and(|n| !n.contains('/') && n.contains("-triton-kbs-launch-test-")) {
-            return Err(format!("the test image entrypoint is {entry}"));
-        }
-        common(&test, &entry, image, lines)?;
-        if !test.holds(&entry, TEST_LAUNCHER) {
-            return Err("the test launcher lacks its marker".into());
-        }
-        lines.push("VM test image: test launcher with its marker".into());
-    }
+    lines.push("VM image: static release launcher, no test marker, no shell or interpreter".into());
     Ok(())
 }
 

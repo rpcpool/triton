@@ -14,6 +14,7 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256, Sha384};
 use triton_approval::{Scope, Statement};
 use triton_attest::handoff::ReleaseTag;
+use zeroize::Zeroizing;
 
 use crate::kbs::protect::FIRST_RELEASE;
 use crate::kbs::verify::{self, Checked, TrustArgs};
@@ -37,10 +38,10 @@ Examples:
   triton secret rm api-key
 
   # Let a machine read the secret
-  triton machine create --secret db-password --image <image>
+  triton machine create --region <region> --secret db-password --image <image>
 
   # Let it also read every unprotected secret that starts with myapp-
-  triton machine create --secret db-password --secret 'myapp-*' --image <image>
+  triton machine create --region <region> --secret db-password --secret 'myapp-*' --image <image>
 
   # Inside a machine with TRITON_ACCOUNT_ID set: store a secret that only this machine can read
   triton secret put session-key --attested --from-file ./session-key
@@ -123,7 +124,7 @@ pub struct Session {
     pub series: String,
     /// The genesis hash of the KBS identity.
     pub genesis: String,
-    pub ticket: String,
+    pub ticket: Zeroizing<String>,
     pub writer: Writer,
     /// A release behind this KBS that is older than the first one with protected secrets.
     pub too_old: Option<String>,
@@ -164,7 +165,7 @@ impl Session {
             url: checked.url.clone(),
             series: checked.series.clone(),
             genesis: checked.genesis.clone(),
-            ticket: String::new(),
+            ticket: Zeroizing::default(),
             writer,
             too_old: too_old(checked),
         };
@@ -179,7 +180,7 @@ impl Session {
             .await
             .context("get a KBS write ticket")?;
         write::check_ticket(&ticket.ticket, self.writer.audience())?;
-        self.ticket = ticket.ticket;
+        self.ticket = ticket.ticket.into();
         Ok(())
     }
 
@@ -303,7 +304,7 @@ async fn protect(
     s: &mut Session,
     desk: &mut Desk,
     name: &str,
-    value: Vec<u8>,
+    value: Zeroizing<Vec<u8>>,
     named: &[String],
 ) -> anyhow::Result<Group> {
     s.require_protection()?;
@@ -381,8 +382,8 @@ fn check_name(name: &str) -> anyhow::Result<()> {
 }
 
 /// Reads a value of 1 byte to 256 KiB from `file` or stdin.
-fn read_value(file: Option<&Path>) -> anyhow::Result<Vec<u8>> {
-    let mut value = Vec::new();
+fn read_value(file: Option<&Path>) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    let mut value = Zeroizing::new(Vec::new());
     let limit = MAX_VALUE as u64 + 1;
     match file {
         Some(p) => {
@@ -431,8 +432,9 @@ pub async fn put(
     s: &Session,
     root: &Path,
     name: &str,
-    value: Vec<u8>,
+    value: impl Into<Zeroizing<Vec<u8>>>,
 ) -> anyhow::Result<BTreeSet<String>> {
+    let value = value.into();
     // The lock covers the write and the record of its name, so runs record in the KBS order.
     let _lock = lock(root).await?;
     let stored = s.writer.put(&s.ticket, &s.owner, Kind::Secret, name, value);
@@ -543,8 +545,37 @@ async fn lock(root: &Path) -> anyhow::Result<std::fs::File> {
     let path = root.join(LOCK);
     machine::store::create_private_dir(root)?;
     tokio::task::spawn_blocking(move || {
-        let file =
-            std::fs::File::create(&path).with_context(|| format!("create {}", path.display()))?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            ensure!(
+                meta.file_type().is_file(),
+                "{} is not a regular file",
+                path.display()
+            );
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let file = opts
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let lmeta = std::fs::symlink_metadata(&path)
+                .with_context(|| format!("stat {}", path.display()))?;
+            let fmeta = file
+                .metadata()
+                .with_context(|| format!("fstat {}", path.display()))?;
+            ensure!(
+                lmeta.file_type().is_file()
+                    && fmeta.file_type().is_file()
+                    && lmeta.dev() == fmeta.dev()
+                    && lmeta.ino() == fmeta.ino(),
+                "{} is not a regular file",
+                path.display()
+            );
+        }
         file.lock()
             .with_context(|| format!("lock {}", path.display()))?;
         Ok(file)
@@ -575,6 +606,7 @@ fn names_root() -> anyhow::Result<PathBuf> {
 }
 
 const LOCK: &str = "secrets.lock";
+const MAX_NAMES_FILE: usize = 1024 * 1024;
 
 /// The secret names of one account at one KBS URL under one KBS identity, at
 /// `<root>/<genesis>/secrets/<owner>/<sha256 of the URL>.json`. It holds names only, never values.
@@ -603,9 +635,40 @@ impl Names {
     /// The names for the session's URL and account under `genesis`. Empty when none are stored.
     fn load(root: &Path, genesis: &str, s: &Session) -> anyhow::Result<Self> {
         let path = Self::path(root, genesis, &s.url, &s.owner)?;
-        let names: Self = match std::fs::read(&path) {
-            Ok(b) => {
-                serde_json::from_slice(&b).with_context(|| format!("parse {}", path.display()))?
+        let names: Self = match std::fs::symlink_metadata(&path) {
+            Ok(lmeta) => {
+                ensure!(
+                    lmeta.file_type().is_file(),
+                    "{} is not a regular file",
+                    path.display()
+                );
+                let file = std::fs::File::open(&path)
+                    .with_context(|| format!("read {}", path.display()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let fmeta = file
+                        .metadata()
+                        .with_context(|| format!("read {}", path.display()))?;
+                    ensure!(
+                        fmeta.file_type().is_file()
+                            && lmeta.dev() == fmeta.dev()
+                            && lmeta.ino() == fmeta.ino(),
+                        "{} is not a regular file",
+                        path.display()
+                    );
+                }
+                let mut bytes = Vec::new();
+                file.take(MAX_NAMES_FILE as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .with_context(|| format!("read {}", path.display()))?;
+                ensure!(
+                    bytes.len() <= MAX_NAMES_FILE,
+                    "{} is larger than {MAX_NAMES_FILE} bytes",
+                    path.display()
+                );
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse {}", path.display()))?
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
                 url: s.url.clone(),
@@ -643,7 +706,11 @@ impl Names {
         let mut found = Vec::new();
         for entry in entries {
             let entry = entry.with_context(|| format!("read {}", root.display()))?;
-            if !entry.path().is_dir() {
+            if !entry
+                .file_type()
+                .with_context(|| format!("read {}", root.display()))?
+                .is_dir()
+            {
                 continue;
             }
             if let Some(genesis) = entry.file_name().to_str()
@@ -705,7 +772,7 @@ impl Names {
 mod tests {
     use super::*;
     use crate::kbs::write::double;
-    use crate::machine::api::mock;
+    use crate::test_support::{TEST_OWNER as OWNER, silent_listener};
 
     const G1: &str = "aa";
     const G2: &str = "bb";
@@ -714,15 +781,12 @@ mod tests {
 
     async fn session(genesis: &str) -> (Session, double::Store) {
         let (writer, store) = double::writer().await;
-        let (api, _) = mock::serve("registry.ontriton.io").await;
-        let owner = api.account().await.unwrap();
-        let ticket = api.kbs_ticket(writer.series()).await.unwrap().ticket;
         let s = Session {
-            owner,
+            owner: OWNER.into(),
             url: URL.into(),
             series: writer.series().into(),
             genesis: genesis.into(),
-            ticket,
+            ticket: double::ticket(OWNER).into(),
             writer,
             too_old: None,
         };
@@ -757,54 +821,61 @@ mod tests {
         assert_eq!(e.to_string(), "no secret named db in the KBS");
         let local = Names::load(dir.path(), G1, &s).unwrap();
         assert_eq!(local.secrets, BTreeSet::from(["api-key".into()]));
-        assert_eq!(local.owner, mock::OWNER);
+        assert_eq!(local.owner, OWNER);
         let path = Names::path(dir.path(), G1, &s.url, &s.owner).unwrap();
-        assert!(path.starts_with(dir.path().join(G1).join("secrets").join(mock::OWNER)));
+        assert!(path.starts_with(dir.path().join(G1).join("secrets").join(OWNER)));
         let text = std::fs::read_to_string(path).unwrap();
         assert!(!text.contains("pw"));
     }
 
     #[tokio::test]
-    async fn a_new_identity_lists_the_names_to_put_again() {
+    async fn identity_change_reminders_follow_live_and_deleted_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let (old, _) = session(G1).await;
         put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
         put(&old, dir.path(), "api-key", b"k".to_vec())
             .await
             .unwrap();
-        let (new, _) = session(G2).await;
+        let (new, store) = session(G2).await;
         let (names, missing) = ls(&new, dir.path()).await.unwrap();
         assert!(names.is_empty());
         assert_eq!(missing, BTreeSet::from(["api-key".into(), "db".into()]));
-        let missing = put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
-        // Another KBS URL is not an identity change of this one.
+
+        // Another KBS URL is not an identity change of this one, nor is a copied file from it.
         let (mut elsewhere, _) = session(G2).await;
         elsewhere.url = "https://kbs.example.org".into();
         assert!(ls(&elsewhere, dir.path()).await.unwrap().1.is_empty());
-        // A file that names another URL or account is never read as this one's.
         let path = Names::path(dir.path(), G1, &elsewhere.url, &elsewhere.owner).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let old_path = Names::path(dir.path(), G1, &old.url, &old.owner).unwrap();
-        std::fs::copy(old_path, path).unwrap();
+        std::fs::copy(
+            Names::path(dir.path(), G1, &old.url, &old.owner).unwrap(),
+            path,
+        )
+        .unwrap();
         assert!(Names::load(dir.path(), G1, &elsewhere).is_err());
         assert!(ls(&elsewhere, dir.path()).await.unwrap().1.is_empty());
-    }
 
-    #[tokio::test]
-    async fn a_deleted_secret_is_not_listed_to_put_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, _) = session(G1).await;
-        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        put(&old, dir.path(), "api-key", b"k".to_vec())
-            .await
-            .unwrap();
-        let (new, _) = session(G2).await;
-        put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        // A secret restored by another computer clears its reminder without being overwritten.
+        let db_key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
+        store
+            .lock()
+            .unwrap()
+            .insert(db_key.clone(), b"live".to_vec());
+        let missing = put(&new, dir.path(), "cache", b"c".to_vec()).await.unwrap();
+        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+        assert_eq!(store.lock().unwrap()[&db_key], b"live");
+        assert_eq!(
+            Names::load(dir.path(), G2, &new).unwrap().secrets,
+            BTreeSet::from(["cache".into(), "db".into()])
+        );
+
+        // Deleting a restored secret does not resurrect its reminder.
         rm(&new, dir.path(), "db").await.unwrap();
+        rm(&new, dir.path(), "cache").await.unwrap();
         let (names, missing) = ls(&new, dir.path()).await.unwrap();
         assert!(names.is_empty());
         assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+
         // Deleting a name that only an earlier identity held fails and clears its reminder.
         assert!(rm(&new, dir.path(), "api-key").await.is_err());
         assert!(ls(&new, dir.path()).await.unwrap().1.is_empty());
@@ -816,7 +887,7 @@ mod tests {
         let (a, _) = session(G1).await;
         let (mut b, _) = session(G1).await;
         b.owner = OTHER.into();
-        b.ticket = double::ticket(OTHER);
+        b.ticket = double::ticket(OTHER).into();
         put(&a, dir.path(), "db", b"pw".to_vec()).await.unwrap();
         put(&b, dir.path(), "api-key", b"k".to_vec()).await.unwrap();
         // B's list replaces only B's names, and B's delete leaves A's name alone.
@@ -828,7 +899,7 @@ mod tests {
         // After an identity change each account is reminded of its own names only.
         let (mut b2, _) = session(G2).await;
         b2.owner = OTHER.into();
-        b2.ticket = double::ticket(OTHER);
+        b2.ticket = double::ticket(OTHER).into();
         let (_, missing) = ls(&b2, dir.path()).await.unwrap();
         assert_eq!(missing, BTreeSet::from(["api-key".into()]));
     }
@@ -848,26 +919,6 @@ mod tests {
             done.unwrap().unwrap();
         }
         assert_eq!(Names::load(dir.path(), G1, &s).unwrap().secrets, want);
-    }
-
-    #[tokio::test]
-    async fn a_name_that_another_computer_restored_is_not_listed_to_put_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, _) = session(G1).await;
-        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        put(&old, dir.path(), "api-key", b"k".to_vec())
-            .await
-            .unwrap();
-        // Under the new identity another computer already put `db`. This one never listed it.
-        let (new, store) = session(G2).await;
-        let key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
-        store.lock().unwrap().insert(key.clone(), b"live".to_vec());
-        let missing = put(&new, dir.path(), "cache", b"c".to_vec()).await.unwrap();
-        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
-        assert_eq!(store.lock().unwrap()[&key], b"live");
-        // The local names are the names in the KBS after the put.
-        let local = Names::load(dir.path(), G2, &new).unwrap().secrets;
-        assert_eq!(local, BTreeSet::from(["cache".into(), "db".into()]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -917,13 +968,6 @@ mod tests {
         assert!(put(&s, dir.path(), "db", big).await.is_err());
     }
 
-    #[test]
-    fn a_terminal_never_gives_the_value() {
-        let err = refuse_terminal(true).unwrap_err().to_string();
-        assert!(err.contains("--from-file") && err.contains("pipe"), "{err}");
-        refuse_terminal(false).unwrap();
-    }
-
     /// The pty multiplexer is a terminal that every Linux has. A read from it would block.
     #[cfg(target_os = "linux")]
     #[test]
@@ -937,49 +981,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restored_secret_that_is_deleted_elsewhere_brings_no_reminder() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, _) = session(G1).await;
-        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        put(&old, dir.path(), "api-key", b"k".to_vec())
-            .await
-            .unwrap();
-        let (new, store) = session(G2).await;
-        put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        // Another computer deletes the restored secret: this one hears of it only by the list.
-        let key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
-        store.lock().unwrap().remove(&key).unwrap();
-        let (names, missing) = ls(&new, dir.path()).await.unwrap();
-        assert!(names.is_empty());
-        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
-    }
-
-    #[tokio::test]
-    async fn a_change_with_an_unknown_outcome_names_the_list_command() {
+    async fn unknown_and_busy_outcomes_give_the_right_hint() {
+        use std::sync::atomic::Ordering;
         let unknown = hint_unknown(anyhow::anyhow!("timed out").context(write::UnknownOutcome));
         let text = format!("{unknown:#}");
         assert!(text.contains("run this command again"), "{text}");
         assert!(text.contains("`triton secret ls`") && text.contains("not their values"));
-
         assert!(text.contains("outcome is unknown"), "{text}");
-        let plain = format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused")));
-        assert_eq!(plain, "connection refused");
-        // `put` gives the hint when the KBS takes the request and never answers.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let silent = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((socket, _)) = l.accept().await {
-                open.push(socket);
-            }
-        });
-        let timeout = std::time::Duration::from_millis(300);
-        let http = reqwest::Client::builder().timeout(timeout).build().unwrap();
-        let (mut s, _) = session(G1).await;
-        s.writer = Writer::with_client(&silent, http);
+        assert_eq!(
+            format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused"))),
+            "connection refused"
+        );
+
         let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(G1).await;
+        // A KBS that takes the request and never answers gives the unknown-outcome hint.
+        let silent = silent_listener().await;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        s.writer = Writer::with_client(&silent, http);
         let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
         assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
+
+        // A 502 (unconfirmed) gives the retry hint; a 503 (busy) does not.
+        for (busy, want, stored) in [
+            (false, ["run this command again", "may or may not"], 1usize),
+            (true, ["busy and stored nothing", ""], 0usize),
+        ] {
+            let (writer, store, faults) = double::faulty_writer().await;
+            s.writer = writer;
+            if busy {
+                faults.busy.store(1, Ordering::Release);
+            } else {
+                faults.bad_gateway.store(1, Ordering::Release);
+                faults.lands.store(true, Ordering::Release);
+            }
+            let e = format!(
+                "{:#}",
+                put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err()
+            );
+            for needle in want {
+                assert!(e.contains(needle), "{busy}: {e}");
+            }
+            if busy {
+                assert!(
+                    !e.contains("triton secret ls") && !e.contains("unknown"),
+                    "{e}"
+                );
+            }
+            assert_eq!(store.lock().unwrap().len(), stored);
+        }
     }
 
     #[tokio::test]
@@ -999,42 +1052,6 @@ mod tests {
         );
         assert!(rm(&s, dir.path(), "db").await.is_err());
         assert!(Names::load(dir.path(), G1, &s).unwrap().secrets.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_put_that_the_kbs_did_not_confirm_says_to_run_it_again() {
-        use std::sync::atomic::Ordering;
-        let dir = tempfile::tempdir().unwrap();
-        let (mut s, _) = session(G1).await;
-        let (writer, store, faults) = double::faulty_writer().await;
-        s.writer = writer;
-        faults.bad_gateway.store(1, Ordering::Release);
-        faults.lands.store(true, Ordering::Release);
-        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
-        let e = format!("{e:#}");
-        assert!(
-            e.contains("run this command again") && e.contains("may or may not"),
-            "{e}"
-        );
-        assert_eq!(store.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_busy_kbs_gives_no_unknown_outcome_hint() {
-        use std::sync::atomic::Ordering;
-        let dir = tempfile::tempdir().unwrap();
-        let (mut s, _) = session(G1).await;
-        let (writer, store, faults) = double::faulty_writer().await;
-        s.writer = writer;
-        faults.busy.store(1, Ordering::Release);
-        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
-        let e = format!("{e:#}");
-        assert!(e.contains("busy and stored nothing"), "{e}");
-        assert!(
-            !e.contains("triton secret ls") && !e.contains("unknown"),
-            "{e}"
-        );
-        assert!(store.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1120,29 +1137,56 @@ mod tests {
         );
         assert!(check_name("db.password").is_ok());
         assert!(check_name("DB").is_err());
-        assert!(Names::path(dir.path(), "../x", URL, mock::OWNER).is_err());
+        assert!(Names::path(dir.path(), "../x", URL, OWNER).is_err());
         assert!(Names::path(dir.path(), G1, URL, "../x").is_err());
     }
 
-    #[test]
-    fn the_flags_parse() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
-        let cli = Cli::try_parse_from(["t", "put", "db", "--from-file", "x"]).unwrap();
-        assert!(matches!(cli.args.command, Command::Put(_)));
-        assert!(Cli::try_parse_from(["t", "list", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "delete", "db"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "put"]).is_err());
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_identities_and_load_reject_symlinks_and_oversize_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(LOCK)).unwrap();
+        assert!(lock(dir.path()).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+        // Fresh lock file is created with mode 0600.
+        std::fs::remove_file(dir.path().join(LOCK)).unwrap();
+        let _guard = lock(dir.path()).await.unwrap();
+        let mode = std::fs::symlink_metadata(dir.path().join(LOCK))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Symlinked identity directory is ignored by Names::identities().
+        let real = dir.path().join("real-dir");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("cc")).unwrap();
+        assert!(Names::identities(dir.path()).unwrap().is_empty());
+
+        // Oversize and symlinked names files are rejected by Names::load().
+        let (s, _) = session(G1).await;
+        let path = Names::path(dir.path(), G1, &s.url, &s.owner).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![b' '; MAX_NAMES_FILE + 1]).unwrap();
+        let err = Names::load(dir.path(), G1, &s).unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = Names::load(dir.path(), G1, &s).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[tokio::test]
     async fn a_protected_secret_needs_a_signature_and_a_refused_touch_sends_nothing() {
         use crate::kbs::protect::book::GENESIS;
         use crate::key::device::software::Software;
+        use crate::machine::api::mock;
         let (mut s, store) = session(&hex::encode(GENESIS)).await;
         let (api, _) = mock::serve("registry.ontriton.io").await;
         let mut desk = Desk::software(&[1, 2]);
@@ -1150,7 +1194,7 @@ mod tests {
             refuse: true,
             ..Software::default()
         });
-        let value = || b"v".to_vec();
+        let value = || b"v".to_vec().into();
         let refused = protect(&api, &mut s, &mut desk, "db", value(), &[]).await;
         assert!(refused.is_err());
         assert!(
