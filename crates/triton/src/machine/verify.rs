@@ -56,7 +56,17 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let dir = store::root()?.join(&args.id);
+    // The record names the region, which selects the local files, and the vCPU count.
+    let known = args.vcpus.is_some() && (args.init_data.is_some() || client.region().is_some());
+    let record = match known {
+        true => None,
+        false => Some(client.get(&args.id).await?),
+    };
+    let region = match &record {
+        Some(m) => m.region.as_deref(),
+        None => client.region(),
+    };
+    let dir = store::dir(&store::root()?, &args.id, region)?;
     let init = match &args.init_data {
         Some(p) => {
             read_init_data(&std::fs::read(p).with_context(|| format!("read {}", p.display()))?)?
@@ -73,10 +83,10 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
             read_init_data(&raw)?
         }
     };
-    let vcpus = match args.vcpus {
-        Some(v) => v,
-        None => client.get(&args.id).await?.spec.vcpus,
-    };
+    let vcpus = args
+        .vcpus
+        .or(record.map(|m| m.spec.vcpus))
+        .context("no vCPU count")?;
     let measurements = attest::measurements(vcpus)?;
     let keys = BrokerKeys::parse(&fetch(&args.broker_key, true).await?)?;
     let jwt = token_from(&fetch(&args.token, false).await?)?;
@@ -92,9 +102,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Verified> {
         max_age_secs: args.max_age.as_secs() as i64,
     };
     let (checks, token) = attest::verify(&jwt, &keys, &want)?;
-    let images = std::fs::read_to_string(dir.join(store::POD))
-        .map(|p| images(&p))
-        .unwrap_or_default();
+    let images = local_images(&dir, &token.init_data);
     Ok(Verified {
         id: args.id,
         passed: attest::passed(&checks),
@@ -184,6 +192,15 @@ fn read_init_data(raw: &[u8]) -> anyhow::Result<initdata::InitData> {
     Ok(init)
 }
 
+/// The images in the local files of a machine, when those files have the attested HOST_DATA.
+fn local_images(dir: &std::path::Path, attested: &str) -> Vec<String> {
+    let read = |name| std::fs::read_to_string(dir.join(name)).ok();
+    let same =
+        read(store::HOST_DATA).is_some_and(|saved| saved.trim().eq_ignore_ascii_case(attested));
+    let pod = same.then(|| read(store::POD)).flatten();
+    pod.map(|p| images(&p)).unwrap_or_default()
+}
+
 /// The `image:` values in genpolicy's Pod YAML.
 fn images(pod_yaml: &str) -> Vec<String> {
     pod_yaml
@@ -263,6 +280,13 @@ mod tests {
     fn lists_pod_images() {
         let pod = "spec:\n  containers:\n  - image: ghcr.io/a/b@sha256:00\n    name: machine\n";
         assert_eq!(images(pod), ["ghcr.io/a/b@sha256:00"]);
+
+        // The files of another machine with the same ID add no image.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(store::POD), pod).unwrap();
+        std::fs::write(dir.path().join(store::HOST_DATA), "ab\n").unwrap();
+        assert_eq!(local_images(dir.path(), "ab").len(), 1);
+        assert!(local_images(dir.path(), "cd").is_empty());
     }
 
     fn args(dir: &std::path::Path, token: &str) -> Args {

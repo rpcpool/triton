@@ -6884,7 +6884,7 @@ dependencies = [
 
 [[package]]
 name = "triton"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -6961,7 +6961,7 @@ dependencies = [
 
 [[package]]
 name = "triton-machine-image"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -6993,7 +6993,7 @@ dependencies = [
 
 [[package]]
 name = "triton-shreds"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -7016,14 +7016,14 @@ dependencies = [
 
 [[package]]
 name = "triton-shreds-common"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "triton-shreds-ebpf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "aya-ebpf",
  "triton-shreds-common",

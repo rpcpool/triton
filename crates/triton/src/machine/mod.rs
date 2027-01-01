@@ -38,6 +38,10 @@ pub(crate) use genpolicy::{
 pub struct Args {
     #[command(flatten)]
     pub opts: Opts,
+    /// Region of the machine, such as ams. `create` needs one. The other commands cover all
+    /// regions without it. The config file may also set `region`.
+    #[arg(long, env = "TRITON_REGION", global = true, value_parser = config::parse_region)]
+    pub region: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -132,7 +136,8 @@ pub fn client(opts: &Opts) -> anyhow::Result<Client> {
 }
 
 pub async fn run(args: Args) -> anyhow::Result<std::process::ExitCode> {
-    let client = client(&args.opts)?;
+    let file = config::load(&config::path()?)?;
+    let client = client(&args.opts)?.with_region(config::region(args.region, &file)?);
     let json = args.opts.json;
     match args.command {
         Command::Create(a) => {
@@ -283,6 +288,10 @@ fn table(ms: &[Machine]) -> String {
     if scratch {
         rows[0].insert(5, "SCRATCH".to_owned());
     }
+    let region = ms.iter().any(|m| m.region.is_some());
+    if region {
+        rows[0].insert(2, "REGION".to_owned());
+    }
     for m in ms {
         let status = match &m.reason {
             Some(r) => format!("{} ({r})", m.status),
@@ -299,6 +308,9 @@ fn table(ms: &[Machine]) -> String {
         ];
         if scratch {
             row.insert(5, format!("{}Gi", m.spec.scratch_gib));
+        }
+        if region {
+            row.insert(2, m.region.clone().unwrap_or_else(|| "-".to_owned()));
         }
         rows.push(row);
     }
@@ -339,12 +351,18 @@ mod tests {
             created_at: "2026-10-30T12:00:00Z".into(),
             init_data_sha256: String::new(),
             init_data: None,
+            region: None,
         };
-        let t = table(&[m]);
+        let t = table(std::slice::from_ref(&m));
         let lines: Vec<_> = t.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("ID                NAME  STATUS"));
         assert!(lines[1].starts_with("0123456789abcdef  web   pending (ErrImagePull)"));
         assert_eq!(lines[0].find("VCPUS"), lines[1].find("2 "));
+
+        let region = Some("abc".to_owned());
+        let t = table(&[Machine { region, ..m }]);
+        assert!(t.contains("NAME  REGION  STATUS"), "{t}");
+        assert!(t.contains("web   abc     pending"), "{t}");
     }
 }

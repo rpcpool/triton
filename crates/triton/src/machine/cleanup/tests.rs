@@ -200,7 +200,10 @@ async fn setup(case: Case) -> (Client, Registry, Calls) {
         }
     });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = Client::new(&base, Token::new("test").unwrap()).unwrap();
+    // Every exact `GET /v1/machines` below shows that a chosen region does not limit cleanup.
+    let client = Client::new(&base, Token::new("test").unwrap())
+        .unwrap()
+        .with_region(Some("abc".into()));
     let registry = Registry::mock(base.parse().unwrap(), OWNER, &client);
     (client, registry, calls)
 }

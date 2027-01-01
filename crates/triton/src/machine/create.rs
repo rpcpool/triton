@@ -213,6 +213,7 @@ async fn run_in(
     site: &Site,
     machines: &Path,
 ) -> anyhow::Result<Created> {
+    let region = client.create_region().await?;
     let mut kbs = args.kbs.resolve().await?;
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = site.owner(client, &args.input.image).await?;
@@ -248,21 +249,23 @@ async fn run_in(
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
     let mut tries = if args.name.is_none() { NAME_TRIES } else { 1 };
-    let (init, dir, created) = loop {
+    let dir = store::dir(machines, &id, Some(region))?;
+    let (init, created) = loop {
         // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
         let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
         let render::Rendered { init, pod_yaml } = rendered;
-        let dir = store::save(machines, &id, &init, &pod_yaml)?;
+        store::save(&dir, &init, &pod_yaml)?;
         let request = CreateRequest {
             id: &id,
             name: &name,
             spec: &spec,
             init_data: &init.encoded,
+            region,
         };
         let created = client.create(&request).await;
         tries -= 1;
         if tries == 0 || !created.as_ref().is_err_and(api::wants_another_name) {
-            break (init, dir, created);
+            break (init, created);
         }
         name = names::generate()?;
         pod = template::with_hostname(&pod, &name)?;
@@ -277,6 +280,19 @@ async fn run_in(
     check_answer(&machine, &id, &name, &host_data, &owner)?;
     if machine.spec.scratch_gib != spec.scratch_gib {
         bail!("the API returned a different scratch size for machine {id}");
+    }
+    if machine.region.as_deref() != Some(region) {
+        match &machine.region {
+            Some(got) => bail!(
+                "the API made machine {id} in region {got}, not {region}; \
+                 delete it with triton machine delete {id} --region {got}"
+            ),
+            None => bail!(
+                "the API made machine {id} but did not confirm the region {region}; \
+                 remove the default region (TRITON_REGION and region in the config file), \
+                 then delete it with triton machine delete {id}"
+            ),
+        }
     }
     Ok(Created {
         machine,
@@ -350,8 +366,21 @@ mod tests {
         flags: &[&str],
         answer: fn(usize, &str) -> Result<Option<String>, bool>,
     ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
-        create_with_scratch(flags, answer, None).await
+        create_with(flags, answer, None, AMS).await
     }
+
+    /// The chosen region, the ones that the API lists, and the one in its answer.
+    struct Regions {
+        chosen: Option<&'static str>,
+        listed: &'static [&'static str],
+        answered: Option<&'static str>,
+    }
+
+    const AMS: Regions = Regions {
+        chosen: Some("ams"),
+        listed: &["ams"],
+        answered: Some("ams"),
+    };
 
     fn parse_args(image: &str, flags: &[&str]) -> Args {
         use clap::Parser as _;
@@ -366,11 +395,12 @@ mod tests {
             .args
     }
 
-    /// Like [`create_answered`], for an API that answers with the scratch size `scratch`.
-    async fn create_with_scratch(
+    /// Like [`create_answered`], for an API that answers with `scratch` and `regions`.
+    async fn create_with(
         flags: &[&str],
         answer: fn(usize, &str) -> Result<Option<String>, bool>,
         scratch: Option<u32>,
+        regions: Regions,
     ) -> (anyhow::Result<Created>, Vec<serde_json::Value>) {
         use axum::Json;
         use axum::http::Uri;
@@ -405,6 +435,9 @@ mod tests {
             if let Some(size) = scratch {
                 machine["spec"]["scratch_gib"] = size.into();
             }
+            if let Some(region) = regions.answered {
+                machine["region"] = region.into();
+            }
             (axum::http::StatusCode::CREATED, Json(machine))
         };
         let template = |uri: Uri| async move {
@@ -422,11 +455,15 @@ mod tests {
             .route("/v1/pod-template", get(template))
             .route(
                 "/v1/account",
-                get(|| async { Json(json!({"owner": mock::OWNER})) }),
+                get(move || async move {
+                    Json(json!({"owner": mock::OWNER, "regions": regions.listed}))
+                }),
             );
         let base = crate::test_support::serve(app).await;
         let token = crate::machine::config::Token::new("tok-1").unwrap();
-        let client = Client::new(&base, token).unwrap();
+        let client = Client::new(&base, token)
+            .unwrap()
+            .with_region(regions.chosen.map(Into::into));
         let files = tempfile::tempdir().unwrap();
         let site = Site {
             registry: push::DEFAULT_REGISTRY.to_owned(),
@@ -469,8 +506,7 @@ mod tests {
     async fn create_sends_the_scratch_size_and_checks_the_answer() {
         let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
         for scratch in [Some(8), None, Some(4)] {
-            let (created, bodies) =
-                create_with_scratch(&["--scratch-gib", "8"], same, scratch).await;
+            let (created, bodies) = create_with(&["--scratch-gib", "8"], same, scratch, AMS).await;
             assert_eq!(bodies[0]["scratch_gib"], 8);
             if scratch == Some(8) {
                 assert_eq!(created.unwrap().machine.spec.scratch_gib, 8);
@@ -478,6 +514,49 @@ mod tests {
                 let err = created.err().expect("another scratch size").to_string();
                 assert!(err.contains("different scratch size"), "{err}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_never_lands_in_another_region_without_an_error() {
+        const ALL: &[&str] = &["ams", "abc"];
+        let run = async |chosen, listed, answered| {
+            let same = |_: usize, name: &str| Ok(Some(name.to_owned()));
+            let regions = Regions {
+                chosen,
+                listed,
+                answered,
+            };
+            let (created, bodies) = create_with(&[], same, None, regions).await;
+            (created.map(|c| c.dir).map_err(|e| format!("{e:#}")), bodies)
+        };
+        let (dir, bodies) = run(Some("abc"), ALL, Some("abc")).await;
+        assert!(dir.unwrap().to_string_lossy().ends_with("-abc"));
+        assert_eq!(bodies[0]["region"], "abc");
+
+        // An API without regions, or without this one, gets no create.
+        for listed in [&[][..], &["ams"]] {
+            let (dir, bodies) = run(Some("abc"), listed, None).await;
+            assert!(dir.unwrap_err().contains("region"));
+            assert!(bodies.is_empty());
+        }
+        for (answered, wanted) in [(Some("ams"), " --region ams"), (None, "")] {
+            let (dir, bodies) = run(Some("abc"), ALL, answered).await;
+            let id = bodies[0]["id"].as_str().unwrap();
+            let err = dir.unwrap_err();
+            let end = format!("triton machine delete {id}{wanted}");
+            assert!(err.ends_with(&end), "{err}");
+        }
+
+        // Without a choice nothing is created.
+        for (listed, end) in [(ALL, "available regions: ams, abc"), (&[], "config file")] {
+            let (dir, bodies) = run(None, listed, Some("ams")).await;
+            let err = dir.unwrap_err();
+            for way in ["--region", "TRITON_REGION", "region = "] {
+                assert!(err.contains(way), "{err}");
+            }
+            assert!(err.ends_with(end), "{err}");
+            assert!(bodies.is_empty());
         }
     }
 
@@ -556,6 +635,7 @@ mod tests {
                 name: "web",
                 spec: &spec,
                 init_data: "",
+                region: "ams",
             };
             let err = client.create(&request).await.unwrap_err().to_string();
             assert!(err.ends_with(wanted), "{err}");
@@ -581,6 +661,7 @@ mod tests {
     /// Runs create for a pinned public image and returns the error and each Pod that genpolicy got.
     async fn create_recording(flags: &[&str], term: &mut Script) -> (String, Vec<String>) {
         let (api, _) = mock::serve("registry.ontriton.io").await;
+        let api = api.with_region(Some("ams".into()));
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
         let args = parse_args(&image, flags);
         let genpolicy = Recorder::default();
@@ -713,6 +794,7 @@ mod tests {
         // A registry on loopback takes the realm probe, so the test reaches no other host.
         let (host, probes) = registry().await;
         let (api, seen) = mock::serve(host.clone().leak()).await;
+        let api = api.with_region(Some("ams".into()));
         let digest = "0".repeat(64);
         let image = format!("{host}/{}/app@sha256:{digest}", mock::OWNER);
         let hash = served_hash();
@@ -833,6 +915,7 @@ mod tests {
     async fn an_image_in_another_machine_registry_needs_no_pull_token_of_the_api() {
         // The API issues tokens for its own host, which `mint_local_pull` refuses.
         let (api, seen) = mock::serve("registry.example").await;
+        let api = api.with_region(Some("ams".into()));
         let digest = "0".repeat(64);
         let image = format!("registry.example/{}/app@sha256:{digest}", mock::OWNER);
         let hash = served_hash();
