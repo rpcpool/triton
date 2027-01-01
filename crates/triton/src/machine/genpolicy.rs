@@ -16,7 +16,6 @@ mod child;
 pub use child::invoked_as_child;
 
 /// The Kata release of the genpolicy crate in `Cargo.toml` and of the files in `kata/`.
-#[cfg(unix)]
 pub const KATA_VERSION: &str = "4.5.0";
 pub(super) const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
 const INITDATA_FILE: &str = "initdata.toml";

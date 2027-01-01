@@ -2,8 +2,6 @@
 //! The `ear` crate checks the signature and the EAR schema; the checks below run on top of it.
 //! The claim names follow the Trustee v0.23.0 SNP verifier, as the KBS resource policy reads them.
 
-use std::collections::BTreeMap;
-
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -14,19 +12,24 @@ use p384::pkcs8::DecodePublicKey as _;
 use serde::Serialize;
 use serde_json::Value;
 use triton_attest::tcb::floor;
-use triton_attest::{Cpu, Product, Tcb};
+use triton_attest::{Cpu, Product, Tcb, kata};
 
 use super::kbs::MACHINE_KEY;
 
-/// Launch MEASUREMENT of Kata 4.5.0 SNP guests by VM vCPU count, as the scheduler records them.
-const MEASUREMENTS: &str = include_str!("snp-measurements-kata-4.5.0.json");
 /// Clock skew allowed between this computer and the broker.
 const SKEW_SECS: i64 = 60;
 
-/// The expected MEASUREMENT of a machine created with `vcpus`. Kata adds one vCPU for the VM.
-pub fn measurement(vcpus: u32) -> Option<String> {
-    let table: BTreeMap<String, String> = serde_json::from_str(MEASUREMENTS).ok()?;
-    table.get(&vcpus.checked_add(1)?.to_string()).cloned()
+/// The MEASUREMENT of a machine created with `vcpus` on each known Kata version. Kata adds one
+/// vCPU for the VM.
+pub fn measurements(vcpus: u32) -> anyhow::Result<Vec<(kata::Version, String)>> {
+    let found: Vec<_> = kata::measurements()?
+        .into_iter()
+        .filter_map(|(version, table)| Some((version, table.get(&vcpus.checked_add(1)?)?.clone())))
+        .collect();
+    if found.is_empty() {
+        bail!("no reference MEASUREMENT for {vcpus} vCPUs");
+    }
+    Ok(found)
 }
 
 /// Public keys the broker signs tokens with, with their JWK `kid` if they have one.
@@ -154,7 +157,8 @@ fn jwks(text: &str) -> anyhow::Result<Vec<(Option<String>, VerifyingKey)>> {
 pub struct Expect {
     pub machine_id: String,
     pub host_data: [u8; 32],
-    pub measurement: String,
+    /// The accepted MEASUREMENTs, each with its Kata version.
+    pub measurements: Vec<(kata::Version, String)>,
     /// Accepted CHIP_IDs as hex. Empty skips the check.
     pub chip_ids: Vec<String>,
     /// Unix seconds now, and the oldest `iat` accepted.
@@ -327,11 +331,35 @@ pub fn verify(
     ));
 
     let measurement = snp["measurement"].as_str().unwrap_or_default();
+    let mut known = want.measurements.iter();
+    let running = known.find(|(_, m)| measurement.eq_ignore_ascii_case(m));
+    let running = running.map(|(version, _)| *version);
     checks.push(check(
         "measurement",
-        measurement.eq_ignore_ascii_case(&want.measurement),
-        format!("{measurement}, want {}", want.measurement),
+        running.is_some(),
+        match running {
+            Some([a, b, c]) => format!("{measurement}, Kata {a}.{b}.{c}"),
+            None => format!("{measurement}, want that of a known Kata version"),
+        },
     ));
+    let min = &init_data_claims[kata::MIN_KEY];
+    let detail = format!("init-data {} {min}", kata::MIN_KEY);
+    checks.push(match running {
+        Some(running) => {
+            let min = min.as_str().and_then(kata::version);
+            check(
+                "minimum kata",
+                min.is_some_and(|min| running >= min),
+                detail,
+            )
+        }
+        // The check above fails for an unknown version.
+        None => Check {
+            name: "minimum kata",
+            outcome: Outcome::Skip,
+            detail,
+        },
+    });
 
     let init_data = attester["init_data"].as_str().unwrap_or_default();
     let host_data = hex::encode(want.host_data);
@@ -463,7 +491,7 @@ pub(crate) mod tests {
                 "ear_attester_claims": {
                     "tee": "snp",
                     "claims": {
-                        "measurement": measurement(2).unwrap(),
+                        "measurement": measurements(2).unwrap()[0].1,
                         "chip_id": CHIP,
                         "cpuid_fam_id": family,
                         "cpuid_mod_id": model,
@@ -482,7 +510,7 @@ pub(crate) mod tests {
                     "report_data": "00"
                 },
                 "ear_verifier_claims": {
-                    "init_data": {"triton.owner": "acct-1", "triton.machine": ID},
+                    "init_data": {"triton.owner": "acct-1", "triton.machine": ID, "triton.min-kata": "4.5.0"},
                     "runtime_data": {}
                 }
             }}
@@ -508,7 +536,7 @@ pub(crate) mod tests {
         Expect {
             machine_id: ID.into(),
             host_data: HOST_DATA,
-            measurement: measurement(2).unwrap(),
+            measurements: measurements(2).unwrap(),
             chip_ids: vec![],
             now: NOW,
             max_age_secs: 600,
@@ -571,11 +599,11 @@ pub(crate) mod tests {
         };
         let jwt = read("jwt");
         let keys = BrokerKeys::parse(read("pem").as_bytes()).unwrap();
-        // The report of `evidence.json` in the pinned Trustee: no init-data, and old firmware.
+        // The report of `evidence.json` in the pinned Trustee: no Kata floor, and old firmware.
         let want = Expect {
             machine_id: ID.into(),
             host_data: [0; 32],
-            measurement: "6a6519d757e68c2e939c9dbbbc1828498e8de35d2766dd05f1a2cca5059d0cf4ae62a36d75c837974dd50b315506e73e".into(),
+            measurements: vec![([4, 5, 0], "6a6519d757e68c2e939c9dbbbc1828498e8de35d2766dd05f1a2cca5059d0cf4ae62a36d75c837974dd50b315506e73e".into())],
             chip_ids: vec!["371c55d6d15cb50f16dc31d39a24e300caaabff4431e841111429b73ec45ad67ea6e687ffae7bf84b54a5d0e6d79b3ef6ff0bd8b4cff94c2163af5c5de8718e8".into()],
             now: decode(&jwt).unwrap().1["iat"].as_i64().unwrap(),
             max_age_secs: 600,
@@ -586,8 +614,9 @@ pub(crate) mod tests {
             .filter(|c| c.outcome != Outcome::Pass)
             .collect();
         let names: Vec<_> = failed.iter().map(|c| c.name).collect();
-        assert_eq!(names, TCB_CHECKS, "{failed:?}");
-        for c in &failed {
+        assert_eq!(names[0], "minimum kata", "{failed:?}");
+        assert_eq!(names[1..], TCB_CHECKS, "{failed:?}");
+        for c in &failed[1..] {
             let floor =
                 "bl=10,tee=0,snp=23,ucode=25, want at least bl=10 tee=0 snp=30 ucode=28 (Genoa)";
             assert_eq!(c.detail, floor);
@@ -654,11 +683,11 @@ pub(crate) mod tests {
     #[test]
     fn measurement_table_uses_vcpus_plus_one() {
         assert_eq!(
-            measurement(0).unwrap(),
+            measurements(0).unwrap()[0].1,
             "49ae3e1406c968174673c0ae2287280af36cc2652bcb488621e8d53899b7a0cf5f2a57e022c728739e6a94c8f6d773c5"
         );
-        assert!(measurement(15).is_some() && measurement(16).is_none());
-        assert!(measurement(u32::MAX).is_none());
+        assert!(measurements(15).is_ok() && measurements(16).is_err());
+        assert!(measurements(u32::MAX).is_err());
     }
 
     #[test]
@@ -703,14 +732,34 @@ pub(crate) mod tests {
             (patched(&["iat"], json!(NOW - 3600)), "fresh"),
             (patched(&["iat"], json!(NOW + 3600)), "fresh"),
             (
-                patched(&snp("measurement"), json!(measurement(3).unwrap())),
+                patched(&snp("measurement"), json!(measurements(3).unwrap()[0].1)),
                 "measurement",
             ),
             (
                 patched(&INIT_DATA, json!(hex::encode([0u8; 32]))),
                 "host data",
             ),
-            (patched(&INIT_DATA_CLAIMS, Value::Null), "machine"),
+            (
+                patched(
+                    &[&INIT_DATA_CLAIMS[..], &["triton.min-kata"]].concat(),
+                    json!("4.10.0"),
+                ),
+                "minimum kata",
+            ),
+            (
+                patched(
+                    &[&INIT_DATA_CLAIMS[..], &["triton.min-kata"]].concat(),
+                    Value::Null,
+                ),
+                "minimum kata",
+            ),
+            (
+                patched(
+                    &[&INIT_DATA_CLAIMS[..], &["triton.machine"]].concat(),
+                    Value::Null,
+                ),
+                "machine",
+            ),
             (
                 patched(
                     &[&INIT_DATA_CLAIMS[..], &["triton.machine"]].concat(),

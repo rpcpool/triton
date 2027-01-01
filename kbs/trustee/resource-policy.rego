@@ -29,15 +29,23 @@ allow if {
 	path_ok
 }
 
-# A listed chip at its generation's floor now and at launch, a listed Kata launch, no debug
-# and no migration agent.
+# A listed chip at its generation's floor now and at launch, a listed Kata launch at the floor of
+# the init-data, no debug and no migration agent.
 platform_ok if {
 	floor := min_tcb[row]
 	tcb_ok(floor, snp.reported_tcb_bootloader, snp.reported_tcb_tee, snp.reported_tcb_snp, snp.reported_tcb_microcode)
 	tcb_ok(floor, snp.launch_tcb_bootloader, snp.launch_tcb_tee, snp.launch_tcb_snp, snp.launch_tcb_microcode)
-	snp.measurement in measurements
+	measurements[snp.measurement] >= min_kata
 	snp.policy_debug_allowed == false
 	snp.policy_migrate_ma == false
+}
+
+# The oldest Kata version that the init-data accepts, as three numbers. `measurements` gives the
+# version of a launch in the same form. Without this string the guest gets nothing.
+min_kata := [to_number(n) | some n in split(text, ".")] if {
+	text := cpu.ear_verifier_claims.init_data["triton.min-kata"]
+	is_string(text)
+	regex.match(`^(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}$`, text)
 }
 
 # The row of a chip in `min_tcb`. Zen 4c chips count as Genoa, with microcode numbers of their own.
