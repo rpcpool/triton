@@ -94,6 +94,11 @@ jobs:
           chmod -R u+w trustee
           cat kbs/trustee/tests/snp_token.rs >> trustee/attestation-service/src/ear_token/broker.rs
 
+      - name: Check that the default Trustee policies read no unsigned SNP claim
+        run: |
+          ls trustee/attestation-service/src/ear_token/*.rego
+          if grep -nE 'fmc|mit_vector|reserved' trustee/attestation-service/src/ear_token/*.rego; then exit 1; fi
+
       - name: Run the Trustee tests
         # The snp_token test writes a token of the patched verifier and broker for the next step.
         working-directory: trustee
@@ -188,24 +193,24 @@ jobs:
           qemu=$(nix shell --inputs-from . nixpkgs#qemu_kvm -c which qemu-system-x86_64)
           # boot RESULT INITRD DISK [fw_cfg item]...: boots and compares the last line of the init with RESULT.
           boot() {
-            local want=$1 initrd=$2 disk=$3 args=() got pid
+            local want=$1 initrd=$2 disk=$3 args=() got pid status=0
             shift 3
             for item in "$@"; do args+=(-fw_cfg "name=opt/one.triton/$item"); done
             echo "::group::$initrd, $disk: $want"
-            rm -f genesis.json
+            rm -f genesis.json console.log
             client & pid=$!
             timeout 600 "$qemu" -machine q35 -accel tcg -cpu max -smp 1 -m 512 -nodefaults -display none -monitor none -no-reboot \
               -kernel image/bzImage -initrd "image/$initrd" -append "$(cat image/cmdline)" -serial file:console.log \
               -netdev "user,id=n0,restrict=on,net=10.0.2.0/24,host=10.0.2.2,hostfwd=tcp:127.0.0.1:$port-10.0.2.15:443" \
               -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on,romfile= \
-              -drive "file=$disk,if=none,format=raw,id=data0" -device virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on "${args[@]}" || echo "::error::QEMU exited $?"
+              -drive "file=$disk,if=none,format=raw,id=data0" -device virtio-blk-pci,drive=data0,disable-legacy=on,iommu_platform=on "${args[@]}" || status=$?
             kill "$pid" 2> /dev/null || true
             wait "$pid" 2> /dev/null || true
             cat console.log
             echo '::endgroup::'
+            if ((status)); then echo "::error::$initrd, $disk: QEMU exited $status"; exit 1; fi
             got=$(tr -d '\r' < console.log | sed -n 's/^triton-kbs-keyd: fatal: \(.*\); powering off$/\1/p')
-            # shellcheck disable=SC2053 # RESULT can be a pattern.
-            if [[ $got != $want ]]; then echo "::error::$initrd, $disk: got '$got', want '$want'"; exit 1; fi
+            if [[ $got != "$want" ]]; then echo "::error::$initrd, $disk: got '$got', want '$want'"; exit 1; fi
             # Only the console shows a value that a service logs.
             if grep -E 'probe value|first value of the probe|credential of the operator probe' console.log; then echo "::error::a secret reached the log"; exit 1; fi
           }
@@ -251,8 +256,7 @@ jobs:
           refused "$no_slot" test-initrd.cpio junk.img
           # One byte in every block of the data area behind the dm-integrity superblock.
           flip data.img 'range(1048576 + 4096 + 100, 128 << 20, 4096)'
-          boot '?*' test-initrd.cpio data.img
-          if grep -F "$passed" console.log; then echo '::error::the init accepted a changed data area'; exit 1; fi
+          boot 'mount ext4 on /var/lib/triton-kbs: I/O error (os error 5)' test-initrd.cpio data.img
 
   handoff:
     name: Handoff between two test VMs (no SNP)
