@@ -499,7 +499,7 @@ pub(super) fn error_text(body: &[u8]) -> Option<String> {
         error: String,
     }
     let said = serde_json::from_slice::<E>(body).ok()?.error;
-    Some(said.replace("?region=", "--region"))
+    Some(said.replace("?region=", "--region ").trim_end().to_owned())
 }
 
 /// Formats an error answer. The API sends `{"error": "..."}`.

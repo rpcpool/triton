@@ -289,7 +289,8 @@ async fn run_in(
             ),
             None => bail!(
                 "the API made machine {id} but did not confirm the region {region}; \
-                 delete it with triton machine delete {id}"
+                 remove the default region (TRITON_REGION and region in the config file), \
+                 then delete it with triton machine delete {id}"
             ),
         }
     }
