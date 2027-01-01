@@ -24,8 +24,6 @@ insecure-test-boot = [
     "triton-attest/testing",
     "triton-kbs-writer/insecure-test-keys",
 ]
-# Diagnostic images only: prints public report fields and derived-key fingerprints, then powers off.
-snp-diag = []
 
 [[bin]]
 name = "triton-kbs-keyd"

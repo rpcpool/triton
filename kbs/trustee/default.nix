@@ -6,7 +6,7 @@
 let
   static = pkgs.pkgsStatic;
   version = "0.23.0";
-  # Tag v0.23.0. The KBS workflow checks that the tag still names this commit.
+  # Tag v0.23.0.
   rev = "564a3ba51eaedd4734e88e1883a905dd780ee45b";
   src = pkgs.fetchFromGitHub {
     owner = "confidential-containers";
@@ -14,7 +14,7 @@ let
     inherit rev;
     hash = "sha256-MK2VEMSlJdKvGjrIWUsDf9cLXowbP7gZ22/aEFAi4sA=";
   };
-  # The source patches with their SHA-256. The KBS workflow checks the hashes and applies them to `rev`.
+  # The source patches with their SHA-256.
   pinned = [
     { name = "es384-token-signer.patch"; sha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3"; }
     { name = "local-fs-atomic-set.patch"; sha256 = "2adab17164cdb138c00625b4c3ef314f83fffed77814e58ea57e6d675488a344"; }
@@ -93,6 +93,12 @@ pkgs.symlinkJoin {
     as
   ];
   passthru = {
+    # The source that both binaries build, for its tests.
+    patched = pkgs.applyPatches {
+      name = "trustee-patched";
+      inherit src;
+      patches = map file pinned;
+    };
     inherit
       version
       rev

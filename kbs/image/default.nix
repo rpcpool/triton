@@ -7,19 +7,15 @@
 # `writer` is the static triton-kbs-writer; `testWriter` also trusts the test ticket key and
 # only `testInitrd` holds it.
 # `front` is the static triton-kbs-front, the public TLS server. Every initrd holds the same bytes.
-# `diagInit` is the SNP diagnostic init; only `diagImage` and `diagMatrix` use it, never the release image.
-# `kata` holds the Kata reference parts (kata.nix); only `diagMatrix` uses them.
 # `check` is triton-kbs-check, which computes every MEASUREMENT at build time. No initrd holds it.
 {
   pkgs,
   check,
   init,
   testInit,
-  diagInit,
   writer,
   testWriter,
   front,
-  kata,
   tini,
   dmsetup,
   mke2fs,
@@ -28,7 +24,7 @@
   trusteeAsConfig,
 }:
 assert tini.version == "0.19.0";
-assert builtins.hashFile "sha256" ./kernel-kata-4.2.0.config == kata.kernelConfigSha256;
+assert builtins.hashFile "sha256" ./kernel-kata-4.2.0.config == "e5a9755c13042a369c1f3598944f31a2023fdb10f7b09587f39afdb0381d9b41";
 let
   inherit (pkgs) lib;
 
@@ -178,14 +174,6 @@ let
     pname = "triton-kbs-kernel";
     config = ./kernel.config;
   };
-  # Diagnostic only: adds EARLY_PRINTK for decompressor and early kernel output on the serial port.
-  kernelEarlycon = mkKernel {
-    pname = "triton-kbs-kernel-earlycon";
-    config = pkgs.writeText "kernel-earlycon.config" (
-      builtins.readFile ./kernel.config + builtins.readFile ./kernel-earlycon.config
-    );
-  };
-
   gen-init-cpio = pkgs.stdenv.mkDerivation {
     pname = "gen-init-cpio";
     inherit (linux) version src;
@@ -222,82 +210,8 @@ let
 
   initrd = mkInitrd "triton-kbs-initrd" init writer;
   testInitrd = mkInitrd "triton-kbs-test-initrd" testInit testWriter;
-  diagInitrd = mkInitrd "triton-kbs-diag-initrd" diagInit writer;
 
   measurements = mkMeasurements "triton-kbs-measurements" ./launch.json initrd initLabel init;
-
-  # The diagnostic image: the release OVMF and kernel with the diagnostic initrd. Variant `a` uses
-  # the release command line; `b` adds one ignored parameter, so only its MEASUREMENT differs.
-  diagLaunch = {
-    a = launch;
-    b = launch // {
-      cmdline = builtins.replaceStrings [ " rdinit=" ] [ " triton.diag=b rdinit=" ] launch.cmdline;
-    };
-  };
-  diagMeasurements = lib.mapAttrs (
-    v: l:
-    mkMeasurements "triton-kbs-diag-measurements-${v}" (pkgs.writeText "launch-${v}.json" (
-      builtins.toJSON l
-    )) diagInitrd "triton-kbs-diag" diagInit
-  ) diagLaunch;
-
-  diagImage = pkgs.runCommand "triton-kbs-diag-image" { } ''
-    mkdir $out
-    cp ${ovmf}/OVMF.fd ${kernel}/bzImage ${diagInitrd}/initrd.cpio $out/
-    ${lib.concatMapStrings (v: ''
-      printf '%s' ${lib.escapeShellArg diagLaunch.${v}.cmdline} > $out/cmdline-${v}
-      cp ${diagMeasurements.${v}}/measurements.json $out/measurements-${v}.json
-    '') (lib.attrNames diagLaunch)}
-    cd $out
-    sha256sum OVMF.fd bzImage initrd.cpio cmdline-* measurements-*.json > SHA256SUMS
-  '';
-
-  # The SNP hardware check matrix: firmware, kernels and command lines to find the layer where a boot stops.
-  # `e` adds early serial output to the release command line; `b` and `f` add `triton.diag=b`.
-  # measurements.json predicts every firmware/kernel/cmdline with the diagnostic initrd.
-  matrixCmdlines =
-    let
-      early = builtins.replaceStrings [ " rdinit=" ] [
-        " earlycon=uart8250,io,0x3f8 earlyprintk=serial,ttyS0,115200 ignore_loglevel rdinit="
-      ] launch.cmdline;
-      withB = builtins.replaceStrings [ " rdinit=" ] [ " triton.diag=b rdinit=" ];
-    in
-    {
-      a = launch.cmdline;
-      b = withB launch.cmdline;
-      e = early;
-      f = withB early;
-    };
-  diagMatrix =
-    pkgs.runCommand "triton-kbs-diag-matrix"
-      {
-        nativeBuildInputs = [ pkgs.jq ];
-      }
-      ''
-        mkdir $out
-        cd $out
-        cp ${ovmf}/OVMF.fd OVMF-ours.fd
-        cp ${kata}/share/ovmf/AMDSEV.fd OVMF-kata.fd
-        cp ${kernel}/bzImage bzImage-ours
-        cp ${kernelEarlycon}/bzImage bzImage-earlycon
-        cp ${kernelEarlycon}/config kernel-earlycon.config
-        cp ${kata}/share/kata-containers/vmlinuz-${kata.kernelVersion} bzImage-kata
-        cp ${diagInitrd}/initrd.cpio initrd.cpio
-        ${lib.concatStrings (
-          lib.mapAttrsToList (c: v: "printf '%s' ${lib.escapeShellArg v} > cmdline-${c}\n") matrixCmdlines
-        )}
-        for o in ours kata; do
-          for k in ours earlycon kata; do
-            for c in ${lib.concatStringsSep " " (lib.attrNames matrixCmdlines)}; do
-              m=$(${check} launch-digest --launch ${./launch.json} --ovmf OVMF-$o.fd \
-                --kernel bzImage-$k --initrd initrd.cpio --cmdline cmdline-$c)
-              [ "''${#m}" = 96 ]
-              printf '%s %s\n' "$o/$k/$c" "$m"
-            done
-          done
-        done | jq -Rn '[inputs | split(" ") | {(.[0]): .[1]}] | add' > measurements.json
-        sha256sum OVMF-*.fd bzImage-* kernel-earlycon.config initrd.cpio cmdline-* measurements.json > SHA256SUMS
-      '';
 
   image = pkgs.runCommand "triton-kbs-image" { } ''
     mkdir $out
@@ -310,7 +224,7 @@ let
   '';
 
   # The cross-check of triton-kbs-check against the Python reference tool, sev-snp-measure. It fails
-  # when one MEASUREMENT of the release image, the diagnostic image or the matrix differs.
+  # when the MEASUREMENT of the release image differs.
   measurementsCheck =
     pkgs.runCommand "triton-kbs-measurements-check"
       {
@@ -320,41 +234,16 @@ let
         ];
       }
       ''
-        # reference OVMF KERNEL INITRD CMDLINE_FILE: the MEASUREMENT from the Python tool.
-        reference() {
-          sev-snp-measure --mode ${launch.mode} --vcpus ${toString launch.vcpus} --vcpu-type ${launch.vcpu_type} \
-            --vmm-type ${launch.vmm_type} --guest-features ${launch.guest_features} --ovmf "$1" \
-            --kernel "$2" --initrd "$3" --append "$(cat "$4")" --output-format hex | tail -n 1
-        }
-        # same LABEL GOT WANT: both are one 96-digit MEASUREMENT.
-        same() {
-          echo "$1 $2" | tee -a $out
-          if [ "''${#3}" != 96 ] || [ "$2" != "$3" ]; then echo "$1: sev-snp-measure gives $3"; exit 1; fi
-        }
-        # document FILE OVMF KERNEL INITRD CMDLINE_FILE: the MEASUREMENT of a measurements.json.
-        document() {
-          test "$(jq -r .tool "$1")" = "$(sev-snp-measure --version 2>&1)"
-          test "$(jq -r '.measurements | keys[]' "$1")" = ${launch.vcpu_type}
-          same "$1" "$(jq -r '.measurements[]' "$1")" "$(reference "$2" "$3" "$4" "$5")"
-        }
-        document ${image}/measurements.json ${image}/OVMF.fd ${image}/bzImage ${image}/initrd.cpio ${image}/cmdline
-        for v in ${lib.concatStringsSep " " (lib.attrNames diagLaunch)}; do
-          document ${diagImage}/measurements-$v.json ${diagImage}/OVMF.fd ${diagImage}/bzImage \
-            ${diagImage}/initrd.cpio ${diagImage}/cmdline-$v
-        done
-        cd ${diagMatrix}
-        for key in $(jq -r 'keys[]' measurements.json); do
-          IFS=/ read -r o k c <<< "$key"
-          same "matrix $key" "$(jq -r --arg k "$key" '.[$k]' measurements.json)" \
-            "$(reference OVMF-$o.fd bzImage-$k initrd.cpio cmdline-$c)"
-        done
-        test "$(wc -l < $out)" = ${
-          toString (
-            1
-            + lib.length (lib.attrNames diagLaunch)
-            + 2 * 3 * lib.length (lib.attrNames matrixCmdlines)
-          )
-        }
+        document=${image}/measurements.json
+        test "$(jq -r .tool $document)" = "$(sev-snp-measure --version 2>&1)"
+        test "$(jq -r '.measurements | keys[]' $document)" = ${launch.vcpu_type}
+        want=$(sev-snp-measure --mode ${launch.mode} --vcpus ${toString launch.vcpus} --vcpu-type ${launch.vcpu_type} \
+          --vmm-type ${launch.vmm_type} --guest-features ${launch.guest_features} --ovmf ${image}/OVMF.fd \
+          --kernel ${image}/bzImage --initrd ${image}/initrd.cpio --append "$(cat ${image}/cmdline)" \
+          --output-format hex | tail -n 1)
+        [ "''${#want}" = 96 ]
+        test "$(jq -r '.measurements[]' $document)" = "$want"
+        echo "$want" | tee $out
       '';
 in
 {
@@ -364,10 +253,6 @@ in
     kernel
     initrd
     testInitrd
-    diagInitrd
-    diagImage
-    diagMatrix
-    kernelEarlycon
     measurements
     image
     sev-snp-measure

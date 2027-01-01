@@ -36,11 +36,11 @@ use crate::seal::Tmk;
 use crate::snp::ReportSource;
 use crate::{Error, Result, config, confine, supervise, token, trustee};
 
-/// The evidence nonce that the boot smoke runner sends last through the forwarded port.
+/// The evidence nonce that the boot test runner sends last through the forwarded port.
 const EXTERNAL_NONCE: [u8; 32] = [0xf0; 32];
 /// How long a passed probe waits for that request before the test boot powers off.
 const EXTERNAL_TIMEOUT: Duration = Duration::from_secs(120);
-/// The host port that the boot smoke forwards to the guest listener.
+/// The host port that the boot test forwards to the guest listener.
 const OUTBOUND_PORT: u16 = 18443;
 
 /// Trustee may take this long to answer its first request under TCG.
@@ -155,7 +155,7 @@ pub fn serve_and_probe(
     let issuer = |keys: &DerivedKeys| Issuer::new(keys, &super::build().release, &names);
     let live = issuer(&keys)?;
     let ca = live.ca_der().to_vec();
-    // The boot smoke runner fetches through the forwarded port, then asks for this nonce.
+    // The boot test runner fetches through the forwarded port, then asks for this nonce.
     let external = Arc::new(Notify::new());
     let called = external.clone();
     let reports: Arc<dyn ReportSource> = reports;
@@ -214,14 +214,12 @@ pub fn serve_and_probe(
                     };
                 }
                 probe(port, &ca, &state_dir, &keys, probe_link, &doc).await?;
-                match timeout(EXTERNAL_TIMEOUT, external.notified()).await {
-                    Ok(()) => console!("triton-kbs-keyd: test: request over the forwarded port"),
-                    Err(_) => {
-                        console!("triton-kbs-keyd: test: no request over the forwarded port")
-                    }
-                }
-                outbound().await;
-                Ok(())
+                timeout(EXTERNAL_TIMEOUT, external.notified())
+                    .await
+                    .map_err(|_| {
+                        Error::Supervise("test probe: no request over the forwarded port".into())
+                    })?;
+                outbound().await
             })
         });
         let _ = done.send(result);
@@ -362,11 +360,13 @@ pub(super) async fn read_secret(client: &Client, keys: &DerivedKeys) -> Result<(
 
 /// Connects from the guest to the host side of the forwarded port. QEMU's `restrict=on` must
 /// drop it; without it the connection loops back to this listener and succeeds.
-async fn outbound() {
+async fn outbound() -> Result<()> {
     let target = (config::GUEST_NET.gateway, OUTBOUND_PORT);
     match timeout(Duration::from_secs(5), TcpStream::connect(target)).await {
-        Ok(Ok(_)) => console!("triton-kbs-keyd: test: outbound connection to the host succeeded"),
-        _ => console!("triton-kbs-keyd: test: outbound connection to the host blocked"),
+        Ok(Ok(_)) => Err(Error::Supervise(
+            "test probe: an outbound connection to the host succeeded".into(),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -1140,6 +1140,10 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
         console!(
             "triton-kbs-keyd: test: writer resource from an earlier boot survived the restart"
         );
+    } else if super::boot_count(state_dir)? > 1 {
+        return Err(Error::Supervise(
+            "test probe: the writer resource of the earlier boot is gone".into(),
+        ));
     }
     // A put replaces the value of a name from an earlier boot, and a delete removes the name.
     let a = auth();
@@ -1760,7 +1764,7 @@ mod tests {
         }
     }
 
-    /// The boot smoke's P-256 token: a valid ES256 JWT with the AS's header shape, from a P-256
+    /// The boot test's P-256 token: a valid ES256 JWT with the AS's header shape, from a P-256
     /// key with its own token certificate. Write it after a format change:
     /// `TRITON_KBS_FIXTURES=kbs/triton-kbs-keyd/src/test_boot cargo test -p triton-kbs-keyd --features insecure-test-boot the_p256_token`
     #[test]
