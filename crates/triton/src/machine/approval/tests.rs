@@ -355,6 +355,31 @@ async fn a_replaced_machine_hands_its_secrets_over() {
         (2, third.host_data.clone())
     );
 
+    // A handover to the holder itself stops before it stops the machine.
+    let trust = TrustArgs {
+        series: None,
+        url: None,
+        measurements: None,
+    };
+    let (from, to) = (id.clone(), id.clone());
+    let args = HandoverArgs {
+        id: from,
+        to,
+        trust,
+    };
+    let same = handover(
+        &w.client,
+        &mut w.session(),
+        &mut desk,
+        w.files.path(),
+        &args,
+    )
+    .await;
+    let err = same.unwrap_err().to_string();
+    assert!(err.contains("nothing to hand over"), "{err}");
+    assert!(w.take_log().is_empty());
+    assert_eq!(w.api.lock().unwrap().machines[id]["status"], "pending");
+
     // The old machine holds nothing any more, so its deletion keeps the secret.
     let err = w
         .create(&mut desk, &["--replace", &old])

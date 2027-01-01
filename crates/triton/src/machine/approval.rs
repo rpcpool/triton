@@ -582,6 +582,11 @@ pub async fn handover(
     };
     let (old, new) = (load(&args.id).await?, load(&args.to).await?);
     ensure!(
+        old.id != new.id && old.host_data() != new.host_data(),
+        "--to names the machine {} itself, so there is nothing to hand over. Nothing changed",
+        old.id
+    );
+    ensure!(
         old.space == new.space,
         "machines {} and {} are not versions of the same machine",
         old.id,
