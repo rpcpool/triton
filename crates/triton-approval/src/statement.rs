@@ -1,9 +1,12 @@
 //! The exact bytes that a customer signs: ASCII lines in a fixed order, each ending with `\n`.
 //! The first line separates the statements from each other and from every other use of a key.
 
+use std::fmt;
+use std::str::FromStr;
+
 use crate::{Error, GroupId, KeySet, Result, lower_hex};
 
-/// The highest number of a key change: 8 decimal digits.
+/// The highest number of a key change or a handover: 8 decimal digits.
 const MAX_CHANGE: u32 = 99_999_999;
 
 /// The KBS series and the account of a statement. Neither accepts a statement of another one.
@@ -15,30 +18,89 @@ pub struct Scope<'a> {
     pub account: &'a str,
 }
 
+/// The secrets that the versions of one Machine write: the first 48 hex characters of the
+/// init-data hash of the first version. A handover does not change it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Space(String);
+
+impl Space {
+    pub const LEN: usize = 48;
+
+    /// The space of a first version, whose init-data names none.
+    pub fn of_first(init_data_sha256: &[u8; 32]) -> Self {
+        Self(hex::encode(&init_data_sha256[..Self::LEN / 2]))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for Space {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Self> {
+        lower_hex(text, Self::LEN)
+            .then(|| Self(text.to_owned()))
+            .ok_or(Error::Space)
+    }
+}
+
+impl fmt::Display for Space {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The move of a space from its holder to the approved Machine.
+#[derive(Debug, Clone, Copy)]
+pub struct Handover<'a> {
+    pub space: &'a Space,
+    /// 1 for the first handover of a space.
+    pub number: u32,
+    /// The init-data hash of the Machine that holds the space.
+    pub holder_sha256: &'a [u8; 32],
+}
+
 /// The bytes of one statement. Only the functions here make one, so its fields are checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Statement(String);
 
 impl Statement {
     /// Lets the Machine with this init-data hash read the protected secrets that it lists.
-    /// With `replaces`, the Machine also takes over the own secrets of that older Machine.
-    pub fn approval(
+    pub fn approval(scope: Scope<'_>, machine: &str, init_data_sha256: &[u8; 32]) -> Result<Self> {
+        let head = scope.head("triton machine approval v1")?;
+        let subject = subject(machine, init_data_sha256)?;
+        Ok(Self(format!("{head}{subject}")))
+    }
+
+    /// Approves the Machine as [`Statement::approval`] does and makes it the holder of a space.
+    pub fn handover(
         scope: Scope<'_>,
         machine: &str,
         init_data_sha256: &[u8; 32],
-        replaces: Option<&[u8; 32]>,
+        handover: Handover<'_>,
     ) -> Result<Self> {
-        if !lower_hex(machine, 16) {
-            return Err(Error::Field("machine ID"));
+        let Handover {
+            space,
+            number,
+            holder_sha256,
+        } = handover;
+        if !(1..=MAX_CHANGE).contains(&number) {
+            return Err(Error::Field("handover number"));
         }
-        if replaces == Some(init_data_sha256) {
-            return Err(Error::Field("replaced machine"));
+        if holder_sha256 == init_data_sha256 {
+            return Err(Error::Field("holder"));
         }
-        let head = scope.head("triton machine approval v1")?;
-        let new = hex::encode(init_data_sha256);
-        let old = replaces.map_or("none".to_owned(), hex::encode);
+        // Before the first handover, only the first version can hold the space.
+        if number == 1 && *space != Space::of_first(holder_sha256) {
+            return Err(Error::Field("secret space"));
+        }
+        let head = scope.head("triton machine handover v1")?;
+        let subject = subject(machine, init_data_sha256)?;
+        let holder = hex::encode(holder_sha256);
         Ok(Self(format!(
-            "{head}machine={machine}\ninit-data-sha256={new}\nreplaces={old}\n"
+            "{head}{subject}space={space}\nhandover={number:08}\nholder-sha256={holder}\n"
         )))
     }
 
@@ -84,6 +146,15 @@ impl Statement {
     pub fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
     }
+}
+
+/// The lines that name the approved Machine.
+fn subject(machine: &str, init_data_sha256: &[u8; 32]) -> Result<String> {
+    if !lower_hex(machine, 16) {
+        return Err(Error::Field("machine ID"));
+    }
+    let hash = hex::encode(init_data_sha256);
+    Ok(format!("machine={machine}\ninit-data-sha256={hash}\n"))
 }
 
 impl Scope<'_> {

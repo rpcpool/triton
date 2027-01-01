@@ -1,10 +1,10 @@
 //! Signatures of the three device types over a [`Statement`].
 
 use p256::ecdsa::signature::Verifier as _;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::{Error, Key, KeySet, KeyType, Result, Statement, lower_hex};
+use crate::{Error, GroupId, Key, KeySet, KeyType, Result, Scope, Statement, lower_hex};
 
 /// The FIDO2 relying party ID. No domain has a colon, so no website can ask for this signature.
 pub const RP_ID: &str = "triton:machine-approval";
@@ -22,8 +22,17 @@ pub struct Signed {
     /// `r || s`, with `s` in the lower half of the group order.
     pub signature: String,
     /// The authenticator data of a FIDO2 key, and absent for the other types.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub authenticator_data: Option<String>,
+}
+
+/// A field that is there holds text. An explicit null is refused.
+fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 impl Signed {
@@ -119,14 +128,17 @@ pub fn verify(statement: &Statement, members: &KeySet, signed: &Signed) -> Resul
     signed.check(&key, statement)
 }
 
-/// Requires the signatures of a key change from `old` to `new`: one of a key in `old`, one of
-/// each key that `new` adds, and no other.
+/// Requires the signatures of the key change `change` of `group` from `old` to `new`: one of a
+/// key in `old`, one of each key that `new` adds, and no other.
 pub fn verify_change(
-    statement: &Statement,
+    scope: Scope<'_>,
+    group: &GroupId,
+    change: u32,
     old: &KeySet,
     new: &KeySet,
     signed: &[Signed],
 ) -> Result<()> {
+    let statement = &Statement::key_change(scope, group, change, old, new)?;
     let added: Vec<&Key> = new.iter().filter(|k| !old.contains(k)).collect();
     // An added key is never in `old`, so this count leaves exactly one signature for a member.
     if signed.len() != added.len() + 1 {

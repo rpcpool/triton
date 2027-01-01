@@ -2,7 +2,9 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use triton_approval::{GroupId, KeySet, Scope, Signed, Statement, verify, verify_change};
+use triton_approval::{
+    GroupId, Handover, KeySet, Scope, Signed, Space, Statement, verify, verify_change,
+};
 
 #[derive(Deserialize)]
 struct Accepted {
@@ -50,11 +52,16 @@ fn statement(v: &Value, name: &str) -> Statement {
         genesis: &genesis,
         account: text("account"),
     };
-    let (new, old) = (bytes(v, "init_data_sha256"), bytes(v, "replaces"));
+    let (new, holder) = (bytes(v, "init_data_sha256"), bytes(v, "holder_sha256"));
+    let handover = Handover {
+        space: &text("space").parse().unwrap(),
+        number: read(v, "handover"),
+        holder_sha256: &holder,
+    };
     let group = keys(v, "keys").group_id();
     match name {
-        "approval" => Statement::approval(scope, text("machine"), &new, None),
-        "handover" => Statement::approval(scope, text("machine"), &new, Some(&old)),
+        "approval" => Statement::approval(scope, text("machine"), &new),
+        "handover" => Statement::handover(scope, text("machine"), &new, handover),
         "store" => Statement::store(scope, &group, text("secret"), &bytes(v, "value_sha384")),
         _ => Statement::key_change(scope, &group, 1, &keys(v, "keys"), &keys(v, "new_keys")),
     }
@@ -95,11 +102,17 @@ fn each_verification_rule_refuses_its_vector() {
 fn a_key_change_needs_a_member_and_each_added_key() {
     let v = vectors();
     let (old, new) = (keys(&v, "keys"), keys(&v, "new_keys"));
-    let change = statement(&v, "change");
+    let genesis = bytes(&v, "genesis");
+    let scope = Scope {
+        genesis: &genesis,
+        account: v["account"].as_str().unwrap(),
+    };
+    let group = old.group_id();
+    let check = |signed: &[Signed]| verify_change(scope, &group, 1, &old, &new, signed);
     let signed: Vec<Signed> = read(&v, "change_accepted");
-    verify_change(&change, &old, &new, &signed).unwrap();
+    check(&signed).unwrap();
     for r in read::<Vec<ChangeRefused>>(&v, "change_refused") {
-        let error = verify_change(&change, &old, &new, &r.signed).unwrap_err();
+        let error = check(&r.signed).unwrap_err();
         assert_eq!(error.to_string(), r.error, "{}", r.why);
     }
 }
@@ -137,7 +150,33 @@ fn text_with_two_readings_is_refused() {
         account: &line,
     };
     assert!(store(bad, "db").is_err());
-    assert!(Statement::approval(scope, "0123456789abcde\n", &[1; 32], None).is_err());
+    assert!(Statement::approval(scope, "0123456789abcde\n", &[1; 32]).is_err());
+}
+
+#[test]
+fn a_first_handover_comes_from_the_first_version() {
+    let genesis = [0; 64];
+    let scope = Scope {
+        genesis: &genesis,
+        account: "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10",
+    };
+    let (space, other) = (Space::of_first(&[1; 32]), [3; 32]);
+    let from = |holder_sha256| {
+        let handover = Handover {
+            space: &space,
+            number: 1,
+            holder_sha256,
+        };
+        Statement::handover(scope, "0123456789abcdef", &[2; 32], handover)
+    };
+    assert!(from(&[1; 32]).is_ok());
+    assert!(from(&other).is_err());
+}
+
+#[test]
+fn an_explicit_null_is_refused() {
+    let json = r#"{"key": "k", "signature": "s", "authenticator_data": null}"#;
+    assert!(serde_json::from_str::<Signed>(json).is_err());
 }
 
 #[test]

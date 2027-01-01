@@ -7,7 +7,7 @@ mod statement;
 
 pub use keys::{GroupId, Key, KeySet, KeyType, MAX_KEYS};
 pub use signature::{RP_ID, Signed, verify, verify_change};
-pub use statement::{Scope, Statement};
+pub use statement::{Handover, Scope, Space, Statement};
 
 /// Why a key, a statement or a signature is refused.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -20,6 +20,8 @@ pub enum Error {
     KeySet,
     #[error("a key group ID is 48 lowercase hex characters")]
     GroupId,
+    #[error("a secret space is 48 lowercase hex characters")]
+    Space,
     #[error("the {0} of the statement is not valid")]
     Field(&'static str),
     #[error("the key is not in the key group")]

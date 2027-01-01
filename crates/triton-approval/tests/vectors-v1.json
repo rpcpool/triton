@@ -4,7 +4,9 @@
   "account": "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10",
   "machine": "0123456789abcdef",
   "init_data_sha256": "57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc",
-  "replaces": "b884b553214db175ea2fd774d08d2bed372c9fa058c1b0ab25c131b52ea05a28",
+  "space": "d08ca2f2fba3b843983a0b626d82d9e83e0915857486bdfe",
+  "handover": 2,
+  "holder_sha256": "b884b553214db175ea2fd774d08d2bed372c9fa058c1b0ab25c131b52ea05a28",
   "secret": "db-password",
   "value_sha384": "b4385b08dcdea8400413b3a06d1612f4d7cd339cef3a5458a34fcf740c0bb6fc578915a34abbe28cebe1aa251463d5a2",
   "keys": [
@@ -20,8 +22,8 @@
   ],
   "new_keys_hash": "514324a50a86d7377c7e36821cbb23037d5854a437340701cdc8d43a39f7c11ec5a63aa5dbb1136ef90f4cab4569c680",
   "statements": {
-    "approval": "triton machine approval v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\nmachine=0123456789abcdef\ninit-data-sha256=57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc\nreplaces=none\n",
-    "handover": "triton machine approval v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\nmachine=0123456789abcdef\ninit-data-sha256=57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc\nreplaces=b884b553214db175ea2fd774d08d2bed372c9fa058c1b0ab25c131b52ea05a28\n",
+    "approval": "triton machine approval v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\nmachine=0123456789abcdef\ninit-data-sha256=57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc\n",
+    "handover": "triton machine handover v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\nmachine=0123456789abcdef\ninit-data-sha256=57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc\nspace=d08ca2f2fba3b843983a0b626d82d9e83e0915857486bdfe\nhandover=00000002\nholder-sha256=b884b553214db175ea2fd774d08d2bed372c9fa058c1b0ab25c131b52ea05a28\n",
     "store": "triton secret store v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\ngroup=83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed\nname=db-password\nvalue-sha384=b4385b08dcdea8400413b3a06d1612f4d7cd339cef3a5458a34fcf740c0bb6fc578915a34abbe28cebe1aa251463d5a2\n",
     "change": "triton key change v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\ngroup=83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed\nchange=00000001\nold-keys=83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed03ca0516a488d80a9742386086c656da0e8e6dd7ce462759\nnew-keys=514324a50a86d7377c7e36821cbb23037d5854a437340701cdc8d43a39f7c11ec5a63aa5dbb1136ef90f4cab4569c680\n"
   },
@@ -30,7 +32,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "0121cb00bd57e52b9d0fc4c026239cb0f2de1c4c7904c879bf62498df3b583ac4587e3e6e55a31c40f7a82c3cf43f14a9514e99f17333002a8b97588ccecac33",
+        "signature": "32674f58796c460aff8a2083c05d83d444baf1c6e82422df3ce8cdb322ba01261f6432b23e65891ec2b06859d3ccc6fe9bc352144ea2f4dee6a9f4e91c57f737",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
       }
     },
@@ -38,21 +40,21 @@
       "statement": "approval",
       "signed": {
         "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-        "signature": "5d486d9a3888bf58eb6ca6f8c4f6e2ad0f04afc4fa92c1c2d17b6fcc7d120eac20a1081c29a261cd7a7e60b0bdf4d3d3ebf15bf41b4058f3d72bd16ebb9a3692"
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
       }
     },
     {
       "statement": "approval",
       "signed": {
         "key": "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
-        "signature": "c60c12ebfca176297b6a2867f20ae4753df77008a5a6ad8ae9d658537899d7d9e5281b76a85bcf8a5cdac7e5fa320e23358161bda7515067e3b774b738ae3b6ec5840ed1eb7d93e7be9f93379007310961f3a3bfc70a9f376dc3eae98748fa0e"
+        "signature": "366dd0b044e13f81cbc16caba903f64d0151f0be713f5ed508d256906040364e4c910915a655e9945f33a39fd877b3ea0c1ce3746a1c1d60e2182c15c988b2d7e1a2f072ee9bc69be308a0db31d08c4e8f19d054ca6b4cdf89b120c2324a5dac"
       }
     },
     {
       "statement": "handover",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "7ff6f0fd620d4d8ed1fad91be801b4560e2ddec678e98c8d8d23f307046413673b986bb9f4b8eb374e0716e20babbaa022775ba095fd354ca75550da7cdaae68",
+        "signature": "348fe448ca64955d09e9b9e0a7528f8cfa3fa1c07a2969ecc01c03ea08cd669a2d35283fc17215daf6cb6fa1dc755b7f9a6866a7b11dfa92fbab60e48724417e",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
       }
     },
@@ -60,14 +62,14 @@
       "statement": "handover",
       "signed": {
         "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-        "signature": "1088a8c6ff70e89c0726d1ef93bca1ebab7af9f659abb9e59e0ca7023901c2e812ace0b9b9b5ceec29cdb068587a6ef20fa74e6fb33248b938136244d366f8a6"
+        "signature": "cf94a25d55e2c12427cfa7e3d02e9beaee4493b47fdc060eb94a6e81e588a5aa20e764ce32b1d27c7d3dd57ed8d93046b4ce274c51821888a75060bcd0e90e6d"
       }
     },
     {
       "statement": "handover",
       "signed": {
         "key": "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
-        "signature": "1175d2605e000473bb569af96833c7aaf7d3bfabaf0264efd970c768c120ac6f44a4d3c0645bacc848cf2ecb252352bd02f2a90300c1d79ae26ceba55cb8d4f4cdb8138bed06cc8ac1220e7f20d7d86879c031330d8a318e6614995150949118"
+        "signature": "c7076ef03937279dcd63e3b29d9b7e9e2081598dfffbee3d114360f26ac43f5fc1db8b701711ac89ae75377ef0c84b0653617439c24973cd972369d9d43feccae6adad0c4977985559d8047740a368d8a47b51512d3e973f380f895b2222c73b"
       }
     },
     {
@@ -99,7 +101,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "989acdbb5eb53df8077b452a45e21cb6d758b477434178fc6e1c5d652ff96b296f58a1a72b131ea03537fc09cf7e3a7af535f6d52efbf26f240dfdb2ded41629",
+        "signature": "270e31dd060f2791a9823ee2c615e57462438279385e40e30bdc0f37c60c2a08437fe7536da160c03a1e8196e9189421774def33ffe95a1d8887c0d44acc9498",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0400000000"
       },
       "error": "the signature is not valid: the flags are not a touch and a PIN"
@@ -109,7 +111,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "30c166cbd705c5e5493eae3fca9297581032d0fb60cdfadb5ce83d92d34934407db19a64116ad54684b8694bd82b66cc377606bbf6eb7dc1d9c3b572aed23ab6",
+        "signature": "73a88e836e2cf267c4a91b59d34db3504fc9c60e7cfd8182ba89d76ba8f83b2d63ca0bfb3910751c162629a1cfc001b34870ee0e3b5a9fa7f6a996ad860a9502",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0100000000"
       },
       "error": "the signature is not valid: the flags are not a touch and a PIN"
@@ -119,7 +121,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "04863c4ff758b1c78708f512f6fdb6bda1eea5a63b4358c25f7f0ac1ba5228932c28d88991ae5a6687f18fb6eb66adb14ac085fecad84529e9d9e167c26a4888",
+        "signature": "43e762f92ab75719cbe152a0789a8c54ade88701daf84e30036fc5542ce1b8bb73fe128d8ab4d0ca33f977822f5758b267595cdd5ab6b9c139a8c8705043fa48",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0d00000000"
       },
       "error": "the signature is not valid: the flags are not a touch and a PIN"
@@ -129,7 +131,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "3501db1c0f5b72e8007a3f2424a3cf8e608fa02d1c8e62ac94a47ec4ee2842bf2a32abe48041dff460f6807f32c3a63e8c0f23fdcdaf5f9b7c47ec6821957eaa",
+        "signature": "c49c284ae9c2037dad1f6bdc40baf30228f48e80bf4739fc6d21e2f4b1816861281cb8591f3fe6b2d05419c8be8ec8bc45b981ce5d72ed54488628b6e28bd516",
         "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19470500000000"
       },
       "error": "the signature is not valid: another relying party"
@@ -139,7 +141,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "1bbfc6dfe420152e1a3f94c8e3f778ce83df5b5ccac56dc07f7da8427c76308141a757a0a9393285054c0f9949c86ab204c34cee6e78842cea6af5d8d7d22a19",
+        "signature": "e20d2cd9f2cdc2dbe4c01c0b2bda2d36d4d1a455b21ded5e983ab5a6ec66e9a94069608624955119d3b7e15e0c205b1c614a8fc54a7723870f2d33db16bc4408",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e050000000000"
       },
       "error": "the signature is not valid: the authenticator data is not 37 bytes"
@@ -149,7 +151,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "c24f5291ba48431f026a3c0e71e1986cb20bf547f600e3d3cba52e603e6d27711c77c65db67f7400fcb036e0804cc43a994c8b248f6b804d3b82d08ebca1f3e8"
+        "signature": "7fe7193a1da513949bf008a1006ea1e7ab8c552ef504641a0eb2ef1fabb11de04bb439d849f880505ab89a21b72ac242b7844263303e0bf7c7a78fdfcae2d6eb"
       },
       "error": "the signature is not valid: no authenticator data"
     },
@@ -158,7 +160,7 @@
       "statement": "approval",
       "signed": {
         "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-        "signature": "5d486d9a3888bf58eb6ca6f8c4f6e2ad0f04afc4fa92c1c2d17b6fcc7d120eac20a1081c29a261cd7a7e60b0bdf4d3d3ebf15bf41b4058f3d72bd16ebb9a3692",
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
       },
       "error": "the signature is not valid: authenticator data of another type"
@@ -168,7 +170,7 @@
       "statement": "approval",
       "signed": {
         "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-        "signature": "5d486d9a3888bf58eb6ca6f8c4f6e2ad0f04afc4fa92c1c2d17b6fcc7d120eacdf5ef7e2d65d9e3385819f4f420b2c2bd0f59eb98bd745911c8df95440c8eebf"
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab5950754470492ae9381f0e343b074c9c26e49331dbbb62d170c642615632ea4e19a7a5f40c0"
       },
       "error": "the signature is not valid: s is in the upper half"
     },
@@ -177,7 +179,7 @@
       "statement": "approval",
       "signed": {
         "key": "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
-        "signature": "c60c12ebfca176297b6a2867f20ae4753df77008a5a6ad8ae9d658537899d7d9e5281b76a85bcf8a5cdac7e5fa320e23ca7e9e4258aeaf981c488b48c751c4913a7bf12e14826c1808c3ba4a642ffcd5f62669f281a608437f282e81457c2f65"
+        "signature": "366dd0b044e13f81cbc16caba903f64d0151f0be713f5ed508d256906040364e4c910915a655e9945f33a39fd877b3eaf3e31c8b95e3e29f1de7d3ea36774d281e5d0f8d11643963e45aaca6c266a190c9003d5d7e455a9b633af8a89a7acbc7"
       },
       "error": "the signature is not valid: s is in the upper half"
     },
@@ -186,7 +188,7 @@
       "statement": "approval",
       "signed": {
         "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-        "signature": "000000000000000000000000000000000000000000000000000000000000000020a1081c29a261cd7a7e60b0bdf4d3d3ebf15bf41b4058f3d72bd16ebb9a3692"
+        "signature": "00000000000000000000000000000000000000000000000000000000000000006d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
       },
       "error": "the signature is not valid: r or s is out of range"
     },
@@ -195,7 +197,7 @@
       "statement": "approval",
       "signed": {
         "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-        "signature": "5D486D9A3888BF58EB6CA6F8C4F6E2AD0F04AFC4FA92C1C2D17B6FCC7D120EAC20A1081C29A261CD7A7E60B0BDF4D3D3EBF15BF41B4058F3D72BD16EBB9A3692"
+        "signature": "B1710FAC1A151AC7340AF00F039F57373C35F6976634A25BECFAB595075447046D516C7D0F1CBC508B363D91B6CCE24406B9E3A142F18921C514E9288203E491"
       },
       "error": "the signature is not valid: wrong length or not lowercase hex"
     },
@@ -204,7 +206,7 @@
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",
-        "signature": "a9896a878bcc5a3d6f09ed854d51ccab29a3c03dd3687dc7faa9e45779eef5494183d9331e7a66085bab17dc4596e54fb29e661168129031a6a6817925f58c91",
+        "signature": "c4b0c88f1899138fa02d10ed697104c2d23dc52a881f1dfc93621dad01525f607ddc7d2b43a12e545e65a51d3a3b58476f4f7659de188f11cb419962ed7f80b0",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
       },
       "error": "the key is not in the key group"
@@ -214,7 +216,7 @@
       "statement": "handover",
       "signed": {
         "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-        "signature": "5d486d9a3888bf58eb6ca6f8c4f6e2ad0f04afc4fa92c1c2d17b6fcc7d120eac20a1081c29a261cd7a7e60b0bdf4d3d3ebf15bf41b4058f3d72bd16ebb9a3692"
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
       },
       "error": "the signature is not valid: it does not match the statement and the key"
     },
@@ -223,7 +225,7 @@
       "statement": "handover",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
-        "signature": "0121cb00bd57e52b9d0fc4c026239cb0f2de1c4c7904c879bf62498df3b583ac4587e3e6e55a31c40f7a82c3cf43f14a9514e99f17333002a8b97588ccecac33",
+        "signature": "32674f58796c460aff8a2083c05d83d444baf1c6e82422df3ce8cdb322ba01261f6432b23e65891ec2b06859d3ccc6fe9bc352144ea2f4dee6a9f4e91c57f737",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
       },
       "error": "the signature is not valid: it does not match the statement and the key"
@@ -286,7 +288,7 @@
         },
         {
           "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",
-          "signature": "a9896a878bcc5a3d6f09ed854d51ccab29a3c03dd3687dc7faa9e45779eef5494183d9331e7a66085bab17dc4596e54fb29e661168129031a6a6817925f58c91",
+          "signature": "c4b0c88f1899138fa02d10ed697104c2d23dc52a881f1dfc93621dad01525f607ddc7d2b43a12e545e65a51d3a3b58476f4f7659de188f11cb419962ed7f80b0",
           "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
         }
       ],
@@ -297,7 +299,7 @@
       "signed": [
         {
           "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
-          "signature": "5d486d9a3888bf58eb6ca6f8c4f6e2ad0f04afc4fa92c1c2d17b6fcc7d120eac20a1081c29a261cd7a7e60b0bdf4d3d3ebf15bf41b4058f3d72bd16ebb9a3692"
+          "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
         },
         {
           "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",

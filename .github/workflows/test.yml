@@ -120,4 +120,4 @@ jobs:
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
       - name: Run the CLI tests
-        run: cargo test --locked -p triton -p triton-attest -p triton-machine-image -p triton-release
+        run: cargo test --locked -p triton -p triton-approval -p triton-attest -p triton-machine-image -p triton-release
