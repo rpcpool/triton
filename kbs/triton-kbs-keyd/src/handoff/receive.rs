@@ -117,15 +117,12 @@ impl Station {
             .rules
             .allow(&from, &self.me, document, dir)
             .map_err(deny)?;
-        let (data_key, tmk) = self.open(&inbox.digest(), &granted.sealed).map_err(deny)?;
+        let (data_key, tmk, sender_seq) =
+            self.open(&inbox.digest(), &granted.sealed).map_err(deny)?;
 
         inbox.unpack(&data_key).map_err(deny)?;
-        // `inbox.unpack` clears `dir` before unpacking the sender's snapshot; ensure the highest
-        // verified trust sequence survives unpacking.
-        let unpacked_seq = super::load_trust_seq(dir).map_err(deny)?;
-        if let Some(seq) = [unpacked_seq, verified_seq].into_iter().flatten().max()
-            && unpacked_seq.is_none_or(|u| seq > u)
-        {
+        // The stream does not hold the sequence number. The grant carries the sender's one.
+        if let Some(seq) = [sender_seq, verified_seq].into_iter().flatten().max() {
             super::save_trust_seq(dir, seq).map_err(deny)?;
         }
         crate::boot::load_genesis(dir, &tmk).map_err(deny)?;
@@ -143,18 +140,24 @@ impl Station {
         Ok(())
     }
 
-    /// Opens the payload of a grant for the data with this digest: the key of the data and TMK.
-    fn open(&self, data: &[u8; 48], sealed: &[u8]) -> Result<(Tmk, Tmk)> {
+    /// Opens the payload of a grant for the data with this digest: the key of the data, TMK and
+    /// the `seq` of the sender, if it has one.
+    fn open(&self, data: &[u8; 48], sealed: &[u8]) -> Result<(Tmk, Tmk, Option<u64>)> {
         let info = [SEAL_INFO, data].concat();
         let payload = hpke::open(&self.key, &info, &[], sealed)?;
-        let (Some(data_key), Some(tmk), 64) = (
-            payload.first_chunk::<32>(),
-            payload.last_chunk::<32>(),
-            payload.len(),
-        ) else {
-            return bad("the payload is not a data key and a TMK");
+        let other = "the payload has another form";
+        let Some((data_key, rest)) = payload.split_first_chunk::<32>() else {
+            return bad(other);
         };
-        Ok((Zeroizing::new(*data_key), Zeroizing::new(*tmk)))
+        let Some((tmk, rest)) = rest.split_first_chunk::<32>() else {
+            return bad(other);
+        };
+        let seq = match (rest, rest.first_chunk::<8>()) {
+            ([], _) => None,
+            ([_, _, _, _, _, _, _, _], Some(seq)) => Some(u64::from_le_bytes(*seq)),
+            _ => return bad(other),
+        };
+        Ok((Zeroizing::new(*data_key), Zeroizing::new(*tmk), seq))
     }
 }
 

@@ -609,3 +609,26 @@ fn trust_document_sequence_is_persisted_and_prevents_replay() {
     third_station.accept(&third_grant, &fresh_upgrade).unwrap();
     assert_eq!(load_trust_seq(&third.dir).unwrap(), Some(5));
 }
+
+/// A move to the same build needs no document. The receiver still takes the sender's `seq`.
+#[test]
+fn a_move_to_the_same_build_keeps_the_trust_document_sequence() {
+    let none = Document::default();
+    let (old, sender) = serving();
+    save_trust_seq(&old.dir, 7).unwrap();
+    let (new, station) = blank();
+    copy(&sender, &station);
+    let granted = sender.grant(&station.offer().unwrap(), &none).unwrap();
+    station.accept(&granted, &none).unwrap();
+    assert_eq!(load_trust_seq(&new.dir).unwrap(), Some(7));
+
+    let next = (NEXT, NEXT_MEASUREMENT);
+    let builds = [(RELEASE, [0x11; 48]), next];
+    let (_, station) = receiver(upgraded());
+    let sender = new.sender();
+    copy(&sender, &station);
+    let offer = station.offer().unwrap();
+    let document = |seq| document_by_seq(&testing::approval_key(), &builds, Some(seq));
+    assert!(why(sender.grant(&offer, &document(6))).contains("sequence"));
+    sender.grant(&offer, &document(7)).unwrap();
+}

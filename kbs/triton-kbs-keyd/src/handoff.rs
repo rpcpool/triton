@@ -368,7 +368,8 @@ impl Sender {
                 &offer_report_data(&offer.data, &offer.key),
             )
             .map_err(deny)?;
-        self.rules
+        let seq = self
+            .rules
             .allow(&self.me, &to, document, self.sealed.dir())
             .map_err(deny)?;
         // The receiver has all of the frozen data, as this sender read it.
@@ -380,26 +381,35 @@ impl Sender {
             let Some(tmk) = role.tmk() else {
                 return bad("the disk does not hold the identity");
             };
-            granted = Some(self.make_grant(tmk, snapshot.key(), &key, &offer.data)?);
+            granted = Some(self.make_grant(tmk, snapshot.key(), seq, &key, &offer.data)?);
             Ok(Role::Granted(tmk.clone()))
         })?;
         stage.granted = true;
         granted.ok_or_else(|| failed("no grant"))
     }
 
-    /// Seals the key of the data and TMK to the receiver, with a report over the sealed bytes.
+    /// Seals the key of the data, TMK and the highest trust document `seq`, if any, to the
+    /// receiver, with a report over the sealed bytes.
     fn make_grant(
         &self,
         tmk: &Tmk,
         data_key: &[u8; 32],
+        seq: Option<u64>,
         receiver: &p384::PublicKey,
         data: &[u8; 48],
     ) -> Result<Granted> {
-        let mut payload = zeroize::Zeroizing::new([0u8; 64]);
+        let mut payload = zeroize::Zeroizing::new([0u8; 72]);
         payload[..32].copy_from_slice(data_key);
-        payload[32..].copy_from_slice(tmk.as_ref());
+        payload[32..64].copy_from_slice(tmk.as_ref());
+        let len = match seq {
+            Some(seq) => {
+                payload[64..].copy_from_slice(&seq.to_le_bytes());
+                72
+            }
+            None => 64,
+        };
         let info = [SEAL_INFO, data].concat();
-        let sealed = hpke::seal(receiver, &info, &[], payload.as_ref())?;
+        let sealed = hpke::seal(receiver, &info, &[], &payload[..len])?;
         let evidence = self
             .rules
             .own(self.reports.as_ref(), &grant_report_data(&sealed))?;

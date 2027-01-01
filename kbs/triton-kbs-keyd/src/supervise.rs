@@ -431,7 +431,7 @@ fn status_live_uid(status: &str, uid: u32) -> bool {
 fn live_pids_for_uid(uid: u32) -> std::io::Result<Vec<i32>> {
     let mut pids = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
-        let Ok(entry) = entry else { continue };
+        let entry = entry?;
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -440,8 +440,16 @@ fn live_pids_for_uid(uid: u32) -> std::io::Result<Vec<i32>> {
         else {
             continue;
         };
-        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
-            continue;
+        let status = match std::fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            // The process ended after the listing.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
         };
         if status_live_uid(&status, uid) {
             pids.push(pid);
