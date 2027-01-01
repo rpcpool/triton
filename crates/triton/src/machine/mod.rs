@@ -9,6 +9,7 @@ mod accept;
 pub mod api;
 pub(crate) mod apicred;
 pub(crate) mod attest;
+mod cleanup;
 pub mod config;
 mod create;
 mod genpolicy;
@@ -82,6 +83,13 @@ pub enum Command {
 
 #[derive(clap::Subcommand)]
 pub enum ImageCommand {
+    /// List all stored images, including untagged images, and the machines using them.
+    #[command(visible_alias = "list")]
+    Ls,
+    /// Delete an unused manifest and every tag that points to it.
+    Rm(cleanup::Remove),
+    /// Delete unused, untagged images and collect unreferenced data.
+    Prune(cleanup::Prune),
     /// Encrypt a local image with your image key, push it to your repository in the machine
     /// registry and print it by digest.
     Push(push::Args),
@@ -92,6 +100,8 @@ pub enum ImageCommand {
 
 #[derive(clap::Subcommand)]
 pub enum KeyCommand {
+    /// Remove an unused image key from the KBS and the selected local store.
+    Rm(cleanup::RemoveKey),
     /// List your image keys by name and fingerprint, where this computer stores each key, and
     /// whether the KBS holds it. It never prints a key.
     #[command(visible_alias = "ls")]
@@ -168,6 +178,16 @@ pub async fn run(args: Args) -> anyhow::Result<std::process::ExitCode> {
         Command::Ssh(args) => return login::run(&client, args).await,
         Command::Start(Id { id }) => show(json, &login::start(&client, &id).await?)?,
         Command::Stop(Id { id }) => show(json, &client.stop(&id).await?)?,
+        Command::Image(ImageCommand::Ls) => cleanup::list(&client, json).await?,
+        Command::Image(ImageCommand::Rm(a)) => {
+            cleanup::remove(&client, Some(a.name), false, a.confirm, json).await?
+        }
+        Command::Image(ImageCommand::Prune(a)) => {
+            cleanup::remove(&client, None, a.all_repositories, a.confirm, json).await?
+        }
+        Command::Image(ImageCommand::Key(KeyCommand::Rm(a))) => {
+            cleanup::remove_key(&client, a, json).await?
+        }
         Command::Image(ImageCommand::Push(a)) => {
             let p = push::run(a, &client).await?;
             if json {
@@ -250,7 +270,7 @@ fn confirm(question: &str) -> anyhow::Result<bool> {
 
 /// A plain table: one row per machine, columns padded to the widest cell.
 fn table(ms: &[Machine]) -> String {
-    let mut rows = vec![[
+    let mut rows = vec![vec![
         "ID".to_owned(),
         "NAME".to_owned(),
         "STATUS".to_owned(),
@@ -259,12 +279,16 @@ fn table(ms: &[Machine]) -> String {
         "CREATED".to_owned(),
         "IMAGE".to_owned(),
     ]];
+    let scratch = ms.iter().any(|m| m.spec.scratch_gib > 0);
+    if scratch {
+        rows[0].insert(5, "SCRATCH".to_owned());
+    }
     for m in ms {
         let status = match &m.reason {
             Some(r) => format!("{} ({r})", m.status),
             None => m.status.clone(),
         };
-        rows.push([
+        let mut row = vec![
             m.id.clone(),
             m.name.clone(),
             status,
@@ -272,9 +296,13 @@ fn table(ms: &[Machine]) -> String {
             format!("{}Mi", m.spec.memory_mb),
             m.created_at.clone(),
             m.spec.image.clone(),
-        ]);
+        ];
+        if scratch {
+            row.insert(5, format!("{}Gi", m.spec.scratch_gib));
+        }
+        rows.push(row);
     }
-    let widths: Vec<usize> = (0..7)
+    let widths: Vec<usize> = (0..rows[0].len())
         .map(|c| rows.iter().map(|r| r[c].len()).max().unwrap_or(0))
         .collect();
     let mut out = String::new();
@@ -352,6 +380,7 @@ mod tests {
                 image: "ghcr.io/a/b@sha256:00".into(),
                 vcpus: 2,
                 memory_mb: 2048,
+                scratch_gib: 0,
             },
             status: "pending".into(),
             reason: Some("ErrImagePull".into()),

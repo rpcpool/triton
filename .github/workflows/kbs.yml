@@ -17,6 +17,7 @@ on:
       - flake.lock
       - flake.nix
       - kbs/**
+      - rust-toolchain.toml
   pull_request:
     branches: [main]
     paths: *paths

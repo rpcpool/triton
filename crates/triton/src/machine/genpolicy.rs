@@ -17,7 +17,7 @@ pub use child::invoked_as_child;
 
 /// The Kata release of the genpolicy crate in `Cargo.toml` and of the files in `kata/`.
 #[cfg(unix)]
-pub const KATA_VERSION: &str = "4.2.0";
+pub const KATA_VERSION: &str = "4.5.0";
 pub(super) const ANNOTATION: &str = "io.katacontainers.config.hypervisor.cc_init_data";
 const INITDATA_FILE: &str = "initdata.toml";
 const RULES_FILE: &str = "rules.rego";
@@ -81,8 +81,9 @@ impl Tools {
         work: &Path,
         initdata: &str,
         auth: Option<&GenpolicyAuth<'_>>,
+        scratch: bool,
     ) -> anyhow::Result<InitData> {
-        self.run_with_env(work, initdata, auth, std::env::vars_os())
+        self.run_with_env(work, initdata, auth, scratch, std::env::vars_os())
             .await
     }
 
@@ -91,6 +92,7 @@ impl Tools {
         work: &Path,
         initdata: &str,
         auth: Option<&GenpolicyAuth<'_>>,
+        scratch: bool,
         parent_env: impl Iterator<Item = (OsString, OsString)>,
     ) -> anyhow::Result<InitData> {
         let settings = work.join("settings");
@@ -101,7 +103,26 @@ impl Tools {
             K3S_SETTINGS,
         )?;
         let rules = work.join(RULES_FILE);
-        std::fs::write(&rules, RULES)?;
+        if scratch {
+            // Kata checks incoming mounts against the allowed set. Require the scratch mount too.
+            let anchor = r#"    role == "container""#;
+            if RULES.matches(anchor).count() != 1 {
+                bail!("expected one Kata workload rule");
+            }
+            let guard = r#"
+    count([m | m := i_oci.Mounts[_]; m.destination == "/scratch"]) == 1
+    some scratch_mount in i_oci.Mounts
+    scratch_mount.destination == "/scratch"
+    scratch_mount.type_ == "bind"
+    some scratch_disk in input.storages
+    scratch_disk.mount_point == scratch_mount.source
+    scratch_disk.driver in {"blk", "scsi"}
+    scratch_disk.driver_options == ["encryption_key=ephemeral", "create_filesystem"]
+    scratch_disk.fstype == "ext4""#;
+            std::fs::write(&rules, RULES.replace(anchor, &format!("{anchor}{guard}")))?;
+        } else {
+            std::fs::write(&rules, RULES)?;
+        }
         std::fs::write(work.join(INITDATA_FILE), initdata)?;
         let command = child::command(&self.program, work, parent_env)?;
         let mut command = tokio::process::Command::from(command);
@@ -230,13 +251,13 @@ pub(crate) mod tests {
         let sha384 = |text: &str| hex::encode(Sha384::digest(text.as_bytes()));
         assert_eq!(
             sha384(RULES),
-            "b7589ec709de58cc0d489f06018f98e53918b67a8ddba1f416279bcfab24f32e\
-             9142448e8cf8a10ae71e06d7c8f9bcc1"
+            "1037e683083f10cad9639809caa1c4506e1f324c376a7fd200464801e9651150\
+             af40463d99b323064ada0cd36020354c"
         );
         assert_eq!(
             sha384(SETTINGS),
-            "0999b5f0580d5452d0217d81462ec4c53527fa3633531f4d49f1a147ccd6b723\
-             4b8d9719dc287f1dc925de752de23bfc"
+            "9686228f13928c3407d2b6eafc407d82279bfe5df03b5bd79a30fd3ac884de8a\
+             658c8115cf43885760cb94b3443e0ae8"
         );
     }
 
@@ -323,7 +344,7 @@ pub(crate) mod tests {
         let run = async |auth: Option<&GenpolicyAuth<'_>>| {
             let work = tempfile::tempdir().unwrap();
             // The stand-in exits 1, so the run fails after it recorded its environment.
-            let ran = tools.run_with_env(work.path(), "[data]", auth, env(&parent));
+            let ran = tools.run_with_env(work.path(), "[data]", auth, false, env(&parent));
             assert!(ran.await.is_err());
             let read = |name: &str| std::fs::read_to_string(work.path().join(name)).unwrap();
             let seen = (read("seen-dir"), read("seen-config"), read("seen-env"));
@@ -398,7 +419,7 @@ pub(crate) mod tests {
     pub(crate) async fn run_in_temp(tools: &Tools, base: &str) -> (InitData, String) {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("pod.yaml"), "kind: Pod\n").unwrap();
-        let init = tools.run(work.path(), base, None).await.unwrap();
+        let init = tools.run(work.path(), base, None, false).await.unwrap();
         let pod = std::fs::read_to_string(work.path().join("pod.yaml")).unwrap();
         (init, pod)
     }
@@ -433,6 +454,76 @@ pub(crate) mod tests {
         assert_eq!(annotation(&pod_a).unwrap(), a.encoded);
         let parse = |t: &str| t.parse::<toml::Table>().unwrap();
         assert_eq!(parse(&a.toml), parse(&first));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scratch_policy_requires_the_encrypted_mount() {
+        use ::genpolicy::{mount_and_storage, settings::Settings};
+        use serde_json::{Value, json};
+
+        // Generate the volume policy in process so this test needs no image pull.
+        let work = tempfile::tempdir().unwrap();
+        let dir = work.path();
+        let tools = writes(dir, "genpolicy", TOML);
+        tools.run(dir, TOML, None, true).await.unwrap();
+        let settings = Settings::new(dir.join("settings").to_str().unwrap());
+        let pod = crate::machine::template::tests::scratch_pod(8, |_| {}).unwrap();
+        let pod: Value = serde_json::from_str(&pod).unwrap();
+        let spec = &pod["spec"];
+        let mut mounts = Vec::new();
+        let mut storages = Vec::new();
+        mount_and_storage::get_mount_and_storage(
+            &settings,
+            &mut mounts,
+            &mut storages,
+            &serde_json::from_value(spec["volumes"][0].clone()).unwrap(),
+            &serde_json::from_value(spec["containers"][0]["volumeMounts"][0].clone()).unwrap(),
+            &serde_json::from_value(spec["securityContext"].clone()).unwrap(),
+        );
+
+        let rules = std::fs::read_to_string(dir.join(RULES_FILE)).unwrap();
+        let policy = rules
+            + r#"
+policy_data := input.policy
+default scratch_test := false
+scratch_test if {
+    allow_by_container_types(input, input, "test", "default")
+    every mount in input.Mounts {
+        allow_mount(policy_data, mount, input.storages, "bundle", "sandbox") >= 0
+    }
+}
+"#;
+        let mut engine = regorus::Engine::new();
+        engine.set_rego_v0(true);
+        engine.add_policy("scratch.rego".into(), policy).unwrap();
+        let mut allowed = |input: &Value| {
+            engine.set_input_json(&input.to_string()).unwrap();
+            engine
+                .eval_rule("data.agent_policy.scratch_test".into())
+                .unwrap()
+                == regorus::Value::from(true)
+        };
+        let mut input = json!({
+            "Annotations":{
+                "io.kubernetes.cri.container-type":"container",
+                "io.katacontainers.pkg.oci.container_type":"pod_container",
+                "io.kubernetes.cri.container-name":"machine"
+            },
+            "policy":{"Mounts":mounts},
+            "Mounts":mounts,
+            "storages":storages
+        });
+        // The guest resolves the block device and the mount source at runtime.
+        input["storages"][0]["driver"] = json!("blk");
+        input["storages"][0]["mount_point"] = json!("/run/kata-containers/sandbox/storage/MDE=");
+        input["Mounts"][0]["source"] = input["storages"][0]["mount_point"].clone();
+        assert!(allowed(&input));
+        let mut plain = input.clone();
+        plain["storages"][0]["driver_options"] = json!(["create_filesystem"]);
+        assert!(!allowed(&plain));
+        input["Mounts"] = json!([]);
+        assert!(!allowed(&input));
     }
 
     #[test]
@@ -484,7 +575,7 @@ pub(crate) mod tests {
     async fn run_real(tools: &Tools, (base, pod): &(String, String)) -> InitData {
         let work = tempfile::tempdir().unwrap();
         std::fs::write(work.path().join("pod.yaml"), pod).unwrap();
-        let init = tools.run(work.path(), base, None).await.unwrap();
+        let init = tools.run(work.path(), base, None, false).await.unwrap();
         let out = std::fs::read_to_string(work.path().join("pod.yaml")).unwrap();
         assert!(out.contains("m-0123456789abcdef") && !out.contains("${INIT_DATA}"));
         init
@@ -512,9 +603,9 @@ pub(crate) mod tests {
         assert_eq!(init.toml, other.toml);
     }
 
-    /// The Kata 4.2.0 tools tarball of the upstream release, by its SHA-384.
-    const UPSTREAM_TARBALL_SHA384: &str = "1be7c04279d3947259d36c355819965f1156d49e3dda2a63c517e415b809de5f\
-                                           7af3b0117b6d8ebdcaba8e2e4eafcc21";
+    /// The Kata 4.5.0 tools tarball of the upstream release, by its SHA-384.
+    const UPSTREAM_TARBALL_SHA384: &str = "9fb05dbe682d68a7df91269b7bcebae9ae236a1bb33ebb3b0f7c1eb387ff9486\
+                                           11006c65eb4ababc2158c14c7e4060d1";
 
     /// Unpacks the upstream genpolicy binary from the tarball at `tarball` into `dir`, and
     /// checks that the tarball's rules and settings are the compiled-in ones.

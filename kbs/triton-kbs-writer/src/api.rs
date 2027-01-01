@@ -25,6 +25,9 @@ pub const MAX_CHANGES: usize = 256;
 /// The largest list answer in bytes, which is the largest answer that the proxy passes.
 pub const MAX_LIST: usize = 1024 * 1024;
 
+/// The most names of all types that one account stores. The operator's names do not count.
+pub const MAX_NAMES: usize = 1000;
+
 /// The most accounts in one usage answer.
 pub const MAX_USAGE: usize = 4096;
 
@@ -473,6 +476,22 @@ async fn store(
     }
     let size = value.len();
     to_the_end(permit, async move {
+        match room(&app, &resource).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let s = StatusCode::CONFLICT;
+                let why: &dyn std::fmt::Display = &"name limit";
+                audit(op, &owner, Some(&resource), size, &jti, Some(why), s);
+                let text = format!("the account has {MAX_NAMES} names, which is the limit\n");
+                return (s, text).into_response();
+            }
+            // Nothing is stored yet, so the client can try again.
+            Err(e) => {
+                let s = StatusCode::SERVICE_UNAVAILABLE;
+                audit(op, &owner, Some(&resource), size, &jti, Some(&e), s);
+                return s.into_response();
+            }
+        }
         // Trustee stores or replaces the value and answers after it is on the disk.
         let (status, error): (_, Option<Failure>) =
             match app.trustee.put(&resource, value, (app.clock)()).await {
@@ -523,6 +542,21 @@ async fn remove(
         status.into_response()
     })
     .await
+}
+
+/// Whether `resource` replaces a name, or fewer than `MAX_NAMES` are stored. Puts that run at the
+/// same time, or that finish after a timeout, can pass the limit.
+async fn room(app: &App, resource: &Resource) -> Result<bool, StoreError> {
+    if resource.operator {
+        return Ok(true);
+    }
+    let stored = app
+        .trustee
+        .names(&resource.owner, None, (app.clock)())
+        .await?;
+    let known = |n: &Name| n.kind == resource.kind && n.tag == resource.tag;
+    // The limit keeps every name of an account on the first page.
+    Ok(stored.resources.len() < MAX_NAMES || stored.resources.iter().any(known))
 }
 
 /// A permit for one put or delete. `None` when `MAX_CHANGES` of them run.

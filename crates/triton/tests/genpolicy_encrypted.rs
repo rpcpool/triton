@@ -151,6 +151,7 @@ async fn an_encrypted_named_user_image_uses_the_scheduler_identity_in_policy() {
     let mut pod: Value = serde_json::from_str(&pod).unwrap();
     pod["spec"]["containers"][0]["env"] =
         json!([{"name":"TRITON_SSH_AUTHORIZED_KEYS","value":keys}]);
+    pod["spec"]["hostname"] = json!("web");
     std::fs::write(work.join("pod.yaml"), pod.to_string()).unwrap();
     let rules = include_str!("../src/machine/kata/rules.rego");
     std::fs::write(work.join("rules.rego"), rules).unwrap();
@@ -196,4 +197,19 @@ async fn an_encrypted_named_user_image_uses_the_scheduler_identity_in_policy() {
     assert_eq!(process["User"]["UID"], 0);
     assert_eq!(process["User"]["GID"], 0);
     assert_eq!(process["User"]["AdditionalGids"], json!([0, 10]));
+
+    // The host cannot start the machine under another name. Regorus takes no line with 16 keys.
+    let rego = rego.replace(&keys.replace('\n', "\\n"), "keys");
+    let mut engine = regorus::Engine::new();
+    engine.set_rego_v0(true);
+    let test = "\ndefault named := false\nnamed if { allow_sandbox_hostname(input.hostname) }\n";
+    engine
+        .add_policy("policy.rego".into(), rego + test)
+        .unwrap();
+    for (hostname, allowed) in [("web", true), ("db", false), ("web2", false), ("", false)] {
+        let input = json!({"hostname": hostname}).to_string();
+        engine.set_input_json(&input).unwrap();
+        let named = engine.eval_rule("data.agent_policy.named".into()).unwrap();
+        assert_eq!(named, regorus::Value::from(allowed), "{hostname}");
+    }
 }

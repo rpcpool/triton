@@ -14,6 +14,12 @@ pub struct Spec {
     pub image: String,
     pub vcpus: u32,
     pub memory_mb: u32,
+    #[serde(default, skip_serializing_if = "no_scratch")]
+    pub scratch_gib: u32,
+}
+
+fn no_scratch(size: &u32) -> bool {
+    *size == 0
 }
 
 /// A machine as the API returns it.
@@ -105,6 +111,7 @@ const MAX_ANSWER: usize = 32 * 1024 * 1024;
 /// The header the API gateway authenticates. The scheduler takes the owner from the token.
 const TOKEN_HEADER: &str = "x-token";
 
+#[derive(Clone)]
 pub struct Client {
     base: String,
     token: Token,
@@ -296,9 +303,13 @@ impl Client {
         })
     }
 
-    pub async fn pod_template(&self) -> anyhow::Result<PodTemplate> {
-        self.must(Method::GET, "/v1/pod-template", None::<&()>)
-            .await
+    pub async fn pod_template(&self, scratch_gib: u32) -> anyhow::Result<PodTemplate> {
+        let path = match scratch_gib {
+            0 => "/v1/pod-template".to_owned(),
+            1..=16 => format!("/v1/pod-template?scratch_gib={scratch_gib}"),
+            _ => bail!("scratch size must be between 0 and 16 GiB"),
+        };
+        self.must(Method::GET, &path, None::<&()>).await
     }
 
     pub async fn list(&self) -> anyhow::Result<Vec<Machine>> {
@@ -714,6 +725,7 @@ mod tests {
             image: "ghcr.io/a/b@sha256:00".into(),
             vcpus: 2,
             memory_mb: 2048,
+            scratch_gib: 0,
         };
         let m = c
             .create(&CreateRequest {
@@ -729,7 +741,7 @@ mod tests {
         assert_eq!(c.get(ID).await.unwrap().status, "running");
         assert_eq!(c.stop(ID).await.unwrap().status, "stopped");
         assert_eq!(c.start(ID).await.unwrap().status, "pending");
-        let served = c.pod_template().await.unwrap();
+        let served = c.pod_template(0).await.unwrap();
         assert_eq!(served.template, "{}");
         assert_eq!(served.placeholders["${ID}"], "id");
         c.delete(ID).await.unwrap();

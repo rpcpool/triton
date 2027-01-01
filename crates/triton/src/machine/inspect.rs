@@ -17,9 +17,9 @@ use super::registry::{Access, FetchedManifest, Reference, Resolver};
 use super::{api, config, imagekey, kbs};
 use crate::kbs::write::{Kind, valid_name};
 
-const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
-const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
-const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
+pub(super) const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+pub(super) const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
+pub(super) const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const LIMITS: &str = "Compatibility also depends on layer contents, KBS key availability, genpolicy, and the runtime.";
 
 #[derive(clap::Subcommand)]
@@ -170,22 +170,28 @@ impl Document {
 
     fn kind(&self, fetched: &FetchedManifest) -> anyhow::Result<&'static str> {
         let declared = self.media_type.as_deref().or(fetched.media_type.as_deref());
-        match (self.manifests.is_some(), self.layers.is_some(), declared) {
-            (true, false, Some(DOCKER_LIST)) => Ok(DOCKER_LIST),
-            (
-                true,
-                false,
-                None | Some(OCI_INDEX | "application/json" | "application/octet-stream"),
-            ) => Ok(OCI_INDEX),
-            (false, true, Some(DOCKER_MANIFEST)) => Ok(DOCKER_MANIFEST),
-            (
-                false,
-                true,
-                None | Some(OCI_MANIFEST | "application/json" | "application/octet-stream"),
-            ) => Ok(OCI_MANIFEST),
-            _ => {
-                anyhow::bail!("unsupported OCI document: expected an image manifest or image index")
-            }
+        document_kind(self.manifests.is_some(), self.layers.is_some(), declared)
+    }
+}
+
+pub(super) fn document_kind(
+    index: bool,
+    layers: bool,
+    declared: Option<&str>,
+) -> anyhow::Result<&'static str> {
+    match (index, layers, declared) {
+        (true, false, Some(DOCKER_LIST)) => Ok(DOCKER_LIST),
+        (true, false, None | Some(OCI_INDEX | "application/json" | "application/octet-stream")) => {
+            Ok(OCI_INDEX)
+        }
+        (false, true, Some(DOCKER_MANIFEST)) => Ok(DOCKER_MANIFEST),
+        (
+            false,
+            true,
+            None | Some(OCI_MANIFEST | "application/json" | "application/octet-stream"),
+        ) => Ok(OCI_MANIFEST),
+        _ => {
+            anyhow::bail!("unsupported OCI document: expected an image manifest or image index")
         }
     }
 }
@@ -253,9 +259,73 @@ struct Inspection {
     limits: &'static str,
 }
 
+/// The image keys of `owner` that the Linux/amd64 layers of `image` name. `pull` serves its own
+/// registry, as in [`Resolver::resolve`].
+pub async fn image_keys(
+    resolver: &Resolver,
+    image: &str,
+    owner: &str,
+    pull: Option<&ApiCredential>,
+) -> anyhow::Result<Vec<String>> {
+    let manifest = key_manifest(resolver, image, pull).await?;
+    Ok(owner_keys(manifest, owner))
+}
+
+/// Key removal needs a complete answer even for a Machine outside the account registry.
+pub(super) async fn external_image_keys(
+    resolver: &Resolver,
+    image: &str,
+    owner: &str,
+) -> anyhow::Result<Vec<String>> {
+    let manifest = key_manifest(resolver, image, None)
+        .await?
+        .context("the index has no Linux/amd64 image manifest")?;
+    ensure!(
+        manifest
+            .layers
+            .iter()
+            .filter(|l| l.encrypted)
+            .all(|l| l.keys_complete && !l.kbs_keys.is_empty()),
+        "cannot identify all the keys of the encrypted image"
+    );
+    Ok(owner_keys(Some(manifest), owner))
+}
+
+async fn key_manifest(
+    resolver: &Resolver,
+    image: &str,
+    pull: Option<&ApiCredential>,
+) -> anyhow::Result<Option<ManifestReport>> {
+    let reference = parse_reference(image)?;
+    let report = inspect_with(
+        resolver,
+        &reference,
+        &OnceCell::new_with(Some(pull.cloned())),
+    )
+    .await
+    .context("read the image keys from the image manifest")?;
+    Ok(report.manifest)
+}
+
+fn owner_keys(manifest: Option<ManifestReport>, owner: &str) -> Vec<String> {
+    let layers = manifest.into_iter().flat_map(|m| m.layers);
+    let keys = layers
+        .filter(|layer| layer.encrypted)
+        .flat_map(|layer| layer.kbs_keys)
+        .filter(|key| key.owner == owner);
+    keys.map(|k| k.resource_name).collect()
+}
+
 async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<Inspection> {
-    let triton_pull = OnceCell::new();
-    let root = fetch(resolver, reference, &triton_pull).await?;
+    inspect_with(resolver, reference, &OnceCell::new()).await
+}
+
+async fn inspect_with(
+    resolver: &Resolver,
+    reference: &Reference,
+    triton_pull: &OnceCell<Option<ApiCredential>>,
+) -> anyhow::Result<Inspection> {
+    let root = fetch(resolver, reference, triton_pull).await?;
     let document = Document::parse(&root)?;
     let media_type = document.kind(&root)?;
     let mut report = Inspection {
@@ -272,7 +342,7 @@ async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<I
 
     let Some(index) = document.manifests else {
         let config = document.config.as_ref().and_then(|c| c.digest.clone());
-        match config_platform(resolver, reference, config, &triton_pull).await {
+        match config_platform(resolver, reference, config, triton_pull).await {
             Some(platform) => {
                 if !platform.is_linux_amd64() {
                     report
@@ -317,7 +387,7 @@ async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<I
         .context("invalid Linux/amd64 manifest digest in index")?;
     let mut child = reference.clone();
     child.digest = Some(digest);
-    let fetched = fetch(resolver, &child, &triton_pull).await?;
+    let fetched = fetch(resolver, &child, triton_pull).await?;
     ensure!(
         fetched.bytes.len() as u64 == chosen.size,
         "the Linux/amd64 manifest size does not match its index descriptor"
@@ -377,6 +447,8 @@ struct Layer {
     media_type: String,
     encrypted: bool,
     kbs_keys: BTreeSet<KbsKey>,
+    #[serde(skip)]
+    keys_complete: bool,
 }
 
 fn describe_manifest(
@@ -411,11 +483,15 @@ fn describe_manifest(
             .context("declared layer sizes overflow")?;
         let encrypted = layer.media_type.ends_with("+encrypted");
         let packet = layer.annotations.get(ANNOTATION_KEY_PACKET);
-        let kbs_keys = packet
-            .into_iter()
-            .flat_map(|encoded| encoded.split(','))
-            .filter_map(recognize_key)
-            .collect::<BTreeSet<_>>();
+        let mut keys_complete = true;
+        let mut kbs_keys = BTreeSet::new();
+        for encoded in packet.into_iter().flat_map(|p| p.split(',')) {
+            if let Some(key) = recognize_key(encoded) {
+                kbs_keys.insert(key);
+            } else {
+                keys_complete = false;
+            }
+        }
         if encrypted {
             encrypted_layer_count += 1;
             unknown_key |= kbs_keys.is_empty();
@@ -434,6 +510,7 @@ fn describe_manifest(
             media_type: layer.media_type,
             encrypted,
             kbs_keys,
+            keys_complete,
         });
     }
     let declared_encryption = match encrypted_layer_count {
@@ -468,14 +545,14 @@ fn describe_manifest(
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
-struct KbsKey {
-    owner: String,
+pub(super) struct KbsKey {
+    pub(super) owner: String,
     name: String,
-    resource_name: String,
+    pub(super) resource_name: String,
     fingerprint: Option<String>,
 }
 
-fn recognize_key(encoded: &str) -> Option<KbsKey> {
+pub(super) fn recognize_key(encoded: &str) -> Option<KbsKey> {
     #[derive(Deserialize)]
     struct Packet {
         kid: String,
@@ -702,6 +779,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_keys_are_those_of_the_owner_in_the_amd64_manifest() {
+        let owner = "12345678-1234-1234-1234-123456789abc";
+        let other = "87654321-1234-1234-1234-123456789abc";
+        let sealed = manifest(&[LAYER_TAR_ENCRYPTED, LAYER_TAR_ENCRYPTED]);
+        let clear = manifest(&[CLEAR]);
+        let mut stale: Value =
+            serde_json::from_slice(&manifest(&[LAYER_TAR_GZIP_ENCRYPTED])).unwrap();
+        stale["layers"][0]["mediaType"] = json!(CLEAR);
+        let entries = [
+            ("v1".into(), index(&sealed, "amd64")),
+            ("clear".into(), clear),
+            ("stale".into(), serde_json::to_vec(&stale).unwrap()),
+        ];
+        let sealed = [(Digest::of(&sealed).to_string(), sealed)];
+        let (host, _) = serve(entries.into_iter().chain(sealed).collect(), true).await;
+        let resolver = resolver(true);
+        for (tag, owner, want) in [
+            ("v1", owner, &["demo.aabb112233445566"; 2][..]),
+            ("v1", other, &[]),
+            ("clear", owner, &[]),
+            ("stale", owner, &[]),
+        ] {
+            let image = format!("{host}/acct/app:{tag}");
+            let keys = image_keys(&resolver, &image, owner, None).await.unwrap();
+            assert_eq!(keys, want, "{tag} {owner}");
+        }
+        let missing = format!("{host}/acct/app:none");
+        assert!(image_keys(&resolver, &missing, owner, None).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_pinned_manifest_is_downloaded_and_checked() {
         let bytes = manifest(&[LAYER_TAR_GZIP_ENCRYPTED]);
         let digest = Digest::of(&bytes).to_string();
@@ -823,5 +931,18 @@ mod tests {
         let report = describe_manifest(document, digest, OCI_MANIFEST, &mut Vec::new()).unwrap();
         assert_eq!(report.declared_encryption, "clear");
         assert!(report.layers[0].kbs_keys.is_empty());
+    }
+
+    #[test]
+    fn a_pinned_docker_hub_name_gets_its_official_namespace() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (name, repository) in [
+            ("busybox", "library/busybox"),
+            ("docker.io/busybox", "library/busybox"),
+            ("docker.io/acct/app", "acct/app"),
+        ] {
+            let r = parse_reference(&format!("{name}@{digest}")).unwrap();
+            assert_eq!(r.repository, repository, "{name}");
+        }
     }
 }

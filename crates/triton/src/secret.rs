@@ -1,5 +1,6 @@
 //! `triton secret`: store, list and delete your secrets in the confidential KBS. A machine reads a
-//! secret at `kbs:///<owner>/secret/<name>`. Values travel over TLS that ends inside the KBS VM.
+//! secret at `kbs:///<owner>/secret/<name>` when its create named it with `--secret`. Values
+//! travel over TLS that ends inside the KBS VM.
 
 mod guest;
 
@@ -27,7 +28,13 @@ Examples:
   triton secret ls
   triton secret rm api-key
 
-  # Inside an attested machine with TRITON_ACCOUNT_ID set
+  # Let a machine read and update the secret
+  triton machine create --secret db-password --image <image>
+
+  # Let it also create, read and update every secret that starts with myapp-
+  triton machine create --secret db-password --secret 'myapp-*' --image <image>
+
+  # Inside that machine with TRITON_ACCOUNT_ID set
   triton secret put db-password --attested --from-file ./db-password.txt
 
   # Inside a machine, read a secret through the Confidential Data Hub

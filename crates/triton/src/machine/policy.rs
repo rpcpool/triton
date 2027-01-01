@@ -8,7 +8,8 @@ use toml::{Table, Value};
 use super::api::Client;
 use super::initdata::{self, InitData};
 use super::registry::{Reference, Resolver};
-use super::{genpolicy, kbs, push, render, store, template};
+use super::{genpolicy, inspect, kbs, push, render, store, template};
+use crate::kbs::write::Kind;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -69,7 +70,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let kbs = args.kbs.resolve().await?;
+    let mut kbs = args.kbs.resolve().await?;
     let m = client.get(&args.id).await?;
     let encoded = m
         .init_data
@@ -86,7 +87,6 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     // `create` names the owner from the scheduler, so the record's owner rebuilds the same claim.
     let owner = (!m.owner.is_empty()).then_some(m.owner.as_str());
     let ssh = args.ssh.load()?;
-    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, kbs.as_ref())?)?;
     // genpolicy pulls the image. A short pull token serves when Docker has no credential.
     let own = Reference::parse(&m.spec.image)
         .is_ok_and(|r| push::in_registry(&r, push::DEFAULT_REGISTRY));
@@ -94,9 +94,16 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         true => kbs::mint_local_pull(client).await.ok(),
         false => None,
     };
+    let resolver = Resolver::new()?;
+    if let (Some(kbs), Some(owner)) = (&mut kbs, owner) {
+        let pull = fallback.as_ref();
+        let keys = inspect::image_keys(&resolver, &m.spec.image, owner, pull).await?;
+        kbs.allow(Kind::ImageKey, &keys);
+    }
+    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, kbs.as_ref())?)?;
     let others = genpolicy::other_images()?;
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
-    let auth = Resolver::new()?
+    let auth = resolver
         .for_genpolicy(&m.spec.image, fallback.as_ref(), &others)
         .await?;
     let (pod, pod_template_sha384) = pod(client, &m, args.accept_pod.as_deref(), &ssh).await?;
@@ -118,7 +125,7 @@ async fn pod(
     ssh: &super::ssh::Keys,
 ) -> anyhow::Result<(String, String)> {
     let served = client
-        .pod_template()
+        .pod_template(m.spec.scratch_gib)
         .await
         .context("read the pod template")?;
     let template = template::Template::new(&served)?;
@@ -132,8 +139,10 @@ async fn pod(
         image: &m.spec.image,
         vcpus: m.spec.vcpus,
         memory_mb: m.spec.memory_mb,
+        scratch_gib: m.spec.scratch_gib,
     };
     let pod = ssh.pod(&served, template.fill(&values)?)?;
+    let pod = template::with_hostname(&pod, &m.name)?;
     Ok((pod, hash))
 }
 
@@ -428,12 +437,13 @@ mod tests {
         let (client, _) = mock::serve_machine("registry.ontriton.io", None).await;
         let machine = super::super::api::Machine {
             id: mock::MACHINE.into(),
-            name: String::new(),
+            name: "web".into(),
             owner: "machine-owner".into(),
             spec: super::super::api::Spec {
                 image: "registry.ontriton.io/team/image@sha256:0123".into(),
                 vcpus: 7,
                 memory_mb: 6144,
+                scratch_gib: 0,
             },
             status: "stopped".into(),
             reason: None,
@@ -454,6 +464,7 @@ mod tests {
             filled["metadata"]["labels"]["example/owner"],
             "machine-owner"
         );
+        assert_eq!(filled["spec"]["hostname"], "web");
         let container = &filled["spec"]["containers"][0];
         assert_eq!(container["image"], machine.spec.image);
         assert_eq!(container["resources"]["limits"]["cpu"], "7");
