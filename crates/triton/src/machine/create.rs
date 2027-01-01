@@ -2,18 +2,33 @@
 //! customer accept the Pod, runs genpolicy locally and sends the init-data to the scheduler.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 
 use super::accept::{self, Terminal};
 use super::api::{Client, CreateRequest, Machine, Spec};
 use super::apicred::ApiCredential;
+use super::approval::{Take, Version};
+use super::initdata::InitData;
 use super::registry::{Reference, Resolver};
-use super::{api, genpolicy, inspect, kbs, names, push, render, store, template};
+use super::{api, approval, genpolicy, inspect, kbs, names, push, render, store, template};
 use crate::kbs::write::Kind;
+use crate::key::group::{Desk, Group, Groups, needed};
+use crate::key::ring::Ring;
+use crate::secret::Session;
 
 /// How many generated names a create tries before it fails.
 const NAME_TRIES: usize = 5;
+/// The pauses between the tries of a create without a clear answer.
+#[cfg(not(test))]
+const CREATE_PAUSES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+#[cfg(test)]
+const CREATE_PAUSES: [Duration; 3] = [Duration::from_millis(5); 3];
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -27,6 +42,10 @@ pub struct Args {
     /// SHA-384. `triton machine plan` prints it.
     #[arg(long, value_name = "SHA384", value_parser = accept::parse_hash)]
     accept_pod: Option<String>,
+    /// Make a new version of this machine: stop it, and hand the secrets that it stored to the
+    /// new machine with one signature. The old machine can then no longer read them.
+    #[arg(long, value_name = "ID", conflicts_with = "no_kbs")]
+    replace: Option<String>,
     #[command(flatten)]
     kbs: kbs::KbsArgs,
 }
@@ -79,11 +98,13 @@ async fn local_pull(
 }
 
 /// The registries for a machine.
-struct Site {
+pub(super) struct Site {
     /// The machine registry, where an image must be under the owner's prefix.
-    registry: String,
+    pub(super) registry: String,
     /// The origin of the registry that the API issues pull tokens for.
-    tokens: reqwest::Url,
+    pub(super) tokens: reqwest::Url,
+    /// The folder with the files of each machine.
+    pub(super) machines: PathBuf,
 }
 
 impl Site {
@@ -95,6 +116,7 @@ impl Site {
         Ok(Self {
             registry,
             tokens: kbs::default_registry_origin()?,
+            machines: store::root()?,
         })
     }
 
@@ -183,7 +205,15 @@ async fn plan_in(client: &Client, input: Input, site: &Site) -> anyhow::Result<P
 }
 
 pub async fn run(client: &Client, args: Args) -> anyhow::Result<Created> {
-    run_at(client, args, &mut accept::Console, &render::Genpolicy).await
+    let mut desk = Desk::open()?;
+    run_at(
+        client,
+        args,
+        &mut accept::Console,
+        &render::Genpolicy,
+        &mut desk,
+    )
+    .await
 }
 
 async fn run_at(
@@ -191,29 +221,27 @@ async fn run_at(
     args: Args,
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
+    desk: &mut Desk,
 ) -> anyhow::Result<Created> {
-    let machines = store::root()?;
-    run_in(
-        client,
-        args,
-        term,
-        genpolicy,
-        &Site::configured()?,
-        &machines,
-    )
-    .await
+    let site = Site::configured()?;
+    let opened = args.kbs.open(client, args.replace.is_some()).await?;
+    run_in(client, args, term, genpolicy, &site, opened, desk).await
 }
 
-/// `run_at` for the registries of `site`. It keeps the files of the machine under `machines`.
-async fn run_in(
+/// `run_at` for the registries and the folder of `site` and for an open KBS.
+pub(super) async fn run_in(
     client: &Client,
     args: Args,
     term: &mut dyn Terminal,
     genpolicy: &impl render::Render,
     site: &Site,
-    machines: &Path,
+    opened: Option<kbs::Opened>,
+    desk: &mut Desk,
 ) -> anyhow::Result<Created> {
-    let mut kbs = args.kbs.resolve().await?;
+    let (mut kbs, mut session) = match opened {
+        Some(o) => (Some(o.kbs), o.session),
+        None => (None, None),
+    };
     // The init-data names the owner, and the KBS releases secrets only to that owner.
     let owner = site.owner(client, &args.input.image).await?;
     let id = template::new_id()?;
@@ -226,15 +254,31 @@ async fn run_in(
         pod,
         template_sha384,
     } = prepare_pod(client, &args.input, &id, &owner, &resolver, pull.as_ref()).await?;
+    let mut signing = Signing::default();
     if let Some(kbs) = &mut kbs {
         let keys = inspect::image_keys(&resolver, &spec.image, &owner, pull.as_ref()).await?;
-        kbs.allow(Kind::ImageKey, &keys);
+        let s = session.as_ref();
+        let secrets = args.kbs.secrets();
+        signing = Signing::plan(kbs, s, &desk.ring, secrets, keys).await?;
+        if let (Some(old), Some(s)) = (&args.replace, s) {
+            signing
+                .replace(client, kbs, s, &site.machines, &desk.ring, old)
+                .await?;
+        }
     }
-    let base = ssh.init_data(kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?)?;
+    let signed = signing.take.is_some() || !signing.needs.is_empty();
+    if signed {
+        let old = signing.take.as_ref().map(|t| &t.group);
+        desk.ready(signing.needs.iter().chain(old))?;
+    }
     let mut name = match &args.name {
         Some(name) => name.clone(),
         None => names::generate()?,
     };
+    if signed {
+        // A signature covers the name, so a taken one must show before the touch.
+        name = free_name(client, name, args.name.is_none()).await?;
+    }
     let mut pod = template::with_hostname(&pod, &name)?;
     let review = accept::Review {
         pod: &pod,
@@ -247,12 +291,63 @@ async fn run_in(
     let auth = resolver
         .for_genpolicy(&spec.image, pull.as_ref(), &others)
         .await?;
+    let done = |init: InitData, dir: PathBuf, machine: Machine, name: &str| {
+        let host_data = init.host_data_hex();
+        check_answer(&machine, &id, name, &host_data, &owner)?;
+        if machine.spec.scratch_gib != spec.scratch_gib {
+            bail!("the API returned a different scratch size for machine {id}");
+        }
+        Ok(Created {
+            machine,
+            host_data,
+            dir,
+        })
+    };
+    if signed {
+        let (kbs, session) = (kbs.as_mut(), session.as_mut());
+        let (kbs, session) = kbs.zip(session).context("no KBS session")?;
+        let stopped = signing.stop_old(client).await?;
+        let prepared = async {
+            signing.take_space(client, kbs, session).await?;
+            let base = ssh.init_data(kbs::initdata_toml(&id, Some(&owner), Some(kbs))?)?;
+            let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
+            let dir = store::save(&site.machines, &id, &rendered.init, &rendered.pod_yaml)?;
+            eprintln!("machine {name} ({id}) runs {} and can read:", spec.image);
+            for resource in kbs.resources() {
+                eprintln!("  {resource}");
+            }
+            signing
+                .approve(client, session, desk, &id, &rendered.init)
+                .await?;
+            anyhow::Ok((rendered.init, dir))
+        }
+        .await;
+        let (init, dir) = prepared.map_err(|e| match stopped {
+            Some(old) => e.context(approval::start_again(&old)),
+            None => e,
+        })?;
+        let request = CreateRequest {
+            id: &id,
+            name: &name,
+            spec: &spec,
+            init_data: &init.encoded,
+        };
+        let machine = match create_signed(client, &request, &init.host_data_hex()).await {
+            Ok(machine) => machine,
+            Err(failed) => {
+                let old = signing.take.as_ref().map(|t| t.old.id.as_str());
+                return Err(failed.explain(client, session, &id, &init, old).await);
+            }
+        };
+        return done(init, dir, machine, &name);
+    }
+    let base = ssh.init_data(kbs::initdata_toml(&id, Some(&owner), kbs.as_ref())?)?;
     let mut tries = if args.name.is_none() { NAME_TRIES } else { 1 };
     let (init, dir, created) = loop {
         // The Pod that genpolicy pins is the accepted one. Only another generated name changes it.
         let rendered = genpolicy.init_data(&pod, &base, auth.as_ref()).await?;
         let render::Rendered { init, pod_yaml } = rendered;
-        let dir = store::save(machines, &id, &init, &pod_yaml)?;
+        let dir = store::save(&site.machines, &id, &init, &pod_yaml)?;
         let request = CreateRequest {
             id: &id,
             name: &name,
@@ -264,6 +359,7 @@ async fn run_in(
         if tries == 0 || !created.as_ref().is_err_and(api::wants_another_name) {
             break (init, dir, created);
         }
+        store::discard(&dir)?;
         name = names::generate()?;
         pod = template::with_hostname(&pod, &name)?;
     };
@@ -273,16 +369,230 @@ async fn run_in(
             dir.display()
         )
     })?;
-    let host_data = init.host_data_hex();
-    check_answer(&machine, &id, &name, &host_data, &owner)?;
-    if machine.spec.scratch_gib != spec.scratch_gib {
-        bail!("the API returned a different scratch size for machine {id}");
+    done(init, dir, machine, &name)
+}
+
+/// What the customer signs for the new machine.
+#[derive(Default)]
+struct Signing {
+    /// The groups of the protected secrets and image keys.
+    needs: Vec<Group>,
+    /// The handover of `--replace`.
+    take: Option<Take>,
+}
+
+impl Signing {
+    /// Puts the secrets, the image keys and the key group in the init-data settings `kbs`, and
+    /// says what Triton can read.
+    async fn plan(
+        kbs: &mut kbs::Kbs,
+        s: Option<&Session>,
+        ring: &Ring,
+        secrets: &[String],
+        image_keys: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        let (groups, secrets) = approval::find_secrets(s, ring, secrets).await?;
+        for (kind, name) in &secrets {
+            match kind.group() {
+                Some(group) => eprintln!("secret {name}: protected by key group {group}"),
+                None => eprintln!("secret {name}: not protected: Triton can read it"),
+            }
+        }
+        let image_kinds = image_keys
+            .iter()
+            .filter_map(|k| k.split_once('/')?.0.parse().ok());
+        let image_kinds: Vec<Kind> = image_kinds.collect();
+        let secret_groups = needed(secrets.iter().map(|(kind, _)| kind));
+        if !secret_groups.is_empty() && image_kinds.contains(&Kind::ImageKey) {
+            eprintln!(
+                "note: Triton can read the key of this image. Push it with `triton machine image \
+                 push --protect` to protect it too"
+            );
+        }
+        let needs = needed(secrets.iter().map(|(kind, _)| kind).chain(&image_kinds));
+        let needs = needs.iter().map(|g| groups.get(g));
+        let needs: Vec<Group> = needs.collect::<anyhow::Result<_>>()?;
+        if s.is_some() {
+            let group = needs.first().cloned().or_else(|| groups.usual(ring));
+            if group.is_none() {
+                eprintln!(
+                    "note: this machine has no key group, so the secrets that it stores itself \
+                     can never move to a new version. Make a key first with `triton key add`"
+                );
+            }
+            kbs.group = group.map(|g| g.id);
+        }
+        kbs.allow(secrets.iter().map(|(kind, name)| format!("{kind}/{name}")));
+        kbs.allow(image_keys);
+        Ok(Self { needs, take: None })
     }
-    Ok(Created {
-        machine,
-        host_data,
-        dir,
-    })
+
+    /// Plans the handover from the machine `old`. Nothing changes yet.
+    async fn replace(
+        &mut self,
+        client: &Client,
+        kbs: &mut kbs::Kbs,
+        s: &Session,
+        root: &Path,
+        ring: &Ring,
+        old: &str,
+    ) -> anyhow::Result<()> {
+        let version = Version::load(root, client, old, &s.owner).await?;
+        let version = version.with_context(|| format!("machine {old} has no init-data"))?;
+        let groups = Groups::read(s, ring).await?;
+        let take = Take::plan(s, root, &groups, version).await?;
+        kbs.group = Some(take.group.id.clone());
+        self.take = Some(take);
+        Ok(())
+    }
+
+    /// Stops the old machine, and returns its ID when it can start again.
+    async fn stop_old(&self, client: &Client) -> anyhow::Result<Option<String>> {
+        let Some(take) = &self.take else {
+            return Ok(None);
+        };
+        let known = approval::stop(client, &take.old.id).await?;
+        Ok(known.then(|| take.old.id.clone()))
+    }
+
+    /// Names the space of the stopped machine in the init-data, when it holds anything.
+    async fn take_space(
+        &mut self,
+        client: &Client,
+        kbs: &mut kbs::Kbs,
+        s: &mut Session,
+    ) -> anyhow::Result<()> {
+        let Some(take) = &self.take else {
+            return Ok(());
+        };
+        s.renew(client).await?;
+        if take.has_secrets(s).await? {
+            kbs.space = Some(take.old.space.clone());
+        } else {
+            eprintln!(
+                "machine {} stored no secrets, so there is nothing to hand over",
+                take.old.id
+            );
+            self.take = None;
+        }
+        Ok(())
+    }
+
+    async fn approve(
+        &self,
+        client: &Client,
+        s: &mut Session,
+        desk: &mut Desk,
+        id: &str,
+        init: &InitData,
+    ) -> anyhow::Result<()> {
+        if self.needs.is_empty() && self.take.is_none() {
+            return Ok(());
+        }
+        let take = self.take.as_ref();
+        let approved = approval::approve(client, s, desk, id, init, &self.needs, take).await;
+        if let Err(e) = &approved {
+            approval::offer_withdrawal(s, desk, e, &init.host_data_hex()).await;
+        }
+        approved
+    }
+}
+
+/// A name that no machine of the account has. Another one is generated only for a generated one.
+async fn free_name(client: &Client, name: String, generated: bool) -> anyhow::Result<String> {
+    let machines = client.list().await.context("check the machine name")?;
+    let free = |name: &str| machines.iter().all(|m| m.name != name);
+    if free(&name) {
+        return Ok(name);
+    }
+    for _ in 0..NAME_TRIES {
+        if !generated {
+            break;
+        }
+        let other = names::generate()?;
+        if free(&other) {
+            return Ok(other);
+        }
+    }
+    bail!("the name {name} is taken; use another --name, or delete the machine that has it")
+}
+
+/// A create of an approved machine that did not work.
+struct Failed {
+    error: anyhow::Error,
+    /// The API has no such machine.
+    clear: bool,
+}
+
+/// Sends the create of an approved machine until the answer is clear. The request never changes,
+/// because the signature covers it.
+async fn create_signed(
+    client: &Client,
+    request: &CreateRequest<'_>,
+    host_data: &str,
+) -> Result<Machine, Failed> {
+    let mut pauses = CREATE_PAUSES.iter();
+    loop {
+        let error = match client.create(request).await {
+            Ok(machine) => return Ok(machine),
+            Err(e) => e,
+        };
+        let absent = match client.get(request.id).await {
+            Ok(m) if m.init_data_sha256 == host_data => return Ok(m),
+            Ok(_) => true,
+            Err(e) => api::not_found(&e),
+        };
+        if api::clearly_refused(&error) {
+            let clear = absent;
+            return Err(Failed { error, clear });
+        }
+        match pauses.next() {
+            Some(pause) => tokio::time::sleep(*pause).await,
+            None => {
+                let clear = false;
+                return Err(Failed { error, clear });
+            }
+        }
+    }
+}
+
+impl Failed {
+    /// Says how to go on. Without a handover, it withdraws the approval of a refused machine.
+    async fn explain(
+        self,
+        client: &Client,
+        s: &mut Session,
+        id: &str,
+        init: &InitData,
+        old: Option<&str>,
+    ) -> anyhow::Error {
+        let Self { error, clear } = self;
+        if !clear {
+            return error.context(format!(
+                "the API did not say if it made machine {id}, which is approved. Check with \
+                 `triton machine get {id}`"
+            ));
+        }
+        if let Some(old) = old {
+            return error.context(format!(
+                "the API refused machine {id}, which holds the secrets of machine {old} now. Keep \
+                 its local files and run `triton machine create --replace {id}` with the same \
+                 image and secrets"
+            ));
+        }
+        let withdrawn = async {
+            s.renew(client).await?;
+            approval::withdraw(s, &init.host_data_hex()).await
+        };
+        match withdrawn.await {
+            Ok(_) => error.context(format!("create machine {id}; its approval is withdrawn")),
+            Err(e) => error.context(format!(
+                "create machine {id}; its approval stays ({e:#}). Remove it with `triton machine \
+                 approval rm {}`",
+                init.host_data_hex()
+            )),
+        }
+    }
 }
 
 /// Checks that the machine of the answer is the one that this create asked for.
@@ -316,13 +626,17 @@ fn check_answer(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::machine::accept::tests::Script;
     use crate::machine::api::mock;
 
     /// A stand-in for genpolicy that returns the Pod as the policy.
-    struct Fixed;
+    pub(in crate::machine) struct Fixed;
+
+    fn desk() -> Desk {
+        Desk::software(&[])
+    }
 
     impl render::Render for Fixed {
         async fn init_data(
@@ -426,6 +740,7 @@ mod tests {
         let site = Site {
             registry: push::DEFAULT_REGISTRY.to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
+            machines: files.path().to_owned(),
         };
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
         let args = ["t", "--image", &image, "--no-kbs"];
@@ -435,7 +750,16 @@ mod tests {
             answer: "y\n",
             ..Script::default()
         };
-        let created = run_in(&client, cli.args, &mut term, &Fixed, &site, files.path()).await;
+        let created = run_in(
+            &client,
+            cli.args,
+            &mut term,
+            &Fixed,
+            &site,
+            None,
+            &mut desk(),
+        )
+        .await;
         let bodies = bodies.lock().unwrap().clone();
         (created, bodies)
     }
@@ -618,7 +942,7 @@ mod tests {
         let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
         let cli = Cli::try_parse_from(args).unwrap();
         let genpolicy = Recorder::default();
-        let Err(err) = run_at(&api, cli.args, term, &genpolicy).await else {
+        let Err(err) = run_at(&api, cli.args, term, &genpolicy, &mut desk()).await else {
             panic!("a machine without init-data");
         };
         (format!("{err:#}"), genpolicy.0.into_inner().unwrap())
@@ -660,7 +984,7 @@ mod tests {
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
         let args = [&["t", "--image", &image, "--no-kbs"], flags].concat();
         let cli = Cli::try_parse_from(args).unwrap();
-        let Err(err) = run_at(&api, cli.args, term, &render::Genpolicy).await else {
+        let Err(err) = run_at(&api, cli.args, term, &render::Genpolicy, &mut desk()).await else {
             panic!("a machine from an image that does not exist");
         };
         let seen = seen.lock().unwrap();
@@ -679,6 +1003,7 @@ mod tests {
         let site = Site {
             registry: push::DEFAULT_REGISTRY.to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
+            machines: PathBuf::from("unused"),
         };
         let (api, seen) = mock::serve(push::DEFAULT_REGISTRY).await;
         let image = format!(
@@ -751,6 +1076,7 @@ mod tests {
             &Site {
                 registry: push::DEFAULT_REGISTRY.to_owned(),
                 tokens: kbs::default_registry_origin().unwrap(),
+                machines: PathBuf::from("unused"),
             },
         )
         .await
@@ -839,6 +1165,7 @@ mod tests {
         let site = Site {
             registry: host.clone(),
             tokens: reqwest::Url::parse(&format!("http://{host}")).unwrap(),
+            machines: PathBuf::from("unused"),
         };
         // The run goes past the review and stops at the stand-in for genpolicy.
         let genpolicy = Recorder::default();
@@ -848,7 +1175,8 @@ mod tests {
             &mut Script::default(),
             &genpolicy,
             &site,
-            Path::new("unused"),
+            None,
+            &mut desk(),
         )
         .await;
         let err = format!("{:#}", run.err().unwrap());
@@ -961,6 +1289,7 @@ mod tests {
         let site = Site {
             registry: "registry.example".to_owned(),
             tokens: kbs::default_registry_origin().unwrap(),
+            machines: PathBuf::from("unused"),
         };
         let run = run_in(
             &api,
@@ -968,7 +1297,8 @@ mod tests {
             &mut term,
             &genpolicy,
             &site,
-            Path::new("unused"),
+            None,
+            &mut desk(),
         )
         .await;
         // Docker credentials serve: the run reaches genpolicy and asks the API for no token.

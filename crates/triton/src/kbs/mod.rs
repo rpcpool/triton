@@ -5,6 +5,7 @@ mod domain;
 mod establish;
 pub mod handoff;
 mod http;
+pub mod protect;
 pub mod release;
 pub mod series;
 mod transit;

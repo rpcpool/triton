@@ -1,0 +1,582 @@
+//! Approvals of Machines, and the space of the secrets that a Machine stores itself. An approval
+//! lets one exact Machine read protected secrets. A handover gives the space to a new version.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context as _, bail, ensure};
+use toml::Table;
+use triton_approval::{GroupId, Handover, Space, Statement};
+
+use super::api::{self, Client};
+use super::initdata::{self, InitData};
+use super::{kbs, store};
+use crate::kbs::protect::{Approval, Approve, Holder, Move, NotMoved};
+use crate::kbs::verify::TrustArgs;
+use crate::kbs::write::{Kind, Resource};
+use crate::key::group::{Desk, Group, Groups, needed};
+use crate::key::ring::Ring;
+use crate::secret::{Session, parse_full};
+
+/// The longest wait for a Machine to stop.
+const STOP_LIMIT: Duration = Duration::from_secs(300);
+const STOP_POLL: Duration = Duration::from_secs(2);
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// List the machines that your keys approved.
+    #[command(visible_alias = "list")]
+    Ls(TrustArgs),
+    /// Withdraw the approval of a machine. It cannot start with its protected secrets again.
+    Rm {
+        /// The host data of the machine: 64 hex characters.
+        host_data: String,
+        #[command(flatten)]
+        trust: TrustArgs,
+    },
+}
+
+#[derive(clap::Args)]
+pub struct HandoverArgs {
+    /// The machine that holds the secrets now.
+    id: String,
+    /// The version of the same machine that gets them.
+    #[arg(long, value_name = "ID")]
+    to: String,
+    #[command(flatten)]
+    pub trust: TrustArgs,
+}
+
+/// A resource type and a name.
+pub type Named = (Kind, String);
+
+/// The key groups of the account, and the form of each `--secret` value. Without a session, the
+/// KBS has no protected secrets and each value is an unprotected one.
+pub async fn find_secrets(
+    s: Option<&Session>,
+    ring: &Ring,
+    secrets: &[String],
+) -> anyhow::Result<(Groups, Vec<Named>)> {
+    let (groups, listed) = match s {
+        None => (Groups::default(), Vec::new()),
+        Some(s) => (
+            Groups::read(s, ring).await?,
+            s.writer.list(&s.ticket, &s.owner).await?,
+        ),
+    };
+    let found = select(secrets, &listed, &groups)?;
+    Ok((groups, found))
+}
+
+/// Finds the form of each `--secret` value in the names that the KBS holds.
+pub fn select(
+    secrets: &[String],
+    listed: &[Resource],
+    groups: &Groups,
+) -> anyhow::Result<Vec<Named>> {
+    secrets.iter().map(|s| find(s, listed, groups)).collect()
+}
+
+fn find(wanted: &str, listed: &[Resource], groups: &Groups) -> anyhow::Result<Named> {
+    if wanted.contains('/') {
+        let (kind, name) = parse_full(wanted)?;
+        if let Some(group) = kind.group() {
+            groups.get(group)?;
+            let held = |r: &Resource| r.kind == kind.to_string() && r.tag == name;
+            ensure!(listed.iter().any(held), "the KBS holds no secret {wanted}");
+        }
+        return Ok((kind, name));
+    }
+    let forms = listed.iter().filter(|r| r.tag == wanted);
+    let forms: Vec<Kind> = forms.filter_map(|r| r.kind.parse().ok()).collect();
+    let forms: Vec<Kind> = forms
+        .into_iter()
+        .filter(|k| matches!(k, Kind::Secret | Kind::ProtectedSecret(_)))
+        .collect();
+    match forms.as_slice() {
+        [] => Ok((Kind::Secret, wanted.to_owned())),
+        [one] => {
+            if let Some(group) = one.group() {
+                groups.get(group)?;
+            }
+            Ok((one.clone(), wanted.to_owned()))
+        }
+        _ => {
+            let names: Vec<_> = forms
+                .iter()
+                .map(|k| format!("--secret {k}/{wanted}"))
+                .collect();
+            bail!(
+                "secret {wanted} exists in several forms. Name one in full: {}",
+                names.join(" or ")
+            )
+        }
+    }
+}
+
+/// A Machine as its init-data describes it.
+#[derive(Debug)]
+pub struct Version {
+    pub id: String,
+    pub init: InitData,
+    /// The key group that can hand its own secrets over.
+    pub group: Option<GroupId>,
+    /// The space of its own secrets. Only the holder of the space can use it.
+    pub space: Space,
+    /// Whether the init-data names the space, so this is no first version.
+    pub names_space: bool,
+    resources: Vec<Kind>,
+    /// The KBS in the init-data. None for a Machine without one.
+    pub kbs_url: Option<String>,
+    /// Whether `create` saved this HOST_DATA on this computer.
+    local: bool,
+}
+
+impl Version {
+    pub fn parse(id: &str, owner: &str, init: InitData, local: bool) -> anyhow::Result<Self> {
+        let doc: Table = init.toml.parse().context("parse the init-data")?;
+        let data = doc.get("data").and_then(|d| d.as_table());
+        let data = data.context("the init-data has no [data]")?;
+        let text = |key: &str| data.get(key).and_then(|v| v.as_str());
+        ensure!(
+            text(kbs::MACHINE_KEY) == Some(id) && text(kbs::OWNER_KEY) == Some(owner),
+            "the init-data of machine {id} names another machine or account"
+        );
+        let cdh = text("cdh.toml").and_then(|t| t.parse::<Table>().ok());
+        let url = cdh
+            .as_ref()
+            .and_then(|c| c.get("kbc")?.get("url")?.as_str());
+        let resources = text(kbs::RESOURCES_KEY).unwrap_or_default().split(',');
+        let resources = resources.filter_map(|r| r.split_once('/')?.0.parse().ok());
+        Ok(Self {
+            id: id.to_owned(),
+            group: text(kbs::GROUP_KEY).map(str::parse).transpose()?,
+            names_space: data.contains_key(kbs::SPACE_KEY),
+            space: match text(kbs::SPACE_KEY) {
+                Some(space) => space.parse()?,
+                None => Space::of_first(&init.host_data),
+            },
+            resources: resources.collect(),
+            kbs_url: url.map(str::to_owned),
+            init,
+            local,
+        })
+    }
+
+    /// Reads the init-data of `id` from the files of this computer, or else from the API. The
+    /// text from the API must have the hash in the local files when there is one.
+    pub async fn load(
+        root: &Path,
+        client: &Client,
+        id: &str,
+        owner: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        ensure!(
+            api::valid_id(id),
+            "machine ID must be 16 lowercase hex characters"
+        );
+        let read = |name| std::fs::read_to_string(root.join(id).join(name)).ok();
+        let hash = read(store::HOST_DATA).map(|h| h.trim().to_owned());
+        let fits = |init: &InitData| hash.as_ref().is_none_or(|h| init.host_data_hex() == *h);
+        if hash.is_some()
+            && let Some(init) = read(store::INIT_DATA).and_then(|t| initdata::check(&t).ok())
+            && fits(&init)
+        {
+            return Self::parse(id, owner, init, true).map(Some);
+        }
+        let machine = client.get(id).await?;
+        let Some(text) = machine.init_data else {
+            return Ok(None);
+        };
+        let init = initdata::check(&text).context("the machine's init-data")?;
+        ensure!(
+            fits(&init),
+            "the API has other init-data for machine {id} than this computer saved"
+        );
+        Self::parse(id, owner, init, hash.is_some()).map(Some)
+    }
+
+    fn host_data(&self) -> String {
+        self.init.host_data_hex()
+    }
+
+    /// The number of the record that makes this Machine the holder of its space: 0 without one.
+    fn holds(&self, holders: &[Holder]) -> Option<u32> {
+        match holders.iter().find(|h| h.space == self.space.as_str()) {
+            Some(h) => (h.host_data == self.host_data()).then_some(h.number),
+            None => (self.space == Space::of_first(&self.init.host_data)).then_some(0),
+        }
+    }
+
+    /// Init-data counts only when this computer saved its hash, or a key group of the customer
+    /// approved it.
+    fn check_trusted(&self, groups: &Groups, approvals: &[Approval]) -> anyhow::Result<()> {
+        let approved = approvals.iter().any(|a| {
+            a.host_data == self.host_data() && groups.known.iter().any(|g| g.id.as_str() == a.group)
+        });
+        ensure!(
+            self.local || approved,
+            "this computer did not create machine {}, and none of your keys approved it. So its \
+             init-data from the API cannot be trusted",
+            self.id
+        );
+        Ok(())
+    }
+
+    fn check_kbs(&self, s: &Session) -> anyhow::Result<()> {
+        ensure!(
+            self.kbs_url.as_deref() == Some(s.url.as_str()),
+            "machine {} uses the KBS {}, and this command uses {}. Select it with --series",
+            self.id,
+            self.kbs_url.as_deref().unwrap_or("none"),
+            s.url
+        );
+        Ok(())
+    }
+}
+
+/// The space that a new version takes over, and the Machine that holds it now.
+pub struct Take {
+    pub old: Version,
+    pub group: Group,
+    number: u32,
+}
+
+impl Take {
+    /// Checks that `old` holds its space and that one of your groups can move it.
+    pub async fn plan(
+        s: &Session,
+        root: &Path,
+        groups: &Groups,
+        old: Version,
+    ) -> anyhow::Result<Self> {
+        let id = &old.id;
+        old.check_kbs(s)?;
+        old.check_trusted(groups, &s.writer.approvals(&s.ticket, &s.owner).await?)?;
+        let holders = s.writer.holders(&s.ticket, &s.owner).await?;
+        let Some(number) = old.holds(&holders) else {
+            let holder = holders.iter().find(|h| h.space == old.space.as_str());
+            let holder = holder.map_or("", |h| h.host_data.as_str());
+            match store::hosts(root)?.get(holder) {
+                Some(now) => {
+                    bail!("machine {id} does not hold its secrets. Machine {now} holds them")
+                }
+                None => bail!(
+                    "machine {id} does not hold its secrets. The machine with the host data {holder} holds them"
+                ),
+            }
+        };
+        let group = old.group.as_ref().with_context(|| {
+            format!("machine {id} was created without a key group, so it can never hand its secrets over")
+        })?;
+        Ok(Self {
+            group: groups.get(group)?,
+            number: number + 1,
+            old,
+        })
+    }
+
+    /// Whether there is anything to hand over. Call it after the old Machine has stopped, which
+    /// can write until then.
+    pub async fn has_secrets(&self, s: &Session) -> anyhow::Result<bool> {
+        Ok(self.number > 1 || !own_names(s, &self.old.space).await?.is_empty())
+    }
+}
+
+async fn own_names(s: &Session, space: &Space) -> anyhow::Result<Vec<String>> {
+    let kind = Kind::Own(space.clone()).to_string();
+    let listed = s.writer.list(&s.ticket, &s.owner).await?;
+    let own = listed.into_iter().filter(|r| r.kind == kind);
+    Ok(own.map(|r| r.tag).collect())
+}
+
+/// Signs the approval of the Machine `id` once and stores it for each group. With `take`, the
+/// last request also makes the Machine the holder of the space.
+pub async fn approve(
+    client: &Client,
+    s: &mut Session,
+    desk: &mut Desk,
+    id: &str,
+    init: &InitData,
+    groups: &[Group],
+    take: Option<&Take>,
+) -> anyhow::Result<()> {
+    let statement = s.scoped(|scope| match take {
+        None => Statement::approval(scope, id, &init.host_data),
+        Some(take) => {
+            let handover = Handover {
+                space: &take.old.space,
+                number: take.number,
+                holder_sha256: &take.old.init.host_data,
+            };
+            Statement::handover(scope, id, &init.host_data, handover)
+        }
+    })?;
+    // The group of the old Machine comes last: its request moves the space.
+    let last = take.map(|t| &t.group);
+    let others = groups.iter().filter(|g| last.is_none_or(|l| l.id != g.id));
+    let groups: Vec<&Group> = others.chain(last).collect();
+    let sets: Vec<_> = groups.iter().map(|g| &g.keys).collect();
+    eprintln!(
+        "approve machine {id} with host data {}",
+        init.host_data_hex()
+    );
+    let signed = desk.sign_for(&statement, &sets)?;
+    s.renew(client).await?;
+    for group in &groups {
+        group.start(s).await?;
+    }
+    let moved = take.map(|t| Move {
+        space: t.old.space.to_string(),
+        number: t.number,
+        holder: t.old.host_data(),
+    });
+    let host_data = init.host_data_hex();
+    for (group, by) in groups.iter().zip(&signed) {
+        let request = Approve {
+            group: &group.id,
+            keys: &group.keys,
+            by,
+            machine: id,
+            host_data: &host_data,
+            handover: moved.as_ref(),
+        };
+        match take.filter(|t| t.group.id == group.id) {
+            None => s.writer.approve(&s.ticket, &s.owner, &request).await?,
+            Some(t) => {
+                let old = &t.old.init.encoded;
+                s.writer
+                    .hand_over(&s.ticket, &s.owner, &request, old)
+                    .await?
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Withdraws every approval of the Machine with this HOST_DATA, and returns how many there were.
+pub async fn withdraw(s: &Session, host_data: &str) -> anyhow::Result<usize> {
+    let approvals = s.writer.approvals(&s.ticket, &s.owner).await?;
+    let mut count = 0;
+    for approval in approvals.iter().filter(|a| a.host_data == host_data) {
+        s.writer.withdraw(&s.ticket, &s.owner, approval).await?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Offers to withdraw the approval of a Machine that lost the race for a space.
+pub async fn offer_withdrawal(s: &Session, desk: &mut Desk, err: &anyhow::Error, host_data: &str) {
+    if !err.is::<NotMoved>() {
+        return;
+    }
+    let question = "The new machine can have an approval and holds no secrets. Withdraw it?";
+    if desk.device.confirm(question).unwrap_or(false)
+        && let Err(e) = withdraw(s, host_data).await
+    {
+        eprintln!("could not withdraw the approval of {host_data}: {e:#}");
+    }
+}
+
+/// Stops the Machine and waits until it has stopped. False when the API does not know it.
+pub async fn stop(client: &Client, id: &str) -> anyhow::Result<bool> {
+    let started = tokio::time::Instant::now();
+    let mut asked = false;
+    loop {
+        let machine = match client.get(id).await {
+            Err(e) if api::not_found(&e) => return Ok(false),
+            machine => machine?,
+        };
+        if machine.status == "stopped" {
+            return Ok(true);
+        }
+        if !asked {
+            eprintln!("stopping machine {id}");
+            client.stop(id).await?;
+            asked = true;
+            continue;
+        }
+        ensure!(
+            started.elapsed() < STOP_LIMIT,
+            "machine {id} is {} and did not stop in {} seconds",
+            machine.status,
+            STOP_LIMIT.as_secs()
+        );
+        tokio::time::sleep(STOP_POLL).await;
+    }
+}
+
+/// `triton machine handover`.
+pub async fn handover(
+    client: &Client,
+    s: &mut Session,
+    desk: &mut Desk,
+    root: &Path,
+    args: &HandoverArgs,
+) -> anyhow::Result<String> {
+    desk.device.ready()?;
+    s.require_protection()?;
+    let load = async |id: &str| {
+        let version = Version::load(root, client, id, &s.owner).await?;
+        version.with_context(|| format!("machine {id} has no init-data"))
+    };
+    let (old, new) = (load(&args.id).await?, load(&args.to).await?);
+    ensure!(
+        old.space == new.space,
+        "machines {} and {} are not versions of the same machine",
+        old.id,
+        new.id
+    );
+    let groups = Groups::read(s, &desk.ring).await?;
+    let approvals = s.writer.approvals(&s.ticket, &s.owner).await?;
+    new.check_kbs(s)?;
+    new.check_trusted(&groups, &approvals)?;
+    let take = Take::plan(s, root, &groups, old).await?;
+    let needs = needed(&new.resources);
+    let needs: Vec<Group> = needs
+        .iter()
+        .map(|g| groups.get(g))
+        .collect::<Result<_, _>>()?;
+    desk.ready(needs.iter().chain([&take.group]))?;
+    let stopped = stop(client, &take.old.id).await?;
+    let done = async {
+        s.renew(client).await?;
+        ensure!(
+            take.has_secrets(s).await?,
+            "machine {} has no secrets to hand over",
+            args.id
+        );
+        approve(client, s, desk, &new.id, &new.init, &needs, Some(&take)).await
+    }
+    .await;
+    if let Err(e) = done {
+        offer_withdrawal(s, desk, &e, &new.host_data()).await;
+        return Err(if stopped {
+            e.context(start_again(&args.id))
+        } else {
+            e
+        });
+    }
+    Ok(new.host_data())
+}
+
+pub fn start_again(id: &str) -> String {
+    format!("machine {id} is stopped. `triton machine start {id}` starts it again")
+}
+
+/// Deletes the Machine after its approvals and, when it holds its space, its own secrets. When
+/// the KBS part fails, the Machine stays. `open` connects to the KBS in its init-data.
+pub async fn delete(
+    client: &Client,
+    root: &Path,
+    id: &str,
+    mut confirm: impl FnMut(&str) -> anyhow::Result<bool>,
+    open: impl AsyncFn(TrustArgs) -> anyhow::Result<Session>,
+) -> anyhow::Result<()> {
+    ensure!(
+        api::valid_id(id),
+        "machine ID must be 16 lowercase hex characters"
+    );
+    let owner = client.account().await.context("look up your account")?;
+    let version = Version::load(root, client, id, &owner).await?;
+    let url = version.as_ref().and_then(|v| v.kbs_url.clone());
+    let session = match url {
+        Some(url) => {
+            let trust = TrustArgs {
+                series: None,
+                url: Some(url),
+                measurements: None,
+            };
+            let session = open(trust).await;
+            Some(session.with_context(|| format!("connect to the KBS of machine {id}; it stays"))?)
+        }
+        None => None,
+    };
+    // A KBS without protected secrets holds nothing of this Machine.
+    let held = version.zip(session.filter(|s| s.too_old.is_none()));
+    let mut question = format!("delete machine {id} and its record?");
+    let mut holds = false;
+    if let Some((version, s)) = &held {
+        let holders = s.writer.holders(&s.ticket, &s.owner).await?;
+        holds = version.holds(&holders).is_some();
+        let count = own_names(s, &version.space).await?.len();
+        if holds && count > 0 {
+            question =
+                format!("delete machine {id}, its record and the {count} secrets that it stored?");
+        }
+    }
+    ensure!(confirm(&question)?, "not deleted");
+    let Some((version, mut s)) = held else {
+        return client.delete(id).await;
+    };
+    let known = stop(client, id).await?;
+    let cleaned = async {
+        s.renew(client).await?;
+        withdraw(&s, &version.host_data()).await?;
+        if holds {
+            clean(client, &mut s, &version).await?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    cleaned.with_context(|| {
+        format!("machine {id} is stopped and not deleted, because the KBS cleanup failed. Run the command again")
+    })?;
+    match client.delete(id).await {
+        Err(e) if !known && api::not_found(&e) => Ok(()),
+        deleted => deleted,
+    }
+}
+
+/// Deletes the own secrets of a stopped Machine until the KBS lists none.
+async fn clean(client: &Client, s: &mut Session, version: &Version) -> anyhow::Result<()> {
+    for _ in 0..5 {
+        s.renew(client).await?;
+        let names = own_names(s, &version.space).await?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        for names in names.chunks(100) {
+            s.renew(client).await?;
+            for name in names {
+                let (ticket, owner) = (&s.ticket, &s.owner);
+                let host_data = version.host_data();
+                let deleted = s
+                    .writer
+                    .clean_own(ticket, owner, &version.space, &host_data, name)
+                    .await?;
+                if !deleted {
+                    eprintln!("a newer version took the secrets over, so they stay");
+                    return Ok(());
+                }
+            }
+        }
+    }
+    bail!("the KBS still lists secrets of the machine")
+}
+
+/// `triton machine approval`.
+pub async fn run(client: &Client, command: Command, json: bool) -> anyhow::Result<()> {
+    let (Command::Ls(trust) | Command::Rm { trust, .. }) = &command;
+    let s = Session::open(client, trust).await?;
+    s.require_protection()?;
+    if let Command::Rm { host_data, .. } = &command {
+        let count = withdraw(&s, host_data).await?;
+        ensure!(count > 0, "no approval of {host_data}");
+        println!("withdrew the approval of {host_data}");
+        return Ok(());
+    }
+    let approvals = s.writer.approvals(&s.ticket, &s.owner).await?;
+    if json {
+        return super::print_json(&approvals);
+    }
+    let local = store::hosts(&store::root()?)?;
+    for a in &approvals {
+        let machine = local.get(&a.host_data).map_or("-", String::as_str);
+        println!("{}  machine {machine}  group {}", a.host_data, a.group);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

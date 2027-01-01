@@ -189,7 +189,7 @@ impl Graph {
                                 key.owner == owner,
                                 "an image key belongs to another account"
                             );
-                            graph.keys.insert(key.resource_name, i);
+                            graph.keys.insert(key.resource(), i);
                         }
                     }
                 }
@@ -302,10 +302,10 @@ impl Graph {
             .collect()
     }
 
-    pub(super) fn remove_key(&self, resource_name: &str) -> anyhow::Result<()> {
+    pub(super) fn remove_key(&self, resource: &str) -> anyhow::Result<()> {
         self.ensure_complete()?;
         for (key, &i) in &self.keys {
-            if needs_key(key, resource_name) {
+            if needs_key(key, resource) {
                 bail!("image {} needs key {key}", self.refs[i]);
             }
         }
@@ -349,9 +349,15 @@ impl Graph {
     }
 }
 
-// Older layers name the key without its fingerprint.
+// Both are `<type>/<name>`. Older layers name the key without its fingerprint.
 fn needs_key(key: &str, resource: &str) -> bool {
-    key == resource || imagekey::parse_tag(resource).is_some_and(|(label, _)| key == label)
+    let (Some((kind, key)), Some((other, resource))) =
+        (key.split_once('/'), resource.split_once('/'))
+    else {
+        return false;
+    };
+    let same = || imagekey::parse_tag(resource).is_some_and(|(label, _)| key == label);
+    kind == other && (key == resource || same())
 }
 
 #[cfg(test)]
@@ -504,11 +510,14 @@ mod tests {
         let version = "team.0123456789abcdef";
         let g = encrypted(&format!("{old},{}", packet(OWNER, version))).unwrap();
         for key in ["legacy", "legacy.1111111111111111", version] {
-            assert!(g.remove_key(key).is_err(), "{key}");
+            assert!(g.remove_key(&format!("image-key/{key}")).is_err(), "{key}");
+            // The same name in another scope is another key.
+            let other = format!("_image-key.{}/{key}", "a".repeat(48));
+            g.remove_key(&other).unwrap();
         }
-        g.remove_key("team").unwrap();
-        g.remove_key("team.1111111111111111").unwrap();
-        g.remove_key("free").unwrap();
+        g.remove_key("image-key/team").unwrap();
+        g.remove_key("image-key/team.1111111111111111").unwrap();
+        g.remove_key("image-key/free").unwrap();
         for bad in [
             "".into(),
             format!("{old},bad"),
@@ -535,7 +544,7 @@ mod tests {
             )]
         );
         assert!(g.ensure_complete().is_err());
-        assert!(g.remove_key("free").is_err());
+        assert!(g.remove_key("image-key/free").is_err());
         let g = Graph::build(OWNER, HOST, &images, &raw, std::slice::from_ref(&absent)).unwrap();
         assert!(g.remove(0).is_err());
         let empty = Graph::build(OWNER, HOST, &[], &[], &[absent]).unwrap();
@@ -629,18 +638,18 @@ mod tests {
         let machines = [external(&amd)];
         let graph = Graph::build(OWNER, HOST, &[], &[], &machines).unwrap();
         let err = graph
-            .check_external_keys(&machines, OWNER, "team.0123456789abcdef")
+            .check_external_keys(&machines, OWNER, "image-key/team.0123456789abcdef")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("bbbbbbbbbbbbbbbb"));
         graph
-            .check_external_keys(&machines, OWNER, "free")
+            .check_external_keys(&machines, OWNER, "image-key/free")
             .await
             .unwrap();
         for bad in [arm.as_slice(), malformed.as_slice(), b"missing"] {
             assert!(
                 graph
-                    .check_external_keys(&[external(bad)], OWNER, "free")
+                    .check_external_keys(&[external(bad)], OWNER, "image-key/free")
                     .await
                     .is_err()
             );

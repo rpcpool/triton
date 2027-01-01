@@ -268,6 +268,7 @@ impl Client {
                 message: format!("{method} {path}: {}", api_error(status, &bytes)),
                 id_reusable: coded.as_ref().is_some_and(|c| c.id_reusable),
                 code: coded.map(|c| c.code),
+                status,
             }
             .into());
         }
@@ -345,6 +346,19 @@ pub fn wants_another_name(err: &anyhow::Error) -> bool {
         .is_some_and(|r| r.id_reusable && r.code.as_deref() == Some("name_taken"))
 }
 
+/// Whether the API says that it has no such machine.
+pub fn not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Refused>()
+        .is_some_and(|r| r.status == StatusCode::NOT_FOUND)
+}
+
+/// Whether the API refused a request and did nothing. After any other error it may have acted.
+pub fn clearly_refused(err: &anyhow::Error) -> bool {
+    let open = [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
+    err.downcast_ref::<Refused>()
+        .is_some_and(|r| r.status.is_client_error() && !open.contains(&r.status))
+}
+
 /// A machine name: a DNS label that starts with a letter. The API also refuses a taken name.
 /// The hosts file of a machine holds `localhost` and several `ip6-` names.
 pub fn parse_name(name: &str) -> Result<String, String> {
@@ -394,6 +408,7 @@ struct Refused {
     message: String,
     code: Option<String>,
     id_reusable: bool,
+    status: StatusCode,
 }
 
 impl std::fmt::Display for Refused {

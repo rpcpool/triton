@@ -490,6 +490,27 @@ impl Keys {
     }
 }
 
+impl Keys {
+    /// [`Keys::entries`] of the selected store and of the key files.
+    pub(super) fn entries_everywhere(
+        &self,
+        owner: &str,
+        probe: &BTreeSet<String>,
+    ) -> anyhow::Result<Vec<(String, Entry)>> {
+        let mut found = self.entries(owner, probe)?;
+        if self.mode == Mode::Keyring {
+            for tag in super::local_tags(&self.root, owner)? {
+                let key = self.file.get(owner, &tag).map_err(|e| format!("{e:#}"));
+                if let Some(key) = key.transpose() {
+                    let store = self.file.name();
+                    found.push((tag, Entry { store, key }));
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// The per-user lock of new keyring entries. It depends only on the home folder, so every
 /// configuration root and environment of one user shares it.
 fn keyring_lock_path() -> Option<PathBuf> {

@@ -13,6 +13,7 @@ use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_t
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
+use triton_approval::{GroupId, Space};
 use triton_attest::check_server_name;
 use triton_attest::genesis::check_issued_by;
 use triton_attest::series::host_name;
@@ -37,20 +38,61 @@ const MAX_LIST: usize = 1024 * 1024;
 const MAX_PAGES: usize = 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The resource types an owner can write.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The resource types of an owner. The `_` types carry the key group or the secret space.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
     Secret,
     /// A 32-byte key that wraps the layer keys of an encrypted image.
     ImageKey,
+    /// A secret that only a Machine with an approval of this key group reads.
+    ProtectedSecret(GroupId),
+    /// An image key that only a Machine with an approval of this key group reads.
+    ProtectedImageKey(GroupId),
+    /// A secret that a Machine stored in its own space.
+    Own(Space),
 }
 
+/// The type under which a Machine reads and writes its own secrets, whatever its space is.
+pub const OWN_TYPE: &str = "_machine.self";
+
 impl Kind {
-    pub fn as_str(self) -> &'static str {
+    /// The key group that approves the readers of this type. None for an unprotected type.
+    pub fn group(&self) -> Option<&GroupId> {
         match self {
-            Kind::Secret => "secret",
-            Kind::ImageKey => "image-key",
+            Kind::ProtectedSecret(g) | Kind::ProtectedImageKey(g) => Some(g),
+            _ => None,
         }
+    }
+
+    pub fn is_image_key(&self) -> bool {
+        matches!(self, Kind::ImageKey | Kind::ProtectedImageKey(_))
+    }
+}
+
+impl std::fmt::Display for Kind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Kind::Secret => f.write_str("secret"),
+            Kind::ImageKey => f.write_str("image-key"),
+            Kind::ProtectedSecret(g) => write!(f, "_secret.{g}"),
+            Kind::ProtectedImageKey(g) => write!(f, "_image-key.{g}"),
+            Kind::Own(s) => write!(f, "_machine.{s}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Kind {
+    type Err = anyhow::Error;
+
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        Ok(match text.split_once('.') {
+            None if text == "secret" => Kind::Secret,
+            None if text == "image-key" => Kind::ImageKey,
+            Some(("_secret", g)) => Kind::ProtectedSecret(g.parse()?),
+            Some(("_image-key", g)) => Kind::ProtectedImageKey(g.parse()?),
+            Some(("_machine", s)) => Kind::Own(s.parse()?),
+            _ => bail!("{text:?} is not a resource type"),
+        })
     }
 }
 
@@ -156,8 +198,8 @@ pub fn check_ticket(ticket: &str, audience: &str) -> anyhow::Result<()> {
 }
 
 /// `kbs:///<owner>/<type>/<name>`, the URI a machine reads the resource with.
-pub fn uri(owner: &str, kind: Kind, name: &str) -> String {
-    format!("kbs:///{owner}/{}/{name}", kind.as_str())
+pub fn uri(owner: &str, kind: &Kind, name: &str) -> String {
+    format!("kbs:///{owner}/{kind}/{name}")
 }
 
 /// A client for the KBS writer API. Each call needs a write ticket from the Triton API.
@@ -209,6 +251,11 @@ impl Writer {
     }
 
     #[cfg(test)]
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_client(base: &str, http: reqwest::Client) -> Self {
         Self {
             base: base.trim_end_matches('/').to_owned(),
@@ -232,9 +279,9 @@ impl Writer {
             "the value is {} bytes; the KBS stores at most {MAX_VALUE} bytes",
             value.len()
         );
-        let path = resource_path(owner, Some((kind, name)))?;
+        let path = resource_path(owner, Some((&kind.to_string(), name)))?;
         let resp = self.send(Method::PUT, &path, ticket, Some(value)).await?;
-        check(resp, Method::PUT, kind, name).await.map(drop)
+        check(resp, Method::PUT, &what(&kind, name)).await.map(drop)
     }
 
     /// Deletes `<owner>/<kind>/<name>`. Success means the KBS holds no such name.
@@ -245,9 +292,11 @@ impl Writer {
         kind: Kind,
         name: &str,
     ) -> anyhow::Result<()> {
-        let path = resource_path(owner, Some((kind, name)))?;
+        let path = resource_path(owner, Some((&kind.to_string(), name)))?;
         let resp = self.send(Method::DELETE, &path, ticket, None).await?;
-        check(resp, Method::DELETE, kind, name).await.map(drop)
+        check(resp, Method::DELETE, &what(&kind, name))
+            .await
+            .map(drop)
     }
 
     /// The names of every resource the owner stored.
@@ -261,7 +310,7 @@ impl Writer {
                 |cursor| format!("{base_path}?after={cursor}"),
             );
             let resp = self.send(Method::GET, &path, ticket, None).await?;
-            let body = check(resp, Method::GET, Kind::Secret, "").await?;
+            let body = check(resp, Method::GET, "the resource list").await?;
             let page: List =
                 serde_json::from_slice(&body).context("decode the KBS resource list")?;
             let Some(next) = page.next else {
@@ -270,7 +319,7 @@ impl Writer {
             };
             let cursor = next
                 .split_once('/')
-                .filter(|(kind, tag)| valid_name(kind) && valid_name(tag));
+                .filter(|(kind, tag)| valid_type(kind) && valid_name(tag));
             let last = page
                 .resources
                 .last()
@@ -286,7 +335,7 @@ impl Writer {
         bail!("the KBS resource list has more than {MAX_PAGES} pages")
     }
 
-    /// Store one named secret with a proof from the guest's Confidential Data Hub.
+    /// Stores an own secret of this Machine with a proof from the guest's Confidential Data Hub.
     pub async fn put_attested(
         &self,
         owner: &str,
@@ -294,7 +343,7 @@ impl Writer {
         value: Vec<u8>,
         proof: &str,
     ) -> anyhow::Result<()> {
-        let path = resource_path(owner, Some((Kind::Secret, name)))?;
+        let path = resource_path(owner, Some((OWN_TYPE, name)))?;
         ensure!(
             (1..=MAX_VALUE).contains(&value.len()),
             "invalid secret size"
@@ -311,15 +360,19 @@ impl Writer {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 bail!("the KBS refused the guest write proof")
             }
+            StatusCode::CONFLICT => bail!(
+                "the KBS did not store {name}: this machine no longer holds its secrets, or the \
+                 account has {MAX_NAMES} names, which is the limit"
+            ),
             StatusCode::NO_CONTENT => Ok(()),
             status if status.is_success() => bail!("unexpected guest write status {status}"),
-            _ => check(response, Method::PUT, Kind::Secret, name)
+            _ => check(response, Method::PUT, &format!("own secret {name}"))
                 .await
                 .map(drop),
         }
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: Method,
         path: &str,
@@ -331,6 +384,21 @@ impl Writer {
             .await
     }
 
+    /// Like [`Writer::send`], with the customer signature of the value in a header.
+    pub(super) async fn send_signed(
+        &self,
+        path: &str,
+        ticket: &str,
+        signature: &str,
+        value: Vec<u8>,
+    ) -> anyhow::Result<reqwest::Response> {
+        check_ticket(ticket, &self.audience)?;
+        let request = self
+            .request(Method::PUT, path, &format!("Bearer {ticket}"), Some(value))?
+            .header("triton-signature", signature);
+        self.finish(Method::PUT, path, request).await
+    }
+
     async fn send_authorized(
         &self,
         method: Method,
@@ -338,18 +406,40 @@ impl Writer {
         authorization: &str,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<reqwest::Response> {
+        let request = self.request(method.clone(), path, authorization, body)?;
+        self.finish(method, path, request).await
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        authorization: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<reqwest::RequestBuilder> {
         let mut auth = reqwest::header::HeaderValue::from_str(authorization)
             .context("the write ticket is not a valid header value")?;
         auth.set_sensitive(true);
         let mut req = self
             .http
-            .request(method.clone(), format!("{}{path}", self.base))
+            .request(method, format!("{}{path}", self.base))
             .header(reqwest::header::AUTHORIZATION, auth);
         if let Some(b) = body {
-            req = req
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(b);
+            let content = match path.starts_with(RESOURCE_PATH) {
+                true => "application/octet-stream",
+                false => "application/json",
+            };
+            req = req.header(reqwest::header::CONTENT_TYPE, content).body(b);
         }
+        Ok(req)
+    }
+
+    async fn finish(
+        &self,
+        method: Method,
+        path: &str,
+        req: reqwest::RequestBuilder,
+    ) -> anyhow::Result<reqwest::Response> {
         let sent = req.send().await;
         let unknown = sent.as_ref().is_err_and(|e| !never_sent(e)) && method != Method::GET;
         let sent = sent.with_context(|| format!("{method} {}{path}", self.base));
@@ -367,7 +457,7 @@ fn never_sent(e: &reqwest::Error) -> bool {
 
 /// The KBS or its proxy answered 502, 504 or 408 to a change: the value may or may not be stored.
 #[derive(Debug)]
-pub struct Unconfirmed(String);
+pub struct Unconfirmed(pub(super) String);
 
 impl std::fmt::Display for Unconfirmed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -379,7 +469,7 @@ impl std::error::Error for Unconfirmed {}
 
 /// The KBS answered 503 to a change: it takes no change at this moment and did nothing.
 #[derive(Debug)]
-pub struct Busy(String);
+pub struct Busy(pub(super) String);
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -402,7 +492,16 @@ impl std::fmt::Display for UnknownOutcome {
     }
 }
 
-fn resource_path(owner: &str, item: Option<(Kind, &str)>) -> anyhow::Result<String> {
+/// Stored types: a name of today, or one of the `_` types.
+fn valid_type(kind: &str) -> bool {
+    valid_name(kind) || kind.parse::<Kind>().is_ok()
+}
+
+fn what(kind: &Kind, name: &str) -> String {
+    format!("{kind} {name}")
+}
+
+pub(super) fn resource_path(owner: &str, item: Option<(&str, &str)>) -> anyhow::Result<String> {
     ensure!(
         valid_owner(owner),
         "owner {owner:?} is not a valid account ID: the KBS stores resources for a lowercase UUID"
@@ -414,27 +513,21 @@ fn resource_path(owner: &str, item: Option<(Kind, &str)>) -> anyhow::Result<Stri
                 valid_name(name),
                 "the name {name:?} must match [a-z0-9][a-z0-9._-]{{0,62}}"
             );
-            Ok(format!("{RESOURCE_PATH}/{owner}/{}/{name}", kind.as_str()))
+            Ok(format!("{RESOURCE_PATH}/{owner}/{kind}/{name}"))
         }
     }
 }
 
 /// Turns the writer's status codes into plain errors and returns the body of a success.
-async fn check(
+pub(super) async fn check(
     resp: reqwest::Response,
     method: Method,
-    kind: Kind,
-    name: &str,
+    what: &str,
 ) -> anyhow::Result<Vec<u8>> {
     let status = resp.status();
     if status.is_success() {
         return http::read_bounded(resp, MAX_LIST).await;
     }
-    let what = if name.is_empty() {
-        "the resource list".to_owned()
-    } else {
-        format!("{} {name}", kind.as_str())
-    };
     match status {
         StatusCode::UNAUTHORIZED => bail!(
             "the KBS refused the write ticket for {what}: it expired, or this KBS release does \
@@ -591,7 +684,8 @@ pub(crate) mod double {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::{Value, json};
 
-    use super::{MAX_VALUE, TICKET_ISSUER, valid_name, valid_owner};
+    use super::{MAX_VALUE, TICKET_ISSUER, valid_name, valid_owner, valid_type};
+    use crate::kbs::protect::book;
 
     /// The series of the double and its audience, the host name of that series.
     pub(crate) const SERIES: &str = "a";
@@ -615,6 +709,8 @@ pub(crate) mod double {
         pub(crate) busy_after_gateway: Arc<AtomicUsize>,
         pub(crate) lands: Arc<AtomicBool>,
         pub(crate) puts: Puts,
+        /// The groups, the approvals and the holders.
+        pub(crate) book: book::Shared,
     }
 
     #[derive(Clone)]
@@ -662,7 +758,7 @@ pub(crate) mod double {
     }
 
     fn checked(h: &HeaderMap, owner: &str, kind: &str, tag: &str) -> Result<(), StatusCode> {
-        if !valid_owner(owner) || !valid_name(kind) || !valid_name(tag) {
+        if !valid_owner(owner) || !valid_type(kind) || !valid_name(tag) {
             return Err(StatusCode::NOT_FOUND);
         }
         if owner_of(h)? != owner {
@@ -685,6 +781,9 @@ pub(crate) mod double {
                             return Err(StatusCode::PAYLOAD_TOO_LARGE);
                         }
                         let f = &d.faults;
+                        if k.starts_with('_') {
+                            f.book.lock().unwrap().check_put(&o, &k, &t, &h, &body)?;
+                        }
                         let busy = f
                             .busy
                             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
@@ -769,7 +868,8 @@ pub(crate) mod double {
                 ),
             )
             .layer(DefaultBodyLimit::max(2 * MAX_VALUE))
-            .with_state(double);
+            .with_state(double.clone())
+            .merge(book::routes(double.faults.book, double.store));
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -842,7 +942,7 @@ mod tests {
         ] {
             assert!(!valid_name(bad), "{bad}");
         }
-        assert_eq!(uri(A, Kind::Secret, "x"), format!("kbs:///{A}/secret/x"));
+        assert_eq!(uri(A, &Kind::Secret, "x"), format!("kbs:///{A}/secret/x"));
     }
 
     #[tokio::test]

@@ -1,6 +1,8 @@
 //! Local machine files that `triton machine verify` reads later.
 //! Layout: `$XDG_DATA_HOME/triton/machines/<id>/{init-data.b64,host-data.hex,pod.yaml}`.
 
+use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -18,7 +20,8 @@ pub fn root() -> anyhow::Result<PathBuf> {
         .join("machines"))
 }
 
-/// Writes the files for one machine. `init-data.b64` holds the exact annotation string.
+/// Writes the files for one machine and syncs them. `init-data.b64` holds the exact annotation
+/// string. It never changes a file that exists.
 pub fn save(root: &Path, id: &str, init: &InitData, pod_yaml: &str) -> anyhow::Result<PathBuf> {
     let dir = root.join(id);
     create_private_dir(&dir)?;
@@ -28,9 +31,47 @@ pub fn save(root: &Path, id: &str, init: &InitData, pod_yaml: &str) -> anyhow::R
         (POD, pod_yaml),
     ] {
         let path = dir.join(name);
-        std::fs::write(&path, data).with_context(|| format!("write {}", path.display()))?;
+        let write = || {
+            let mut file = std::fs::File::create_new(&path)?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all()
+        };
+        write().with_context(|| format!("write {}", path.display()))?;
+    }
+    #[cfg(unix)]
+    for folder in [&dir, root] {
+        std::fs::File::open(folder)
+            .and_then(|f| f.sync_all())
+            .with_context(|| format!("sync {}", folder.display()))?;
     }
     Ok(dir)
+}
+
+/// Removes the files of a machine that the API refused for its generated name.
+pub fn discard(dir: &Path) -> anyhow::Result<()> {
+    for name in [INIT_DATA, HOST_DATA, POD] {
+        let path = dir.join(name);
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The machine ID for each HOST_DATA that `create` saved on this computer.
+pub fn hosts(root: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", root.display())),
+    };
+    let mut hosts = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Ok(hash) = std::fs::read_to_string(entry.path().join(HOST_DATA)) {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            hosts.insert(hash.trim().to_owned(), id);
+        }
+    }
+    Ok(hosts)
 }
 
 pub(crate) fn create_private_dir(dir: &Path) -> anyhow::Result<()> {

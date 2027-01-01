@@ -1,6 +1,6 @@
 //! `triton secret`: store, list and delete your secrets in the confidential KBS. A machine reads a
-//! secret at `kbs:///<owner>/secret/<name>` when its create named it with `--secret`. Values
-//! travel over TLS that ends inside the KBS VM.
+//! secret when its create named it with `--secret`. A protected secret also needs the signature
+//! of your hardware key. Values travel over TLS that ends inside the KBS VM.
 
 mod guest;
 
@@ -11,10 +11,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha384};
+use triton_approval::{Scope, Statement};
+use triton_attest::handoff::ReleaseTag;
 
-use crate::kbs::verify::{self, TrustArgs};
+use crate::kbs::protect::FIRST_RELEASE;
+use crate::kbs::verify::{self, Checked, TrustArgs};
 use crate::kbs::write::{self, Kind, MAX_VALUE, Writer};
+use crate::key::group::{Desk, Group, Groups};
 use crate::machine;
 use crate::machine::api::Client;
 
@@ -24,21 +28,26 @@ Examples:
   triton secret put db-password --series a --from-file ./db-password.txt
   printf '%s' \"$API_KEY\" | triton secret put api-key
 
+  # Store it so that only a machine you approve with your hardware key can read it
+  triton key add yubikey --fido2
+  triton secret put db-password --protect --from-file ./db-password.txt
+
   # List and delete secrets
   triton secret ls
   triton secret rm api-key
 
-  # Let a machine read and update the secret
+  # Let a machine read the secret
   triton machine create --secret db-password --image <image>
 
-  # Let it also create, read and update every secret that starts with myapp-
+  # Let it also read every unprotected secret that starts with myapp-
   triton machine create --secret db-password --secret 'myapp-*' --image <image>
 
-  # Inside that machine with TRITON_ACCOUNT_ID set
-  triton secret put db-password --attested --from-file ./db-password.txt
+  # Inside a machine with TRITON_ACCOUNT_ID set: store a secret that only this machine can read
+  triton secret put session-key --attested --from-file ./session-key
 
-  # Inside a machine, read a secret through the Confidential Data Hub
-  curl --fail --noproxy '*' http://127.0.0.1:8006/cdh/resource/$TRITON_ACCOUNT_ID/secret/db-password | my-app";
+  # Inside a machine, read both through the Confidential Data Hub
+  curl --fail --noproxy '*' http://127.0.0.1:8006/cdh/resource/$TRITON_ACCOUNT_ID/secret/db-password | my-app
+  curl --fail --noproxy '*' http://127.0.0.1:8006/cdh/resource/$TRITON_ACCOUNT_ID/_machine.self/session-key | my-app";
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -68,9 +77,21 @@ pub struct PutArgs {
     /// Read the value from this file instead of stdin. At most 256 KiB.
     #[arg(long, value_name = "PATH")]
     from_file: Option<PathBuf>,
-    /// Inside a machine, authorize through the local Confidential Data Hub.
-    #[arg(long, requires = "account")]
+    /// Inside a machine: store a secret that only this machine can read.
+    #[arg(long, requires = "account", conflicts_with = "protect")]
     attested: bool,
+    /// Sign the value with your hardware key. Only a machine that you approve can read it.
+    #[arg(long)]
+    protect: bool,
+    /// With --protect: a key of the group, by its name in `triton key ls`. Repeat it for each key
+    /// of the group. Without it: your group, or a new one from all your keys.
+    #[arg(
+        long = "key",
+        value_name = "NAME",
+        requires = "protect",
+        verbatim_doc_comment
+    )]
+    keys: Vec<String>,
     /// Expected account UUID. Required with --attested.
     #[arg(long, env = "TRITON_ACCOUNT_ID")]
     account: Option<String>,
@@ -86,7 +107,9 @@ pub struct LsArgs {
 
 #[derive(clap::Args)]
 pub struct RmArgs {
-    /// Secret name.
+    /// Secret name. A name in full, as `triton secret ls` shows it, selects a protected secret or
+    /// one that a machine stored.
+    #[arg(verbatim_doc_comment)]
     name: String,
     #[command(flatten)]
     trust: TrustArgs,
@@ -102,27 +125,81 @@ pub struct Session {
     pub genesis: String,
     pub ticket: String,
     pub writer: Writer,
+    /// A release behind this KBS that is older than the first one with protected secrets.
+    pub too_old: Option<String>,
+}
+
+/// The release in `checked` that is too old for protected secrets. Every report counts, because
+/// the writer connects to any of them.
+pub fn too_old(checked: &Checked) -> Option<String> {
+    let first = ReleaseTag::parse(FIRST_RELEASE).expect("a release tag");
+    let reports = checked.live.iter().chain([&checked.evidence]);
+    let old = |tag: &str| ReleaseTag::parse(tag).map_or(true, |t| t.precedence(&first).is_lt());
+    reports
+        .map(|r| r.release.as_str())
+        .find(|tag| old(tag))
+        .map(str::to_owned)
+}
+
+/// The error for a KBS without protected secrets.
+pub fn require(too_old: Option<&str>) -> anyhow::Result<()> {
+    match too_old {
+        None => Ok(()),
+        Some(tag) => bail!("this KBS runs {tag}, which does not support protected secrets yet"),
+    }
 }
 
 impl Session {
     /// Looks up the account, verifies the KBS and gets a write ticket.
     pub async fn open(client: &Client, trust: &TrustArgs) -> anyhow::Result<Self> {
         let owner = client.account().await.context("look up your account")?;
-        let checked = verify::establish(trust).await?;
-        let writer = Writer::connect(&checked)?;
+        Self::with(client, owner, &verify::establish(trust).await?).await
+    }
+
+    /// A session with the KBS that `checked` describes.
+    pub async fn with(client: &Client, owner: String, checked: &Checked) -> anyhow::Result<Self> {
+        let writer = Writer::connect(checked)?;
+        let mut session = Self {
+            owner,
+            url: checked.url.clone(),
+            series: checked.series.clone(),
+            genesis: checked.genesis.clone(),
+            ticket: String::new(),
+            writer,
+            too_old: too_old(checked),
+        };
+        session.renew(client).await?;
+        Ok(session)
+    }
+
+    /// Gets a new ticket. One lasts five minutes, and a person can need longer for a signature.
+    pub async fn renew(&mut self, client: &Client) -> anyhow::Result<()> {
         let ticket = client
-            .kbs_ticket(writer.series())
+            .kbs_ticket(self.writer.series())
             .await
             .context("get a KBS write ticket")?;
-        write::check_ticket(&ticket.ticket, writer.audience())?;
-        Ok(Self {
-            owner,
-            url: checked.url,
-            series: checked.series,
-            genesis: checked.genesis,
-            ticket: ticket.ticket,
-            writer,
-        })
+        write::check_ticket(&ticket.ticket, self.writer.audience())?;
+        self.ticket = ticket.ticket;
+        Ok(())
+    }
+
+    /// Fails when this KBS has no protected secrets.
+    pub fn require_protection(&self) -> anyhow::Result<()> {
+        require(self.too_old.as_deref())
+    }
+
+    /// Runs `f` with what every signed statement names: the KBS identity and the account.
+    pub fn scoped<T>(
+        &self,
+        f: impl FnOnce(Scope<'_>) -> triton_approval::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut genesis = [0; 64];
+        hex::decode_to_slice(&self.genesis, &mut genesis)
+            .context("the genesis hash is not SHA-512")?;
+        Ok(f(Scope {
+            genesis: &genesis,
+            account: &self.owner,
+        })?)
     }
 }
 
@@ -131,19 +208,41 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     match args.command {
         Command::Put(a) => {
             check_name(&a.name)?;
+            let mut desk = match a.protect {
+                true => Some(Desk::open()?),
+                false => None,
+            };
+            if let Some(desk) = &desk {
+                desk.device.ready()?;
+            }
             let value = read_value(a.from_file.as_deref())?;
             if a.attested {
                 return guest::put(a, value, json).await;
             }
             let root = names_root()?;
             let client = machine::client(&args.opts)?;
-            let s = Session::open(&client, &a.trust).await?;
+            let mut s = Session::open(&client, &a.trust).await?;
             ensure!(
                 a.account.as_ref().is_none_or(|id| id == &s.owner),
                 "the authenticated account differs from the expected account"
             );
+            if let Some(desk) = &mut desk {
+                let group = protect(&client, &mut s, desk, &a.name, value, &a.keys).await?;
+                let kind = Kind::ProtectedSecret(group.id.clone());
+                let uri = write::uri(&s.owner, &kind, &a.name);
+                if json {
+                    print_json(&json!({
+                        "name": a.name, "uri": uri, "series": s.series, "genesis": s.genesis,
+                        "group": group.id.as_str(),
+                    }))?;
+                } else {
+                    println!("stored protected secret {} at {uri}", a.name);
+                    println!("keys: {}", desk.ring.names(&group.keys));
+                }
+                return Ok(());
+            }
             let missing = put(&s, &root, &a.name, value).await?;
-            let uri = write::uri(&s.owner, Kind::Secret, &a.name);
+            let uri = write::uri(&s.owner, &Kind::Secret, &a.name);
             if json {
                 print_json(&json!({
                     "name": a.name, "uri": uri, "series": s.series, "genesis": s.genesis,
@@ -158,28 +257,36 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
             let (names, missing) = ls(&s, &root).await?;
+            let full = full_names(&s).await?;
             if json {
                 print_json(&json!({
                     "series": s.series,
                     "genesis": s.genesis,
                     "secrets": names,
+                    "full_names": full,
                     "missing_since_identity_change": missing,
                 }))?;
-            } else if names.is_empty() {
+            } else if names.is_empty() && full.is_empty() {
                 println!("no secrets");
             } else {
-                for n in &names {
+                for n in names.iter().chain(&full) {
                     println!("{n}");
                 }
             }
             note_missing(&missing);
         }
         Command::Rm(a) => {
-            check_name(&a.name)?;
+            let full = match a.name.contains('/') {
+                true => Some(parse_full(&a.name)?),
+                false => check_name(&a.name).map(|()| None)?,
+            };
             let root = names_root()?;
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
-            rm(&s, &root, &a.name).await?;
+            match full {
+                Some((kind, name)) => rm_full(&s, kind, &name).await?,
+                None => rm(&s, &root, &a.name).await?,
+            }
             if json {
                 print_json(&json!({ "name": a.name, "deleted": true }))?;
             } else {
@@ -188,6 +295,81 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Stores a protected secret: one signature, then the value.
+async fn protect(
+    client: &Client,
+    s: &mut Session,
+    desk: &mut Desk,
+    name: &str,
+    value: Vec<u8>,
+    named: &[String],
+) -> anyhow::Result<Group> {
+    s.require_protection()?;
+    let groups = Groups::read(s, &desk.ring).await?;
+    let listed = s.writer.list(&s.ticket, &s.owner).await?;
+    let mut holding = Vec::new();
+    for r in listed.iter().filter(|r| r.tag == name) {
+        match r.kind.parse() {
+            Ok(Kind::ProtectedSecret(g)) => holding.push(g),
+            Ok(Kind::Secret) => eprintln!(
+                "note: an unprotected secret named {name} exists too. Delete it with `triton \
+                 secret rm {name}`, or name this one in full when you create a machine"
+            ),
+            _ => {}
+        }
+    }
+    let group = groups.choose(&desk.ring, named, &holding)?;
+    group.warn_single();
+    let hash = Sha384::digest(&value).into();
+    let statement = s.scoped(|scope| Statement::store(scope, &group.id, name, &hash))?;
+    eprintln!("store secret {name} for key group {}", group.id);
+    let by = desk.sign_for(&statement, &[&group.keys])?.remove(0);
+    s.renew(client).await?;
+    group.start(s).await?;
+    let (ticket, keys) = (&s.ticket, &group.keys);
+    s.writer
+        .put_protected(ticket, &s.owner, &group.id, name, value, keys, &by)
+        .await?;
+    Ok(group)
+}
+
+/// Splits `<type>/<name>` of a protected secret, an own secret of a machine or a plain secret.
+pub fn parse_full(text: &str) -> anyhow::Result<(Kind, String)> {
+    let parsed = text
+        .split_once('/')
+        .and_then(|(kind, name)| Some((kind.parse::<Kind>().ok()?, name)))
+        .filter(|(kind, name)| !kind.is_image_key() && write::valid_name(name));
+    let (kind, name) = parsed.with_context(|| {
+        format!("{text:?} is not a secret name in full. `triton secret ls` shows the names")
+    })?;
+    Ok((kind, name.to_owned()))
+}
+
+/// The full names of the protected secrets and of the secrets that machines stored.
+async fn full_names(s: &Session) -> anyhow::Result<BTreeSet<String>> {
+    let listed = s.writer.list(&s.ticket, &s.owner).await?;
+    let special = |kind: &str| matches!(kind.parse(), Ok(Kind::ProtectedSecret(_) | Kind::Own(_)));
+    Ok(listed
+        .iter()
+        .filter(|r| special(&r.kind))
+        .map(|r| format!("{}/{}", r.kind, r.tag))
+        .collect())
+}
+
+/// Deletes the secret that `kind` and `name` name in full.
+async fn rm_full(s: &Session, kind: Kind, name: &str) -> anyhow::Result<()> {
+    let full = format!("{kind}/{name}");
+    let listed = s.writer.list(&s.ticket, &s.owner).await?;
+    ensure!(
+        listed
+            .iter()
+            .any(|r| format!("{}/{}", r.kind, r.tag) == full),
+        "no secret named {full} in the KBS"
+    );
+    let deleted = s.writer.delete(&s.ticket, &s.owner, kind, name);
+    deleted.await.map_err(hint_unknown)
 }
 
 fn check_name(name: &str) -> anyhow::Result<()> {
@@ -308,7 +490,7 @@ async fn remote_names(s: &Session) -> anyhow::Result<BTreeSet<String>> {
     let listed = s.writer.list(&s.ticket, &s.owner).await?;
     Ok(listed
         .into_iter()
-        .filter(|r| r.kind == Kind::Secret.as_str())
+        .filter(|r| r.kind == Kind::Secret.to_string())
         .map(|r| r.tag)
         .collect())
 }
@@ -341,6 +523,13 @@ pub async fn rm(s: &Session, root: &Path, name: &str) -> anyhow::Result<()> {
     let _lock = lock(root).await?;
     if !remote_names(s).await?.contains(name) {
         noted(Names::forget(root, s, name));
+        let full = full_names(s).await?;
+        let end = format!("/{name}");
+        if let Some(full) = full.iter().find(|f| f.ends_with(&end)) {
+            bail!(
+                "no unprotected secret named {name} in the KBS. Delete this one by its name in full: {full}"
+            );
+        }
         bail!("no secret named {name} in the KBS");
     }
     let deleted = s.writer.delete(&s.ticket, &s.owner, Kind::Secret, name);
@@ -535,6 +724,7 @@ mod tests {
             genesis: genesis.into(),
             ticket,
             writer,
+            too_old: None,
         };
         (s, store)
     }
@@ -947,5 +1137,36 @@ mod tests {
         assert!(Cli::try_parse_from(["t", "list", "--json"]).is_ok());
         assert!(Cli::try_parse_from(["t", "delete", "db"]).is_ok());
         assert!(Cli::try_parse_from(["t", "put"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_protected_secret_needs_a_signature_and_a_refused_touch_sends_nothing() {
+        use crate::kbs::protect::book::GENESIS;
+        use crate::key::device::software::Software;
+        let (mut s, store) = session(&hex::encode(GENESIS)).await;
+        let (api, _) = mock::serve("registry.ontriton.io").await;
+        let mut desk = Desk::software(&[1, 2]);
+        desk.device = Box::new(Software {
+            refuse: true,
+            ..Software::default()
+        });
+        let value = || b"v".to_vec();
+        let refused = protect(&api, &mut s, &mut desk, "db", value(), &[]).await;
+        assert!(refused.is_err());
+        assert!(
+            s.writer
+                .groups(&s.ticket, &s.owner)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.lock().unwrap().is_empty());
+        desk.device = Box::new(Software::default());
+        let group = protect(&api, &mut s, &mut desk, "db", value(), &[])
+            .await
+            .unwrap();
+        let names: Vec<_> = store.lock().unwrap().keys().cloned().collect();
+        let kind = format!("_secret.{}", group.id);
+        assert_eq!(names, [(s.owner.clone(), kind, "db".to_owned())]);
     }
 }

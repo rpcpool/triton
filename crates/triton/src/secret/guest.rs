@@ -5,7 +5,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use super::{Kind, PutArgs, Writer, check_name, machine, verify, write};
+use super::{PutArgs, Writer, check_name, machine, verify, write};
 
 pub(super) async fn put(args: PutArgs, value: Vec<u8>, json: bool) -> anyhow::Result<()> {
     let owner = args
@@ -16,13 +16,12 @@ pub(super) async fn put(args: PutArgs, value: Vec<u8>, json: bool) -> anyhow::Re
         "expected a lowercase account UUID"
     );
     let checked = verify::establish(&args.trust).await?;
+    super::require(super::too_old(&checked).as_deref())?;
     let writer = Writer::connect(&checked)?;
-    let proof = proof(8006, &owner, &args.name, &value).await?;
-    writer
-        .put_attested(&owner, &args.name, value, &proof)
+    send(&writer, 8006, &owner, &args.name, &value)
         .await
         .map_err(super::hint_unknown)?;
-    let uri = write::uri(&owner, Kind::Secret, &args.name);
+    let uri = format!("kbs:///{owner}/{}/{}", write::OWN_TYPE, args.name);
     if json {
         super::print_json(&serde_json::json!({
             "name":args.name,"uri":uri,"series":checked.series,"genesis":checked.genesis
@@ -31,6 +30,31 @@ pub(super) async fn put(args: PutArgs, value: Vec<u8>, json: bool) -> anyhow::Re
         println!("stored secret {} at {uri}", args.name);
     }
     Ok(())
+}
+
+/// Sends the value with a fresh grant, and once more after an answer that leaves it open.
+async fn send(
+    writer: &Writer,
+    port: u16,
+    owner: &str,
+    name: &str,
+    value: &[u8],
+) -> anyhow::Result<()> {
+    let mut tries = 3;
+    loop {
+        let proof = proof(port, owner, name, value).await?;
+        let sent = writer
+            .put_attested(owner, name, value.to_vec(), &proof)
+            .await;
+        tries -= 1;
+        let open = sent.as_ref().is_err_and(|e| {
+            e.is::<write::Unconfirmed>() || e.is::<write::UnknownOutcome>() || e.is::<write::Busy>()
+        });
+        if tries == 0 || !open {
+            return sent;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 async fn proof(
@@ -57,8 +81,8 @@ async fn proof(
         .context("contact the guest Confidential Data Hub")?;
     ensure!(
         response.status() == reqwest::StatusCode::OK,
-        "the Confidential Data Hub refused guest authorization (HTTP {}). A machine can write only \
-         the secrets that its create named with --secret, by name or by prefix",
+        "the Confidential Data Hub refused guest authorization (HTTP {}). A machine can write its own \
+         secrets only, and only until a newer version of it takes them over",
         response.status()
     );
     ensure!(
@@ -107,7 +131,7 @@ mod tests {
             .route(&format!("{path}/redirect"), get(async || axum::response::Redirect::temporary("db")))
             .route(&format!("{path}/large"), get(async move || (bytes(), "a".repeat(65))))
             .route(&format!("{path}/invalid"), get(async move || (bytes(), "A".repeat(64))))
-            .route(&format!("/triton/v1/resource/{OWNER}/secret/db"), put(async |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+            .route(&format!("/triton/v1/resource/{OWNER}/_machine.self/db"), put(async |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
                 if headers["authorization"] == "Triton-Guest abababababababab.9d2d77f53036f5e5d98803336e72ed2e145e54f650a5955b1b13f321172e7b25" && body.as_ref()==[0u8,255,10] {
                     StatusCode::NO_CONTENT
                 } else {

@@ -59,7 +59,7 @@ pub struct Args {
     plain_http: bool,
     /// Push the layers unencrypted. A development switch for a local registry: the machine
     /// registry accepts encrypted images only.
-    #[arg(long, verbatim_doc_comment)]
+    #[arg(long, conflicts_with = "protect", verbatim_doc_comment)]
     no_encrypt: bool,
     #[command(flatten)]
     key: KeyArgs,
