@@ -5,9 +5,11 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, bail};
 use toml::{Table, Value};
+use triton_attest::kata;
 
 use super::api::Client;
 use super::apicred::{ApiCredential, same_host};
+use super::genpolicy::KATA_VERSION;
 use super::push::DEFAULT_REGISTRY;
 use crate::kbs::verify::{self, TrustArgs};
 use crate::kbs::write::{Kind, valid_name};
@@ -172,7 +174,10 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
     if !super::api::valid_id(id) {
         bail!("machine ID {id:?} must be 16 lowercase hex characters");
     }
-    let mut data = table([(MACHINE_KEY, id.into())]);
+    let mut data = table([
+        (MACHINE_KEY, id.into()),
+        (kata::MIN_KEY, KATA_VERSION.into()),
+    ]);
     if let Some(o) = owner {
         if !super::api::valid_account(o) {
             bail!("owner {o:?} is not a valid account ID");
@@ -306,13 +311,16 @@ mod tests {
     }
 
     #[test]
-    fn no_kbs_and_no_owner_names_only_the_machine() {
+    fn no_kbs_and_no_owner_names_only_the_machine_and_its_kata() {
         let d = data(&initdata_toml(ID, None, None).unwrap());
-        assert_eq!(d.len(), 1);
+        assert_eq!(d.len(), 2);
+        // The version must have MEASUREMENTs, or the KBS refuses every new machine.
+        let min = kata::version(d[kata::MIN_KEY].as_str().unwrap()).unwrap();
+        assert!(kata::measurements().unwrap().iter().any(|(v, _)| *v == min));
         assert_eq!(d[MACHINE_KEY].as_str(), Some(ID));
         let d =
             data(&initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), None).unwrap());
-        assert_eq!(d.len(), 2);
+        assert_eq!(d.len(), 3);
         assert!(initdata_toml("../x", None, None).is_err());
     }
 

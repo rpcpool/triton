@@ -11,8 +11,6 @@ pub mod clock;
 pub mod config;
 #[cfg(unix)]
 pub mod confine;
-#[cfg(all(target_os = "linux", feature = "snp-diag"))]
-pub mod diag;
 pub mod disk;
 pub mod endorse;
 #[cfg(target_os = "linux")]
@@ -38,9 +36,6 @@ pub mod supervise;
 pub mod test_boot;
 pub mod token;
 pub mod trustee;
-
-#[cfg(all(feature = "insecure-test-boot", feature = "snp-diag"))]
-compile_error!("insecure-test-boot and snp-diag are separate builds");
 
 #[cfg(test)]
 mod doubles;

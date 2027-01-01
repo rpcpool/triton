@@ -2,9 +2,9 @@
 //! shape its AS issues: SNP claims in `ear_attester_claims`, parsed init-data in `ear_verifier_claims`.
 
 use serde_json::{Value, json};
-use triton_attest::{Product, tcb};
+use triton_attest::{Product, kata, tcb};
 
-use crate::trustee::{GUEST_CHIPS, GUEST_MEASUREMENTS, RESOURCE_POLICY};
+use crate::trustee::{GUEST_CHIPS, RESOURCE_POLICY};
 
 const OWNER: &str = "0b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
 
@@ -16,8 +16,7 @@ fn chip(generation: &str) -> String {
 }
 
 fn measurement() -> String {
-    let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
-    m["4"].as_str().unwrap().to_owned()
+    kata::measurements().unwrap()[0].1[&4].clone()
 }
 
 /// Claims for a guest on `generation` at exactly its floor, as Trustee v0.23.0's AS issues them.
@@ -61,7 +60,7 @@ fn claims(generation: &str, product: Product) -> Value {
                     }
                 },
                 "ear_verifier_claims": {
-                    "init_data": {"triton.owner": OWNER, "triton.resources": RESOURCES, "policy.rego": "package agent_policy"},
+                    "init_data": {"triton.min-kata": "4.5.0", "triton.owner": OWNER, "triton.resources": RESOURCES, "policy.rego": "package agent_policy"},
                     "runtime_data": {"tee-pubkey": {"kty": "EC", "crv": "P-256", "alg": "ECDH-ES", "x": "x", "y": "y"}}
                 }
             }
@@ -127,10 +126,9 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
         let c = listing(json!(format!("{kind}/{tag}")));
         assert!(allow(&c, &[OWNER, kind, tag]), "{kind}/{tag}");
     }
-    let m: Value = serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
-    for launch in m.as_object().unwrap().values() {
+    for launch in kata::measurements().unwrap()[0].1.values() {
         let mut c = genoa();
-        snp(&mut c)["measurement"] = launch.clone();
+        snp(&mut c)["measurement"] = json!(launch);
         assert!(allow(&c, &[OWNER, "registry", "auth"]));
     }
 }
@@ -253,6 +251,7 @@ fn the_policy_accepts_the_claims_of_a_real_token() {
         .unwrap();
     let mut c: Value = serde_json::from_slice(&raw).unwrap();
     let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+    init["triton.min-kata"] = json!("4.5.0");
     init["triton.owner"] = json!(OWNER);
     init["triton.resources"] = json!(RESOURCES);
     let good = genoa();
@@ -357,6 +356,49 @@ fn the_owner_reads_its_operator_registry_credential() {
     assert!(!allow(&c, &["triton-op", OWNER, "registry-auth"]));
 }
 
+/// The measured Kata is 4.5.0. As text, "4.10.0" sorts before it.
+#[test]
+fn a_guest_below_the_kata_floor_of_its_init_data_gets_nothing() {
+    let with = |min: Value| {
+        let mut c = genoa();
+        let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+        match min.is_null() {
+            true => drop(init.as_object_mut().unwrap().remove("triton.min-kata")),
+            false => init["triton.min-kata"] = min,
+        }
+        c
+    };
+    let paths = [
+        [OWNER, "secret", "db"],
+        [OWNER, "image-key", "default"],
+        ["triton-op", OWNER, "registry-auth"],
+    ];
+    for min in ["4.5.0", "4.4.10", "3.30.0", "0.0.0"] {
+        let c = with(json!(min));
+        assert!(paths.iter().all(|path| allow(&c, path)), "{min}");
+    }
+    for min in [
+        json!("4.5.1"),
+        json!("4.6.0"),
+        json!("4.10.0"),
+        json!("10.0.0"),
+        json!(null),
+        json!(""),
+        json!("4"),
+        json!("4.5"),
+        json!("4.5.0.0"),
+        json!("4.05.0"),
+        json!("4.5.0-rc0"),
+        json!("4.5.0\n"),
+        json!("-1.0.0"),
+        json!(4),
+        json!([4, 5, 0]),
+    ] {
+        let c = with(min.clone());
+        assert!(paths.iter().all(|path| !allow(&c, path)), "{min}");
+    }
+}
+
 #[test]
 fn another_owner_is_denied() {
     let c = genoa();
@@ -387,7 +429,7 @@ fn missing_or_bad_init_data_is_denied() {
     assert!(!allow(&c, &path));
     let mut c = genoa();
     c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"] =
-        json!({"triton.resources": RESOURCES, "policy.rego": "x"});
+        json!({"triton.min-kata": "4.5.0", "triton.resources": RESOURCES, "policy.rego": "x"});
     assert!(!allow(&c, &path));
     for bad in [
         json!(OWNER.to_uppercase()),
