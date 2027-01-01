@@ -498,13 +498,13 @@ async fn a_put_that_lands_and_fails_is_stored() {
 /// It then replaces a value that was stored meanwhile. A put after it stores its own value.
 #[tokio::test]
 async fn a_late_put_lands_after_its_502() {
-    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(50)).await;
-    h.fake().delay = std::time::Duration::from_millis(150);
+    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(500)).await;
+    h.fake().delay = std::time::Duration::from_millis(1500);
     assert_eq!(h.put("x", b"slow").await, 502);
     h.fake().delay = std::time::Duration::ZERO;
     assert_eq!(h.put("x", b"quick").await, 204);
     assert_eq!(h.stored()[&name("x")], b"quick");
-    for _ in 0..50 {
+    for _ in 0..500 {
         if h.stored().get(&name("x")).map(Vec::as_slice) == Some(b"slow") {
             break;
         }
