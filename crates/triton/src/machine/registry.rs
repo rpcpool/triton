@@ -4,19 +4,19 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::process::Stdio;
 
 use anyhow::{Context as _, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use docker_credential::{CredentialRetrievalError, DockerCredential};
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt as _;
 use triton_machine_image::Digest;
 
 use super::apicred::{ApiCredential, same_host};
 use super::push::DEFAULT_REGISTRY;
+use crate::kbs::http::read_bounded_as;
 
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
 application/vnd.docker.distribution.manifest.list.v2+json, \
@@ -341,7 +341,7 @@ impl Resolver {
             .and_then(|v| v.to_str().ok())
             .and_then(|value| value.split(';').next())
             .map(|value| value.trim().to_owned());
-        let bytes = read_capped(resp, MAX_MANIFEST, "manifest").await?;
+        let bytes = read_bounded_as(resp, MAX_MANIFEST, "manifest").await?;
         let digest = Digest::of(&bytes);
         if let Some(h) = header
             && h.parse::<Digest>().ok() != Some(digest)
@@ -382,7 +382,7 @@ impl Resolver {
         if !status.is_success() {
             bail!("registry answered {status} for the blob at {url}");
         }
-        let bytes = read_capped(resp, max, "blob").await?;
+        let bytes = read_bounded_as(resp, max, "blob").await?;
         ensure!(
             Digest::of(&bytes) == *digest,
             "blob digest does not match {digest} at {url}"
@@ -598,32 +598,9 @@ pub(super) async fn read_token(
         token: Option<String>,
         access_token: Option<String>,
     }
-    let body = read_capped(resp, MAX_TOKEN_ANSWER, "the registry token answer").await?;
+    let body = read_bounded_as(resp, MAX_TOKEN_ANSWER, "the registry token answer").await?;
     let t: T = serde_json::from_slice(&body).context("decode registry token")?;
     t.token.or(t.access_token).context("registry sent no token")
-}
-
-/// Reads the body of `resp`, named `what`, and refuses more than `max` bytes. It checks
-/// Content-Length first, then counts.
-pub(crate) async fn read_capped(
-    mut resp: reqwest::Response,
-    max: usize,
-    what: &str,
-) -> anyhow::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    let mut len = resp.content_length().unwrap_or(0);
-    while len <= max as u64
-        && let Some(chunk) = resp.chunk().await.with_context(|| format!("read {what}"))?
-    {
-        len = (body.len() + chunk.len()) as u64;
-        if len <= max as u64 {
-            body.extend_from_slice(&chunk);
-        }
-    }
-    if len > max as u64 {
-        bail!("{what} is larger than {max} bytes");
-    }
-    Ok(body)
 }
 
 /// Splits `Bearer realm="...",service="..."` into the scheme and its parameters.
@@ -652,18 +629,19 @@ pub(super) fn parse_challenge(h: &str) -> (String, BTreeMap<String, String>) {
 }
 
 #[derive(Default, Deserialize)]
-struct DockerConfig {
+struct DockerConfigIndex {
     #[serde(default)]
-    auths: BTreeMap<String, DockerAuth>,
+    auths: BTreeMap<String, serde::de::IgnoredAny>,
     #[serde(default, rename = "credHelpers")]
     cred_helpers: BTreeMap<String, String>,
     #[serde(default, rename = "credsStore")]
     creds_store: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-struct DockerAuth {
-    auth: Option<String>,
+fn valid_helper_name(helper: &str) -> bool {
+    helper
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 pub(crate) fn docker_config_path() -> Option<PathBuf> {
@@ -702,88 +680,63 @@ async fn docker_creds(host: &str) -> anyhow::Result<Option<Creds>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    let cfg: DockerConfig = serde_json::from_str(&text)
-        .map_err(|_| anyhow::anyhow!("{} is not valid JSON", path.display()))?;
-    creds_from_config(&cfg, host).await
+    let host = host.to_owned();
+    let display = path.display().to_string();
+    tokio::task::spawn_blocking(move || {
+        creds_from_json(&text, &host)
+            .with_context(|| format!("read Docker credentials from {display}"))
+    })
+    .await?
 }
 
 /// The credential for `host`, by its exact spelling. The default registry in another spelling
 /// with no entry of its own falls back to the entry `triton registry login` writes.
-async fn creds_from_config(cfg: &DockerConfig, host: &str) -> anyhow::Result<Option<Creds>> {
+fn creds_from_json(text: &str, host: &str) -> anyhow::Result<Option<Creds>> {
+    let cfg: DockerConfigIndex = serde_json::from_str(text)
+        .map_err(|_| anyhow::anyhow!("Docker config is not valid JSON"))?;
     let listed = config_keys(host)
         .iter()
         .any(|k| cfg.cred_helpers.contains_key(k) || cfg.auths.contains_key(k));
-    match listed || !same_host(host, DEFAULT_REGISTRY) {
-        true => creds_exact(cfg, host).await,
-        false => creds_exact(cfg, DEFAULT_REGISTRY).await,
-    }
+    let target = match listed || !same_host(host, DEFAULT_REGISTRY) {
+        true => host,
+        false => DEFAULT_REGISTRY,
+    };
+    creds_exact(&cfg, text, target)
 }
 
-async fn creds_exact(cfg: &DockerConfig, host: &str) -> anyhow::Result<Option<Creds>> {
+fn creds_exact(cfg: &DockerConfigIndex, text: &str, host: &str) -> anyhow::Result<Option<Creds>> {
     let keys = config_keys(host);
-    if let Some(helper) = keys.iter().find_map(|k| cfg.cred_helpers.get(k)) {
-        return helper_creds(helper, &keys[0]).await;
-    }
-    for k in &keys {
-        if let Some(a) = cfg.auths.get(k).and_then(|a| a.auth.as_deref()) {
-            let raw = STANDARD
-                .decode(a)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .with_context(|| format!("docker config auth for {k} is not base64"))?;
-            let (u, p) = raw
-                .split_once(':')
-                .with_context(|| format!("docker config auth for {k} is not user:password"))?;
-            return Ok(Some(Creds {
-                username: u.to_owned(),
-                secret: p.to_owned(),
-            }));
+    let helper_key = keys.iter().find(|k| cfg.cred_helpers.contains_key(*k));
+    if let Some(k) = helper_key {
+        let helper = &cfg.cred_helpers[k];
+        if !helper.is_empty() && !valid_helper_name(helper) {
+            bail!("docker credential helper name {helper:?} is not valid");
         }
     }
-    match &cfg.creds_store {
-        Some(store) if keys.iter().any(|k| cfg.auths.contains_key(k)) => {
-            helper_creds(store, &keys[0]).await
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Runs `docker-credential-<helper> get`. A helper with no entry for the host means anonymous.
-async fn helper_creds(helper: &str, server: &str) -> anyhow::Result<Option<Creds>> {
-    if !helper
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    if let Some(store) = cfg.creds_store.as_deref()
+        && !store.is_empty()
+        && !valid_helper_name(store)
     {
-        bail!("docker credential helper name {helper:?} is not valid");
+        bail!("docker credential helper name {store:?} is not valid");
     }
-    let bin = format!("docker-credential-{helper}");
-    let mut child = tokio::process::Command::new(&bin)
-        .arg("get")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("run {bin}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(server.as_bytes()).await?;
-    }
-    let out = child.wait_with_output().await?;
-    if !out.status.success() {
+    let Some(server) = helper_key.or_else(|| keys.iter().find(|k| cfg.auths.contains_key(*k)))
+    else {
         return Ok(None);
+    };
+    match docker_credential::get_credential_from_reader(text.as_bytes(), server) {
+        Ok(DockerCredential::UsernamePassword(username, secret)) => {
+            Ok(Some(Creds { username, secret }))
+        }
+        Ok(DockerCredential::IdentityToken(secret)) => Ok(Some(Creds {
+            username: "<token>".into(),
+            secret,
+        })),
+        Err(
+            CredentialRetrievalError::NoCredentialConfigured
+            | CredentialRetrievalError::HelperFailure { .. },
+        ) => Ok(None),
+        Err(e) => Err(anyhow::Error::new(e)),
     }
-    #[derive(Deserialize)]
-    struct H {
-        #[serde(rename = "Username")]
-        username: String,
-        #[serde(rename = "Secret")]
-        secret: String,
-    }
-    let h: H = serde_json::from_slice(&out.stdout)
-        .map_err(|_| anyhow::anyhow!("{bin} returned malformed output"))?;
-    Ok(Some(Creds {
-        username: h.username,
-        secret: h.secret,
-    }))
 }
 
 #[cfg(test)]
@@ -824,8 +777,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_docker_credential_follows_the_challenge() {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
         let app = axum::Router::new().route(
             "/token",
             get(|h: HeaderMap| async move {
@@ -833,7 +784,7 @@ mod tests {
                 axum::Json(serde_json::json!({"token": auth.unwrap_or("none")}))
             }),
         );
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let addr = crate::test_support::serve_host(app).await;
         let r = Reference::parse("registry.ontriton.io/acct/app:1").unwrap();
         // The realm is on another host than the registry, as public registries have it.
         let challenge = format!(r#"Bearer realm="http://{addr}/token",service="reg""#);
@@ -894,34 +845,6 @@ mod tests {
     /// An image in the registry at `host`, pinned by digest: `resolve` asks the registry nothing.
     fn pinned(host: &str) -> String {
         format!("{host}/acct/app@sha256:{}", "a".repeat(64))
-    }
-
-    #[tokio::test]
-    async fn genpolicy_gets_the_api_credential_only_when_docker_has_none() {
-        let (host, _) = challenger(None).await;
-        let (api, image) = (api(&host), pinned(&host));
-        let got = resolver(None).for_genpolicy(&image, Some(&api), &[]).await;
-        assert!(got.unwrap().is_some());
-        // The pull credential wins over Docker's for the Triton registry.
-        let got = resolver(up()).for_genpolicy(&image, Some(&api), &[]).await;
-        assert!(got.unwrap().is_some());
-        // Without a credential for the image, Docker is never asked: a broken config is no error.
-        let broken = Resolver::with_creds(Box::new(|_| {
-            Box::pin(async { Err(anyhow::anyhow!("the Docker config does not parse")) })
-        }))
-        .unwrap();
-        assert!(
-            broken
-                .for_genpolicy(&image, None, &[])
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let other = pinned("ghcr.io");
-        let got = broken.for_genpolicy(&other, Some(&api), &[]).await;
-        assert!(got.unwrap().is_none());
-        // With the API credential, Docker is not asked for the image either.
-        assert!(broken.for_genpolicy(&image, Some(&api), &[]).await.is_ok());
     }
 
     /// The `auths` of the private config that genpolicy gets.
@@ -1254,27 +1177,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fails_without_credentials() {
+    async fn fails_without_credentials_with_the_right_login_command() {
         let host = registry(None).await;
-        let err = resolver(None)
-            .resolve(&format!("{host}/acct/app"), None)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("docker login"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn the_triton_registry_without_credentials_needs_triton_registry_login() {
-        let host = registry(None).await;
-        let mut resolver = resolver(None);
-        resolver.set_triton(&format!("http://{host}"));
-        let err = resolver
-            .resolve(&format!("{host}/acct/app"), None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("run triton registry login"), "{err}");
-        assert!(!err.contains("docker login"), "{err}");
+        for (is_triton, want, absent) in [
+            (false, "docker login", "triton registry login"),
+            (true, "run triton registry login", "docker login"),
+        ] {
+            let mut r = resolver(None);
+            if is_triton {
+                r.set_triton(&format!("http://{host}"));
+            }
+            let err = r
+                .resolve(&format!("{host}/acct/app"), None)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want) && !err.contains(absent), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -1286,53 +1205,40 @@ mod tests {
         assert_eq!(pinned, format!("127.0.0.1:1/acct/app@{D}"));
     }
 
-    #[tokio::test]
-    async fn reads_docker_config_auths() {
-        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({
-            "auths": {"ghcr.io": {"auth": STANDARD.encode("u:p")}}
-        }))
-        .unwrap();
-        assert_eq!(creds_from_config(&cfg, "ghcr.io").await.unwrap(), up());
-        assert_eq!(creds_from_config(&cfg, "quay.io").await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn the_lookup_falls_back_to_the_canonical_host() {
-        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({"auths": {
+    #[test]
+    fn the_lookup_falls_back_to_the_canonical_host() {
+        let cfg = serde_json::json!({"auths": {
             "registry.ontriton.io": {"auth": STANDARD.encode("u:p")},
             "Other.Example": {"auth": STANDARD.encode("x:y")},
-        }}))
-        .unwrap();
+        }})
+        .to_string();
         for host in [
+            "registry.ontriton.io",
             "Registry.OnTriton.io",
             "registry.ontriton.io:443",
             "REGISTRY.ONTRITON.IO:443",
         ] {
-            assert_eq!(creds_from_config(&cfg, host).await.unwrap(), up(), "{host}");
+            assert_eq!(creds_from_json(&cfg, host).unwrap(), up(), "{host}");
         }
         assert_eq!(
-            creds_from_config(&cfg, "registry.ontriton.io:444")
-                .await
-                .unwrap(),
+            creds_from_json(&cfg, "registry.ontriton.io:444").unwrap(),
             None
         );
+        assert_eq!(creds_from_json(&cfg, "quay.io").unwrap(), None);
         // An entry for the exact spelling wins over the canonical one.
         let x = Some(Creds {
             username: "x".into(),
             secret: "y".into(),
         });
-        assert_eq!(creds_from_config(&cfg, "Other.Example").await.unwrap(), x);
-        assert_eq!(
-            creds_from_config(&cfg, "other.example").await.unwrap(),
-            None
-        );
+        assert_eq!(creds_from_json(&cfg, "Other.Example").unwrap(), x);
+        assert_eq!(creds_from_json(&cfg, "other.example").unwrap(), None);
         // Only the default registry falls back: another host keeps its exact spelling.
-        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({"auths": {
+        let cfg = serde_json::json!({"auths": {
             "other.example": {"auth": STANDARD.encode("x:y")},
-        }}))
-        .unwrap();
+        }})
+        .to_string();
         for host in ["other.example:443", "Other.Example", "OTHER.EXAMPLE:443"] {
-            assert_eq!(creds_from_config(&cfg, host).await.unwrap(), None, "{host}");
+            assert_eq!(creds_from_json(&cfg, host).unwrap(), None, "{host}");
         }
     }
 
@@ -1384,22 +1290,22 @@ mod tests {
         assert!(res.access(&r, &base, bearer, None, None).await.is_err());
     }
 
-    #[tokio::test]
-    async fn a_loopback_host_keeps_its_exact_spelling() {
+    #[test]
+    fn a_loopback_host_keeps_its_exact_spelling() {
         // `localhost` is plain HTTP on port 80; `localhost:443` is another origin.
-        let cfg: DockerConfig = serde_json::from_value(serde_json::json!({"auths": {
+        let cfg = serde_json::json!({"auths": {
             "localhost": {"auth": STANDARD.encode("u:p")},
             "127.0.0.1": {"auth": STANDARD.encode("u:p")},
-        }}))
-        .unwrap();
+        }})
+        .to_string();
         for host in [
             "localhost:443",
             "LOCALHOST:443",
             "Localhost",
             "127.0.0.1:443",
         ] {
-            assert_eq!(creds_from_config(&cfg, host).await.unwrap(), None, "{host}");
+            assert_eq!(creds_from_json(&cfg, host).unwrap(), None, "{host}");
         }
-        assert_eq!(creds_from_config(&cfg, "localhost").await.unwrap(), up());
+        assert_eq!(creds_from_json(&cfg, "localhost").unwrap(), up());
     }
 }

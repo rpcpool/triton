@@ -9,8 +9,9 @@ use serde::Deserialize;
 
 use super::super::api::{Client, RegistryScope};
 use super::super::push::DEFAULT_REGISTRY;
-use super::super::registry::{MAX_MANIFEST, read_capped};
+use super::super::registry::MAX_MANIFEST;
 use super::{Image, graph, validate_alias};
+use crate::kbs::http::read_bounded_as;
 
 const MAX_PAGE: usize = 8 * 1024 * 1024;
 const MAX_PAGES: usize = 10_000;
@@ -153,7 +154,7 @@ impl Registry {
                 response.status()
             );
             let page: Page =
-                serde_json::from_slice(&read_capped(response, MAX_PAGE, "image list").await?)?;
+                serde_json::from_slice(&read_bounded_as(response, MAX_PAGE, "image list").await?)?;
             for image in page.manifests {
                 graph::validate_image(&self.owner, &image)?;
                 humantime::parse_rfc3339(&image.uploaded_at).context("read image upload time")?;
@@ -205,7 +206,7 @@ impl Registry {
             image.path(),
             response.status()
         );
-        read_capped(response, MAX_MANIFEST, "manifest").await
+        read_bounded_as(response, MAX_MANIFEST, "manifest").await
     }
 
     pub(super) async fn delete(
@@ -276,7 +277,7 @@ impl Registry {
             response.status()
         );
         let result: Gc =
-            serde_json::from_slice(&read_capped(response, 4096, "cleanup result").await?)?;
+            serde_json::from_slice(&read_bounded_as(response, 4096, "cleanup result").await?)?;
         ensure!(
             result.success,
             "the registry could not finish cleaning up {repository}"
@@ -402,9 +403,7 @@ mod tests {
                     Json(response)
                 }
             }));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let base = crate::test_support::serve(app).await;
             let client = Client::new(&base, Token::new("test").unwrap()).unwrap();
             let registry = Registry::open(&client, OWNER, scope).await.unwrap();
             let method = match scope {

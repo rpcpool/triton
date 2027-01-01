@@ -12,12 +12,13 @@ use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::kbs::http::read_bounded_as;
 use crate::machine::api::{
     Client, MAX_PULL_TTL_SECONDS as MAX_PULL_TTL, MAX_PUSH_TTL_SECONDS as MAX_PUSH_TTL,
     RegistryScope, RegistryToken,
 };
 use crate::machine::apicred::{ApiCredential, authority, same_host};
-use crate::machine::registry::{docker_config_path, read_capped};
+use crate::machine::registry::docker_config_path;
 use crate::machine::store::create_private_dir;
 use crate::machine::{self};
 
@@ -144,7 +145,7 @@ async fn fetch_usage(client: &Client, scheme: &str) -> anyhow::Result<Value> {
         503 => bail!("the usage store is unavailable; try again later (503)"),
         n => bail!("the registry answered HTTP {n} for the usage request"),
     }
-    let body = read_capped(resp, MAX_USAGE_ANSWER, "the usage answer")
+    let body = read_bounded_as(resp, MAX_USAGE_ANSWER, "the usage answer")
         .await
         .context("read the registry's usage answer")?;
     serde_json::from_slice(&body).context("read the registry's usage answer")
@@ -741,49 +742,77 @@ fn helper_host(server: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::machine::config::Token;
+    use crate::test_support::{TEST_OWNER as OWNER, serve as serve_app, serve_host};
     use axum::Json;
     use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
     use std::sync::{Arc, Mutex};
 
-    const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
-
     type Seen = Arc<Mutex<Vec<Value>>>;
 
     /// A mock API whose token endpoint answers `status`, and the token for `registry` on success.
-    async fn serve(status: StatusCode, registry: &'static str) -> (Client, Seen) {
+    async fn serve(status: StatusCode, registry: impl Into<String>) -> (Client, Seen) {
+        let registry = registry.into();
         let seen = Seen::default();
         let s = seen.clone();
         let app = axum::Router::new().route(
             "/v1/registry/token",
-            post(move |h: HeaderMap, Json(b): Json<Value>| async move {
-                assert_eq!(h.get("x-token").unwrap(), "tok-1");
-                s.lock().unwrap().push(b);
-                if !status.is_success() {
-                    return (
+            post(move |h: HeaderMap, Json(b): Json<Value>| {
+                let registry = registry.clone();
+                let s = s.clone();
+                async move {
+                    assert_eq!(h.get("x-token").unwrap(), "tok-1");
+                    s.lock().unwrap().push(b);
+                    if !status.is_success() {
+                        return (
+                            status,
+                            Json(json!({"error": format!("mock {}", status.as_u16())})),
+                        );
+                    }
+                    (
                         status,
-                        Json(json!({"error": format!("mock {}", status.as_u16())})),
-                    );
+                        Json(json!({
+                            "registry": registry, "username": OWNER, "token": "jwt-1",
+                            "expires_at": "2026-11-19T13:00:00Z",
+                            "repository_prefix": format!("{registry}/{OWNER}/"),
+                        })),
+                    )
                 }
-                (
-                    status,
-                    Json(json!({
-                        "registry": registry, "username": OWNER, "token": "jwt-1",
-                        "expires_at": "2026-11-19T13:00:00Z",
-                        "repository_prefix": format!("{registry}/{OWNER}/"),
-                    })),
-                )
             }),
         );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let c = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
+        let base = serve_app(app).await;
+        let c = Client::new(&base, Token::new("tok-1").unwrap()).unwrap();
         (c, seen)
     }
 
     async fn ok() -> (Client, Seen) {
         serve(StatusCode::OK, DEFAULT_REGISTRY).await
+    }
+
+    /// A mock registry that records every request's `(path, auth)` and answers `status`/`body`
+    /// (or redirects to `redirect` when set).
+    async fn serve_registry(
+        status: StatusCode,
+        body: Value,
+        redirect: Option<String>,
+    ) -> (String, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri, h: HeaderMap| {
+            let (s, body, redirect) = (s.clone(), body.clone(), redirect.clone());
+            async move {
+                let auth = h
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                s.lock().unwrap().push((uri.path().to_owned(), auth));
+                match redirect {
+                    Some(to) => (StatusCode::FOUND, [("location", to)], Json(json!({}))),
+                    None => (status, [("x", String::new())], Json(body)),
+                }
+            }
+        });
+        (serve_host(app).await, seen)
     }
 
     fn read(p: &Path) -> Value {
@@ -840,34 +869,6 @@ mod tests {
         }
     }
 
-    /// A mock API and registry in one server. The usage route answers `status` and `body`.
-    async fn serve_usage(status: StatusCode, body: Value) -> (Client, Arc<Mutex<Vec<String>>>) {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let s = seen.clone();
-        let host = addr.clone();
-        let app = axum::Router::new()
-            .route(
-                "/v1/registry/token",
-                post(move |Json(b): Json<Value>| async move {
-                    assert_eq!(b, json!({"scope": "pull", "ttl_seconds": 300}));
-                    Json(json!({"registry": host, "username": OWNER, "token": "jwt-1"}))
-                }),
-            )
-            .route(
-                "/usage/v1/account",
-                axum::routing::get(move |h: HeaderMap| async move {
-                    let auth = h.get("authorization").unwrap().to_str().unwrap().to_owned();
-                    s.lock().unwrap().push(auth);
-                    (status, Json(body))
-                }),
-            );
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let c = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
-        (c, seen)
-    }
-
     fn usage_body() -> Value {
         json!({
             "account_id": OWNER,
@@ -883,11 +884,19 @@ mod tests {
 
     #[tokio::test]
     async fn usage_sends_basic_auth_and_returns_the_server_json() {
-        let (c, seen) = serve_usage(StatusCode::OK, usage_body()).await;
+        let (host, seen) = serve_registry(StatusCode::OK, usage_body(), None).await;
+        let (c, tokens) = serve(StatusCode::OK, host).await;
         let v = fetch_usage(&c, "http").await.unwrap();
         assert_eq!(v, usage_body());
+        assert_eq!(
+            tokens.lock().unwrap()[0],
+            json!({"scope": "pull", "ttl_seconds": 300})
+        );
         let want = format!("Basic {}", STANDARD.encode(format!("{OWNER}:jwt-1")));
-        assert_eq!(seen.lock().unwrap()[0], want);
+        assert_eq!(
+            seen.lock().unwrap()[0],
+            ("/usage/v1/account".to_owned(), Some(want))
+        );
     }
 
     #[test]
@@ -926,11 +935,13 @@ mod tests {
             (503, "unavailable"),
             (500, "HTTP 500"),
         ] {
-            let (c, _) = serve_usage(
+            let (host, _) = serve_registry(
                 StatusCode::from_u16(code).unwrap(),
                 json!({"errors": [{"code": "X", "message": "m"}]}),
+                None,
             )
             .await;
+            let (c, _) = serve(StatusCode::OK, host).await;
             let err = fetch_usage(&c, "http").await.unwrap_err().to_string();
             assert!(err.contains(want) && !err.contains('\n'), "{code}: {err}");
             assert!(!err.contains("jwt-1") && !err.contains("tok-1"), "{err}");
@@ -1130,18 +1141,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn helper_get_answers_for_the_registry() {
-        for server in [
-            "registry.ontriton.io",
-            "https://registry.ontriton.io",
-            "https://registry.ontriton.io/\n",
+    async fn helper_get_answers_for_every_spelling_of_the_registry() {
+        for (api, server) in [
+            (DEFAULT_REGISTRY, "registry.ontriton.io"),
+            (DEFAULT_REGISTRY, "https://registry.ontriton.io"),
+            (DEFAULT_REGISTRY, "https://registry.ontriton.io/\n"),
+            ("Registry.OnTriton.io", "registry.ontriton.io"),
+            (DEFAULT_REGISTRY, "https://REGISTRY.ontriton.io/"),
+            (DEFAULT_REGISTRY, "registry.ontriton.io:443"),
         ] {
-            let (c, _) = ok().await;
+            let (c, _) = serve(StatusCode::OK, api).await;
             let out = helper("get", server, || Ok(c)).await.unwrap();
             let v: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(
                 v,
-                json!({"ServerURL": server.trim(), "Username": OWNER, "Secret": "jwt-1"})
+                json!({"ServerURL": server.trim(), "Username": OWNER, "Secret": "jwt-1"}),
+                "{api} {server}"
+            );
+        }
+        for (api, server) in [
+            ("Registry.OnTriton.io", "http://registry.ontriton.io"),
+            (DEFAULT_REGISTRY, "registry.ontriton.io:444"),
+        ] {
+            let (c, _) = serve(StatusCode::OK, api).await;
+            assert_eq!(
+                helper("get", server, || Ok(c)).await.unwrap_err(),
+                NOT_FOUND,
+                "{api} {server}"
             );
         }
     }
@@ -1231,49 +1257,16 @@ mod tests {
         );
     }
 
-    /// A mock API whose push and pull tokens name `registry`.
-    async fn api_naming(registry: String) -> (Client, Seen) {
-        let seen = Seen::default();
-        let s = seen.clone();
-        let app = axum::Router::new().route(
-            "/v1/registry/token",
-            post(move |Json(b): Json<Value>| async move {
-                s.lock().unwrap().push(b);
-                Json(json!({"registry": registry, "username": OWNER, "token": "jwt-1"}))
-            }),
-        );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let c = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
-        (c, seen)
-    }
-
-    /// A server that records each request. The usage route redirects to `to` when it is set.
-    async fn recorder(to: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let s = seen.clone();
-        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
-            let (s, to) = (s.clone(), to.clone());
-            async move {
-                s.lock().unwrap().push(uri.path().to_owned());
-                match to {
-                    Some(to) => (StatusCode::FOUND, [("location", to)], "{}"),
-                    None => (StatusCode::OK, [("x", String::new())], "{}"),
-                }
-            }
-        });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (addr, seen)
-    }
-
     #[tokio::test]
     async fn usage_follows_no_redirect_out_of_the_registry() {
-        let (other, elsewhere) = recorder(None).await;
-        let (reg, seen) = recorder(Some(format!("http://{other}/usage/v1/account"))).await;
-        let (c, _) = api_naming(reg).await;
+        let (other, elsewhere) = serve_registry(StatusCode::OK, json!({}), None).await;
+        let (reg, seen) = serve_registry(
+            StatusCode::OK,
+            json!({}),
+            Some(format!("http://{other}/usage/v1/account")),
+        )
+        .await;
+        let (c, _) = serve(StatusCode::OK, reg).await;
         let err = fetch_usage(&c, "http").await.unwrap_err();
         assert!(format!("{err:#}").contains("out of its origin"), "{err:#}");
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -1282,7 +1275,7 @@ mod tests {
 
     #[tokio::test]
     async fn usage_and_login_refuse_a_registry_that_is_not_a_host() {
-        let (other, elsewhere) = recorder(None).await;
+        let (other, elsewhere) = serve_registry(StatusCode::OK, json!({}), None).await;
         for bad in [
             format!("u@{other}"),
             format!("{other}/v2"),
@@ -1291,7 +1284,7 @@ mod tests {
             "a b".into(),
             String::new(),
         ] {
-            let (c, _) = api_naming(bad.clone()).await;
+            let (c, _) = serve(StatusCode::OK, bad.clone()).await;
             let err = fetch_usage(&c, "http").await.unwrap_err().to_string();
             assert!(err.contains("not a registry host"), "{bad}: {err}");
             let dir = tempfile::tempdir().unwrap();
@@ -1310,7 +1303,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_https_registry_gets_no_plain_request() {
-        let (other, elsewhere) = recorder(None).await;
+        let (other, elsewhere) = serve_registry(StatusCode::OK, json!({}), None).await;
         let token = |registry: &str| RegistryToken {
             registry: registry.into(),
             username: OWNER.into(),
@@ -1346,36 +1339,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config.json");
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        std::fs::write(&cfg, r#"{"auths":{}}"#).unwrap();
-        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (c, _) = ok().await;
-        login_static(&c, &cfg).await.unwrap();
-        assert_eq!(mode(&cfg), 0o600);
+        let auth = STANDARD.encode(format!("{OWNER}:jwt-1"));
+        let same = json!({"auths": {DEFAULT_REGISTRY: {"auth": auth}}}).to_string();
+        for (initial, expect_unchanged) in [(r#"{"auths":{}}"#.to_owned(), false), (same, true)] {
+            std::fs::write(&cfg, &initial).unwrap();
+            std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let (c, _) = ok().await;
+            login_static(&c, &cfg).await.unwrap();
+            assert_eq!(mode(&cfg), 0o600);
+            if expect_unchanged {
+                assert_eq!(std::fs::read_to_string(&cfg).unwrap(), initial);
+            }
+        }
         // An edit that stores no secret keeps the mode.
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(logout(&cfg, DEFAULT_REGISTRY).unwrap());
         assert_eq!(mode(&cfg), 0o644);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn static_login_with_the_same_token_still_makes_the_config_private() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("config.json");
-        let auth = STANDARD.encode(format!("{OWNER}:jwt-1"));
-        let text = json!({"auths": {DEFAULT_REGISTRY: {"auth": auth}}}).to_string();
-        std::fs::write(&cfg, &text).unwrap();
-        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let (c, _) = ok().await;
-        login_static(&c, &cfg).await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&cfg).unwrap(),
-            text,
-            "content unchanged"
-        );
-        let mode = std::fs::metadata(&cfg).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[tokio::test]
@@ -1447,26 +1426,6 @@ mod tests {
     }
 
     #[test]
-    fn logout_takes_the_registry() {
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
-        let host = |argv: &[&str]| -> Result<String, clap::Error> {
-            let cli = <Cli as clap::Parser>::try_parse_from(argv)?;
-            match cli.args.command {
-                Command::Logout(a) => Ok(a.registry),
-                _ => unreachable!(),
-            }
-        };
-        assert_eq!(host(&["t", "logout"]).unwrap(), DEFAULT_REGISTRY);
-        let other = host(&["t", "logout", "--registry", "registry.example"]);
-        assert_eq!(other.unwrap(), "registry.example");
-        assert!(host(&["t", "logout", "--registry", "a/b"]).is_err());
-    }
-
-    #[test]
     fn concurrent_edits_both_take_effect() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config.json");
@@ -1527,25 +1486,6 @@ mod tests {
         assert!(dir.path().join("new").join("config.json.lock").exists());
     }
 
-    #[tokio::test]
-    async fn helper_get_matches_the_host_in_any_case_and_with_port_443() {
-        for (api, server) in [
-            ("Registry.OnTriton.io", "registry.ontriton.io"),
-            ("registry.ontriton.io", "https://REGISTRY.ontriton.io/"),
-            ("registry.ontriton.io", "registry.ontriton.io:443"),
-        ] {
-            let (c, _) = serve(StatusCode::OK, api).await;
-            let out = helper("get", server, || Ok(c)).await.unwrap();
-            assert!(out.contains("jwt-1"), "{api} {server}");
-        }
-        let (c, _) = serve(StatusCode::OK, "Registry.OnTriton.io").await;
-        let err = helper("get", "http://registry.ontriton.io", || Ok(c)).await;
-        assert_eq!(err.unwrap_err(), NOT_FOUND);
-        let (c, _) = serve(StatusCode::OK, "registry.ontriton.io").await;
-        let err = helper("get", "registry.ontriton.io:444", || Ok(c)).await;
-        assert_eq!(err.unwrap_err(), NOT_FOUND);
-    }
-
     /// Entries for the registry under every spelling Docker may hold, and two that differ.
     fn aliased() -> Value {
         json!({
@@ -1569,63 +1509,57 @@ mod tests {
     ];
 
     #[tokio::test]
-    async fn helper_login_covers_every_spelling_the_config_had() {
+    async fn both_logins_cover_every_spelling_and_the_plain_host() {
         let (c, _) = ok().await;
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config.json");
-        std::fs::write(&cfg, aliased().to_string()).unwrap();
-        let out = login_helper(&c, &cfg, helper_on_path(dir.path()), Path::new("/x/t"))
-            .await
-            .unwrap();
-        assert_eq!(out["hosts"], json!(SPELLINGS));
-        let mut helpers = json!({"gcr.io": "gcloud"});
-        for h in SPELLINGS {
-            helpers[h] = HELPER.into();
+        let on_path = helper_on_path(dir.path());
+        for static_mode in [false, true] {
+            std::fs::write(&cfg, aliased().to_string()).unwrap();
+            let out = if static_mode {
+                login_static(&c, &cfg).await.unwrap()
+            } else {
+                login_helper(&c, &cfg, on_path.clone(), Path::new("/x/t"))
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(out["hosts"], json!(SPELLINGS));
+            let mut helpers = json!({"gcr.io": "gcloud"});
+            let mut auths = json!({"registry.ontriton.io:444": {"auth": "Zg=="}});
+            let auth = json!({"auth": STANDARD.encode(format!("{OWNER}:jwt-1"))});
+            for h in SPELLINGS {
+                if static_mode {
+                    auths[h] = auth.clone();
+                } else {
+                    helpers[h] = HELPER.into();
+                }
+            }
+            assert_eq!(read(&cfg), json!({"credHelpers": helpers, "auths": auths}));
         }
-        let auths = json!({"registry.ontriton.io:444": {"auth": "Zg=="}});
-        assert_eq!(read(&cfg), json!({"credHelpers": helpers, "auths": auths}));
-    }
-
-    #[tokio::test]
-    async fn static_login_covers_every_spelling_the_config_had() {
-        let (c, _) = ok().await;
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = dir.path().join("config.json");
-        std::fs::write(&cfg, aliased().to_string()).unwrap();
-        let out = login_static(&c, &cfg).await.unwrap();
-        assert_eq!(out["hosts"], json!(SPELLINGS));
-        let auth = json!({"auth": STANDARD.encode(format!("{OWNER}:jwt-1"))});
-        let mut auths = json!({"registry.ontriton.io:444": {"auth": "Zg=="}});
-        for h in SPELLINGS {
-            auths[h] = auth.clone();
-        }
-        // No helper mapping is left to shadow the stored token for any spelling.
-        let helpers = json!({"gcr.io": "gcloud"});
-        assert_eq!(read(&cfg), json!({"credHelpers": helpers, "auths": auths}));
-    }
-
-    #[tokio::test]
-    async fn both_logins_cover_the_plain_host_on_a_fresh_config() {
+        // On a fresh config, both logins cover both the API spelling and the plain host.
         for api in ["Registry.OnTriton.io", "registry.ontriton.io:443"] {
-            let dir = tempfile::tempdir().unwrap();
-            let cfg = dir.path().join("config.json");
-            let (c, _) = serve(StatusCode::OK, api).await;
-            let on_path = helper_on_path(dir.path());
-            let out = login_helper(&c, &cfg, on_path, Path::new("/x/t"))
-                .await
-                .unwrap();
             let mut want = vec![api, DEFAULT_REGISTRY];
             want.sort();
-            assert_eq!(out["hosts"], json!(want), "{api}");
-            assert_eq!(read(&cfg)["credHelpers"][DEFAULT_REGISTRY], HELPER, "{api}");
-            std::fs::remove_file(&cfg).unwrap();
-            let (c, _) = serve(StatusCode::OK, api).await;
-            let out = login_static(&c, &cfg).await.unwrap();
-            assert_eq!(out["hosts"], json!(want), "{api}");
-            assert!(
-                read(&cfg)["auths"][DEFAULT_REGISTRY]["auth"].is_string(),
-                "{api}"
-            );
+            for static_mode in [false, true] {
+                let _ = std::fs::remove_file(&cfg);
+                let (c, _) = serve(StatusCode::OK, api).await;
+                let out = if static_mode {
+                    login_static(&c, &cfg).await.unwrap()
+                } else {
+                    login_helper(&c, &cfg, on_path.clone(), Path::new("/x/t"))
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(out["hosts"], json!(want), "{api}");
+                if static_mode {
+                    assert!(
+                        read(&cfg)["auths"][DEFAULT_REGISTRY]["auth"].is_string(),
+                        "{api}"
+                    );
+                } else {
+                    assert_eq!(read(&cfg)["credHelpers"][DEFAULT_REGISTRY], HELPER, "{api}");
+                }
+            }
         }
     }
 

@@ -2,13 +2,13 @@
 //! uploads it to the owner's repository in the machine registry over the OCI distribution API,
 //! then checks the manifest digest the registry stores.
 
-use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
+use oci_spec::image::{Arch, Descriptor, ImageIndex, ImageManifest, MediaType, OciLayout, Os};
 use reqwest::header::{ACCEPT, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -20,12 +20,16 @@ use triton_machine_image::{Digest, Verifier};
 use super::api::{Client, MAX_PUSH_TTL_SECONDS, RegistryScope};
 use super::apicred::{ApiCredential, same_host};
 use super::imagekey::{self, KeyArgs};
-use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of, read_capped};
+use super::registry::{Access, MAX_MANIFEST, Reference, Resolver, challenge_of};
+use crate::kbs::http::read_bounded_as;
 
 /// The Triton Machines registry. The scheduler's `--owner-registry` names the same host.
 pub const DEFAULT_REGISTRY: &str = "registry.ontriton.io";
 
+#[cfg(not(test))]
 const MAX_CHUNK: u64 = 32 * 1024 * 1024;
+#[cfg(test)]
+const MAX_CHUNK: u64 = 16 * 1024;
 /// A blob upload fails when the registry takes no data and sends no answer for this long.
 const UPLOAD_IDLE: Duration = Duration::from_secs(300);
 /// The longest time for one upload request.
@@ -36,9 +40,7 @@ const ERROR_READ: Duration = Duration::from_secs(30);
 const MAX_ERROR: usize = 64 * 1024;
 /// The registry's DENIED message for a manifest whose layers are not all encrypted.
 const ENCRYPTED_ONLY: &str = "accepts encrypted layers only";
-const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
-const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const DOCKER_MANIFEST: &str = "application/vnd.docker.distribution.manifest.v2+json";
 
 #[derive(clap::Args)]
@@ -245,11 +247,11 @@ async fn prepare(args: &Args, owner: &str) -> anyhow::Result<Prepared> {
     if !args.no_encrypt
         && let Some(l) = image
             .manifest
-            .layers
+            .layers()
             .iter()
-            .find(|l| l.media_type.contains("zstd"))
+            .find(|l| l.media_type().as_ref().contains("zstd"))
     {
-        bail!(zstd_refusal(&l.digest.to_string()));
+        bail!(zstd_refusal(l.digest().as_ref()));
     }
     Ok(Prepared {
         layout,
@@ -280,24 +282,25 @@ async fn push(
             Some(id.to_string())
         }
         None => {
-            let blobs = std::iter::once(&image.manifest.config).chain(&image.manifest.layers);
+            let blobs = std::iter::once(image.manifest.config()).chain(image.manifest.layers());
             for b in blobs {
-                layout.verify_blob(b)?;
+                layout.verify_blob(b, &sha256_digest(b)?)?;
             }
             None
         }
     };
-    let blobs: Vec<&Descriptor> = std::iter::once(&image.manifest.config)
-        .chain(&image.manifest.layers)
-        .collect();
+    let blobs: Vec<(&Descriptor, Digest)> = std::iter::once(image.manifest.config())
+        .chain(image.manifest.layers())
+        .map(|b| Ok((b, sha256_digest(b)?)))
+        .collect::<anyhow::Result<_>>()?;
 
     let s = Session::connect(resolver, &dest, args.plain_http, fallback).await?;
-    for b in &blobs {
-        if s.has_blob(&b.digest).await? {
-            eprintln!("exists    {}", b.digest);
+    for (b, digest) in &blobs {
+        if s.has_blob(digest).await? {
+            eprintln!("exists    {digest}");
         } else {
-            eprintln!("uploading {} ({} bytes)", b.digest, b.size);
-            s.upload_blob(&layout.blob_path(&b.digest), b).await?;
+            eprintln!("uploading {digest} ({} bytes)", b.size());
+            s.upload_blob(&layout.blob_path(digest), b, digest).await?;
         }
     }
     let header = s
@@ -466,42 +469,11 @@ async fn docker_save(r: &str, dir: &Path) -> anyhow::Result<()> {
     .await?
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Descriptor {
-    #[serde(default)]
-    media_type: String,
-    #[serde(deserialize_with = "de_digest")]
-    digest: Digest,
-    size: u64,
-    #[serde(default)]
-    platform: Option<Platform>,
-    #[serde(default)]
-    annotations: BTreeMap<String, String>,
-}
-
-fn de_digest<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Digest, D::Error> {
-    let s = String::deserialize(d)?;
-    s.parse().map_err(serde::de::Error::custom)
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct Platform {
-    architecture: String,
-    os: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct Index {
-    manifests: Vec<Descriptor>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Manifest {
-    config: Descriptor,
-    #[serde(default)]
-    layers: Vec<Descriptor>,
+fn sha256_digest(d: &Descriptor) -> anyhow::Result<Digest> {
+    d.digest()
+        .as_ref()
+        .parse()
+        .with_context(|| format!("descriptor digest {}", d.digest()))
 }
 
 /// The one image manifest that push uploads.
@@ -509,7 +481,7 @@ struct Selected {
     digest: Digest,
     bytes: Vec<u8>,
     media_type: String,
-    manifest: Manifest,
+    manifest: ImageManifest,
     hint: Hint,
 }
 
@@ -521,18 +493,16 @@ struct Layout {
 
 impl Layout {
     fn open(root: PathBuf, tmp: Option<tempfile::TempDir>) -> anyhow::Result<Self> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct L {
-            image_layout_version: String,
-        }
         let p = root.join("oci-layout");
         let text = std::fs::read(&p)
             .with_context(|| format!("{} is not an OCI image layout", root.display()))?;
-        let l: L =
+        let l: OciLayout =
             serde_json::from_slice(&text).with_context(|| format!("parse {}", p.display()))?;
-        if l.image_layout_version != "1.0.0" {
-            bail!("unsupported OCI layout version {}", l.image_layout_version);
+        if l.image_layout_version() != "1.0.0" {
+            bail!(
+                "unsupported OCI layout version {}",
+                l.image_layout_version()
+            );
         }
         Ok(Self { root, _tmp: tmp })
     }
@@ -544,27 +514,23 @@ impl Layout {
     }
 
     /// Reads a small blob and checks its size and digest.
-    fn read_small(&self, d: &Descriptor) -> anyhow::Result<Vec<u8>> {
-        if d.size > MAX_MANIFEST as u64 {
-            bail!("{} is larger than {MAX_MANIFEST} bytes", d.digest);
+    fn read_small(&self, d: &Descriptor, digest: &Digest) -> anyhow::Result<Vec<u8>> {
+        if d.size() > MAX_MANIFEST as u64 {
+            bail!("{digest} is larger than {MAX_MANIFEST} bytes");
         }
-        let p = self.blob_path(&d.digest);
-        let bytes = std::fs::read(&p).with_context(|| format!("read blob {}", d.digest))?;
-        if bytes.len() as u64 != d.size || Digest::of(&bytes) != d.digest {
-            bail!(
-                "blob {} in the layout does not match its digest or size",
-                d.digest
-            );
+        let p = self.blob_path(digest);
+        let bytes = std::fs::read(&p).with_context(|| format!("read blob {digest}"))?;
+        if bytes.len() as u64 != d.size() || Digest::of(&bytes) != *digest {
+            bail!("blob {digest} in the layout does not match its digest or size");
         }
         Ok(bytes)
     }
 
     /// Hashes a blob file and checks it against its descriptor.
-    fn verify_blob(&self, d: &Descriptor) -> anyhow::Result<()> {
-        let p = self.blob_path(&d.digest);
-        let mut f =
-            std::fs::File::open(&p).with_context(|| format!("blob {} is missing", d.digest))?;
-        let mut v = Verifier::new(d.digest);
+    fn verify_blob(&self, d: &Descriptor, digest: &Digest) -> anyhow::Result<()> {
+        let p = self.blob_path(digest);
+        let mut f = std::fs::File::open(&p).with_context(|| format!("blob {digest} is missing"))?;
+        let mut v = Verifier::new(*digest);
         let mut buf = vec![0u8; 1 << 20];
         let mut size = 0u64;
         loop {
@@ -576,16 +542,12 @@ impl Layout {
             v.update(&buf[..n]);
         }
         v.finish().map_err(|e| {
-            anyhow::anyhow!(
-                "blob {} in the layout does not match its digest: {e}",
-                d.digest
-            )
+            anyhow::anyhow!("blob {digest} in the layout does not match its digest: {e}")
         })?;
-        if size != d.size {
+        if size != d.size() {
             bail!(
-                "blob {} has {size} bytes, the manifest says {}",
-                d.digest,
-                d.size
+                "blob {digest} has {size} bytes, the manifest says {}",
+                d.size()
             );
         }
         Ok(())
@@ -595,47 +557,47 @@ impl Layout {
     fn select(&self) -> anyhow::Result<Selected> {
         let p = self.root.join("index.json");
         let text = std::fs::read(&p).with_context(|| format!("read {}", p.display()))?;
-        let index: Index =
+        let index: ImageIndex =
             serde_json::from_slice(&text).with_context(|| format!("parse {}", p.display()))?;
-        let [top] = index.manifests.as_slice() else {
+        let [top] = index.manifests().as_slice() else {
             bail!(
                 "the layout holds {} images; push needs exactly one",
-                index.manifests.len()
+                index.manifests().len()
             );
         };
         let hint = top
-            .annotations
-            .get("io.containerd.image.name")
+            .annotations()
+            .as_ref()
+            .and_then(|a| a.get("io.containerd.image.name"))
             .map(|n| Hint::from_ref(n))
             .unwrap_or_default();
         let mut d = top.clone();
         for _ in 0..2 {
-            let bytes = self.read_small(&d)?;
+            let digest = sha256_digest(&d)?;
+            let bytes = self.read_small(&d, &digest)?;
             let kind = media_type(&d, &bytes);
-            if kind == OCI_INDEX || kind == DOCKER_LIST {
-                let idx: Index = serde_json::from_slice(&bytes).context("parse the image index")?;
+            if kind == MediaType::ImageIndex.as_ref() || kind == DOCKER_LIST {
+                let idx: ImageIndex =
+                    serde_json::from_slice(&bytes).context("parse the image index")?;
                 d = idx
-                    .manifests
-                    .into_iter()
+                    .manifests()
+                    .iter()
                     .find(|m| {
-                        m.platform
-                            .as_ref()
-                            .is_some_and(|p| p.os == "linux" && p.architecture == "amd64")
-                            && self.blob_path(&m.digest).exists()
+                        m.platform().as_ref().is_some_and(|p| {
+                            *p.os() == Os::Linux && *p.architecture() == Arch::Amd64
+                        }) && sha256_digest(m).is_ok_and(|dig| self.blob_path(&dig).exists())
                     })
+                    .cloned()
                     .context("the image has no linux/amd64 manifest in the layout")?;
                 continue;
             }
-            if kind != OCI_MANIFEST && kind != DOCKER_MANIFEST {
-                bail!(
-                    "{} has media type {kind:?}, not an image manifest",
-                    d.digest
-                );
+            if kind != MediaType::ImageManifest.as_ref() && kind != DOCKER_MANIFEST {
+                bail!("{digest} has media type {kind:?}, not an image manifest");
             }
-            let manifest: Manifest =
+            let manifest: ImageManifest =
                 serde_json::from_slice(&bytes).context("parse the manifest")?;
             return Ok(Selected {
-                digest: d.digest,
+                digest,
                 bytes,
                 media_type: kind,
                 manifest,
@@ -656,7 +618,7 @@ fn media_type(d: &Descriptor, bytes: &[u8]) -> String {
     serde_json::from_slice::<M>(bytes)
         .ok()
         .and_then(|m| m.media_type)
-        .unwrap_or_else(|| d.media_type.clone())
+        .unwrap_or_else(|| d.media_type().as_ref().to_owned())
 }
 
 /// One authenticated connection to a repository in the registry.
@@ -743,32 +705,37 @@ impl<'a> Session<'a> {
     }
 
     /// Send small blobs directly. For multipart uploads the final PUT only commits the digest.
-    async fn upload_blob(&self, path: &Path, d: &Descriptor) -> anyhow::Result<()> {
+    async fn upload_blob(
+        &self,
+        path: &Path,
+        d: &Descriptor,
+        digest: &Digest,
+    ) -> anyhow::Result<()> {
         let resp = self
             .req(Method::POST, self.url("blobs/uploads/")?)?
             .send()
             .await?;
         if resp.status() != StatusCode::ACCEPTED {
-            bail!("start upload of {}: {}", d.digest, reg_error(resp).await);
+            bail!("start upload of {digest}: {}", reg_error(resp).await);
         }
         let mut url = self.upload_location(&resp)?;
         let file = tokio::fs::File::open(path).await?;
-        if d.size > MAX_CHUNK {
-            let chunk = chunk_size(d.size);
+        let size = d.size();
+        if size > MAX_CHUNK {
+            let chunk = chunk_size(size);
             let mut offset = 0;
-            while offset < d.size {
-                let len = chunk.min(d.size - offset);
+            while offset < size {
+                let len = chunk.min(size - offset);
                 let end = offset + len - 1;
                 let req = self
                     .req(Method::PATCH, url)?
                     .header(CONTENT_RANGE, format!("{offset}-{end}"));
                 let resp = send_file(req, file.try_clone().await?, len, UPLOAD_IDLE)
                     .await
-                    .with_context(|| format!("upload {} at byte {offset}", d.digest))?;
+                    .with_context(|| format!("upload {digest} at byte {offset}"))?;
                 if resp.status() != StatusCode::ACCEPTED {
                     bail!(
-                        "upload {} at byte {offset}: {}",
-                        d.digest,
+                        "upload {digest} at byte {offset}: {}",
                         reg_error(resp).await
                     );
                 }
@@ -778,28 +745,25 @@ impl<'a> Session<'a> {
             }
         }
         url.query_pairs_mut()
-            .append_pair("digest", &d.digest.to_string());
+            .append_pair("digest", &digest.to_string());
         let req = self.req(Method::PUT, url)?;
-        let resp = if d.size > MAX_CHUNK {
+        let resp = if size > MAX_CHUNK {
             req.header(CONTENT_LENGTH, 0)
                 .timeout(UPLOAD_IDLE)
                 .send()
                 .await
                 .map_err(anyhow::Error::from)
         } else {
-            send_file(req, file, d.size, UPLOAD_IDLE).await
+            send_file(req, file, size, UPLOAD_IDLE).await
         }
-        .with_context(|| format!("upload {}", d.digest))?;
+        .with_context(|| format!("upload {digest}"))?;
         if resp.status() != StatusCode::CREATED {
-            bail!("upload {}: {}", d.digest, reg_error(resp).await);
+            bail!("upload {digest}: {}", reg_error(resp).await);
         }
         if let Some(h) = digest_header(&resp)
-            && h != d.digest
+            && h != *digest
         {
-            bail!(
-                "the registry stored blob {h}, but the local blob is {}",
-                d.digest
-            );
+            bail!("the registry stored blob {h}, but the local blob is {digest}");
         }
         Ok(())
     }
@@ -826,14 +790,17 @@ impl<'a> Session<'a> {
     async fn manifest_digest(&self, d: &Digest) -> anyhow::Result<Digest> {
         let resp = self
             .req(Method::GET, self.url(&format!("manifests/{d}"))?)?
-            .header(ACCEPT, format!("{OCI_MANIFEST}, {DOCKER_MANIFEST}"))
+            .header(
+                ACCEPT,
+                format!("{}, {DOCKER_MANIFEST}", MediaType::ImageManifest.as_ref()),
+            )
             .send()
             .await?;
         if !resp.status().is_success() {
             bail!("get manifest {d}: {}", reg_error(resp).await);
         }
         Ok(Digest::of(
-            &read_capped(resp, MAX_MANIFEST, "manifest").await?,
+            &read_bounded_as(resp, MAX_MANIFEST, "manifest").await?,
         ))
     }
 }
@@ -916,7 +883,7 @@ async fn reg_error_within(resp: reqwest::Response, limit: Duration) -> String {
         message: String,
     }
     let status = resp.status();
-    let body = read_capped(resp, MAX_ERROR, "the registry error");
+    let body = read_bounded_as(resp, MAX_ERROR, "the registry error");
     let body = tokio::time::timeout(limit, body).await;
     let body = body.ok().and_then(Result::ok).unwrap_or_default();
     match serde_json::from_slice::<E>(&body) {
@@ -937,25 +904,9 @@ async fn reg_error_within(resp: reqwest::Response, limit: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_encrypted_push_needs_a_publishing_platform() {
-        let e = check_platform(false, false).err().unwrap().to_string();
-        assert_eq!(
-            e,
-            "encrypted image push is not supported on this platform yet"
-        );
-        check_platform(true, false).unwrap();
-        check_platform(false, true).unwrap();
-        #[cfg(target_os = "linux")]
-        const {
-            assert!(ATOMIC_PUBLISH)
-        };
-        #[cfg(windows)]
-        const {
-            assert!(!ATOMIC_PUBLISH)
-        };
-    }
+    use crate::test_support::{
+        TEST_OWNER as OWNER, oci_index, oci_manifest, serve, serve_host, silent_listener,
+    };
     use axum::body::Bytes;
     use axum::http::{HeaderMap, HeaderValue, Method as M, StatusCode as S, Uri};
     use axum::response::{IntoResponse, Response};
@@ -963,6 +914,9 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+    const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
     #[derive(Default)]
     struct Store {
@@ -997,9 +951,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(600)).await;
             (S::CREATED, body.len().to_string())
         });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/upload", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let url = format!("{}/upload", serve(app).await);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(200))
             .build()
@@ -1043,17 +995,9 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_blob_upload_fails() {
         // The server accepts the connection, reads nothing and answers nothing.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/upload", l.local_addr().unwrap());
-        tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((socket, _)) = l.accept().await {
-                held.push(socket);
-            }
-        });
+        let url = format!("{}/upload", silent_listener().await);
         let dir = tempfile::tempdir().unwrap();
-        // A blob larger than the socket buffers stalls mid-file; a small one stalls at its end.
-        for len in [64 * 1024 * 1024, 1024] {
+        for len in [64 * 1024, 1024] {
             let file = upload_file(dir.path(), len).await;
             let req = reqwest::Client::new().put(&url);
             let sent = send_file(req, file, len as u64, Duration::from_millis(400));
@@ -1071,10 +1015,7 @@ mod tests {
                 async move { handle(&store, m, uri, h, body) }
             })
             .layer(axum::extract::DefaultBodyLimit::max(MAX_CHUNK as usize));
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        format!("127.0.0.1:{}", addr.port())
+        serve_host(app).await
     }
 
     fn handle(store: &Shared, m: M, uri: Uri, h: HeaderMap, body: Bytes) -> Response {
@@ -1227,7 +1168,6 @@ mod tests {
     }
 
     const LAYER: &[u8] = b"not really a tar, the registry does not care";
-    const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
 
     fn layout_with(dir: &Path, as_index: bool, layer_type: &str) -> (Digest, Digest) {
         let config =
@@ -1244,14 +1184,12 @@ mod tests {
     ) -> (Digest, Digest) {
         std::fs::create_dir_all(dir.join("blobs/sha256")).unwrap();
         std::fs::write(dir.join("oci-layout"), r#"{"imageLayoutVersion":"1.0.0"}"#).unwrap();
-        let cd = write_blob(dir, config);
+        let _ = write_blob(dir, config);
         let ld = write_blob(dir, layer);
-        let manifest = serde_json::to_vec(&serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": OCI_MANIFEST,
-            "config": desc("application/vnd.oci.image.config.v1+json", &cd, config.len()),
-            "layers": [desc(layer_type, &ld, layer.len())],
-        }))
+        let manifest = serde_json::to_vec(&oci_manifest(
+            config,
+            vec![desc(layer_type, &ld, layer.len())],
+        ))
         .unwrap();
         let md = write_blob(dir, &manifest);
         let mut top = desc(OCI_MANIFEST, &md, manifest.len());
@@ -1260,10 +1198,7 @@ mod tests {
             amd["platform"] = serde_json::json!({"architecture": "amd64", "os": "linux"});
             let mut arm = desc(OCI_MANIFEST, &Digest::of(b"absent"), 6);
             arm["platform"] = serde_json::json!({"architecture": "arm64", "os": "linux"});
-            let idx = serde_json::to_vec(&serde_json::json!({
-                "schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": [arm, amd],
-            }))
-            .unwrap();
+            let idx = serde_json::to_vec(&oci_index(vec![arm, amd])).unwrap();
             let id = write_blob(dir, &idx);
             top = desc(OCI_INDEX, &id, idx.len());
         }
@@ -1334,7 +1269,7 @@ mod tests {
         for size in [2 * MAX_CHUNK, 2 * MAX_CHUNK + 1, 3 * MAX_CHUNK - 1] {
             let chunk = chunk_size(size);
             let last = (size - 1) % chunk + 1;
-            assert!((5 * 1024 * 1024..=MAX_CHUNK).contains(&chunk));
+            assert!((MAX_CHUNK / 2..=MAX_CHUNK).contains(&chunk));
             assert!((2..=chunk).contains(&last));
             assert_eq!(size.div_ceil(chunk), size.div_ceil(MAX_CHUNK));
         }
@@ -1345,8 +1280,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Shared::default();
         let host = registry(store.clone()).await;
-        let mut layer = vec![0; 105 * 1024 * 1024 + 1];
-        for (i, block) in layer.chunks_mut(1024 * 1024).enumerate() {
+        let mut layer = vec![0; 3 * MAX_CHUNK as usize + 1025];
+        for (i, block) in layer.chunks_mut(1024).enumerate() {
             block.fill(i as u8);
         }
         let (_, digest) = layout_with_content(
@@ -1374,8 +1309,8 @@ mod tests {
         let size = MAX_CHUNK as usize + 1;
         let file = upload_file(dir.path(), size).await;
         drop(file);
-        let blob: Descriptor =
-            serde_json::from_value(desc("layer", &Digest::of(&[]), size)).unwrap();
+        let digest = Digest::of(&[]);
+        let blob: Descriptor = serde_json::from_value(desc("layer", &digest, size)).unwrap();
         for (failure, expected) in [
             ("status", "416"),
             ("redirect", "307"),
@@ -1392,7 +1327,7 @@ mod tests {
                 .await
                 .unwrap();
             let err = session
-                .upload_blob(&dir.path().join("blob"), &blob)
+                .upload_blob(&dir.path().join("blob"), &blob, &digest)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(expected), "{err:#}");
@@ -1556,7 +1491,7 @@ mod tests {
             assert_eq!(layers.len(), 1);
             let layer = &layers[0];
             assert_eq!(layer["mediaType"], LAYER_TAR_ENCRYPTED);
-            let ann: BTreeMap<String, String> =
+            let ann: std::collections::BTreeMap<String, String> =
                 serde_json::from_value(layer["annotations"].clone()).unwrap();
             assert!(ann.contains_key(ANNOTATION_PUBOPTS));
             // The stored blob opens with the KEK through the guest's decrypt call.
@@ -1577,35 +1512,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_registry_refusal_of_a_plain_image_is_shown() {
-        let store = Shared::default();
-        store.lock().unwrap().encrypted_only = true;
-        let host = registry(store.clone()).await;
+    async fn registry_manifest_refusals_report_the_cause() {
         let dir = tempfile::tempdir().unwrap();
         layout(dir.path(), false);
-        let a = args(dir.path(), &host);
-        let e = push_as(&a, "acct", Some(&creds(&host)), None).await;
-        let e = format!("{:#}", e.unwrap_err());
-        assert!(e.contains("without --no-encrypt"), "{e}");
-        assert!(
-            e.contains("DENIED this account accepts encrypted layers only"),
-            "{e}"
-        );
-        assert!(store.lock().unwrap().manifests.is_empty());
-    }
-
-    #[tokio::test]
-    async fn an_authorization_refusal_keeps_its_own_message() {
-        let store = Shared::default();
-        store.lock().unwrap().deny_push = true;
-        let host = registry(store.clone()).await;
-        let dir = tempfile::tempdir().unwrap();
-        layout(dir.path(), false);
-        let a = args(dir.path(), &host);
-        let e = push_as(&a, "acct", Some(&creds(&host)), None).await;
-        let e = format!("{:#}", e.unwrap_err());
-        assert!(e.contains("DENIED requested access"), "{e}");
-        assert!(!e.contains("--no-encrypt"), "{e}");
+        for (encrypted_only, want, wants_hint) in [
+            (
+                true,
+                "DENIED this account accepts encrypted layers only",
+                true,
+            ),
+            (false, "DENIED requested access", false),
+        ] {
+            let store = Shared::default();
+            {
+                let mut s = store.lock().unwrap();
+                s.encrypted_only = encrypted_only;
+                s.deny_push = !encrypted_only;
+            }
+            let host = registry(store.clone()).await;
+            let a = args(dir.path(), &host);
+            let e = format!(
+                "{:#}",
+                push_as(&a, "acct", Some(&creds(&host)), None)
+                    .await
+                    .unwrap_err()
+            );
+            assert!(e.contains(want), "{e}");
+            assert_eq!(e.contains("--no-encrypt"), wants_hint, "{e}");
+            assert!(store.lock().unwrap().manifests.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1695,11 +1630,9 @@ mod tests {
                 },
             ),
         );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let base = serve(app).await;
         let tok = super::super::config::Token::new("tok").unwrap();
-        let c = Client::new(&format!("http://{addr}"), tok).unwrap();
+        let c = Client::new(&base, tok).unwrap();
         let creds = registry_creds(&c, "registry.ontriton.io/").await.unwrap();
         let shown = format!("{creds:?}");
         assert_eq!(

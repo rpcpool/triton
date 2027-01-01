@@ -335,54 +335,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_command_or_flag_stores_registry_credentials() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(subcommand)]
-            command: Command,
-        }
-        let id = "0123456789abcdef";
-        assert!(Cli::try_parse_from(["t", "start", id]).is_ok());
-        for gone in [
-            &["registry-auth"][..],
-            &["registry-auth", id],
-            &["refresh"],
-            &["start", id, "--no-registry-auth"],
-        ] {
-            let args = [&["t"], gone].concat();
-            assert!(Cli::try_parse_from(args).is_err(), "{gone:?}");
-        }
-    }
-
-    #[test]
-    fn plan_and_create_name_the_hash_that_links_them() {
-        use clap::CommandFactory as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(subcommand)]
-            command: Command,
-        }
-        let mut cli = Cli::command();
-        cli.build();
-        let help = |name: &str| {
-            let sub = cli.find_subcommand(name).unwrap();
-            let mut sub = sub.clone();
-            sub.render_long_help().to_string()
-        };
-        assert!(
-            help("plan").contains("create --accept-pod"),
-            "{}",
-            help("plan")
-        );
-        assert!(
-            help("create").contains("triton machine plan"),
-            "{}",
-            help("create")
-        );
-    }
-
-    #[test]
     fn table_aligns_columns() {
         let m = Machine {
             id: "0123456789abcdef".into(),

@@ -133,19 +133,8 @@ mod tests {
     use super::*;
     use crate::doubles::FakeReports;
 
-    /// Test-signed reports with an empty host certificate table.
-    struct NoTable(FakeReports);
-
-    impl ReportSource for NoTable {
-        fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
-            let mut e = self.0.report(report_data)?;
-            e.vcek.clear();
-            Ok(e)
-        }
-    }
-
     fn no_table(fields: ReportFields) -> Arc<dyn ReportSource> {
-        Arc::new(NoTable(FakeReports::new(fields)))
+        Arc::new(FakeReports::new(fields).strip_vcek(true))
     }
 
     fn table() -> Vec<u8> {
@@ -284,9 +273,9 @@ mod tests {
 
     #[test]
     fn a_later_report_for_another_tcb_is_refused() {
-        let reports = Arc::new(NoTable(FakeReports::new(ReportFields::default())));
+        let reports = Arc::new(FakeReports::new(ReportFields::default()).strip_vcek(true));
         let e = endorse(reports.clone(), Some(table())).unwrap();
-        reports.0.fields.lock().unwrap().reported_tcb.microcode += 1;
+        reports.fields.lock().unwrap().reported_tcb.microcode += 1;
         let err = e.report(&[0; 64]).unwrap_err();
         assert!(
             err.to_string()

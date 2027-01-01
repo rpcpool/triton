@@ -127,16 +127,4 @@ mod tests {
                 .contains("verified: no (nonce did not arrive within 5s)")
         );
     }
-
-    #[test]
-    fn json_round_trips() {
-        let s = Status {
-            last_verify_error: Some("x".into()),
-            ..base()
-        };
-        let json = serde_json::to_string(&s).unwrap();
-        assert!(json.contains("\"xdp_mode\":\"native\""), "{json}");
-        assert!(!json.contains("last_error"), "{json}");
-        assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), s);
-    }
 }

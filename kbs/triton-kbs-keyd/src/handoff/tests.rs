@@ -12,7 +12,7 @@ use triton_attest::trust::{Signed, message};
 use super::receive::Station;
 use super::*;
 use crate::boot::{self, Blank, GENESIS_FILE};
-use crate::doubles::{FakeDisk, FakePsp};
+use crate::doubles::{FakeDisk, FakePsp, FakeReports};
 
 const RELEASE: &str = "kbs-v1.2.3";
 const NEXT: &str = "kbs-v1.3.0";
@@ -37,19 +37,9 @@ impl Drop for Vm {
 
 impl ReportSource for Vm {
     fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
-        let fields = ReportFields {
-            report_data: *report_data,
-            ..self.fields.clone()
-        };
-        let (report, vcek) = if self.turin {
-            (turin::signed_report(&fields), turin::VCEK_DER)
-        } else {
-            (testing::signed_report(&fields), testing::VCEK_DER)
-        };
-        Ok(Evidence {
-            report,
-            vcek: vcek.to_vec(),
-        })
+        FakeReports::new(self.fields.clone())
+            .turin(self.turin)
+            .report(report_data)
     }
 }
 

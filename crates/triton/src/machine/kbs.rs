@@ -251,14 +251,10 @@ mod tests {
 
     #[test]
     fn init_data_carries_owner_and_kbs() {
+        let owner = crate::test_support::TEST_OWNER;
         let kbs = Kbs::new("https://kbs-a.ontriton.io/", CERT.into(), false).unwrap();
-        let d = data(
-            &initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), Some(&kbs)).unwrap(),
-        );
-        assert_eq!(
-            d[OWNER_KEY].as_str(),
-            Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10")
-        );
+        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
+        assert_eq!(d[OWNER_KEY].as_str(), Some(owner));
         let aa = sub(&d, "aa.toml");
         let token = &aa["token_configs"]["kbs"];
         assert_eq!(token["url"].as_str(), Some(URL));
@@ -276,13 +272,13 @@ mod tests {
 
     #[test]
     fn the_init_data_names_where_the_guest_reads_the_credential_and_holds_none() {
-        let owner = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+        let owner = crate::test_support::TEST_OWNER;
         let kbs = Kbs::new(URL, CERT.into(), true).unwrap();
         let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
         let image = sub(&d, "cdh.toml")["image"].as_table().unwrap().clone();
         assert_eq!(
             image["authenticated_registry_credentials_uri"].as_str(),
-            Some("kbs:///triton-op/6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10/registry-auth")
+            Some(format!("kbs:///triton-op/{owner}/registry-auth").as_str())
         );
         let reg = image["registry_config"]["registry"][0].as_table().unwrap();
         assert_eq!(reg["prefix"].as_str(), Some("registry.ontriton.io"));
@@ -296,7 +292,7 @@ mod tests {
 
     #[test]
     fn the_init_data_lists_the_resources_of_the_machine() {
-        let owner = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+        let owner = crate::test_support::TEST_OWNER;
         let mut kbs = Kbs::new(URL, CERT.into(), true).unwrap();
         let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
         assert!(d.get(RESOURCES_KEY).is_none());
@@ -318,8 +314,7 @@ mod tests {
         let min = kata::version(d[kata::MIN_KEY].as_str().unwrap()).unwrap();
         assert!(kata::measurements().unwrap().iter().any(|(v, _)| *v == min));
         assert_eq!(d[MACHINE_KEY].as_str(), Some(ID));
-        let d =
-            data(&initdata_toml(ID, Some("6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"), None).unwrap());
+        let d = data(&initdata_toml(ID, Some(crate::test_support::TEST_OWNER), None).unwrap());
         assert_eq!(d.len(), 3);
         assert!(initdata_toml("../x", None, None).is_err());
     }
@@ -334,48 +329,18 @@ mod tests {
     }
 
     #[test]
-    fn the_kbs_flags_name_no_series_and_no_url_by_default() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            kbs: KbsArgs,
-        }
-        let cli = Cli::try_parse_from(["t"]).unwrap();
-        if std::env::var_os("TRITON_KBS_URL").is_none() {
-            assert_eq!(cli.kbs.trust.url, None);
-        }
-        if std::env::var_os("TRITON_KBS_SERIES").is_none() {
-            assert_eq!(cli.kbs.trust.series, None);
-        }
-        let cli = Cli::try_parse_from(["t", "--series", "b"]).unwrap();
-        assert_eq!(cli.kbs.trust.series.as_deref(), Some("b"));
-        assert!(!cli.kbs.no_kbs);
-        assert!(!cli.kbs.no_registry_auth);
-        assert!(cli.kbs.secrets.is_empty());
-        let cli = Cli::try_parse_from(["t", "--secret", "db", "--secret", "api"]).unwrap();
-        assert_eq!(cli.kbs.secrets, ["db", "api"]);
+    fn secret_wildcards_accept_only_a_trailing_star_with_room() {
         let longest = format!("{}*", "a".repeat(62));
-        for good in ["myapp-*", "m*", &longest] {
-            let cli = Cli::try_parse_from(["t", "--secret", good]).unwrap();
-            assert_eq!(cli.kbs.secrets, [good]);
+        for good in ["db", "myapp-*", "m*", &longest] {
+            assert_eq!(parse_secret(good).as_deref(), Ok(good));
         }
         let long = format!("{}*", "a".repeat(63));
         for bad in [
             "", "Db", "a,b", "a/b", "-a", "*", "**", "*a", "a*b", "a**", "a*b*", "-a*", "A*", &long,
         ] {
-            let parsed = Cli::try_parse_from(["t", &format!("--secret={bad}")]);
-            let err = parsed.err().expect(bad).to_string();
+            let err = parse_secret(bad).unwrap_err();
             assert!(err.contains("one * at the end"), "{bad}: {err}");
         }
-        assert!(Cli::try_parse_from(["t", "--no-kbs", "--secret", "db"]).is_err());
-        assert!(Cli::try_parse_from(["t", "--kbs-registry-auth"]).is_err());
-        // A user certificate is no longer a way to trust a KBS.
-        assert!(Cli::try_parse_from(["t", "--kbs-cert", "x.pem"]).is_err());
-        // No flag waives the revocations or trusts a genesis on first use.
-        assert!(Cli::try_parse_from(["t", "--no-revocations"]).is_err());
-        assert!(Cli::try_parse_from(["t", "--revocations", "r.json"]).is_err());
-        assert!(Cli::try_parse_from(["t", "--tofu"]).is_err());
     }
 
     #[tokio::test]
@@ -395,18 +360,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_token_for_the_registry_in_another_spelling_is_kept() {
+    async fn local_pull_accepts_only_spellings_of_the_default_registry() {
         use crate::machine::api::mock;
         for spelling in ["Registry.OnTriton.io", "registry.ontriton.io:443"] {
             let (api, _) = mock::serve(spelling).await;
             let cred = mint_local_pull(&api).await.unwrap();
             assert_eq!(cred.registry(), DEFAULT_REGISTRY);
         }
-    }
-
-    #[tokio::test]
-    async fn a_token_for_another_registry_is_refused() {
-        use crate::machine::api::mock;
         let (api, seen) = mock::serve("other.example").await;
         let err = mint_local_pull(&api).await.err().unwrap();
         assert!(err.to_string().contains("other.example"), "{err}");

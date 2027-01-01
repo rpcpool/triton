@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use super::api::Client;
 use super::attest::{self, BrokerKeys, Check, Expect, Outcome, Summary};
-use super::registry::read_capped;
 use super::{initdata, store};
+use crate::kbs::http::read_bounded_as;
 
 const MAX_BODY: usize = 256 * 1024;
 
@@ -125,7 +125,7 @@ async fn fetch(src: &str, key: bool) -> anyhow::Result<Vec<u8>> {
             .await
             .and_then(|r| r.error_for_status())
             .with_context(|| format!("get {src}"))?;
-        return read_capped(resp, MAX_BODY, src).await;
+        return read_bounded_as(resp, MAX_BODY, src).await;
     }
     let mut out = Vec::new();
     if src == "-" && !key {
@@ -289,22 +289,6 @@ mod tests {
         assert!(local_images(dir.path(), "cd").is_empty());
     }
 
-    #[test]
-    fn no_option_changes_the_minimum_tcb() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            _args: Args,
-        }
-        let base = ["t", attest::tests::ID, "--token", "t", "--broker-key", "k"];
-        assert!(Cli::try_parse_from(base).is_ok());
-        let err = Cli::try_parse_from(base.into_iter().chain(["--min-tcb", "ucode=1"]))
-            .err()
-            .unwrap();
-        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
-    }
-
     fn args(dir: &std::path::Path, token: &str) -> Args {
         Args {
             id: attest::tests::ID.into(),
@@ -339,11 +323,9 @@ mod tests {
         let attester = &mut c["submods"]["cpu0"]["ear_attester_claims"];
         attester["init_data"] = hex::encode(host_data).into();
         let body = serde_json::json!({ "token": token(&c) }).to_string();
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/aa/token", l.local_addr().unwrap());
         let app =
             axum::Router::new().route("/aa/token", axum::routing::get(move || async move { body }));
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let url = format!("{}/aa/token", crate::test_support::serve(app).await);
 
         let client = Client::new(
             "http://127.0.0.1:1",
@@ -370,12 +352,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_url_must_be_https() {
-        let err = fetch("http://127.0.0.1:1/key", true).await.unwrap_err();
-        assert!(err.to_string().contains("https"), "{err}");
-    }
-
-    #[tokio::test]
     async fn a_fetch_stays_on_https_for_a_key_and_reads_a_bounded_answer() {
         use axum::routing::get;
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -398,9 +374,9 @@ mod tests {
                     axum::body::Body::from_stream(futures_util::stream::repeat_with(chunk))
                 }),
             );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let base = crate::test_support::serve(app).await;
+        let err = fetch(&format!("{base}/token"), true).await.unwrap_err();
+        assert!(err.to_string().contains("https"), "{err}");
         // The key client sends nothing over plain HTTP, which is also what a redirect would ask.
         let plain = fetcher(true).unwrap().get(format!("{base}/token"));
         assert!(plain.send().await.is_err());

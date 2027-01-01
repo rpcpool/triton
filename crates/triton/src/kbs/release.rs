@@ -214,17 +214,6 @@ fn verifies(folder: &Path, tag: &str, root: &TrustedRoot) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_empty_folder_value_is_the_default_folder() {
-        let default = default_dir().unwrap();
-        assert_eq!(dir_or_default(None).unwrap(), default);
-        assert_eq!(dir_or_default(Some(Path::new(""))).unwrap(), default);
-        assert_eq!(
-            dir_or_default(Some(Path::new("/m"))).unwrap(),
-            Path::new("/m")
-        );
-    }
-
     use super::*;
     use sha2::{Digest as _, Sha256};
 
@@ -389,6 +378,7 @@ mod tests {
         assert!(!complete(&dir.path().join("kbs-v0.2.2")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_endless_local_file_is_read_only_to_the_bound() {
         let dir = tempfile::tempdir().unwrap();

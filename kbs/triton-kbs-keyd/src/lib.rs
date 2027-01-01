@@ -37,7 +37,7 @@ pub mod test_boot;
 pub mod token;
 pub mod trustee;
 
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", feature = "insecure-test-boot")))]
 mod doubles;
 #[cfg(test)]
 mod policy_tests;

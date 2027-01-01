@@ -28,6 +28,27 @@ pub fn roots() -> Roots {
     Roots::unpinned(Product::Milan, ARK_PEM, ASK_PEM).expect("test chain")
 }
 
+/// An allowlist with one entry matching `release` and `fields` (measurement and policy).
+pub fn allowlist(release: &str, fields: &ReportFields) -> crate::Allowlist {
+    let json = format!(
+        r#"{{"version":1,"releases":[{{"release":"{release}","measurement":"{}","policy":"{:#x}"}}]}}"#,
+        hex::encode(fields.measurement),
+        fields.policy,
+    );
+    crate::Allowlist::from_json(json.as_bytes()).expect("valid test allowlist")
+}
+
+/// Default verification expectations for tests using [`TCB`] and `allowlist`.
+pub fn expectations(allowlist: &crate::Allowlist) -> crate::Expectations<'_> {
+    crate::Expectations {
+        min_tcb: TCB,
+        allowlist,
+        report_data: [0; 64],
+        host_data: [0; 32],
+        vmpl: 0,
+    }
+}
+
 /// The 64-byte chip ID in the test VCEK's hwID extension.
 pub fn chip_id() -> [u8; 64] {
     Sha512::digest(b"triton-attest test chip").into()

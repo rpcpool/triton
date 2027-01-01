@@ -4,7 +4,7 @@
 
 use anyhow::{Context as _, anyhow, bail};
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ear::Ear;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use p384::ecdsa::VerifyingKey;
@@ -82,22 +82,21 @@ fn pem_keys(text: &str) -> anyhow::Result<Vec<(Option<String>, VerifyingKey)>> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("-----BEGIN ") {
-        let after = &rest[start + 11..];
-        let label_end = after.find("-----").context("bad PEM header")?;
-        let label = &after[..label_end];
-        let body_start = label_end + 5;
-        let end_marker = format!("-----END {label}-----");
-        // The END line comes after the header, so the body is never a reversed range.
-        let body = after.get(body_start..).context("bad PEM header")?;
-        let body_end = body_start
-            + body
-                .find(&end_marker)
-                .context("PEM block has no END line")?;
-        let b64: String = after[body_start..body_end]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        let der = STANDARD.decode(b64).context("PEM body is not base64")?;
+        let block_start = &rest[start..];
+        let end_rel = block_start
+            .find("-----END ")
+            .context("PEM block has no END line")?;
+        let end_tail = &block_start[end_rel + 9..];
+        let end_close = end_tail.find("-----").context("bad PEM END line")?;
+        let block_len = end_rel + 9 + end_close + 5;
+        let block = &block_start[..block_len];
+        let mut decoder = pem_rfc7468::Decoder::new_detect_wrap(block.as_bytes())
+            .map_err(|e| anyhow!("invalid PEM block: {e}"))?;
+        let label = decoder.type_label();
+        let mut der = Vec::new();
+        decoder
+            .decode_to_end(&mut der)
+            .map_err(|e| anyhow!("PEM body is not base64: {e}"))?;
         let spki = match label {
             "CERTIFICATE" => {
                 use x509_cert::der::{Decode as _, Encode as _};
@@ -109,14 +108,14 @@ fn pem_keys(text: &str) -> anyhow::Result<Vec<(Option<String>, VerifyingKey)>> {
             }
             "PUBLIC KEY" => der,
             _ => {
-                rest = &after[body_end + end_marker.len()..];
+                rest = &block_start[block_len..];
                 continue;
             }
         };
         if let Ok(k) = VerifyingKey::from_public_key_der(&spki) {
             out.push((None, k));
         }
-        rest = &after[body_end + end_marker.len()..];
+        rest = &block_start[block_len..];
     }
     Ok(out)
 }
@@ -206,22 +205,19 @@ fn check(name: &'static str, ok: bool, detail: String) -> Check {
     }
 }
 
-/// Splits a compact JWS and decodes its header and claims. Nothing here is trusted yet.
-fn decode(jwt: &str) -> anyhow::Result<(Value, Value)> {
+/// Splits a compact JWS and decodes its claims. Nothing here is trusted yet.
+fn decode_claims(jwt: &str) -> anyhow::Result<Value> {
     let parts: Vec<&str> = jwt.trim().split('.').collect();
-    let [h, c, s] = parts[..] else {
+    let [_, c, s] = parts[..] else {
         bail!("the token is not a JWS with three parts");
     };
-    let json = |part: &str, what: &str| -> anyhow::Result<Value> {
-        let raw = URL_SAFE_NO_PAD
-            .decode(part)
-            .with_context(|| format!("the token {what} is not base64url"))?;
-        serde_json::from_slice(&raw).with_context(|| format!("the token {what} is not JSON"))
-    };
+    let raw = URL_SAFE_NO_PAD
+        .decode(c)
+        .context("the token claims are not base64url")?;
     URL_SAFE_NO_PAD
         .decode(s)
         .context("the token signature is not base64url")?;
-    Ok((json(h, "header")?, json(c, "claims")?))
+    serde_json::from_slice(&raw).context("the token claims are not JSON")
 }
 
 /// The CPU submodule. Trustee names it `cpu0`; any submodule with SNP claims is the fallback.
@@ -279,22 +275,27 @@ pub fn verify(
     keys: &BrokerKeys,
     want: &Expect,
 ) -> anyhow::Result<(Vec<Check>, Summary)> {
-    let (header, claims) = decode(jwt)?;
+    let trimmed = jwt.trim();
+    let claims = decode_claims(trimmed)?;
+    let header = match jsonwebtoken::decode_header(trimmed) {
+        Ok(h) => Some(h),
+        Err(e) if matches!(e.kind(), jsonwebtoken::errors::ErrorKind::Json(_)) => None,
+        Err(e) => return Err(e).context("decode the token header"),
+    };
     let mut checks = Vec::new();
 
-    let alg = header["alg"].as_str().unwrap_or_default();
-    let ear = match alg {
-        "ES384" => keys.verify_ear(header["kid"].as_str(), jwt.trim()),
+    let ear = match &header {
+        Some(h) if h.alg == Algorithm::ES384 => keys.verify_ear(h.kid.as_deref(), trimmed),
         _ => None,
     };
     let sig_ok = ear.is_some();
     checks.push(check(
         "signature",
         sig_ok,
-        if alg == "ES384" {
-            "ES384 with the given broker key".into()
-        } else {
-            format!("alg {alg:?}, want ES384")
+        match &header {
+            Some(h) if h.alg == Algorithm::ES384 => "ES384 with the given broker key".into(),
+            Some(h) => format!("alg {:?}, want ES384", h.alg),
+            None => "unsupported JWT alg, want ES384".into(),
         },
     ));
 
@@ -605,7 +606,7 @@ pub(crate) mod tests {
             host_data: [0; 32],
             measurements: vec![([4, 5, 0], "6a6519d757e68c2e939c9dbbbc1828498e8de35d2766dd05f1a2cca5059d0cf4ae62a36d75c837974dd50b315506e73e".into())],
             chip_ids: vec!["371c55d6d15cb50f16dc31d39a24e300caaabff4431e841111429b73ec45ad67ea6e687ffae7bf84b54a5d0e6d79b3ef6ff0bd8b4cff94c2163af5c5de8718e8".into()],
-            now: decode(&jwt).unwrap().1["iat"].as_i64().unwrap(),
+            now: decode_claims(&jwt).unwrap()["iat"].as_i64().unwrap(),
             max_age_secs: 600,
         };
         let (checks, s) = verify(&jwt, &keys, &want).unwrap();

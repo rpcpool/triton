@@ -397,7 +397,7 @@ pub fn serve(channel: &Channel, served: impl Into<Served>) {
 }
 
 #[cfg(target_os = "linux")]
-pub use link::{Link, inherit, pair};
+pub use link::{Link, inherit};
 
 #[cfg(test)]
 mod tests;
@@ -405,7 +405,7 @@ mod tests;
 #[cfg(target_os = "linux")]
 mod link {
     use std::io;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
     use std::sync::Arc;
 
     use triton_kbs_ipc::Channel;
@@ -426,18 +426,6 @@ mod link {
         theirs: OwnedFd,
         ours: Channel,
         served: Served,
-    }
-
-    /// A new `SOCK_SEQPACKET` pair. Both ends close on exec until [`inherit`] clears one.
-    pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
-        let mut fds: [RawFd; 2] = [-1; 2];
-        let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
-        // SAFETY: socketpair writes two descriptors into the live array.
-        if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors are new and owned by nothing else.
-        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
 
     /// Lets `fd` pass exec. It runs between fork and exec, so only the child keeps the flag.
@@ -476,16 +464,6 @@ mod link {
             matches!(self.served, Served::Receive(_))
         }
 
-        /// The same listeners with another context, for the test boot's probe child.
-        #[cfg(feature = "insecure-test-boot")]
-        pub fn with_context(&self, context: Arc<Context>) -> Result<Self> {
-            let listeners = self.listeners.iter().map(|l| l.try_clone()).collect();
-            Ok(Self {
-                listeners: io::Result::map_err(listeners, |e| Error::Io("listener".into(), e))?,
-                served: Served::Identity(context),
-            })
-        }
-
         /// The addresses of the listeners, in the order of the front's arguments.
         pub fn local_addrs(&self) -> io::Result<Vec<std::net::SocketAddr>> {
             self.listeners.iter().map(|l| l.local_addr()).collect()
@@ -494,7 +472,7 @@ mod link {
         /// Makes a new channel and adds its front end and the listeners to `command`, as its
         /// last arguments. Every other descriptor of the key holder closes at exec.
         pub fn attach(&self, command: &mut tokio::process::Command) -> io::Result<Attached> {
-            let (ours, theirs) = pair()?;
+            let (ours, theirs) = Channel::pair_fds()?;
             let mut fds = vec![theirs.as_raw_fd()];
             fds.extend(self.listeners.iter().map(|l| l.as_raw_fd()));
             command.args(fds.iter().map(ToString::to_string));

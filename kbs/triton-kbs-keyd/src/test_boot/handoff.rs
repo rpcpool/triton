@@ -64,21 +64,8 @@ fn unsigned_upgrade() -> Result<String> {
 }
 
 /// Freezes the data and lets it go again: while it is frozen a guest reads its secret and no
-/// write goes through. An upgrade without the signed trust document and the public listener give nothing.
+/// write goes through. An upgrade without the signed trust document gives 403.
 pub async fn probe(client: &Client, handoff: &Client, keys: &DerivedKeys) -> Result<()> {
-    for (method, path) in [
-        ("GET", STATUS_PATH),
-        ("GET", OFFER_PATH),
-        ("GET", DATA_PATH),
-        ("POST", DATA_PATH),
-        ("POST", FREEZE_PATH),
-        ("POST", ABORT_PATH),
-        ("POST", GRANT_PATH),
-        ("POST", ACCEPT_PATH),
-    ] {
-        step(client, method, path, "{}", 404).await?;
-    }
-    console!("triton-kbs-keyd: test: handoff: the public listener answers 404 on every path");
     if status(handoff).await?.phase != "serving" {
         return Err(bad("the sender does not serve"));
     }

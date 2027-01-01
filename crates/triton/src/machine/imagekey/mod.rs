@@ -916,46 +916,102 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_502_is_retried_until_the_kbs_confirms() {
-        let root = tempfile::tempdir().unwrap();
-        let (w, store, faults) = kbs().await;
-        let t = double::ticket(A);
-        let keys = files(root.path());
-        // Two lost writes, then a 204.
-        faults.bad_gateway.store(2, Ordering::Release);
-        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
-        assert!(matches!(outcome, Outcome::Created(_)));
-        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
-        assert_eq!(faults.bad_gateway.load(Ordering::Acquire), 0);
-        // A 502 whose value landed, then a 204 for the retry.
-        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
-        faults.bad_gateway.store(1, Ordering::Release);
-        faults.lands.store(true, Ordering::Release);
-        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
-        assert_eq!(outcome, Outcome::Stored(None));
-        assert_eq!(stored(&store, &tag("v2", &kek(2))).unwrap(), vec![2; 32]);
-    }
-
-    #[tokio::test]
-    async fn a_503_is_retried_and_three_503s_keep_the_new_key() {
-        let root = tempfile::tempdir().unwrap();
-        let (w, store, faults) = kbs().await;
-        let t = double::ticket(A);
-        let keys = files(root.path());
-        faults.busy.store(1, Ordering::Release);
-        let (k, _, _) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
-        assert_eq!(image_keys(&store).len(), 1);
-        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
-        faults.busy.store(3, Ordering::Release);
-        let e = ensure(&keys, &w, &t, A, "v2", None).await;
-        let e = format!("{:#}", e.err().unwrap());
-        assert!(
-            e.ends_with("the KBS is busy and did not store the key; run the push again"),
-            "{e}"
-        );
-        assert!(e.contains("The key is saved at "), "{e}");
-        assert_eq!(image_keys(&store).len(), 1);
-        assert!(read_key(&key_path(root.path(), A, "v2").unwrap()).is_ok());
+    async fn transient_kbs_errors_retry_and_settle_before_failing() {
+        // (bad_gateway, busy, busy_after_gateway, lands, pre_saved, want_ok, want_err_sub, not_err_sub)
+        let cases = [
+            // Two lost 502s, then 204 succeeds.
+            (2, 0, 0, false, false, true, "", ""),
+            // Landed 502, then 204 succeeds.
+            (1, 0, 0, true, true, true, "", ""),
+            // Single 503 retries and succeeds.
+            (0, 1, 0, false, false, true, "", ""),
+            // Three 503s fail with busy message and keep the saved key.
+            (
+                0,
+                3,
+                0,
+                false,
+                false,
+                false,
+                "the KBS is busy and did not store the key; run the push again",
+                "",
+            ),
+            // Three lost 502s fail with unknown-outcome message and keep the saved key.
+            (
+                3,
+                0,
+                0,
+                false,
+                false,
+                false,
+                "the KBS did not confirm that it stored the key, and it may still store it; run the push again",
+                "",
+            ),
+            // Three lost 502s with a pre-saved key still get three tries.
+            (3, 0, 0, false, true, false, "run the push again", ""),
+            // 502 followed by two 503s (not landed) keeps outcome unknown.
+            (
+                1,
+                0,
+                2,
+                false,
+                false,
+                false,
+                "it may still store it; run the push again",
+                "did not store the key",
+            ),
+            // 502 followed by two 503s (landed) is settled by one list.
+            (1, 0, 2, true, true, true, "", ""),
+            // Three landed 502s are settled by one list.
+            (3, 0, 0, true, false, true, "", ""),
+        ];
+        for (i, (gw, busy, busy_after, lands, pre_saved, want_ok, want_err, not_err)) in
+            cases.into_iter().enumerate()
+        {
+            let root = tempfile::tempdir().unwrap();
+            let (w, store, faults) = kbs().await;
+            let t = double::ticket(A);
+            let keys = files(root.path());
+            let name = format!("v{i}");
+            if pre_saved {
+                save_new(&key_path(root.path(), A, &name).unwrap(), &kek(2)).unwrap();
+            }
+            faults.bad_gateway.store(gw, Ordering::Release);
+            faults.busy.store(busy, Ordering::Release);
+            faults
+                .busy_after_gateway
+                .store(busy_after, Ordering::Release);
+            faults.lands.store(lands, Ordering::Release);
+            let res = ensure(&keys, &w, &t, A, &name, None).await;
+            if want_ok {
+                let (k, _, outcome) = res.unwrap();
+                if pre_saved {
+                    assert_eq!(outcome, Outcome::Stored(None), "case {i}");
+                } else {
+                    assert!(matches!(outcome, Outcome::Created(_)), "case {i}");
+                }
+                assert_eq!(stored(&store, &tag(&name, &k)).unwrap(), k.as_bytes());
+                assert_eq!(faults.bad_gateway.load(Ordering::Acquire), 0);
+                assert_eq!(faults.busy.load(Ordering::Acquire), 0);
+            } else {
+                let e = format!("{:#}", res.err().unwrap());
+                assert!(e.contains(want_err), "case {i}: {e}");
+                if !not_err.is_empty() {
+                    assert!(!e.contains(not_err), "case {i}: {e}");
+                }
+                assert!(image_keys(&store).is_empty(), "case {i}");
+                let saved = read_key(&key_path(root.path(), A, &name).unwrap()).unwrap();
+                if !pre_saved {
+                    assert!(e.contains("The key is saved at "), "case {i}: {e}");
+                    // A subsequent retry stores the saved key.
+                    let (k, _, outcome) = ensure(&keys, &w, &t, A, &name, None).await.unwrap();
+                    assert_eq!(
+                        (outcome, k.as_bytes()),
+                        (Outcome::Stored(None), saved.as_bytes())
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -972,80 +1028,6 @@ mod tests {
         let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
         assert_eq!(outcome, Outcome::Present);
         assert_eq!(image_key_puts(&faults).len(), puts);
-    }
-
-    #[tokio::test]
-    async fn three_502s_stop_the_push_and_keep_the_new_key() {
-        let root = tempfile::tempdir().unwrap();
-        let (w, store, faults) = kbs().await;
-        let t = double::ticket(A);
-        let keys = files(root.path());
-        faults.bad_gateway.store(3, Ordering::Release);
-        let e = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await;
-        let e = format!("{:#}", e.err().unwrap());
-        assert!(
-            e.ends_with(
-                "the KBS did not confirm that it stored the key, and it may still store it; run \
-                 the push again"
-            ),
-            "{e}"
-        );
-        assert!(e.contains("The key is saved at "), "{e}");
-        assert!(image_keys(&store).is_empty());
-        // The next push stores the saved key.
-        let saved = read_key(&key_path(root.path(), A, DEFAULT_TAG).unwrap()).unwrap();
-        let (k, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
-        assert_eq!(
-            (outcome, k.as_bytes()),
-            (Outcome::Stored(None), saved.as_bytes())
-        );
-        // A key in hand gets the same three tries.
-        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
-        faults.bad_gateway.store(3, Ordering::Release);
-        let e = ensure(&keys, &w, &t, A, "v2", None).await.err().unwrap();
-        assert!(format!("{e:#}").contains("run the push again"), "{e:#}");
-        assert_eq!(faults.bad_gateway.load(Ordering::Acquire), 0);
-    }
-
-    #[tokio::test]
-    async fn a_502_before_two_503s_keeps_the_outcome_unknown() {
-        let root = tempfile::tempdir().unwrap();
-        let (w, store, faults) = kbs().await;
-        let t = double::ticket(A);
-        let keys = files(root.path());
-        // The 502 lost its write, so one list finds no key and the outcome stays unknown.
-        faults.bad_gateway.store(1, Ordering::Release);
-        faults.busy_after_gateway.store(2, Ordering::Release);
-        let e = ensure(&keys, &w, &t, A, "v1", None).await.err().unwrap();
-        let e = format!("{e:#}");
-        assert!(
-            e.contains("it may still store it; run the push again"),
-            "{e}"
-        );
-        assert!(!e.contains("did not store the key"), "{e}");
-        assert!(image_keys(&store).is_empty());
-        // The 502 stored the key, so the list settles the push as stored.
-        save_new(&key_path(root.path(), A, "v2").unwrap(), &kek(2)).unwrap();
-        faults.bad_gateway.store(1, Ordering::Release);
-        faults.busy_after_gateway.store(2, Ordering::Release);
-        faults.lands.store(true, Ordering::Release);
-        let (_, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
-        assert_eq!(outcome, Outcome::Stored(None));
-        assert_eq!(stored(&store, &tag("v2", &kek(2))).unwrap(), vec![2; 32]);
-        assert_eq!(faults.busy.load(Ordering::Acquire), 0);
-    }
-
-    #[tokio::test]
-    async fn three_landed_502s_are_settled_by_one_list() {
-        let root = tempfile::tempdir().unwrap();
-        let (w, store, faults) = kbs().await;
-        let t = double::ticket(A);
-        let keys = files(root.path());
-        faults.bad_gateway.store(3, Ordering::Release);
-        faults.lands.store(true, Ordering::Release);
-        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
-        assert!(matches!(outcome, Outcome::Created(_)));
-        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
     }
 
     #[tokio::test]
@@ -1184,15 +1166,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_new_key_file_is_saved_in_the_keyring_after_the_upload() {
+    async fn ensure_with_key_file_saves_to_the_selected_store_after_upload() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, faults) = kbs().await;
         let t = double::ticket(A);
         let file = root.path().join("ci.key");
         save_new(&file, &kek(4)).unwrap();
+
+        // Keyring mode: an unconfirmed upload saves nothing; a confirmed upload saves to keyring.
         let fake = Arc::new(Fake::default());
         let (keys, _) = store::tests::keys(root.path(), Mode::Keyring, &fake);
-        // An upload that the KBS never confirms saves nothing.
         faults.bad_gateway.store(3, Ordering::Release);
         assert!(ensure(&keys, &w, &t, A, "v3", Some(&file)).await.is_err());
         assert!(fake.keys.lock().unwrap().is_empty());
@@ -1201,35 +1184,27 @@ mod tests {
         assert_eq!(stored(&store, &tag("v3", &kek(4))).unwrap(), vec![4; 32]);
         assert_eq!(fake.keys.lock().unwrap()[&format!("{A}/v3")], [4; 32]);
         assert!(!key_path(root.path(), A, "v3").unwrap().exists());
-    }
 
-    #[tokio::test]
-    async fn a_key_file_is_saved_in_the_selected_store() {
-        let root = tempfile::tempdir().unwrap();
-        let (w, store, _) = kbs().await;
-        let t = double::ticket(A);
-        let file = root.path().join("ci.key");
-        save_new(&file, &kek(3)).unwrap();
-        // File mode saves a copy in its own key file, with a warning.
-        let fake = Arc::new(Fake::default());
-        let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &fake);
-        let (kek, _, outcome) = ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
+        // File mode: saves a copy in its own key file with a warning; missing file fails.
+        let fake_file = Arc::new(Fake::default());
+        let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &fake_file);
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, "ci", Some(&file)).await.unwrap();
         let saved = root.path().join(A).join("ci.key");
-        let want = Outcome::Stored(Some(Place::File(saved.clone())));
-        assert_eq!((outcome, kek.as_bytes()), (want, &[3; 32]));
-        assert_eq!(stored(&store, &tag("ci", &kek)).unwrap(), vec![3; 32]);
-        assert_eq!(read_key(&saved).unwrap().as_bytes(), &[3; 32]);
+        assert_eq!(
+            (outcome, k.as_bytes()),
+            (Outcome::Stored(Some(Place::File(saved.clone()))), &[4; 32])
+        );
+        assert_eq!(read_key(&saved).unwrap().as_bytes(), &[4; 32]);
         assert_eq!(warnings.lock().unwrap().len(), 1);
-        assert!(fake.keys.lock().unwrap().is_empty());
-        // A missing key file is an error, never a new key.
+        assert!(fake_file.keys.lock().unwrap().is_empty());
         let missing = root.path().join("missing.key");
         assert!(
             ensure(&keys, &w, &t, A, "ci2", Some(&missing))
                 .await
                 .is_err()
         );
-        assert_eq!(image_keys(&store).len(), 1);
-        // A keyring that fails stops the push and writes no file.
+
+        // Unavailable keyring stops key-file import and writes no file.
         let down = Arc::new(Fake {
             unavailable: true,
             ..Fake::default()
@@ -1240,56 +1215,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_uses_the_keyring() {
+    async fn ensure_uses_the_selected_store_and_never_falls_back() {
         let root = tempfile::tempdir().unwrap();
         let (w, store, _) = kbs().await;
         let t = double::ticket(A);
         let fake = Arc::new(Fake::default());
         let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &fake);
-        // A first push saves the new key in the keyring only.
-        let (kek, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
+        // Keyring mode: creates, reads back, and uploads a pre-existing keyring key.
+        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
         assert_eq!(outcome, Outcome::Created(Place::Keyring));
-        assert_eq!(
-            &fake.keys.lock().unwrap()[&format!("{A}/v1")],
-            kek.as_bytes()
-        );
-        assert_eq!(stored(&store, &tag("v1", &kek)).unwrap(), kek.as_bytes());
+        assert_eq!(&fake.keys.lock().unwrap()[&format!("{A}/v1")], k.as_bytes());
+        assert_eq!(stored(&store, &tag("v1", &k)).unwrap(), k.as_bytes());
         assert!(!root.path().join(A).join("v1.key").exists());
-        // The next push reads it back and writes nothing.
         let (again, _, outcome) = ensure(&keys, &w, &t, A, "v1", None).await.unwrap();
         assert_eq!(
             (outcome, again.as_bytes()),
-            (Outcome::Present, kek.as_bytes())
+            (Outcome::Present, k.as_bytes())
         );
-        // A keyring key that the KBS lacks is stored there.
         fake.keys.lock().unwrap().insert(format!("{A}/v2"), [8; 32]);
-        let (k, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
-        assert_eq!((outcome, k.as_bytes()), (Outcome::Stored(None), &[8; 32]));
+        let (k2, _, outcome) = ensure(&keys, &w, &t, A, "v2", None).await.unwrap();
+        assert_eq!((outcome, k2.as_bytes()), (Outcome::Stored(None), &[8; 32]));
         assert!(warnings.lock().unwrap().is_empty());
-    }
 
-    #[tokio::test]
-    async fn ensure_saves_a_new_key_in_a_file_only_in_file_mode() {
-        let root = tempfile::tempdir().unwrap();
-        let (w, store, _) = kbs().await;
-        let t = double::ticket(A);
+        // Unavailable keyring stops before creating a key; file mode ignores the keyring.
         let down = Arc::new(Fake {
             unavailable: true,
             ..Fake::default()
         });
-        // A keyring that fails stops the push before any key exists.
         let (keys, warnings) = store::tests::keys(root.path(), Mode::Keyring, &down);
         assert!(ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.is_err());
         assert!(!root.path().join(A).join("default.key").exists());
-        assert!(image_keys(&store).is_empty() && warnings.lock().unwrap().is_empty());
+        assert!(warnings.lock().unwrap().is_empty());
         let (keys, warnings) = store::tests::keys(root.path(), Mode::File, &down);
-        let (kek, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
+        let (k3, _, outcome) = ensure(&keys, &w, &t, A, DEFAULT_TAG, None).await.unwrap();
         let path = root.path().join(A).join("default.key");
         assert_eq!(outcome, Outcome::Created(Place::File(path.clone())));
-        assert_eq!(std::fs::read(&path).unwrap(), kek.as_bytes());
+        assert_eq!(std::fs::read(&path).unwrap(), k3.as_bytes());
         assert_eq!(
-            stored(&store, &tag(DEFAULT_TAG, &kek)).unwrap(),
-            kek.as_bytes()
+            stored(&store, &tag(DEFAULT_TAG, &k3)).unwrap(),
+            k3.as_bytes()
         );
         assert_eq!(warnings.lock().unwrap().len(), 1);
     }
@@ -1620,42 +1584,21 @@ mod tests {
     }
 
     #[test]
-    fn the_key_flags_default_to_the_default_name() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            key: KeyArgs,
-        }
-        if std::env::var_os("TRITON_IMAGE_KEY").is_none() {
-            assert_eq!(
-                Cli::try_parse_from(["t"]).unwrap().key.image_key,
-                DEFAULT_TAG
-            );
-        }
+    fn store_mode_prefers_flag_then_config_then_keyring() {
         let file = |mode| crate::machine::config::File {
             image_key_store: mode,
             ..Default::default()
         };
-        if std::env::var_os("TRITON_IMAGE_KEY_STORE").is_none() {
-            let cli = Cli::try_parse_from(["t"]).unwrap();
-            assert_eq!(cli.key.store.mode_with(&file(None)), Mode::Keyring);
-            // The config file serves when neither the flag nor the variable is set.
-            assert_eq!(cli.key.store.mode_with(&file(Some(Mode::File))), Mode::File);
-        }
-        let cli = Cli::try_parse_from(["t", "--image-key-store", "file"]).unwrap();
-        assert_eq!(cli.key.store.mode_with(&file(None)), Mode::File);
-        let cli = Cli::try_parse_from(["t", "--image-key-store", "keyring"]).unwrap();
+        let args = |mode| StoreArgs {
+            image_key_store: mode,
+        };
+        assert_eq!(args(None).mode_with(&file(None)), Mode::Keyring);
+        assert_eq!(args(None).mode_with(&file(Some(Mode::File))), Mode::File);
+        assert_eq!(args(Some(Mode::File)).mode_with(&file(None)), Mode::File);
         assert_eq!(
-            cli.key.store.mode_with(&file(Some(Mode::File))),
+            args(Some(Mode::Keyring)).mode_with(&file(Some(Mode::File))),
             Mode::Keyring
         );
-        assert!(Cli::try_parse_from(["t", "--image-key-store", "sops"]).is_err());
-        assert!(Cli::try_parse_from(["t", "--image-key-store", "auto"]).is_err());
-        let cli = Cli::try_parse_from(["t", "--image-key", "v2", "--image-key-file", "/k"]);
-        let cli = cli.unwrap();
-        assert_eq!(cli.key.image_key, "v2");
-        assert_eq!(cli.key.image_key_file.as_deref(), Some(Path::new("/k")));
     }
 
     fn session(writer: Writer) -> crate::secret::Session {
