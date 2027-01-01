@@ -447,6 +447,24 @@ async fn init_data_from_the_api_alone_is_not_trusted() {
 }
 
 #[tokio::test]
+async fn a_signed_create_refuses_a_tag_before_anything_changes() {
+    let mut w = world().await;
+    let mut desk = Desk::software(&[1]);
+    let (name, _) = w.image.split_once('@').unwrap();
+    w.image = format!("{name}:latest");
+    // Nothing is signed here, so the tag is fine.
+    let old = w.create(&mut desk, &[]).await.unwrap();
+    w.hold(&own_kind(&old.host_data), "db");
+    w.take_log();
+    let old = old.machine.id;
+    let err = w.create(&mut desk, &["--replace", &old]).await;
+    let err = format!("{:#}", err.err().unwrap());
+    assert!(err.contains("--image needs the digest"), "{err}");
+    assert!(w.take_log().is_empty());
+    assert_eq!(w.api.lock().unwrap().machines[&old]["status"], "pending");
+}
+
+#[tokio::test]
 async fn a_failed_kbs_cleanup_keeps_the_machine() {
     let w = world().await;
     let mut desk = Desk::software(&[1]);

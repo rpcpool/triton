@@ -52,7 +52,8 @@ pub struct Args {
 
 #[derive(clap::Args)]
 pub struct Input {
-    /// Image to run. A tag is resolved to its sha256 digest first.
+    /// Image to run. A tag is resolved to its sha256 digest first. A create that needs a signature
+    /// with your key takes an image with its digest only.
     #[arg(long)]
     image: String,
     /// vCPU count.
@@ -268,7 +269,9 @@ pub(super) async fn run_in(
         }
     }
     let signed = signing.take.is_some() || !signing.needs.is_empty();
+    signing.warn(&desk.ring);
     if signed {
+        check_pinned(&args.input.image)?;
         let old = signing.take.as_ref().map(|t| &t.group);
         desk.ready(signing.needs.iter().chain(old))?;
     }
@@ -278,7 +281,7 @@ pub(super) async fn run_in(
     };
     if signed {
         // A signature covers the name, so a taken one must show before the touch.
-        name = free_name(client, name, args.name.is_none()).await?;
+        name = free_name(client, name, args.name.is_none(), args.replace.as_deref()).await?;
     }
     let mut pod = template::with_hostname(&pod, &name)?;
     let review = accept::Review {
@@ -450,6 +453,27 @@ impl Signing {
         })
     }
 
+    /// Warns about a group with one key, and about keys that cannot sign for the machine.
+    fn warn(&self, ring: &Ring) {
+        let named = self.named.iter();
+        let named = named.filter(|n| self.needs.iter().all(|g| g.id != n.id));
+        for group in self.needs.iter().chain(named) {
+            group.warn_single();
+        }
+        if let (Some(group), None, []) = (&self.named, &self.take, &self.needs[..]) {
+            let outside = ring.entries.iter().filter(|e| !group.keys.contains(&e.key));
+            let outside: Vec<_> = outside.map(|e| e.name.as_str()).collect();
+            if !outside.is_empty() {
+                eprintln!(
+                    "note: this machine uses key group {}. These keys are not in it and cannot \
+                     hand its secrets over: {}. Add them with `triton key group add`",
+                    group.id,
+                    outside.join(", ")
+                );
+            }
+        }
+    }
+
     /// Stores the first member record of each new group before any machine names it. The account
     /// has a limit for groups, and a group without a record cannot hand secrets over.
     async fn start_groups(&self, client: &Client, s: &mut Session) -> anyhow::Result<()> {
@@ -536,8 +560,27 @@ impl Signing {
     }
 }
 
+/// Refuses an image without a digest. The signature approves one exact image, and the registry
+/// chooses the image behind a tag.
+fn check_pinned(image: &str) -> anyhow::Result<()> {
+    if Reference::parse(image)?.digest.is_none() {
+        bail!(
+            "this create needs a signature with your key, so --image needs the digest: {image:?} \
+             has none, and the registry would choose the image that you approve. Use \
+             <image>@sha256:<digest>, as `triton machine image push` prints it"
+        );
+    }
+    Ok(())
+}
+
 /// A name that no machine of the account has. Another one is generated only for a generated one.
-async fn free_name(client: &Client, name: String, generated: bool) -> anyhow::Result<String> {
+/// `old` is the machine that hands its secrets over.
+async fn free_name(
+    client: &Client,
+    name: String,
+    generated: bool,
+    old: Option<&str>,
+) -> anyhow::Result<String> {
     let machines = client.list().await.context("check the machine name")?;
     let free = |name: &str| machines.iter().all(|m| m.name != name);
     if free(&name) {
@@ -551,6 +594,14 @@ async fn free_name(client: &Client, name: String, generated: bool) -> anyhow::Re
         if free(&other) {
             return Ok(other);
         }
+    }
+    if let Some(old) = old
+        && machines.iter().any(|m| m.name == name && m.id == old)
+    {
+        bail!(
+            "machine {old} has the name {name}, so the new version needs another --name. Keep \
+             machine {old} until the handover is done: its deletion deletes the secrets to hand over"
+        );
     }
     bail!("the name {name} is taken; use another --name, or delete the machine that has it")
 }

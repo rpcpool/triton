@@ -471,6 +471,7 @@ pub async fn approve(
         holder: t.old.host_data(),
     });
     let host_data = init.host_data_hex();
+    let mut stored: Vec<&str> = Vec::new();
     for (group, by) in groups.iter().zip(&signed) {
         let request = Approve {
             group: &group.id,
@@ -480,18 +481,35 @@ pub async fn approve(
             host_data: &host_data,
             handover: moved.as_ref(),
         };
-        match take.filter(|t| t.group.id == group.id) {
-            None => s.writer.approve(&s.ticket, &s.owner, &request).await?,
+        let sent = match take.filter(|t| t.group.id == group.id) {
+            None => s.writer.approve(&s.ticket, &s.owner, &request).await,
             Some(t) => {
                 let old = &t.old.init.encoded;
                 let moved = s.writer.hand_over(&s.ticket, &s.owner, &request, old);
-                if let Err(e) = moved.await {
-                    read_back(client, s, t, id, &host_data, e).await?;
+                match moved.await {
+                    Err(e) => read_back(client, s, t, id, &host_data, e).await,
+                    moved => moved,
                 }
             }
-        }
+        };
+        sent.map_err(|e| name_stored(e, &stored, &host_data))?;
+        stored.push(group.id.as_str());
     }
     Ok(())
+}
+
+/// Names the approvals that the KBS stored before `e`. A Machine that can hold the space keeps
+/// them, and [`offer_withdrawal`] covers a handover that lost.
+fn name_stored(e: anyhow::Error, stored: &[&str], host_data: &str) -> anyhow::Error {
+    let keep = matches!(e.downcast_ref(), Some(Left::Unknown(_)));
+    if stored.is_empty() || keep || e.is::<NotMoved>() {
+        return e;
+    }
+    e.context(format!(
+        "the KBS stored the approval of this machine for key group {} before this error. \
+         `triton machine approval rm {host_data}` withdraws every approval of this machine",
+        stored.join(", ")
+    ))
 }
 
 /// Withdraws every approval of the Machine with this HOST_DATA, and returns how many there were.
@@ -511,10 +529,12 @@ pub async fn offer_withdrawal(s: &Session, desk: &mut Desk, err: &anyhow::Error,
         return;
     }
     let question = "The new machine can have an approval and holds no secrets. Withdraw it?";
-    if desk.device.confirm(question).unwrap_or(false)
-        && let Err(e) = withdraw(s, host_data).await
-    {
-        eprintln!("could not withdraw the approval of {host_data}: {e:#}");
+    if !desk.device.confirm(question).unwrap_or(false) {
+        eprintln!("`triton machine approval rm {host_data}` withdraws it later");
+    } else if let Err(e) = withdraw(s, host_data).await {
+        eprintln!(
+            "could not withdraw the approval: {e:#}. Try `triton machine approval rm {host_data}`"
+        );
     }
 }
 
@@ -614,6 +634,16 @@ pub async fn delete(
     );
     let owner = client.account().await.context("look up your account")?;
     let version = Version::load(root, client, id, &owner).await?;
+    if version.is_none() {
+        eprintln!(
+            "note: neither this computer nor the API has the init-data of machine {id}, so this \
+             command cannot clean up the KBS. Approvals of the machine and secrets that it stored \
+             can remain there. `triton machine get {id} --json` shows its host data as \
+             init_data_sha256. List them with `triton machine approval ls` and `triton secret ls`, \
+             and remove them with `triton machine approval rm <host data>` and `triton secret rm \
+             _machine.<space>/<name>`"
+        );
+    }
     let url = version.as_ref().and_then(|v| v.kbs_url.clone());
     let session = match url {
         Some(url) => {

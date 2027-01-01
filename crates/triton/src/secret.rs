@@ -38,10 +38,10 @@ Examples:
   triton secret rm api-key
 
   # Let a machine read the secret
-  triton machine create --region <region> --secret db-password --image <image>
+  triton machine create --region <region> --secret db-password --image <image>@sha256:<digest>
 
   # Let it also read every unprotected secret that starts with myapp-
-  triton machine create --region <region> --secret db-password --secret 'myapp-*' --image <image>
+  triton machine create --region <region> --secret db-password --secret 'myapp-*' --image <image>@sha256:<digest>
 
   # Inside a machine with TRITON_ACCOUNT_ID set: store a secret that only this machine can read
   triton secret put session-key --attested --from-file ./session-key
