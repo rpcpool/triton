@@ -31,6 +31,8 @@ pub struct Machine {
     pub name: String,
     #[serde(default)]
     pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
     pub spec: Spec,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +52,7 @@ pub struct CreateRequest<'a> {
     #[serde(flatten)]
     pub spec: &'a Spec,
     pub init_data: &'a str,
+    pub region: &'a str,
 }
 
 /// The Pod template of the scheduler, and what goes in the place of each `${NAME}` in it.
@@ -63,6 +66,8 @@ pub struct PodTemplate {
 #[derive(Debug, Deserialize)]
 struct Account {
     owner: String,
+    #[serde(default)]
+    regions: Vec<String>,
 }
 
 /// A registry token from the scheduler. The registry reads `token` as the Basic auth password.
@@ -114,6 +119,7 @@ const TOKEN_HEADER: &str = "x-token";
 #[derive(Clone)]
 pub struct Client {
     base: String,
+    region: Option<String>,
     token: Token,
     http: reqwest::Client,
 }
@@ -151,18 +157,60 @@ impl Client {
             .build()?;
         Ok(Self {
             base: base.to_owned(),
+            region: None,
             token,
             http,
         })
     }
 
+    /// Limits the machine calls to one region. `None` covers all regions.
+    pub fn with_region(self, region: Option<String>) -> Self {
+        Self { region, ..self }
+    }
+
+    pub fn region(&self) -> Option<&str> {
+        self.region.as_deref()
+    }
+
     /// The owner account ID that the scheduler resolves from the token.
     pub async fn account(&self) -> anyhow::Result<String> {
+        Ok(self.read_account().await?.owner)
+    }
+
+    /// The chosen region, for a new machine. Nothing else picks one, so none is an error.
+    pub async fn create_region(&self) -> anyhow::Result<&str> {
+        let account = self.read_account().await;
+        let Some(region) = self.region() else {
+            let available = match account {
+                Ok(a) if !a.regions.is_empty() => {
+                    format!("; available regions: {}", a.regions.join(", "))
+                }
+                _ => String::new(),
+            };
+            bail!(
+                "no region: use --region, set TRITON_REGION or put region = \"...\" in the triton \
+                 config file{available}"
+            );
+        };
+        let regions = account.context("look up the regions")?.regions;
+        if regions.is_empty() {
+            bail!("the API returned no regions, so region {region} is not available");
+        }
+        if !regions.iter().any(|r| r == region) {
+            bail!(
+                "the API has no region {region}; available regions: {}",
+                regions.join(", ")
+            );
+        }
+        Ok(region)
+    }
+
+    async fn read_account(&self) -> anyhow::Result<Account> {
         let a: Account = self.must(Method::GET, "/v1/account", None::<&()>).await?;
         if !valid_account(&a.owner) {
             bail!("the scheduler answered an invalid account ID {:?}", a.owner);
         }
-        Ok(a.owner)
+        Ok(a)
     }
 
     /// A push token for the caller's repositories in the machine registry.
@@ -217,10 +265,15 @@ impl Client {
     pub(super) fn ssh_request(
         &self,
         id: &str,
+        region: Option<&str>,
     ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
-        let mut url = reqwest::Url::parse(&format!("{}{}/ssh", self.base, machine_path(id)?))?;
+        let mut url = reqwest::Url::parse(&format!(
+            "{}{}",
+            self.base,
+            machine_path(id, "/ssh", region)?
+        ))?;
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
         url.set_scheme(scheme)
             .map_err(|_| anyhow::anyhow!("invalid SSH endpoint"))?;
@@ -312,27 +365,61 @@ impl Client {
         self.must(Method::GET, &path, None::<&()>).await
     }
 
+    /// The machines of the chosen region, or of all regions without one.
     pub async fn list(&self) -> anyhow::Result<Vec<Machine>> {
+        let Some(region) = &self.region else {
+            return self.list_all_regions().await;
+        };
+        let path = format!("/v1/machines?region={region}");
+        let machines: Vec<Machine> = self.must(Method::GET, &path, None::<&()>).await?;
+        machines.into_iter().map(|m| self.in_region(m)).collect()
+    }
+
+    /// The machines of every region, also when a region is chosen.
+    pub async fn list_all_regions(&self) -> anyhow::Result<Vec<Machine>> {
         self.must(Method::GET, "/v1/machines", None::<&()>).await
     }
 
+    fn in_region(&self, m: Machine) -> anyhow::Result<Machine> {
+        if self.region.is_some() && m.region != self.region {
+            bail!(
+                "the API answered machine {} in region {}, not {}",
+                m.id,
+                m.region.as_deref().unwrap_or("unknown"),
+                self.region.as_deref().unwrap_or_default()
+            );
+        }
+        Ok(m)
+    }
+
+    /// Calls a route that answers the machine `id`, and checks that the answer is that machine.
+    async fn machine(&self, method: Method, id: &str, action: &str) -> anyhow::Result<Machine> {
+        let path = machine_path(id, action, self.region())?;
+        self.in_region(same_machine(
+            id,
+            self.must(method, &path, None::<&()>).await?,
+        )?)
+    }
+
     pub async fn get(&self, id: &str) -> anyhow::Result<Machine> {
-        let path = machine_path(id)?;
-        same_machine(id, self.must(Method::GET, &path, None::<&()>).await?)
+        self.machine(Method::GET, id, "").await
     }
 
     pub async fn start(&self, id: &str) -> anyhow::Result<Machine> {
-        let path = format!("{}/start", machine_path(id)?);
-        same_machine(id, self.must(Method::POST, &path, None::<&()>).await?)
+        self.machine(Method::POST, id, "/start").await
     }
 
     pub async fn stop(&self, id: &str) -> anyhow::Result<Machine> {
-        let path = format!("{}/stop", machine_path(id)?);
-        same_machine(id, self.must(Method::POST, &path, None::<&()>).await?)
+        self.machine(Method::POST, id, "/stop").await
     }
 
     pub async fn delete(&self, id: &str) -> anyhow::Result<()> {
-        self.call::<serde_json::Value>(Method::DELETE, &machine_path(id)?, None::<&()>)
+        // The answer to a delete names no region, so the record confirms the chosen one first.
+        if self.region.is_some() {
+            self.get(id).await?;
+        }
+        let path = machine_path(id, "", self.region())?;
+        self.call::<serde_json::Value>(Method::DELETE, &path, None::<&()>)
             .await?;
         Ok(())
     }
@@ -378,11 +465,12 @@ fn same_machine(id: &str, m: Machine) -> anyhow::Result<Machine> {
     Ok(m)
 }
 
-fn machine_path(id: &str) -> anyhow::Result<String> {
+fn machine_path(id: &str, action: &str, region: Option<&str>) -> anyhow::Result<String> {
     if !valid_id(id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    Ok(format!("/v1/machines/{id}"))
+    let query = region.map(|r| format!("?region={r}")).unwrap_or_default();
+    Ok(format!("/v1/machines/{id}{action}{query}"))
 }
 
 /// The advice after a 401 or 403 answer of the API or its gateway.
@@ -404,23 +492,29 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// Formats an error answer. The API sends `{"error": "..."}`.
-/// Other bodies, such as gateway deny pages, show the status and a short text snippet.
-fn api_error(status: StatusCode, body: &[u8]) -> String {
+/// The text of an `{"error": "..."}` answer. It names the flag where the API names its query.
+pub(super) fn error_text(body: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct E {
         error: String,
     }
-    let own = serde_json::from_slice::<E>(body);
+    let said = serde_json::from_slice::<E>(body).ok()?.error;
+    Some(said.replace("?region=", "--region ").trim_end().to_owned())
+}
+
+/// Formats an error answer. The API sends `{"error": "..."}`.
+/// Other bodies, such as gateway deny pages, show the status and a short text snippet.
+fn api_error(status: StatusCode, body: &[u8]) -> String {
+    let own = error_text(body);
     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
         return match own {
-            Ok(e) => format!("{status}: the API refused the token: {}. {CHECK}", e.error),
-            Err(_) => format!("{status}: the API refused the token. {CHECK}"),
+            Some(e) => format!("{status}: the API refused the token: {e}. {CHECK}"),
+            None => format!("{status}: the API refused the token. {CHECK}"),
         };
     }
     match own {
-        Ok(e) => format!("{status}: {}", e.error),
-        Err(_) => match snippet(body) {
+        Some(e) => format!("{status}: {e}"),
+        None => match snippet(body) {
             s if s.is_empty() => status.to_string(),
             s => format!("{status}: {s}"),
         },
@@ -517,7 +611,7 @@ pub(crate) mod mock {
                 "/v1/account",
                 get(|h: HeaderMap| async move {
                     authed(&h)
-                        .then(|| Json(json!({ "owner": OWNER })))
+                        .then(|| Json(json!({ "owner": OWNER, "regions": ["ams"] })))
                         .ok_or(axum::http::StatusCode::UNAUTHORIZED)
                 }),
             )
@@ -733,6 +827,7 @@ mod tests {
                 name: "web",
                 spec: &spec,
                 init_data: "H4sI",
+                region: "ams",
             })
             .await
             .unwrap();
@@ -753,7 +848,7 @@ mod tests {
         assert_eq!((auth, owner), (&None, &None));
         assert_eq!(
             body,
-            &json!({"id": ID, "name": "web", "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI"})
+            &json!({"id": ID, "name": "web", "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI", "region": "ams"})
         );
         assert_eq!(seen[1].0, "delete");
     }

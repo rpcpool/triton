@@ -108,7 +108,8 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         .await?;
     let (pod, pod_template_sha384) = pod(client, &m, args.accept_pod.as_deref(), &ssh).await?;
     let local = render::init_data(&pod, &base, auth.as_ref()).await?.init;
-    let stored = std::fs::read_to_string(store::root()?.join(&m.id).join(store::HOST_DATA))
+    let dir = store::dir(&store::root()?, &m.id, m.region.as_deref())?;
+    let stored = std::fs::read_to_string(dir.join(store::HOST_DATA))
         .ok()
         .map(|s| s.trim().to_owned());
     Ok(Report {
@@ -450,6 +451,7 @@ mod tests {
             created_at: String::new(),
             init_data_sha256: String::new(),
             init_data: None,
+            region: None,
         };
         let served_hash = template::Template::new(&template::tests::served())
             .unwrap()
