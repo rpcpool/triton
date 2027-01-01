@@ -1,13 +1,13 @@
 //! Trustee's state on the data disk. Before each start the init writes the measured resource
 //! policy into Trustee's policy storage, so a stored copy never outlives a restart.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use triton_attest::{Cpu, Product, Roots, Tcb, Vcek, guestvceks, tcb};
+use triton_attest::{Cpu, Product, Roots, Tcb, Vcek, guestvceks, kata, tcb};
 
 use crate::{Error, Result};
 
@@ -15,8 +15,6 @@ use crate::{Error, Result};
 pub const POLICY_RULES: &str = include_str!("../../trustee/resource-policy.rego");
 /// CHIP_IDs as the SNP claims carry them (128 hex characters), by generation.
 pub const GUEST_CHIPS: &str = include_str!("../../trustee/guest-chips.json");
-/// Kata 4.5.0 SNP launch MEASUREMENTs by vCPU count.
-pub const GUEST_MEASUREMENTS: &str = include_str!("../../trustee/snp-measurements-kata-4.5.0.json");
 
 /// The KBS resource policy from the image. Trustee keeps a stored policy and never replaces it.
 pub static RESOURCE_POLICY: LazyLock<String> =
@@ -31,8 +29,6 @@ pub fn resource_policy() -> Result<String> {
     let bad = |why: String| Error::Config(format!("resource policy data: {why}"));
     let chips: BTreeMap<String, Vec<String>> =
         serde_json::from_str(GUEST_CHIPS).map_err(|e| bad(e.to_string()))?;
-    let measurements: BTreeMap<String, String> =
-        serde_json::from_str(GUEST_MEASUREMENTS).map_err(|e| bad(e.to_string()))?;
     let mut by_chip = BTreeMap::new();
     let mut floors = BTreeMap::new();
     for (generation, ids) in &chips {
@@ -48,24 +44,26 @@ pub fn resource_policy() -> Result<String> {
         }
     }
     floors.insert("zen4c", svns(tcb::floor(Product::Genoa, Some(ZEN4C))));
-    let mut launches = BTreeSet::new();
-    for m in measurements.values() {
-        if !is_hex(m, 96) || !launches.insert(m) {
-            return Err(bad(format!("bad or repeated MEASUREMENT {m:?}")));
+    let mut launches = BTreeMap::new();
+    for (version, table) in kata::measurements().map_err(|e| bad(e.to_string()))? {
+        for m in table.into_values() {
+            if !is_hex(&m, 96) || launches.contains_key(&m) {
+                return Err(bad(format!("bad or repeated MEASUREMENT {m:?}")));
+            }
+            launches.insert(m, version);
         }
     }
     if by_chip.is_empty() || launches.is_empty() {
         return Err(bad("no chips or no MEASUREMENTs".into()));
     }
     let mut policy = POLICY_RULES.to_owned();
-    // Regorus rejects lines over 1024 columns, so each entry gets its own line.
-    let set: Vec<_> = launches.iter().map(|m| format!("\t\"{m}\",\n")).collect();
+    // Regorus rejects lines over 1024 columns. The pretty JSON gives each value its own line.
     let _ = write!(
         policy,
-        "\nchips := {}\n\nmin_tcb := {}\n\nmeasurements := {{\n{}}}\n",
+        "\nchips := {}\n\nmin_tcb := {}\n\nmeasurements := {}\n",
         json(&by_chip),
         json(&floors),
-        set.concat()
+        json(&launches)
     );
     Ok(policy)
 }
@@ -395,12 +393,13 @@ mod tests {
         }
         let by_chip: BTreeMap<String, String> = serde_json::from_str(&line("chips")).unwrap();
         assert_eq!(by_chip.len(), 2);
-        let measurements: BTreeMap<String, String> =
-            serde_json::from_str(GUEST_MEASUREMENTS).unwrap();
-        assert_eq!(measurements.len(), 16);
-        let set = line("measurements");
-        for m in measurements.values() {
-            assert!(set.contains(&format!("\"{m}\"")), "{m}");
+        let launches: BTreeMap<String, kata::Version> =
+            serde_json::from_str(&line("measurements")).unwrap();
+        for (version, table) in kata::measurements().unwrap() {
+            assert_eq!(table.len(), 16);
+            for m in table.values() {
+                assert_eq!(launches[m], version, "{m}");
+            }
         }
         assert!(policy.lines().all(|l| l.len() <= 1024));
     }

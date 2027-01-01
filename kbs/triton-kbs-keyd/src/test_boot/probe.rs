@@ -954,12 +954,15 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
     let bad = |e: serde_json::Error| Error::Config(e.to_string());
     let chips: std::collections::BTreeMap<String, Vec<String>> =
         serde_json::from_str(trustee::GUEST_CHIPS).map_err(bad)?;
-    let launches: std::collections::BTreeMap<String, String> =
-        serde_json::from_str(trustee::GUEST_MEASUREMENTS).map_err(bad)?;
+    let launches = triton_attest::kata::measurements()?;
     let (chip, measurement) = chips
         .get("genoa")
         .and_then(|ids| ids.first())
-        .zip(launches.values().next())
+        .zip(
+            launches
+                .first()
+                .and_then(|(_, table)| table.values().next()),
+        )
         .ok_or_else(|| Error::Config("no chip or measurement".into()))?;
     let f = triton_attest::tcb::floor(triton_attest::Product::Genoa, None);
     let now = std::time::SystemTime::now()
@@ -989,6 +992,7 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
                 "cpuid_mod_id": 0x11,
             }},
             "ear_verifier_claims": {"init_data": {
+                "triton.min-kata": "4.5.0",
                 "triton.owner": owner,
                 "triton.resources": "secret/probe,secret/absent,secret/full,secret/from-*",
             }},

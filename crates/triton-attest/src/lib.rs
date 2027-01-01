@@ -9,6 +9,7 @@ pub mod certtable;
 pub mod genesis;
 pub mod guestvceks;
 pub mod handoff;
+pub mod kata;
 pub mod policy;
 pub mod ratls;
 pub mod release;
@@ -75,6 +76,8 @@ pub enum Error {
     Trust(String),
     #[error("release: {0}")]
     Release(String),
+    #[error("Kata measurements: {0}")]
+    Kata(String),
     #[error("host certificate table: {0}")]
     CertTable(String),
     #[error("guest VCEK list: {0}")]
