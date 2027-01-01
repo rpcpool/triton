@@ -17,7 +17,7 @@ use crate::boot::{self, Header};
 use crate::disk::Storage;
 use crate::endorse::{self, Endorsed};
 use crate::seal::{Identity, Role, Tmk};
-use crate::snp::{DerivedKeySource, Evidence, KeyRequest, ReportSource};
+use crate::snp::{DerivedKeySource, KeyRequest};
 use crate::{Error, Result, trustee};
 
 mod confined;
@@ -98,44 +98,20 @@ pub(crate) fn roots() -> triton_attest::Roots {
 }
 
 /// Test-signed reports from the fake AMD chains in `triton_attest::testing`.
-pub(crate) struct TestReports;
-
-impl ReportSource for TestReports {
-    fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
-        let build = build();
-        let turin = build.product == Product::Turin;
-        let fields = testing::ReportFields {
-            report_data: *report_data,
-            measurement: build.measurement,
-            ..if turin {
-                testing::turin::fields()
-            } else {
-                testing::ReportFields::default()
-            }
-        };
-        Ok(if turin {
-            Evidence {
-                report: testing::turin::signed_report(&fields),
-                vcek: testing::turin::VCEK_DER.to_vec(),
-            }
+fn test_reports(strip_vcek: bool) -> crate::doubles::FakeReports {
+    let build = build();
+    let turin = build.product == Product::Turin;
+    let fields = testing::ReportFields {
+        measurement: build.measurement,
+        ..if turin {
+            testing::turin::fields()
         } else {
-            Evidence {
-                report: testing::signed_report(&fields),
-                vcek: testing::VCEK_DER.to_vec(),
-            }
-        })
-    }
-}
-
-/// Test-signed reports from a host with an empty certificate table.
-struct NoTableReports;
-
-impl ReportSource for NoTableReports {
-    fn report(&self, report_data: &[u8; 64]) -> Result<Evidence> {
-        let mut evidence = TestReports.report(report_data)?;
-        evidence.vcek.clear();
-        Ok(evidence)
-    }
+            testing::ReportFields::default()
+        }
+    };
+    crate::doubles::FakeReports::new(fields)
+        .turin(turin)
+        .strip_vcek(strip_vcek)
 }
 
 /// The release VCEK path with the test chain: a fw_cfg certificate table when the host passes
@@ -143,10 +119,10 @@ impl ReportSource for NoTableReports {
 fn endorsed() -> Result<Arc<Endorsed>> {
     let roots = roots();
     let reports = match endorse::read_fw_cfg(endorse::FW_CFG_CERTS)? {
-        Some(raw) => Endorsed::new(Arc::new(NoTableReports), &roots, &move || {
+        Some(raw) => Endorsed::new(Arc::new(test_reports(true)), &roots, &move || {
             Ok(Some(raw.clone()))
         })?,
-        None => Endorsed::new(Arc::new(TestReports), &roots, &|| Ok(None))?,
+        None => Endorsed::new(Arc::new(test_reports(false)), &roots, &|| Ok(None))?,
     };
     console!(
         "triton-kbs-keyd: test: VCEK from {}: {} chip {} tcb {}",

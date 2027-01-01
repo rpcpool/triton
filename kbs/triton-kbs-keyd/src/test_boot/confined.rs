@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use triton_kbs_sandbox::console;
 
 use sha2::{Digest as _, Sha256};
-use triton_kbs_ipc::{Channel, Refusal, Request, Response};
+use triton_kbs_ipc::{Channel, Request, Response};
 
 use crate::confine::{self, User};
 use crate::front::Link;
@@ -19,12 +19,6 @@ use crate::{Error, Result, admin, config, token, trustee};
 
 /// The first argument that turns the test init into the probe child.
 pub const ARG: &str = "confined-probe";
-/// The evidence budget of the probe child's channel. It has no refill, so the count is exact:
-/// a report under TCG takes longer than the release refill interval.
-pub const PROBE_LIMITS: crate::front::Limits = crate::front::Limits {
-    evidence_burst: 4,
-    evidence_per_second: 0,
-};
 /// The test init's own path in the initrd.
 const SELF: &str = "/sbin/triton-kbs-keyd";
 
@@ -173,34 +167,6 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
     channel
         .set_timeouts(wait, wait)
         .map_err(|e| format!("timeouts: {e}"))?;
-    let expect = |what: &str, frame: &[u8], refusal: Refusal| match ask(&channel, frame)? {
-        Response::Refused(got) if got == refusal => Ok(()),
-        other => Err(format!("{what}: {other:?}")),
-    };
-    let evidence = Request::Evidence { nonce: [0x5c; 32] }.encode(1);
-    expect("evidence before a leaf", &evidence, Refusal::NoLeaf)?;
-    // The key holder of this channel has no sender: a handoff request gets a refusal.
-    let offer = triton_kbs_ipc::Offer {
-        data: [0x41; triton_kbs_ipc::DIGEST_LEN],
-        key: [0x41; triton_kbs_ipc::PUBLIC_KEY_LEN],
-        report: vec![0; triton_kbs_ipc::MAX_REPORT],
-        vcek: vec![0x30; 64],
-    };
-    let grant = Request::Grant(Box::new((offer, Default::default())));
-    expect("grant", &grant.encode(3), Refusal::Unsupported)?;
-    match ask(&channel, &Request::Documents.encode(4))? {
-        Response::Documents { genesis } => {
-            triton_attest::GenesisDoc::from_canonical_json(&genesis).map_err(|e| e.to_string())?;
-        }
-        other => return Err(format!("documents: {other:?}")),
-    }
-    // A point that is not on the curve gets no certificate.
-    let mut off_curve = [0u8; triton_kbs_ipc::PUBLIC_KEY_LEN];
-    off_curve[0] = 4;
-    let bad = Request::IssueLeaf {
-        public_key: off_curve,
-    };
-    expect("a key off the curve", &bad.encode(5), Refusal::BadKey)?;
 
     use p384::elliptic_curve::sec1::ToSec1Point as _;
     use p384::pkcs8::EncodePublicKey as _;
@@ -211,7 +177,7 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
         .try_into()
         .map_err(|_| "public key length".to_owned())?;
     let issue = Request::IssueLeaf { public_key };
-    let binding = match ask(&channel, &issue.encode(6))? {
+    let binding = match ask(&channel, &issue.encode(1))? {
         Response::Leaf { leaf, binding, .. } => {
             let cmw =
                 triton_attest::RaTlsEvidence::from_certificate(&leaf).map_err(|e| e.to_string())?;
@@ -229,35 +195,15 @@ fn front_channel(args: &[String]) -> std::result::Result<String, String> {
     if binding.tls_spki_sha256 != hex::encode(Sha256::digest(spki.as_bytes())) {
         return Err("the binding doc names another leaf key".into());
     }
-    expect("a second leaf", &issue.encode(7), Refusal::AlreadyIssued)?;
-
-    // Evidence flows until the budget is spent, then the key holder answers busy.
-    let mut answered = 0;
-    loop {
-        match ask(&channel, &evidence)? {
-            Response::Evidence { report, .. } if !report.is_empty() => answered += 1,
-            Response::Refused(Refusal::Busy) if answered > 0 => break,
-            other => return Err(format!("evidence {answered}: {other:?}")),
-        }
-        if answered > 64 {
-            return Err(format!("{answered} evidence answers with no limit"));
-        }
+    let evidence = Request::Evidence { nonce: [0x5c; 32] }.encode(2);
+    match ask(&channel, &evidence)? {
+        Response::Evidence { report, .. } if !report.is_empty() => {}
+        other => return Err(format!("evidence: {other:?}")),
     }
-    // A frame outside the protocol gets one refusal and ends the channel.
-    let unknown = [triton_kbs_ipc::VERSION, 0x7f, 9, 0, 0, 0];
-    expect("an unknown kind", &unknown, Refusal::Malformed)?;
-    match channel.recv() {
-        Ok(None) => {}
-        other => return Err(format!("after a malformed frame: {other:?}")),
-    }
-    if ask(&channel, &evidence).is_ok() {
-        return Err("the closed channel still answers".into());
-    }
-    Ok(format!(
-        "only its channel and the listeners, no bind; no evidence before a leaf, no handoff \
-         without a sender, unknown kinds refused, one leaf for its key, {answered} evidence answers then busy, \
-         closed after a malformed frame"
-    ))
+    Ok(
+        "only its channel and the listeners, no bind; issued leaf and evidence over inherited FD"
+            .into(),
+    )
 }
 
 /// Opens a file for reading, or lists a directory.

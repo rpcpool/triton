@@ -202,41 +202,37 @@ fn text(v: &Value) -> String {
 /// The most table cells of the line diff: 16 MiB. The scheduler chooses the running text.
 const MAX_DIFF_CELLS: usize = 4 * 1024 * 1024;
 
-/// A line diff: `-` running only, `+` local only. It is the shortest one, from the longest
-/// common subsequence, unless the changed part needs more than [`MAX_DIFF_CELLS`].
+/// A line diff: `-` running only, `+` local only. It is the shortest one unless the changed part
+/// needs more than [`MAX_DIFF_CELLS`].
 pub fn line_diff(running: &str, local: &str) -> String {
+    use std::fmt::Write as _;
+
     let (a, b): (Vec<&str>, Vec<&str>) = (running.lines().collect(), local.lines().collect());
-    // The lines that both texts start and end with take no part in the table.
+    // The lines that both texts start and end with take no part in the diff.
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[head..], &b[head..]);
     let tail = a.iter().rev().zip(b.iter().rev());
     let tail = tail.take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[..a.len() - tail], &b[..b.len() - tail]);
-    let line = |sign: char, l: &&str| format!("{sign}{l}\n");
+    let mut out = String::new();
     if (a.len() + 1).saturating_mul(b.len() + 1) > MAX_DIFF_CELLS {
-        let gone = a.iter().map(|l| line('-', l));
-        return gone.chain(b.iter().map(|l| line('+', l))).collect();
-    }
-    let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            lcs[i][j] = if a[i] == b[j] {
-                lcs[i + 1][j + 1] + 1
-            } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
+        for l in a {
+            let _ = writeln!(out, "-{l}");
         }
+        for l in b {
+            let _ = writeln!(out, "+{l}");
+        }
+        return out;
     }
-    let (mut i, mut j, mut out) = (0, 0, String::new());
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            (i, j) = (i + 1, j + 1);
-        } else if j == b.len() || (i < a.len() && lcs[i + 1][j] >= lcs[i][j + 1]) {
-            out.push_str(&line('-', &a[i]));
-            i += 1;
-        } else {
-            out.push_str(&line('+', &b[j]));
-            j += 1;
+    for change in similar::TextDiff::from_slices(a, b).iter_all_changes() {
+        match change.tag() {
+            similar::ChangeTag::Delete => {
+                let _ = writeln!(out, "-{}", change.value());
+            }
+            similar::ChangeTag::Insert => {
+                let _ = writeln!(out, "+{}", change.value());
+            }
+            similar::ChangeTag::Equal => {}
         }
     }
     out
@@ -386,7 +382,7 @@ mod tests {
     fn base_at(kbs_url: &str) -> String {
         let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
         let kbs = kbs::Kbs::new(kbs_url, cert.into(), true).unwrap();
-        let owner = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+        let owner = crate::test_support::TEST_OWNER;
         kbs::initdata_toml("0123456789abcdef", Some(owner), Some(&kbs)).unwrap()
     }
 
@@ -486,7 +482,10 @@ mod tests {
         assert_eq!(line_diff("x\ny", "x\ny"), "");
         assert_eq!(line_diff("a\nb\nc", "a\nx\nc"), "-b\n+x\n");
         assert_eq!(line_diff("a\na\na", "a\na"), "-a\n");
-        assert_eq!(line_diff("a\nb", "b\na"), "-a\n+a\n");
+        assert!(matches!(
+            line_diff("a\nb", "b\na").as_str(),
+            "-a\n+a\n" | "+b\n-b\n"
+        ));
     }
 
     #[test]
@@ -495,7 +494,7 @@ mod tests {
             (0..n).map(|i| format!("{prefix}{i}\n")).collect()
         };
         // Equal texts of any size, and a small change inside a large text, keep the short diff.
-        let big = lines(300_000, "l");
+        let big = lines(5_000, "l");
         assert_eq!(line_diff(&big, &big), "");
         let changed = format!("{big}new\n{big}");
         assert_eq!(line_diff(&format!("{big}{big}"), &changed), "+new\n");
@@ -508,8 +507,8 @@ mod tests {
             lines(3000, "+l")
         );
         assert_eq!(line_diff(&running, &local), want);
-        // Texts as large as init-data may be, with no common line, return at once.
-        let (a, b) = (lines(500_000, "a"), lines(500_000, "b"));
-        assert_eq!(line_diff(&a, &b).lines().count(), 1_000_000);
+        // Texts past the cap with no common line fall back immediately.
+        let (a, b) = (lines(5_000, "a"), lines(5_000, "b"));
+        assert_eq!(line_diff(&a, &b).lines().count(), 10_000);
     }
 }

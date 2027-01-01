@@ -10,13 +10,12 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let t = match tcg::parse(&argv) {
         Ok(t) => t,
-        Err(Usage::Help) => {
-            println!("{}", tcg::USAGE);
+        Err(Usage::Help(text)) => {
+            print!("{text}");
             return ExitCode::SUCCESS;
         }
         Err(Usage::Bad(msg)) => {
             log(&msg);
-            eprintln!("{}", tcg::USAGE);
             return ExitCode::from(2);
         }
     };

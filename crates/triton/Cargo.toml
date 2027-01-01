@@ -30,9 +30,12 @@ hmac = "0.12"
 humantime = "2"
 jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs"] }
 # The OS credential store: Keychain, Windows Credential Manager, or Secret Service in pure Rust.
+docker_credential = "1.4"
 keyring = "4"
 keyring-core = "1"
+oci-spec = "0.10"
 p384 = { version = "0.14", features = ["ecdsa", "pem"] }
+pem-rfc7468 = { version = "1", features = ["alloc"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # The same crate that rustls links, named here for its ECDSA P-384 verifier.
@@ -40,6 +43,7 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_json_canonicalizer = "0.4.1"
+similar = "2"
 # The offline Sigstore check of a release file.
 triton-release = { path = "../triton-release" }
 sha2 = "0.10"

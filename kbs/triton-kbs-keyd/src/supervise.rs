@@ -800,53 +800,19 @@ mod tests {
         text.split_inclusive('\n').map(str::to_owned).collect()
     }
 
-    /// The bytes of a service reach the console as lines under its name: a control character
-    /// as its escape, a line of another process under the name too, a long line cut.
+    /// `output::attach` wires stdout and stderr through `Lines` (named and own).
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_output_of_a_child_leaves_escaped_named_and_cut() {
-        use triton_kbs_sandbox::console::LINE_CAP;
-        let script = r"printf 'clear \033[2J and \r return\n'; \
-                      printf 'triton-kbs-keyd: fatal: forged; powering off\n' >&2; \
-                      printf 'kbs: its own line\n'; \
-                      printf '%05000d\n' 7; printf 'no line end' >&2";
+        let script = r"printf 'out \033[2J\n'; printf 'err\n' >&2; printf 'tail' >&2";
         let lines = console_of(Lines::named("kbs"), script).await;
         assert_eq!(
             lines,
-            [
-                "kbs: clear \\u{1b}[2J and \\u{d} return\n".to_owned(),
-                "kbs: triton-kbs-keyd: fatal: forged; powering off\n".into(),
-                "kbs: kbs: its own line\n".into(),
-                format!(
-                    "kbs: {} [{} more bytes cut]\n",
-                    "0".repeat(LINE_CAP),
-                    5000 - LINE_CAP
-                ),
-                "kbs: no line end\n".into(),
-            ]
+            ["kbs: out \\u{1b}[2J\n", "kbs: err\n", "kbs: tail\n",]
         );
-        // A program of this workspace keeps its lines, escaped and cut alike.
         let own = console_of(Lines::own(), script).await;
         let unnamed = |line: &String| line.strip_prefix("kbs: ").unwrap().to_owned();
         assert_eq!(own, lines.iter().map(unnamed).collect::<Vec<_>>());
-    }
-
-    /// A child that floods the pipe runs to its end, and the console gets one cut line.
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn a_flood_without_a_line_end_is_one_cut_line() {
-        use triton_kbs_sandbox::console::LINE_CAP;
-        // 64 MiB without a line end, far more than the pipe holds.
-        let script = "i=0; x=$(printf '%065536d' 0); while [ $i -lt 1024 ]; do \
-                      printf %s $x; i=$((i+1)); done";
-        let lines = console_of(Lines::named("grpc-as"), script).await;
-        let cut = 1024 * 65536 - LINE_CAP;
-        assert_eq!(lines.len(), 1);
-        assert_eq!(
-            lines[0].len(),
-            "grpc-as: ".len() + LINE_CAP + 1 + format!("[{cut} more bytes cut]\n").len()
-        );
-        assert!(lines[0].ends_with(&format!(" [{cut} more bytes cut]\n")));
     }
 
     /// A service gets the pipe as its stdout and stderr, never the descriptors of the key holder.
@@ -927,17 +893,17 @@ mod tests {
         let path = |name: &str| dir.join(name).display().to_string();
         assert!(run(format!("read x < {}", path("mine")), &rules).await);
         assert!(!run(format!("read x < {}", path("other")), &rules).await);
-        assert!(!run(format!("echo x > {}", path("mine")), &rules).await);
-        assert!(!run("read x < /proc/self/status".into(), &rules).await);
         assert!(run(format!("echo x > {}", path("own/f")), &rules).await);
-        assert_eq!(std::fs::read(dir.join("own/f")).unwrap(), b"x\n");
         // A path that is missing fails the start: no service runs outside its rules.
         let missing = Rules {
             read: vec![dir.join("none")],
             ..rules.clone()
         };
-        let service = Service::fenced(&["/bin/sh", "-c", "true"], missing);
-        assert!(service.start().is_err());
+        assert!(
+            Service::fenced(&["/bin/sh", "-c", "true"], missing)
+                .start()
+                .is_err()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

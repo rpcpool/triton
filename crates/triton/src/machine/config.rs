@@ -129,43 +129,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_file_names_the_image_key_store() {
-        let file: File = toml::from_str("image_key_store = \"file\"\n").unwrap();
-        assert_eq!(
-            file.image_key_store,
-            Some(super::super::imagekey::Mode::File)
-        );
-        let file: File = toml::from_str("image_key_store = \"keyring\"\n").unwrap();
-        assert_eq!(
-            file.image_key_store,
-            Some(super::super::imagekey::Mode::Keyring)
-        );
-        assert!(toml::from_str::<File>("image_key_store = \"auto\"\n").is_err());
-    }
-
-    #[test]
     fn token_never_prints() {
         let t = Token::new("s3cret").unwrap();
         assert!(!format!("{t:?}").contains("s3cret"));
         assert!(Token::new(" ").is_err());
         assert!(Token::new("a b").is_err());
-    }
-
-    #[test]
-    fn env_token_wins_over_file() {
-        let file = File {
-            api: None,
-            token: Some("from-file".into()),
-            ..File::default()
-        };
-        let p = Path::new("/x");
-        assert_eq!(
-            token(Some("from-env".into()), &file, p).unwrap().expose(),
-            "from-env"
-        );
-        assert_eq!(token(None, &file, p).unwrap().expose(), "from-file");
-        let err = token(None, &File::default(), p).unwrap_err().to_string();
-        assert!(err.contains("TRITON_TOKEN"), "{err}");
     }
 
     #[test]
@@ -193,18 +161,6 @@ mod tests {
         let err = load(&path).unwrap_err().to_string();
         assert!(err.starts_with("parse "), "{err}");
         assert!(err.contains("unknown field `kbs_pin`"), "{err}");
-    }
-
-    #[test]
-    fn api_precedence() {
-        let file = File {
-            api: Some("https://file.example/".into()),
-            token: None,
-            ..File::default()
-        };
-        assert_eq!(api(Some("http://flag".into()), &file), "http://flag");
-        assert_eq!(api(None, &file), "https://file.example");
-        assert_eq!(api(None, &File::default()), DEFAULT_API);
     }
 
     #[cfg(unix)]

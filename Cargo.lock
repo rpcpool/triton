@@ -6006,6 +6006,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "similar"
+version = "2.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
+
+[[package]]
 name = "simple-bytes"
 version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6887,6 +6893,7 @@ dependencies = [
  "chrono",
  "clap",
  "cmw",
+ "docker_credential",
  "ear 0.6.0",
  "env_logger",
  "flate2",
@@ -6899,10 +6906,12 @@ dependencies = [
  "jsonwebtoken",
  "keyring",
  "keyring-core",
+ "oci-spec 0.10.0",
  "ocicrypt-rs",
  "openssl",
  "p256 0.14.0",
  "p384 0.14.0",
+ "pem-rfc7468 1.0.0",
  "regorus",
  "reqwest 0.12.28",
  "rustls",
@@ -6911,6 +6920,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "sha2 0.10.9",
+ "similar",
  "tar",
  "tempfile",
  "tokio",

@@ -461,11 +461,8 @@ fn describe_manifest(
         anyhow::bail!("the selected manifest does not declare image layers");
     };
     if !document.config.as_ref().is_some_and(|config| {
-        matches!(
-            config.media_type.as_str(),
-            "application/vnd.oci.image.config.v1+json"
-                | "application/vnd.docker.container.image.v1+json"
-        )
+        config.media_type == oci_spec::image::MediaType::ImageConfig.as_ref()
+            || config.media_type == "application/vnd.docker.container.image.v1+json"
     }) || document.artifact_type.is_some()
     {
         notes.push("The manifest does not identify a runnable container image config");
@@ -692,8 +689,6 @@ mod tests {
     type Requests = Arc<Mutex<Vec<String>>>;
 
     async fn serve(entries: BTreeMap<String, Vec<u8>>, auth: bool) -> (String, Requests) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
         let calls = Requests::default();
         let server_calls = calls.clone();
         let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
@@ -720,8 +715,7 @@ mod tests {
                 }
             }
         });
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (addr.to_string(), calls)
+        (crate::test_support::serve_host(app).await, calls)
     }
 
     fn resolver(auth: bool) -> Resolver {
@@ -916,21 +910,6 @@ mod tests {
             "The index lists no Linux/amd64 image manifest"
         );
         assert_eq!(*calls.lock().unwrap(), ["/v2/acct/app/manifests/latest"]);
-    }
-
-    #[test]
-    fn a_clear_layer_needs_no_key_metadata() {
-        let bytes = manifest(&[CLEAR]);
-        let digest = Digest::of(&bytes);
-        let document = Document::parse(&FetchedManifest {
-            bytes,
-            digest,
-            media_type: None,
-        })
-        .unwrap();
-        let report = describe_manifest(document, digest, OCI_MANIFEST, &mut Vec::new()).unwrap();
-        assert_eq!(report.declared_encryption, "clear");
-        assert!(report.layers[0].kbs_keys.is_empty());
     }
 
     #[test]

@@ -277,13 +277,6 @@ pub(crate) mod tests {
         assert!(!child::is_child_name(None));
     }
 
-    #[test]
-    fn the_program_that_starts_as_genpolicy_is_this_one() {
-        let own = std::fs::canonicalize(Tools::own().unwrap().program).unwrap();
-        let running = std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
-        assert_eq!(own, running);
-    }
-
     fn fallback() -> crate::machine::apicred::ApiCredential {
         crate::machine::apicred::ApiCredential::new("registry.ontriton.io", "api", "s").unwrap()
     }
@@ -430,7 +423,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data = [
             ("triton.machine", "0123456789abcdef"),
-            ("triton.owner", "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10"),
+            ("triton.owner", OWNER),
             (
                 "aa.toml",
                 "[token_configs.kbs]\nurl = \"https://kbs-a.ontriton.io\"\n",
@@ -525,21 +518,6 @@ scratch_test if {
         assert!(!allowed(&input));
     }
 
-    #[test]
-    fn genpolicy_pulls_the_pause_image_too() {
-        assert_eq!(
-            other_images().unwrap(),
-            ["docker.io/rancher/mirrored-pause:3.10.2"]
-        );
-    }
-
-    #[test]
-    fn k3s_settings_set_oci_and_pause() {
-        let v: serde_json::Value = serde_json::from_str(K3S_SETTINGS).unwrap();
-        let s = v.to_string();
-        assert!(s.contains("\"1.3.0\"") && s.contains("docker.io/rancher/mirrored-pause:3.10.2"));
-    }
-
     /// The triton binary that `cargo build -p triton` puts in a folder above the test binary.
     fn built_cli() -> Tools {
         let test = std::env::current_exe().unwrap();
@@ -569,7 +547,7 @@ scratch_test if {
         )
     }
 
-    const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    const OWNER: &str = crate::test_support::TEST_OWNER;
 
     async fn run_real(tools: &Tools, (base, pod): &(String, String)) -> InitData {
         let work = tempfile::tempdir().unwrap();

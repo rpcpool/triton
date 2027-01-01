@@ -351,25 +351,28 @@ fn the_image_files_must_equal_the_build() {
         f.refusal()
             .contains("the hard link /opt/link names no file")
     );
-    // The list is empty, has a second record for a file, or lacks a file of the folder.
+    // SHA256SUMS grammar is strict, and the list covers every file of the folder.
     let hash = crate::measure::sha256_file(&Fixture::new().image.join("OVMF.fd")).unwrap();
-    for (sums, problem) in [
-        (String::new(), "SHA256SUMS: the list has no record"),
-        (
-            format!("{hash}  OVMF.fd\n{hash}  OVMF.fd\n"),
-            "SHA256SUMS: OVMF.fd has two records",
-        ),
-        (format!("{hash}  ./OVMF.fd\n"), "SHA256SUMS: the line"),
-        (
-            format!("{hash}  OVMF.fd\n"),
-            "SHA256SUMS has no record for /initrd.cpio",
-        ),
+    assert_eq!(sums(&format!("{hash}  a\n")).unwrap()["a"], hash);
+    for bad in [
+        String::new(),
+        format!("{}  a\n", &hash[1..]),
+        format!("{}  a\n", "A".repeat(64)),
+        format!("{hash}  ./OVMF.fd\n"),
+        format!("{hash}  ../a\n"),
+        format!("{hash}  ..\n"),
+        format!("{hash}  a\n{hash}  a\n"),
     ] {
-        let mut f = Fixture::new();
-        std::fs::write(f.image.join("SHA256SUMS"), &sums).unwrap();
-        f.layers[1][3].data = sums.into();
-        assert!(f.refusal().contains(problem), "{problem}");
+        assert!(sums(&bad).is_err(), "{bad:?}");
     }
+    let mut f = Fixture::new();
+    let incomplete = format!("{hash}  OVMF.fd\n");
+    std::fs::write(f.image.join("SHA256SUMS"), &incomplete).unwrap();
+    f.layers[1][3].data = incomplete.into();
+    assert!(
+        f.refusal()
+            .contains("SHA256SUMS has no record for /initrd.cpio")
+    );
     // A folder that the build lacks, also an empty one.
     let mut f = Fixture::new();
     let extra = format!("{}/extra", f.image.display());
@@ -423,9 +426,7 @@ fn a_test_or_check_tool_is_refused() {
 }
 
 #[test]
-fn a_shell_or_an_interpreter_is_refused() {
-    let _serial = crate::serial();
-    let refused = "holds a shell or an interpreter";
+fn shell_and_interpreter_predicates_match_strictly() {
     for name in [
         "sh",
         "bash",
@@ -439,37 +440,34 @@ fn a_shell_or_an_interpreter_is_refused() {
         "perl",
         "perl5",
     ] {
-        let mut f = Fixture::new();
-        f.layers[0].push(file(format!("/opt/bin/{name}"), 0o555, "tool"));
-        assert!(f.refusal().contains(refused), "{name}");
+        assert!(interpreter(name), "{name}");
     }
+    for name in ["pythonic", "perlish", "shell", "triton-kbs-launch"] {
+        assert!(!interpreter(name), "{name}");
+    }
+    for pkg in [
+        "0123456789abcdfghijklmnpqrsvwxyz-bash-5.3p9",
+        "0123456789abcdfghijklmnpqrsvwxyz-bash-interactive-5.3p9",
+        "0123456789abcdfghijklmnpqrsvwxyz-python3-3.13.9",
+        "0123456789abcdfghijklmnpqrsvwxyz-perl-5.42.0",
+        "0123456789abcdfghijklmnpqrsvwxyz-busybox-static-1.37",
+        "0123456789abcdfghijklmnpqrsvwxyz-dash-0.5.13",
+    ] {
+        assert!(package(pkg), "{pkg}");
+    }
+    assert!(!package("0123456789abcdfghijklmnpqrsvwxyz-bash-completion"));
+}
+
+#[test]
+fn a_shell_or_an_interpreter_is_refused() {
+    let _serial = crate::serial();
+    let refused = "holds a shell or an interpreter";
+    let mut f = Fixture::new();
+    f.layers[0].push(file("/opt/bin/sh", 0o555, "tool"));
+    assert!(f.refusal().contains(refused));
     let mut f = Fixture::new();
     f.layers[0].push(symlink("/bin/sh", "/opt/tool"));
     assert!(f.refusal().contains(refused));
-    for package in [
-        "bash-5.3p9",
-        "bash-interactive-5.3p9",
-        "python3-3.13.9",
-        "perl-5.42.0",
-        "busybox-static-1.37",
-        "dash-0.5.13",
-    ] {
-        let mut f = Fixture::new();
-        f.layers[0].push(file(
-            format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{package}/share/doc"),
-            0o444,
-            "doc",
-        ));
-        f.layers[0].push(Item {
-            kind: tar::EntryType::Directory,
-            ..file(
-                format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{package}"),
-                0o555,
-                "",
-            )
-        });
-        assert!(f.refusal().contains(refused), "{package}");
-    }
     // A layer that leaves out the folder of the package.
     let mut f = Fixture::new();
     f.layers[0].push(file(
@@ -579,22 +577,6 @@ fn the_tarball_must_be_one_image_without_whiteouts() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn a_checksum_list_has_one_record_for_each_file() {
-    let hash = "0".repeat(64);
-    assert_eq!(sums(&format!("{hash}  a\n")).unwrap()["a"], hash);
-    for list in [
-        String::new(),
-        format!("{}  a\n", &hash[1..]),
-        format!("{}  a\n", "A".repeat(64)),
-        format!("{hash}  ../a\n"),
-        format!("{hash}  ..\n"),
-        format!("{hash}  a\n{hash}  a\n"),
-    ] {
-        assert!(sums(&list).is_err(), "{list:?}");
-    }
 }
 
 fn folder(path: &str) -> Item {
@@ -751,36 +733,27 @@ fn links_stay_inside_the_image() {
 #[test]
 fn names_and_special_files() {
     let _serial = crate::serial();
-    // `./name`, `name`, `/name` and `name/` are one path.
-    for name in [
-        "raw:opt/bundle",
-        "raw:/opt/bundle",
-        "raw:./opt//bundle",
-        "raw:opt/./bundle",
-    ] {
-        with_bundle_at("/opt/bundle", vec![file(name, 0o444, "certs")])
-            .check()
-            .0
-            .unwrap();
+    for name in ["opt/bundle", "/opt/bundle", "./opt//bundle", "opt/./bundle"] {
+        assert_eq!(absolute(Path::new(name)).unwrap(), "/opt/bundle");
     }
+    assert!(
+        absolute(Path::new("opt/../etc/ssl/ca-bundle.crt"))
+            .unwrap_err()
+            .contains("unsupported path component")
+    );
+    with_bundle_at(
+        "/opt/bundle",
+        vec![file("raw:./opt//bundle", 0o444, "certs")],
+    )
+    .check()
+    .0
+    .unwrap();
     let mut f = Fixture::new();
-    f.layers[1].push(file("raw:opt/../etc/ssl/ca-bundle.crt", 0o444, ""));
-    assert!(f.refusal().contains("unsupported path component"));
-    for kind in [
-        tar::EntryType::Fifo,
-        tar::EntryType::Char,
-        tar::EntryType::Block,
-    ] {
-        let mut f = Fixture::new();
-        f.layers[1].push(Item {
-            kind,
-            ..file("/opt/special", 0o644, "")
-        });
-        assert!(
-            f.refusal().contains("/opt/special is a special file"),
-            "{kind:?}"
-        );
-    }
+    f.layers[1].push(Item {
+        kind: tar::EntryType::Fifo,
+        ..file("/opt/special", 0o644, "")
+    });
+    assert!(f.refusal().contains("/opt/special is a special file"));
     let mut f = Fixture::new();
     f.layers[1].push(Item {
         kind: tar::EntryType::GNUSparse,

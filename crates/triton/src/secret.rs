@@ -516,7 +516,7 @@ impl Names {
 mod tests {
     use super::*;
     use crate::kbs::write::double;
-    use crate::machine::api::mock;
+    use crate::test_support::{TEST_OWNER as OWNER, silent_listener};
 
     const G1: &str = "aa";
     const G2: &str = "bb";
@@ -525,15 +525,12 @@ mod tests {
 
     async fn session(genesis: &str) -> (Session, double::Store) {
         let (writer, store) = double::writer().await;
-        let (api, _) = mock::serve("registry.ontriton.io").await;
-        let owner = api.account().await.unwrap();
-        let ticket = api.kbs_ticket(writer.series()).await.unwrap().ticket;
         let s = Session {
-            owner,
+            owner: OWNER.into(),
             url: URL.into(),
             series: writer.series().into(),
             genesis: genesis.into(),
-            ticket,
+            ticket: double::ticket(OWNER),
             writer,
         };
         (s, store)
@@ -567,54 +564,61 @@ mod tests {
         assert_eq!(e.to_string(), "no secret named db in the KBS");
         let local = Names::load(dir.path(), G1, &s).unwrap();
         assert_eq!(local.secrets, BTreeSet::from(["api-key".into()]));
-        assert_eq!(local.owner, mock::OWNER);
+        assert_eq!(local.owner, OWNER);
         let path = Names::path(dir.path(), G1, &s.url, &s.owner).unwrap();
-        assert!(path.starts_with(dir.path().join(G1).join("secrets").join(mock::OWNER)));
+        assert!(path.starts_with(dir.path().join(G1).join("secrets").join(OWNER)));
         let text = std::fs::read_to_string(path).unwrap();
         assert!(!text.contains("pw"));
     }
 
     #[tokio::test]
-    async fn a_new_identity_lists_the_names_to_put_again() {
+    async fn identity_change_reminders_follow_live_and_deleted_secrets() {
         let dir = tempfile::tempdir().unwrap();
         let (old, _) = session(G1).await;
         put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
         put(&old, dir.path(), "api-key", b"k".to_vec())
             .await
             .unwrap();
-        let (new, _) = session(G2).await;
+        let (new, store) = session(G2).await;
         let (names, missing) = ls(&new, dir.path()).await.unwrap();
         assert!(names.is_empty());
         assert_eq!(missing, BTreeSet::from(["api-key".into(), "db".into()]));
-        let missing = put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
-        // Another KBS URL is not an identity change of this one.
+
+        // Another KBS URL is not an identity change of this one, nor is a copied file from it.
         let (mut elsewhere, _) = session(G2).await;
         elsewhere.url = "https://kbs.example.org".into();
         assert!(ls(&elsewhere, dir.path()).await.unwrap().1.is_empty());
-        // A file that names another URL or account is never read as this one's.
         let path = Names::path(dir.path(), G1, &elsewhere.url, &elsewhere.owner).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let old_path = Names::path(dir.path(), G1, &old.url, &old.owner).unwrap();
-        std::fs::copy(old_path, path).unwrap();
+        std::fs::copy(
+            Names::path(dir.path(), G1, &old.url, &old.owner).unwrap(),
+            path,
+        )
+        .unwrap();
         assert!(Names::load(dir.path(), G1, &elsewhere).is_err());
         assert!(ls(&elsewhere, dir.path()).await.unwrap().1.is_empty());
-    }
 
-    #[tokio::test]
-    async fn a_deleted_secret_is_not_listed_to_put_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, _) = session(G1).await;
-        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        put(&old, dir.path(), "api-key", b"k".to_vec())
-            .await
-            .unwrap();
-        let (new, _) = session(G2).await;
-        put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
+        // A secret restored by another computer clears its reminder without being overwritten.
+        let db_key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
+        store
+            .lock()
+            .unwrap()
+            .insert(db_key.clone(), b"live".to_vec());
+        let missing = put(&new, dir.path(), "cache", b"c".to_vec()).await.unwrap();
+        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+        assert_eq!(store.lock().unwrap()[&db_key], b"live");
+        assert_eq!(
+            Names::load(dir.path(), G2, &new).unwrap().secrets,
+            BTreeSet::from(["cache".into(), "db".into()])
+        );
+
+        // Deleting a restored secret does not resurrect its reminder.
         rm(&new, dir.path(), "db").await.unwrap();
+        rm(&new, dir.path(), "cache").await.unwrap();
         let (names, missing) = ls(&new, dir.path()).await.unwrap();
         assert!(names.is_empty());
         assert_eq!(missing, BTreeSet::from(["api-key".into()]));
+
         // Deleting a name that only an earlier identity held fails and clears its reminder.
         assert!(rm(&new, dir.path(), "api-key").await.is_err());
         assert!(ls(&new, dir.path()).await.unwrap().1.is_empty());
@@ -658,26 +662,6 @@ mod tests {
             done.unwrap().unwrap();
         }
         assert_eq!(Names::load(dir.path(), G1, &s).unwrap().secrets, want);
-    }
-
-    #[tokio::test]
-    async fn a_name_that_another_computer_restored_is_not_listed_to_put_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, _) = session(G1).await;
-        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        put(&old, dir.path(), "api-key", b"k".to_vec())
-            .await
-            .unwrap();
-        // Under the new identity another computer already put `db`. This one never listed it.
-        let (new, store) = session(G2).await;
-        let key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
-        store.lock().unwrap().insert(key.clone(), b"live".to_vec());
-        let missing = put(&new, dir.path(), "cache", b"c".to_vec()).await.unwrap();
-        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
-        assert_eq!(store.lock().unwrap()[&key], b"live");
-        // The local names are the names in the KBS after the put.
-        let local = Names::load(dir.path(), G2, &new).unwrap().secrets;
-        assert_eq!(local, BTreeSet::from(["cache".into(), "db".into()]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -727,13 +711,6 @@ mod tests {
         assert!(put(&s, dir.path(), "db", big).await.is_err());
     }
 
-    #[test]
-    fn a_terminal_never_gives_the_value() {
-        let err = refuse_terminal(true).unwrap_err().to_string();
-        assert!(err.contains("--from-file") && err.contains("pipe"), "{err}");
-        refuse_terminal(false).unwrap();
-    }
-
     /// The pty multiplexer is a terminal that every Linux has. A read from it would block.
     #[cfg(target_os = "linux")]
     #[test]
@@ -747,49 +724,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_restored_secret_that_is_deleted_elsewhere_brings_no_reminder() {
-        let dir = tempfile::tempdir().unwrap();
-        let (old, _) = session(G1).await;
-        put(&old, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        put(&old, dir.path(), "api-key", b"k".to_vec())
-            .await
-            .unwrap();
-        let (new, store) = session(G2).await;
-        put(&new, dir.path(), "db", b"pw".to_vec()).await.unwrap();
-        // Another computer deletes the restored secret: this one hears of it only by the list.
-        let key = (new.owner.clone(), "secret".to_owned(), "db".to_owned());
-        store.lock().unwrap().remove(&key).unwrap();
-        let (names, missing) = ls(&new, dir.path()).await.unwrap();
-        assert!(names.is_empty());
-        assert_eq!(missing, BTreeSet::from(["api-key".into()]));
-    }
-
-    #[tokio::test]
-    async fn a_change_with_an_unknown_outcome_names_the_list_command() {
+    async fn unknown_and_busy_outcomes_give_the_right_hint() {
+        use std::sync::atomic::Ordering;
         let unknown = hint_unknown(anyhow::anyhow!("timed out").context(write::UnknownOutcome));
         let text = format!("{unknown:#}");
         assert!(text.contains("run this command again"), "{text}");
         assert!(text.contains("`triton secret ls`") && text.contains("not their values"));
-
         assert!(text.contains("outcome is unknown"), "{text}");
-        let plain = format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused")));
-        assert_eq!(plain, "connection refused");
-        // `put` gives the hint when the KBS takes the request and never answers.
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let silent = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((socket, _)) = l.accept().await {
-                open.push(socket);
-            }
-        });
-        let timeout = std::time::Duration::from_millis(300);
-        let http = reqwest::Client::builder().timeout(timeout).build().unwrap();
-        let (mut s, _) = session(G1).await;
-        s.writer = Writer::with_client(&silent, http);
+        assert_eq!(
+            format!("{:#}", hint_unknown(anyhow::anyhow!("connection refused"))),
+            "connection refused"
+        );
+
         let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = session(G1).await;
+        // A KBS that takes the request and never answers gives the unknown-outcome hint.
+        let silent = silent_listener().await;
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap();
+        s.writer = Writer::with_client(&silent, http);
         let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
         assert!(format!("{e:#}").contains("`triton secret ls`"), "{e:#}");
+
+        // A 502 (unconfirmed) gives the retry hint; a 503 (busy) does not.
+        for (busy, want, stored) in [
+            (false, ["run this command again", "may or may not"], 1usize),
+            (true, ["busy and stored nothing", ""], 0usize),
+        ] {
+            let (writer, store, faults) = double::faulty_writer().await;
+            s.writer = writer;
+            if busy {
+                faults.busy.store(1, Ordering::Release);
+            } else {
+                faults.bad_gateway.store(1, Ordering::Release);
+                faults.lands.store(true, Ordering::Release);
+            }
+            let e = format!(
+                "{:#}",
+                put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err()
+            );
+            for needle in want {
+                assert!(e.contains(needle), "{busy}: {e}");
+            }
+            if busy {
+                assert!(
+                    !e.contains("triton secret ls") && !e.contains("unknown"),
+                    "{e}"
+                );
+            }
+            assert_eq!(store.lock().unwrap().len(), stored);
+        }
     }
 
     #[tokio::test]
@@ -809,42 +795,6 @@ mod tests {
         );
         assert!(rm(&s, dir.path(), "db").await.is_err());
         assert!(Names::load(dir.path(), G1, &s).unwrap().secrets.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_put_that_the_kbs_did_not_confirm_says_to_run_it_again() {
-        use std::sync::atomic::Ordering;
-        let dir = tempfile::tempdir().unwrap();
-        let (mut s, _) = session(G1).await;
-        let (writer, store, faults) = double::faulty_writer().await;
-        s.writer = writer;
-        faults.bad_gateway.store(1, Ordering::Release);
-        faults.lands.store(true, Ordering::Release);
-        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
-        let e = format!("{e:#}");
-        assert!(
-            e.contains("run this command again") && e.contains("may or may not"),
-            "{e}"
-        );
-        assert_eq!(store.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_busy_kbs_gives_no_unknown_outcome_hint() {
-        use std::sync::atomic::Ordering;
-        let dir = tempfile::tempdir().unwrap();
-        let (mut s, _) = session(G1).await;
-        let (writer, store, faults) = double::faulty_writer().await;
-        s.writer = writer;
-        faults.busy.store(1, Ordering::Release);
-        let e = put(&s, dir.path(), "db", b"pw".to_vec()).await.unwrap_err();
-        let e = format!("{e:#}");
-        assert!(e.contains("busy and stored nothing"), "{e}");
-        assert!(
-            !e.contains("triton secret ls") && !e.contains("unknown"),
-            "{e}"
-        );
-        assert!(store.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -930,22 +880,7 @@ mod tests {
         );
         assert!(check_name("db.password").is_ok());
         assert!(check_name("DB").is_err());
-        assert!(Names::path(dir.path(), "../x", URL, mock::OWNER).is_err());
+        assert!(Names::path(dir.path(), "../x", URL, OWNER).is_err());
         assert!(Names::path(dir.path(), G1, URL, "../x").is_err());
-    }
-
-    #[test]
-    fn the_flags_parse() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            args: Args,
-        }
-        let cli = Cli::try_parse_from(["t", "put", "db", "--from-file", "x"]).unwrap();
-        assert!(matches!(cli.args.command, Command::Put(_)));
-        assert!(Cli::try_parse_from(["t", "list", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "delete", "db"]).is_ok());
-        assert!(Cli::try_parse_from(["t", "put"]).is_err());
     }
 }

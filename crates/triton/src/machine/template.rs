@@ -609,25 +609,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fill_returns_readable_json_for_the_value_it_validates() {
-        let checked = Template::new(&served()).unwrap().fill(&values()).unwrap();
-        let value: Value = serde_json::from_str(&checked).unwrap();
-        assert_eq!(checked, serde_json::to_string_pretty(&value).unwrap());
-        assert!(checked.contains("\n  \"apiVersion\""));
-    }
-
-    #[test]
     fn the_pin_covers_the_canonical_unfilled_template() {
         let template = Template::new(&served()).unwrap();
+        let checked = template.fill(&values()).unwrap();
+        let value: Value = serde_json::from_str(&checked).unwrap();
+        assert_eq!(checked, serde_json::to_string_pretty(&value).unwrap());
         let reformatted = served_reformatted();
         assert_ne!(served().template, reformatted.template);
         let alternative = Template::new(&reformatted).unwrap();
         assert_eq!(template.sha384().len(), 96);
         assert_eq!(template.sha384(), alternative.sha384());
-        assert_eq!(
-            template.fill(&values()).unwrap(),
-            alternative.fill(&values()).unwrap()
-        );
+        assert_eq!(checked, alternative.fill(&values()).unwrap());
         let other = Values {
             id: "0123456789abcdee",
             owner: "acct-2",
@@ -669,17 +661,13 @@ pub(crate) mod tests {
 
     #[test]
     fn numbers_must_remain_the_same_after_canonicalization() {
-        for input in ["9007199254740993", "18446744073709551617", "1.0"] {
-            assert!(canonical_json(input).is_err(), "{input}");
-        }
         assert_eq!(
             canonical_json("9007199254740992").unwrap(),
             "9007199254740992"
         );
-    }
-
-    #[test]
-    fn a_number_the_hash_cannot_carry_gets_a_true_message() {
+        for input in ["9007199254740993", "1.0"] {
+            assert!(canonical_json(input).is_err(), "{input}");
+        }
         // An integer past u64 and an ordinary large float both arrive as floats.
         for input in ["18446744073709551617", "1e300", "-9.5e20"] {
             let err = format!("{:#}", canonical_json(input).unwrap_err());

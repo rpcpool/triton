@@ -176,6 +176,12 @@ impl App {
             changes: Arc::new(Semaphore::new(MAX_CHANGES)),
         }
     }
+
+    #[cfg(test)]
+    pub fn with_max_changes(mut self, max: usize) -> Self {
+        self.changes = Arc::new(Semaphore::new(max));
+        self
+    }
 }
 
 /// The unix time from the VM clock.

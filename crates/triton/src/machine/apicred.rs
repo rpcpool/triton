@@ -380,10 +380,7 @@ mod tests {
                 }
             }
         });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = l.local_addr().unwrap().to_string();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (host, seen)
+        (crate::test_support::serve_host(app).await, seen)
     }
 
     fn reference(host: &str) -> Reference {
@@ -577,9 +574,7 @@ mod tests {
                 (status, headers)
             }
         });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let host = l.local_addr().unwrap().to_string();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let host = crate::test_support::serve_host(app).await;
         (
             ApiCredential::at(&format!("http://{host}"), "api", "s"),
             seen,

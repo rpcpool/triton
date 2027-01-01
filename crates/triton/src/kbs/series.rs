@@ -157,17 +157,11 @@ pub fn check_target(target: &Target, record_series: &str) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::serve;
     use axum::http::{StatusCode, header};
     use axum::routing::get;
 
     const JSON: [(header::HeaderName, &str); 1] = [(header::CONTENT_TYPE, "application/json")];
-
-    async fn serve(router: axum::Router) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        format!("http://{addr}")
-    }
 
     fn client() -> reqwest::Client {
         reqwest::Client::builder()
@@ -310,7 +304,7 @@ mod tests {
         let err = hint(&c, &format!("{base}/redirect")).await.unwrap_err();
         assert!(format!("{err:#}").contains("302"), "{err:#}");
         let err = hint(&c, &format!("{base}/big")).await.unwrap_err();
-        let limit = format!("more than {MAX_TRUST_LEN}");
+        let limit = format!("larger than {MAX_TRUST_LEN} bytes");
         assert!(format!("{err:#}").contains(&limit), "{err:#}");
     }
 }

@@ -28,6 +28,10 @@ struct GetId2 {
     length: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<IssueCmd>() == 16);
+const _: () = assert!(std::mem::size_of::<GetId2>() == 12);
+const _: () = assert!(SEV_ISSUE_CMD == (3 << 30) | (16 << 16) | ((b'S' as u32) << 8));
+
 /// `/dev/sev`, opened read-only. `SEV_GET_ID2` and `SNP_PLATFORM_STATUS` need no write access.
 pub struct Platform {
     file: File,
@@ -182,14 +186,6 @@ mod tests {
     };
 
     #[test]
-    fn layouts_match_the_kernel_structs() {
-        assert_eq!(std::mem::size_of::<IssueCmd>(), 16);
-        assert_eq!(std::mem::size_of::<GetId2>(), 12);
-        // _IOWR('S', 0, 16 bytes)
-        assert_eq!(SEV_ISSUE_CMD, (3 << 30) | (16 << 16) | ((b'S' as u32) << 8));
-    }
-
-    #[test]
     fn signatures_apply_the_extended_fields() {
         // Milan 19h model 01h, Genoa 19h model 11h, Turin 1Ah model 02h and 11h.
         assert_eq!(signature(0x00a0_0f11), (0x19, 0x01, 1));
@@ -241,11 +237,5 @@ mod tests {
         assert_eq!(tcb_prefix(&turin), "bl02_tee00_snp05_ucode09_fmc01");
         assert!(parse_tcb([3, 0, 1, 0, 0, 0, 8, 115], Product::Milan).is_err());
         assert!(parse_tcb([1, 2, 0, 5, 1, 0, 0, 9], Product::Turin).is_err());
-    }
-
-    #[test]
-    fn a_missing_device_fails_with_its_path() {
-        let e = Platform::open(Path::new("/nonexistent/sev")).err().unwrap();
-        assert!(e.0.starts_with("open /nonexistent/sev: "), "{e}");
     }
 }

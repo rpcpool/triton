@@ -46,18 +46,29 @@ pub async fn get_bounded(
 }
 
 /// Reads a body of at most `max` bytes. It checks Content-Length first, then counts.
-pub async fn read_bounded(mut response: reqwest::Response, max: usize) -> anyhow::Result<Vec<u8>> {
+pub async fn read_bounded(response: reqwest::Response, max: usize) -> anyhow::Result<Vec<u8>> {
+    read_bounded_as(response, max, "the answer").await
+}
+
+/// Reads the body of `response`, named `what`, and refuses more than `max` bytes. It checks
+/// Content-Length first, then counts.
+pub async fn read_bounded_as(
+    mut response: reqwest::Response,
+    max: usize,
+    what: &str,
+) -> anyhow::Result<Vec<u8>> {
     if let Some(len) = response.content_length() {
-        ensure!(
-            len <= max as u64,
-            "the answer is {len} bytes, more than {max}"
-        );
+        ensure!(len <= max as u64, "{what} is larger than {max} bytes");
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("read {what}"))?
+    {
         ensure!(
             body.len() + chunk.len() <= max,
-            "the answer is more than {max} bytes"
+            "{what} is larger than {max} bytes"
         );
         body.extend_from_slice(&chunk);
     }
@@ -67,15 +78,9 @@ pub async fn read_bounded(mut response: reqwest::Response, max: usize) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::serve;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-
-    async fn serve(router: axum::Router) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        format!("http://{addr}")
-    }
 
     #[tokio::test]
     async fn bodies_are_capped() {
@@ -102,11 +107,11 @@ mod tests {
         let e = get_bounded(&c, &format!("{base}/big"), 50)
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("100 bytes"), "{e:#}");
+        assert!(format!("{e:#}").contains("larger than 50 bytes"), "{e:#}");
         let e = get_bounded(&c, &format!("{base}/stream"), 50)
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("more than 50"), "{e:#}");
+        assert!(format!("{e:#}").contains("larger than 50 bytes"), "{e:#}");
     }
 
     #[tokio::test]

@@ -168,6 +168,10 @@ mod tests {
             spki_b64(&keys.registry).unwrap(),
             "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEsevmneyiOFWVFlsBryVVYeta3uP7pLly-hoOr2Wl5MVwz_mZSQLgF8o0a-4QQuaLxqfkgEzlkNbsV3vGW1dpkUUbi5zWAp_qMxZRCxvLxeHv0_ftlrFQtxu_ApbZUqQF"
         );
+        assert_eq!(
+            hex::encode(keys.storage.as_ref()),
+            "96e3c84cfa20f918b53da33acbc3bce1c5a27a3e7be8bf25fef4db839f17bb6c"
+        );
         let cert = ca_certificate(&keys).unwrap();
         assert_eq!(
             hex::encode(Sha256::digest(&cert)),

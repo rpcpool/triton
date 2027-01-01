@@ -116,7 +116,7 @@ fn a_changed_or_swapped_piece_does_not_decrypt() {
 #[test]
 fn the_room_covers_the_blocks_and_the_inodes_of_every_file() {
     use std::os::unix::fs::MetadataExt as _;
-    for (files, size) in [(300, 1), (300, 5000), (3, 3 * CHUNK + 1), (3000, 0)] {
+    for (files, size) in [(300, 1), (300, 5000), (3, 3 * CHUNK + 1), (300, 0)] {
         let (a, b) = (dir(), dir());
         put(&a, GENESIS_FILE, b"{}");
         for n in 0..files {

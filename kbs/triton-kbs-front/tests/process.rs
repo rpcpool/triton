@@ -11,8 +11,8 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, Command};
 use tokio_rustls::TlsConnector;
+use triton_attest::GenesisDoc;
 use triton_attest::testing::{self, ReportFields};
-use triton_attest::{Allowlist, Expectations, GenesisDoc};
 use triton_kbs_front::evidence::{self, EvidenceResponse};
 use triton_kbs_front::{genesis, tls};
 use triton_kbs_keyd::front::{Context, Limits, Link};
@@ -98,22 +98,8 @@ async fn get(port: u16, ca: &[u8], path: &str) -> std::io::Result<(Vec<u8>, u16,
 
 /// Verifies the served genesis doc, the leaf and fresh evidence as `triton kbs verify` does.
 async fn verify(port: u16, ca: &[u8], doc: &GenesisDoc) -> Vec<u8> {
-    let fields = ReportFields::default();
-    let allow = Allowlist::from_json(
-        format!(
-            r#"{{"version":1,"releases":[{{"release":"{RELEASE}","measurement":"{}","policy":"0x30000"}}]}}"#,
-            hex::encode(fields.measurement)
-        )
-        .as_bytes(),
-    )
-    .unwrap();
-    let expect = Expectations {
-        min_tcb: testing::TCB,
-        allowlist: &allow,
-        report_data: [0; 64],
-        host_data: [0; 32],
-        vmpl: 0,
-    };
+    let allow = testing::allowlist(RELEASE, &ReportFields::default());
+    let expect = testing::expectations(&allow);
     let roots = testing::roots();
 
     // The new process may still be starting: the connection waits in the listener's queue.

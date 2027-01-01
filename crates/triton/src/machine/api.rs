@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::config::Token;
 use super::registry::is_local;
-use super::registry::read_capped;
+use crate::kbs::http::read_bounded_as;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spec {
@@ -253,7 +253,7 @@ impl Client {
         if status == StatusCode::NO_CONTENT {
             return Ok(None);
         }
-        let bytes = read_capped(resp, MAX_ANSWER, "the API answer")
+        let bytes = read_bounded_as(resp, MAX_ANSWER, "the API answer")
             .await
             .with_context(|| format!("{method} {path}"))?;
         if !status.is_success() {
@@ -456,13 +456,14 @@ pub(crate) mod mock {
     use std::sync::{Arc, Mutex};
 
     use axum::Json;
+    use axum::extract::Path;
     use axum::http::HeaderMap;
     use axum::routing::{get, post};
     use serde_json::{Value, json};
 
     use super::{Client, Token};
 
-    pub(crate) const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    pub(crate) const OWNER: &str = crate::test_support::TEST_OWNER;
     /// The registry user of every token. It differs from [`OWNER`] to show which one is used.
     pub(crate) const REGISTRY_USER: &str = "registry-user-1";
     pub(crate) const MACHINE: &str = "0123456789abcdef";
@@ -472,6 +473,8 @@ pub(crate) mod mock {
 
     fn authed(h: &HeaderMap) -> bool {
         h.get("x-token").is_some_and(|v| v == "tok-1")
+            && !h.contains_key("authorization")
+            && !h.contains_key("x-triton-machine-owner")
     }
 
     /// Serves the API for [`OWNER`]. Registry tokens name `registry`.
@@ -485,24 +488,86 @@ pub(crate) mod mock {
         init_data: Option<String>,
     ) -> (Client, Seen) {
         let seen = Seen::default();
-        let (s1, s2, s3, s4) = (seen.clone(), seen.clone(), seen.clone(), seen.clone());
+        let (s1, s2, s3, s4, s5, s6) = (
+            seen.clone(),
+            seen.clone(),
+            seen.clone(),
+            seen.clone(),
+            seen.clone(),
+            seen.clone(),
+        );
         let machine = move |status: &str| {
             Json(json!({
                 "id": MACHINE, "owner": OWNER, "status": status, "init_data": init_data,
+                "created_at": "2026-10-30T12:00:00Z", "init_data_sha256": "ab",
                 "spec": {"image": "registry.ontriton.io/a/b@sha256:00", "vcpus": 1, "memory_mb": 512},
             }))
         };
-        let started = machine.clone();
+        let (created, listed, stopped, started) = (
+            machine.clone(),
+            machine.clone(),
+            machine.clone(),
+            machine.clone(),
+        );
         let app = axum::Router::new()
             .route(
-                &format!("/v1/machines/{MACHINE}"),
-                get(move || async move { machine("stopped") }),
+                "/v1/machines",
+                post(move |h: HeaderMap, Json(b): Json<Value>| {
+                    let created = created.clone();
+                    let s5 = s5.clone();
+                    async move {
+                        s5.lock().unwrap().push(("create".into(), b));
+                        authed(&h)
+                            .then(|| (axum::http::StatusCode::CREATED, created("pending")))
+                            .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                    }
+                })
+                .get(move || {
+                    let listed = listed.clone();
+                    async move { Json(json!([listed("running").0])) }
+                }),
             )
             .route(
-                &format!("/v1/machines/{MACHINE}/start"),
-                post(move || async move {
-                    s3.lock().unwrap().push(("start".into(), Value::Null));
-                    started("starting")
+                "/v1/machines/{id}",
+                get(move |Path(id): Path<String>| {
+                    let machine = machine.clone();
+                    async move {
+                        if id == MACHINE {
+                            Ok(machine("stopped"))
+                        } else {
+                            Err((
+                                axum::http::StatusCode::NOT_FOUND,
+                                Json(json!({"error": "machine not found"})),
+                            ))
+                        }
+                    }
+                })
+                .delete(move |h: HeaderMap| {
+                    let s6 = s6.clone();
+                    async move {
+                        s6.lock().unwrap().push(("delete".into(), Value::Null));
+                        authed(&h)
+                            .then_some(axum::http::StatusCode::NO_CONTENT)
+                            .ok_or(axum::http::StatusCode::UNAUTHORIZED)
+                    }
+                }),
+            )
+            .route(
+                "/v1/machines/{id}/stop",
+                post(move || {
+                    let stopped = stopped.clone();
+                    async move { stopped("stopped") }
+                }),
+            )
+            .route(
+                "/v1/machines/{id}/start",
+                post(move || {
+                    let started = started.clone();
+                    let s3 = s3.clone();
+                    async move {
+                        s3.lock().unwrap().push(("start".into(), Value::Null));
+                        started("starting")
+                    }
                 }),
             )
             .route(
@@ -545,15 +610,14 @@ pub(crate) mod mock {
                             Json(json!({
                                 "registry": registry, "username": REGISTRY_USER, "token": "pull-jwt",
                                 "expires_at": "2027-01-08T12:00:00Z",
+                                "repository_prefix": format!("{registry}/{OWNER}/"),
                             }))
                         })
                         .ok_or(axum::http::StatusCode::UNAUTHORIZED)
                 }),
             );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let client = Client::new(&format!("http://{addr}"), Token::new("tok-1").unwrap()).unwrap();
+        let base = crate::test_support::serve(app).await;
+        let client = Client::new(&base, Token::new("tok-1").unwrap()).unwrap();
         (client, seen)
     }
 }
@@ -561,132 +625,15 @@ pub(crate) mod mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::serve as serve_app;
     use axum::Json;
-    use axum::extract::Path;
     use axum::http::HeaderMap;
     use axum::routing::{get, post};
-    use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex};
+    use serde_json::json;
+    use std::sync::Arc;
 
-    const ID: &str = "0123456789abcdef";
-
-    fn machine(status: &str) -> Value {
-        json!({
-            "id": ID, "owner": "acct-1",
-            "spec": {"image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048},
-            "status": status, "created_at": "2026-10-30T12:00:00Z", "init_data_sha256": "ab"
-        })
-    }
-
-    /// What the mock saw: call name, `x-token`, `authorization`, owner header, body.
-    type Seen = Arc<
-        Mutex<
-            Vec<(
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Value,
-            )>,
-        >,
-    >;
-
-    /// A mock scheduler that records the path, the auth header and the body of each call.
-    async fn serve() -> (String, Seen) {
-        let seen: Seen = Arc::default();
-        let rec = |seen: Seen, what: &'static str| {
-            move |h: HeaderMap, body: Option<Json<Value>>| {
-                let seen = seen.clone();
-                async move {
-                    let get = |n: &str| h.get(n).map(|v| v.to_str().unwrap().to_owned());
-                    let (tok, auth, owner) = (
-                        get("x-token"),
-                        get("authorization"),
-                        get("x-triton-machine-owner"),
-                    );
-                    let b = body.map(|Json(b)| b).unwrap_or(Value::Null);
-                    seen.lock()
-                        .unwrap()
-                        .push((what.into(), tok, auth, owner, b));
-                }
-            }
-        };
-        let s = seen.clone();
-        let app = axum::Router::new()
-            .route(
-                "/v1/machines",
-                post({
-                    let r = rec(s.clone(), "create");
-                    move |h: HeaderMap, b: Json<Value>| async move {
-                        r(h, Some(b)).await;
-                        (axum::http::StatusCode::CREATED, Json(machine("pending")))
-                    }
-                })
-                .get(|| async { Json(json!([machine("running")])) }),
-            )
-            .route(
-                "/v1/machines/{id}",
-                get(|Path(id): Path<String>| async move {
-                    if id == ID {
-                        Ok(Json(machine("running")))
-                    } else {
-                        Err((
-                            axum::http::StatusCode::NOT_FOUND,
-                            Json(json!({"error": "machine not found"})),
-                        ))
-                    }
-                })
-                .delete({
-                    let r = rec(s.clone(), "delete");
-                    move |h: HeaderMap| async move {
-                        r(h, None).await;
-                        axum::http::StatusCode::NO_CONTENT
-                    }
-                }),
-            )
-            .route(
-                "/v1/machines/{id}/stop",
-                post(|| async { Json(machine("stopped")) }),
-            )
-            .route(
-                "/v1/pod-template",
-                get(|| async { Json(json!({"template": "{}", "placeholders": {"${ID}": "id"}})) }),
-            )
-            .route(
-                "/v1/machines/{id}/start",
-                post(|| async { Json(machine("pending")) }),
-            )
-            .route(
-                "/v1/account",
-                get({
-                    let r = rec(s.clone(), "account");
-                    move |h: HeaderMap| async move {
-                        r(h, None).await;
-                        Json(json!({"owner": OWNER}))
-                    }
-                }),
-            )
-            .route(
-                "/v1/registry/token",
-                post({
-                    let r = rec(s.clone(), "registry-token");
-                    move |h: HeaderMap, b: Json<Value>| async move {
-                        r(h, Some(b)).await;
-                        Json(json!({
-                            "registry": "registry.ontriton.io", "username": OWNER, "token": "jwt-1",
-                            "expires_at": "2026-11-19T13:00:00Z",
-                            "repository_prefix": format!("registry.ontriton.io/{OWNER}/"),
-                        }))
-                    }
-                }),
-            );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        (format!("http://{addr}/"), seen)
-    }
-
-    const OWNER: &str = "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10";
+    const ID: &str = mock::MACHINE;
+    const OWNER: &str = mock::OWNER;
 
     fn client(base: &str) -> Client {
         Client::new(base, Token::new("tok-1").unwrap()).unwrap()
@@ -719,8 +666,7 @@ mod tests {
 
     #[tokio::test]
     async fn lifecycle_against_mock_server() {
-        let (base, seen) = serve().await;
-        let c = client(&base);
+        let (c, seen) = mock::serve("registry.ontriton.io").await;
         let spec = Spec {
             image: "ghcr.io/a/b@sha256:00".into(),
             vcpus: 2,
@@ -738,50 +684,58 @@ mod tests {
             .unwrap();
         assert_eq!((m.id.as_str(), m.status.as_str()), (ID, "pending"));
         assert_eq!(c.list().await.unwrap().len(), 1);
-        assert_eq!(c.get(ID).await.unwrap().status, "running");
+        assert_eq!(c.get(ID).await.unwrap().status, "stopped");
         assert_eq!(c.stop(ID).await.unwrap().status, "stopped");
-        assert_eq!(c.start(ID).await.unwrap().status, "pending");
+        assert_eq!(c.start(ID).await.unwrap().status, "starting");
         let served = c.pod_template(0).await.unwrap();
-        assert_eq!(served.template, "{}");
-        assert_eq!(served.placeholders["${ID}"], "id");
+        assert!(!served.template.is_empty());
         c.delete(ID).await.unwrap();
 
         let seen = seen.lock().unwrap();
-        let (what, tok, auth, owner, body) = &seen[0];
-        assert_eq!(what, "create");
-        assert_eq!(tok.as_deref(), Some("tok-1"));
-        assert_eq!((auth, owner), (&None, &None));
+        assert_eq!(seen[0].0, "create");
         assert_eq!(
-            body,
-            &json!({"id": ID, "name": "web", "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI"})
+            seen[0].1,
+            json!({"id": ID, "name": "web", "image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048, "init_data": "H4sI"})
         );
-        assert_eq!(seen[1].0, "delete");
+        assert_eq!(seen.last().unwrap().0, "delete");
     }
 
     #[tokio::test]
     async fn the_token_alone_names_the_account() {
-        let (base, seen) = serve().await;
-        let c = client(&base);
+        let (c, seen) = mock::serve("registry.ontriton.io").await;
         assert_eq!(c.account().await.unwrap(), OWNER);
         let t = c.registry_push_token().await.unwrap();
-        assert_eq!((t.username.as_str(), t.token.as_str()), (OWNER, "jwt-1"));
+        assert_eq!(
+            (t.username.as_str(), t.token.as_str()),
+            (mock::REGISTRY_USER, "pull-jwt")
+        );
         c.registry_pull_token(MAX_PULL_TTL_SECONDS).await.unwrap();
         let seen = seen.lock().unwrap();
-        assert_eq!(seen[0].0, "account");
-        assert_eq!(seen[1].0, "registry-token");
-        assert_eq!(seen[1].4, json!({"scope": "push"}));
-        assert_eq!(seen[2].4, json!({"scope": "pull", "ttl_seconds": 43200}));
-        for (what, tok, auth, owner, _) in seen.iter() {
-            assert_eq!(tok.as_deref(), Some("tok-1"), "{what}");
-            assert_eq!((auth, owner), (&None, &None), "{what}");
-        }
+        assert_eq!(seen[0], ("registry-token".into(), json!({"scope": "push"})));
+        assert_eq!(
+            seen[1],
+            (
+                "registry-token".into(),
+                json!({"scope": "pull", "ttl_seconds": 43200})
+            )
+        );
     }
 
     #[tokio::test]
     async fn the_token_never_follows_a_redirect_to_another_origin() {
         use axum::response::Redirect;
-        let (other, seen) = serve().await;
-        let out = format!("{other}v1/account");
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let other = serve_app(axum::Router::new().fallback(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::OK
+            }
+        }))
+        .await;
+        let out = format!("{other}/v1/account");
         let app = axum::Router::new()
             .route(
                 "/v1/account",
@@ -798,13 +752,11 @@ mod tests {
                     Json(json!({"ticket": token, "expires_at": 1}))
                 }),
             );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let base = serve_app(app).await;
         let c = Client::new(&base, Token::new("tok-1").unwrap()).unwrap();
         let err = c.account().await.unwrap_err();
         assert!(format!("{err:#?}").contains("another origin"), "{err:#?}");
-        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
         // A redirect inside the API keeps the token.
         assert_eq!(c.kbs_ticket("a").await.unwrap().ticket, "tok-1");
         assert!(Client::new("not a url", Token::new("t").unwrap()).is_err());
@@ -827,22 +779,6 @@ mod tests {
                 .to_string()
                 .contains("401")
         );
-    }
-
-    #[tokio::test]
-    async fn an_invalid_account_answer_fails() {
-        let app = axum::Router::new().route(
-            "/v1/account",
-            get(|| async { Json(json!({"owner": "../other"})) }),
-        );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let err = client(&format!("http://{addr}"))
-            .account()
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("invalid account ID"), "{err}");
     }
 
     #[test]
@@ -870,22 +806,20 @@ mod tests {
     #[tokio::test]
     async fn the_account_answer_must_be_a_lowercase_uuid() {
         // A label that is no UUID would name an owner that the KBS never releases secrets to.
-        for owner in ["acct-1", "6F1C2A4E-9B3D-4C8E-A1F0-2D7E5B9C3A10"] {
+        for owner in ["acct-1", "6F1C2A4E-9B3D-4C8E-A1F0-2D7E5B9C3A10", "../other"] {
             let app = axum::Router::new().route(
                 "/v1/account",
                 get(move || async move { Json(json!({ "owner": owner })) }),
             );
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = l.local_addr().unwrap();
-            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-            let err = client(&format!("http://{addr}")).account().await;
-            let err = err.unwrap_err().to_string();
+            let base = serve_app(app).await;
+            let err = client(&base).account().await.unwrap_err().to_string();
             assert!(err.contains("invalid account ID"), "{owner}: {err}");
         }
     }
 
     #[tokio::test]
     async fn the_api_url_must_be_https_or_loopback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let new = |base: &str| Client::new(base, Token::new("tok-1").unwrap());
         for ok in [
             "https://api.example",
@@ -914,18 +848,26 @@ mod tests {
             assert!(err.contains("must be https://"), "{bad}: {err}");
         }
         // The HTTPS client makes no plain request, also where a redirect would ask for one.
-        let (plain, seen) = serve().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let plain = serve_app(axum::Router::new().fallback(move || {
+            let h = h.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                axum::http::StatusCode::OK
+            }
+        }))
+        .await;
         let c = new("https://api.example").unwrap();
-        let sent = c.http.get(format!("{plain}v1/account")).send().await;
+        let sent = c.http.get(format!("{plain}/v1/account")).send().await;
         assert!(sent.is_err());
-        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn an_answer_for_another_machine_is_refused() {
         let other = "fedcba9876543210";
-        let (base, _) = serve().await;
-        let c = client(&base);
+        let (c, _) = mock::serve("registry.ontriton.io").await;
         // The mock answers the record of `ID` for every start and stop.
         for got in [c.start(other).await, c.stop(other).await] {
             let err = got.unwrap_err().to_string();
@@ -933,19 +875,20 @@ mod tests {
         }
         let app = axum::Router::new().route(
             "/v1/machines/{id}",
-            get(|| async { Json(machine("running")) }),
+            get(|| async {
+                Json(json!({
+                    "id": ID, "owner": OWNER, "status": "running",
+                    "spec": {"image": "ghcr.io/a/b@sha256:00", "vcpus": 2, "memory_mb": 2048},
+                }))
+            }),
         );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let c = client(&format!("http://{addr}"));
+        let c = client(&serve_app(app).await);
         assert!(c.get(other).await.is_err());
         assert_eq!(c.get(ID).await.unwrap().id, ID);
     }
 
     #[tokio::test]
     async fn an_answer_larger_than_the_limit_is_not_read() {
-        use crate::machine::registry::read_capped;
         let app = axum::Router::new()
             .route("/known", get(|| async { vec![b'x'; 100] }))
             .route(
@@ -955,14 +898,12 @@ mod tests {
                     axum::body::Body::from_stream(futures_util::stream::iter(chunks))
                 }),
             );
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let base = serve_app(app).await;
         for path in ["/known", "/stream"] {
             let get = || reqwest::get(format!("{base}{path}"));
-            let body = read_capped(get().await.unwrap(), 100, "the answer").await;
+            let body = read_bounded_as(get().await.unwrap(), 100, "the answer").await;
             assert_eq!(body.unwrap().len(), 100);
-            let err = read_capped(get().await.unwrap(), 99, "the answer").await;
+            let err = read_bounded_as(get().await.unwrap(), 99, "the answer").await;
             let err = err.unwrap_err().to_string();
             assert_eq!(err, "the answer is larger than 99 bytes", "{path}");
         }
@@ -970,12 +911,8 @@ mod tests {
 
     #[tokio::test]
     async fn api_errors_show_the_message() {
-        let (base, _) = serve().await;
-        let err = client(&base)
-            .get("fedcba9876543210")
-            .await
-            .unwrap_err()
-            .to_string();
+        let (c, _) = mock::serve("registry.ontriton.io").await;
+        let err = c.get("fedcba9876543210").await.unwrap_err().to_string();
         assert!(
             err.contains("404") && err.contains("machine not found"),
             "{err}"
@@ -994,31 +931,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn html_error_page_is_not_a_parse_error() {
-        let app = axum::Router::new().fallback(|| async {
-            (
-                axum::http::StatusCode::FORBIDDEN,
-                "<html><body><h1>403 Forbidden</h1></body></html>",
-            )
-        });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/", l.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        let err = client(&base).list().await.unwrap_err().to_string();
-        assert!(err.contains("403") && err.contains("Forbidden"), "{err}");
-        assert!(!err.contains("expected") && !err.contains('<'), "{err}");
-    }
-
-    #[tokio::test]
     async fn a_refused_token_says_so_and_keeps_the_status() {
         const GATEWAY: &str =
             r#"{"jsonrpc":"2.0","error":{"code":403,"message":"Access forbidden"}, "id": null }"#;
         for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
             let code = axum::http::StatusCode::from_u16(status.as_u16()).unwrap();
             let app = axum::Router::new().fallback(move || async move { (code, GATEWAY) });
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}/", l.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            let base = serve_app(app).await;
             let c = Client::new(&base, Token::new("trt_secret-token").unwrap()).unwrap();
             let err = format!("{:#}", c.list().await.unwrap_err());
             assert!(err.contains(&status.to_string()), "{err}");

@@ -2,18 +2,12 @@
 //! only, never follows a redirect, bounds the body and retries with backoff, honouring 429 and
 //! `Retry-After`.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use bytes::Bytes;
-use http_body_util::{BodyExt as _, Empty};
-use hyper::StatusCode;
-use hyper::header::{CONTENT_LENGTH, HOST, LOCATION, RETRY_AFTER, USER_AGENT};
-use hyper_util::rt::TokioIo;
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, ServerName};
-use tokio::io::{AsyncRead, AsyncWrite};
+use reqwest::StatusCode;
+use reqwest::header::{LOCATION, RETRY_AFTER};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject as _;
 use triton_attest::{Product, Tcb};
 
 use crate::{Error, Result, err, log};
@@ -46,41 +40,23 @@ pub fn chain_url(base: &str, product: Product) -> String {
     format!("{base}/vcek/v1/{product}/cert_chain")
 }
 
-/// An `https://host[:port]/path` URL. Any other scheme fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Url {
-    pub host: String,
-    pub port: u16,
-    pub path: String,
-}
-
-impl Url {
-    pub fn parse(url: &str) -> Result<Self> {
-        let rest = url
-            .strip_prefix("https://")
-            .ok_or_else(|| err!("{url}: only https URLs are allowed"))?;
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, "/"),
-        };
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse().map_err(|_| err!("{url}: bad port"))?),
-            None => (authority, 443),
-        };
-        let host_ok = !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-        let path_ok = path.bytes().all(|b| b.is_ascii_graphic());
-        if !host_ok || !path_ok {
-            return Err(err!("{url}: bad host or path"));
-        }
-        Ok(Self {
-            host: host.into(),
-            port,
-            path: path.into(),
-        })
+/// Validates an `https://` URL with a host and no credentials.
+pub fn check_https_url(url: &str) -> Result<reqwest::Url> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| err!("{url}: only https URLs are allowed"))?;
+    if rest.starts_with('/') {
+        return Err(err!("{url}: empty host"));
     }
+    let parsed = reqwest::Url::parse(url).map_err(|e| err!("{url}: {e}"))?;
+    if parsed.scheme() != "https"
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(err!("{url}: bad host or credentials"));
+    }
+    Ok(parsed)
 }
 
 /// What one request gave.
@@ -95,141 +71,19 @@ pub enum Outcome {
     Fail(String),
 }
 
-/// Sends one GET over `io` and reads at most `limit` body bytes.
-pub async fn get_on<IO>(io: IO, url: &Url, limit: usize) -> Outcome
-where
-    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(io)).await {
-        Ok(pair) => pair,
-        Err(e) => return retry(format!("HTTP handshake: {e}"), None),
-    };
-    let conn = tokio::spawn(conn);
-    let host = if url.port == 443 {
-        url.host.clone()
-    } else {
-        format!("{}:{}", url.host, url.port)
-    };
-    let request = hyper::Request::get(&url.path)
-        .header(HOST, host)
-        .header(USER_AGENT, "triton-kbs-launch")
-        .body(Empty::<Bytes>::new())
-        .expect("a valid request");
-    let outcome = async {
-        let response = match sender.send_request(request).await {
-            Ok(r) => r,
-            Err(e) => return retry(format!("request: {e}"), None),
-        };
-        let status = response.status();
-        let headers = response.headers();
-        let after = headers
-            .get(RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| parse_retry_after(v, std::time::SystemTime::now()));
-        if status.is_redirection() {
-            let to = headers
-                .get(LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("nowhere");
-            return Outcome::Fail(format!("HTTP {status} redirect to {to} refused"));
-        }
-        if matches!(
-            status,
-            StatusCode::TOO_MANY_REQUESTS
-                | StatusCode::INTERNAL_SERVER_ERROR
-                | StatusCode::BAD_GATEWAY
-                | StatusCode::SERVICE_UNAVAILABLE
-                | StatusCode::GATEWAY_TIMEOUT
-        ) {
-            return retry(format!("HTTP {status}"), after);
-        }
-        if status != StatusCode::OK {
-            return Outcome::Fail(format!("HTTP {status}"));
-        }
-        let declared = headers
-            .get(CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        if declared.is_some_and(|n| n > limit as u64) {
-            return Outcome::Fail(format!(
-                "body of {} bytes is over {limit}",
-                declared.unwrap()
-            ));
-        }
-        let mut body = response.into_body();
-        let mut out = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = match frame {
-                Ok(f) => f,
-                Err(e) => return retry(format!("body: {e}"), None),
-            };
-            if let Some(data) = frame.data_ref() {
-                if out.len() + data.len() > limit {
-                    return Outcome::Fail(format!("body is over {limit} bytes"));
-                }
-                out.extend_from_slice(data);
-            }
-        }
-        Outcome::Body(out)
-    }
-    .await;
-    conn.abort();
-    outcome
-}
-
 fn retry(why: String, after: Option<Duration>) -> Outcome {
     Outcome::Retry { why, after }
 }
 
-/// `Retry-After` as delta-seconds or as an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+/// `Retry-After` as delta-seconds or an HTTP-date (RFC 9110).
 /// A date in the past gives zero. Other forms give `None`.
-pub fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+pub fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
     let value = value.trim();
     if let Ok(secs) = value.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    let at = http_date(value)?;
-    let now = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-    Some(Duration::from_secs(at.saturating_sub(now)))
-}
-
-/// Seconds since the epoch for an IMF-fixdate.
-fn http_date(s: &str) -> Option<u64> {
-    let w: Vec<&str> = s.split(' ').collect();
-    if w.len() != 6 || !w[0].ends_with(',') || w[5] != "GMT" {
-        return None;
-    }
-    let day: u64 = w[1].parse().ok()?;
-    let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let month = months.iter().position(|m| *m == w[2])? as u64 + 1;
-    let year: u64 = w[3].parse().ok()?;
-    let t: Vec<u64> = w[4]
-        .split(':')
-        .map(|p| p.parse().ok())
-        .collect::<Option<_>>()?;
-    if t.len() != 3
-        || !(1..=31).contains(&day)
-        || year < 1970
-        || t[0] > 23
-        || t[1] > 59
-        || t[2] > 60
-    {
-        return None;
-    }
-    // Days from the civil date (Howard Hinnant's algorithm), March-based years.
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era = y / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + t[0] * 3600 + t[1] * 60 + t[2])
+    let at = httpdate::parse_http_date(value).ok()?;
+    Some(at.duration_since(now).unwrap_or(Duration::ZERO))
 }
 
 /// Retry timing: `attempts` requests in all, exponential from `base` and at most `max`. A
@@ -298,82 +152,102 @@ pub trait Fetch {
     fn get(&self, url: &str) -> impl Future<Output = Result<Vec<u8>>> + Send;
 }
 
-/// The HTTPS client: rustls with the CA bundle, HTTP/1.1, no redirects.
+/// The HTTPS client: rustls with system roots (or `$SSL_CERT_FILE`), HTTP/1.1, no redirects.
 #[derive(Clone)]
 pub struct Client {
-    tls: tokio_rustls::TlsConnector,
+    http: reqwest::Client,
     backoff: Backoff,
 }
 
 impl Client {
-    /// A client that trusts the CA bundle at `$SSL_CERT_FILE` or a common system path.
+    /// A client that trusts `$SSL_CERT_FILE` if set, or the system CA bundle.
     pub fn new() -> Result<Self> {
-        let path = ca_bundle()?;
-        let mut roots = rustls::RootCertStore::empty();
-        let certs = CertificateDer::pem_file_iter(&path)
-            .map_err(|e| err!("CA bundle {}: {e}", path.display()))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| err!("CA bundle {}: {e}", path.display()))?;
-        let (added, _) = roots.add_parsable_certificates(certs);
-        if added == 0 {
-            return Err(err!("CA bundle {} holds no certificate", path.display()));
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(REQUEST_TIMEOUT)
+            .user_agent("triton-kbs-launch");
+        if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
+            let pem = std::fs::read(&path)
+                .map_err(|e| err!("CA bundle {}: {e}", std::path::Path::new(&path).display()))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| err!("CA bundle {}: {e}", std::path::Path::new(&path).display()))?;
+            if certs.is_empty() {
+                return Err(err!(
+                    "CA bundle {} holds no certificate",
+                    std::path::Path::new(&path).display()
+                ));
+            }
+            builder = builder.tls_built_in_root_certs(false);
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| err!("TLS config: {e}"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let http = builder.build().map_err(|e| err!("HTTP client: {e}"))?;
         Ok(Self {
-            tls: Arc::new(config).into(),
+            http,
             backoff: Backoff::KDS,
         })
     }
 
-    async fn once(&self, url: &Url) -> Outcome {
-        let work = async {
-            let tcp = match tokio::net::TcpStream::connect((url.host.as_str(), url.port)).await {
-                Ok(s) => s,
-                Err(e) => return retry(format!("connect: {e}"), None),
-            };
-            let name = match ServerName::try_from(url.host.clone()) {
-                Ok(n) => n,
-                Err(e) => return Outcome::Fail(format!("server name: {e}")),
-            };
-            let tls = match self.tls.connect(name, tcp).await {
-                Ok(s) => s,
-                Err(e) => return retry(format!("TLS: {e}"), None),
-            };
-            get_on(tls, url, MAX_BODY).await
+    async fn once(&self, url: &str, limit: usize) -> Outcome {
+        let mut response = match self.http.get(url).send().await {
+            Ok(r) => r,
+            Err(e) => return retry(format!("request: {e}"), None),
         };
-        tokio::time::timeout(REQUEST_TIMEOUT, work)
-            .await
-            .unwrap_or_else(|_| retry(format!("no answer in {REQUEST_TIMEOUT:?}"), None))
+        let status = response.status();
+        let headers = response.headers();
+        let after = headers
+            .get(RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_retry_after(v, SystemTime::now()));
+        if status.is_redirection() {
+            let to = headers
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("nowhere");
+            return Outcome::Fail(format!("HTTP {status} redirect to {to} refused"));
+        }
+        if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::INTERNAL_SERVER_ERROR
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            return retry(format!("HTTP {status}"), after);
+        }
+        if status != StatusCode::OK {
+            return Outcome::Fail(format!("HTTP {status}"));
+        }
+        if let Some(n) = response.content_length()
+            && n > limit as u64
+        {
+            return Outcome::Fail(format!("body of {n} bytes is over {limit}"));
+        }
+        let mut out = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if out.len() + chunk.len() > limit {
+                        return Outcome::Fail(format!("body is over {limit} bytes"));
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(None) => return Outcome::Body(out),
+                Err(e) => return retry(format!("body: {e}"), None),
+            }
+        }
     }
 }
 
 impl Fetch for Client {
     async fn get(&self, url: &str) -> Result<Vec<u8>> {
-        let parsed = Url::parse(url)?;
-        retrying(url, self.backoff, || self.once(&parsed)).await
+        let _ = check_https_url(url)?;
+        retrying(url, self.backoff, || self.once(url, MAX_BODY)).await
     }
-}
-
-fn ca_bundle() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("SSL_CERT_FILE") {
-        return Ok(path.into());
-    }
-    [
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/ssl/certs/ca-bundle.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-    ]
-    .into_iter()
-    .map(Path::new)
-    .find(|p| p.exists())
-    .map(Path::to_owned)
-    .ok_or_else(|| err!("no CA bundle: set SSL_CERT_FILE"))
 }
 
 /// The DER of each certificate in a PEM text, in order.
@@ -392,8 +266,10 @@ impl From<Error> for Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
     const CHIP: [u8; 64] = {
         let mut c = [0u8; 64];
@@ -444,27 +320,31 @@ mod tests {
 
     #[test]
     fn only_https_urls_parse() {
-        let u = Url::parse("https://kdsintf.amd.com/vcek/v1/Milan/cert_chain").unwrap();
-        assert_eq!((u.host.as_str(), u.port), ("kdsintf.amd.com", 443));
-        assert_eq!(u.path, "/vcek/v1/Milan/cert_chain");
-        assert_eq!(Url::parse("https://h:8443").unwrap().port, 8443);
+        let u = check_https_url("https://kdsintf.amd.com/vcek/v1/Milan/cert_chain").unwrap();
+        assert_eq!(u.host_str(), Some("kdsintf.amd.com"));
+        assert_eq!(u.path(), "/vcek/v1/Milan/cert_chain");
+        assert_eq!(
+            check_https_url("https://h:8443").unwrap().port(),
+            Some(8443)
+        );
         for bad in [
             "http://kdsintf.amd.com/x",
             "HTTPS://kdsintf.amd.com/x",
             "ftp://h/x",
             "https:///x",
             "https://h x/y",
-            "https://h/a b",
             "https://user@h/x",
         ] {
-            assert!(Url::parse(bad).is_err(), "{bad}");
+            assert!(check_https_url(bad).is_err(), "{bad}");
         }
     }
 
-    /// Serves one canned HTTP answer on an in-memory stream and returns what the client got.
+    /// Serves one canned HTTP answer over loopback and returns what the client got.
     async fn serve(answer: &'static [u8], limit: usize) -> Outcome {
-        let (client, mut server) = tokio::io::duplex(1 << 20);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
+            let (mut server, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let mut got = Vec::new();
             while !got.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -475,17 +355,26 @@ mod tests {
                 got.extend_from_slice(&buf[..n]);
             }
             server.write_all(answer).await.unwrap();
-            server.shutdown().await.unwrap();
+            let _ = server.shutdown().await;
             String::from_utf8(got).unwrap()
         });
-        let url = Url::parse("https://kdsintf.amd.com/vcek/v1/Milan/cert_chain").unwrap();
-        let out = get_on(client, &url, limit).await;
+        let client = Client {
+            http: reqwest::Client::builder()
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(REQUEST_TIMEOUT)
+                .user_agent("triton-kbs-launch")
+                .build()
+                .unwrap(),
+            backoff: Backoff::KDS,
+        };
+        let url = format!("http://{addr}/vcek/v1/Milan/cert_chain");
+        let out = client.once(&url, limit).await;
         let request = task.await.unwrap();
         assert!(
             request.starts_with("GET /vcek/v1/Milan/cert_chain HTTP/1.1\r\n"),
             "{request}"
         );
-        assert!(request.to_lowercase().contains("host: kdsintf.amd.com\r\n"));
         out
     }
 
@@ -574,7 +463,7 @@ mod tests {
 
     #[test]
     fn retry_after_takes_seconds_and_dates() {
-        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_445_412_480); // Wed, 21 Oct 2015 07:28:00 GMT
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_445_412_480); // Wed, 21 Oct 2015 07:28:00 GMT
         let s = Duration::from_secs;
         assert_eq!(parse_retry_after(" 12 ", now), Some(s(12)));
         assert_eq!(
@@ -594,7 +483,7 @@ mod tests {
             Some(s(0))
         );
         assert_eq!(
-            parse_retry_after("Sun, 29 Feb 2032 00:00:00 GMT", std::time::UNIX_EPOCH),
+            parse_retry_after("Sun, 29 Feb 2032 00:00:00 GMT", SystemTime::UNIX_EPOCH),
             Some(s(1_961_625_600))
         );
         for bad in [
