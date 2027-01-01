@@ -370,7 +370,7 @@ impl Keys {
     pub fn get(&self, owner: &str, tag: &str) -> anyhow::Result<Option<(Kek, Place)>> {
         let kek = self.store.get(owner, tag)?;
         if self.mode == Mode::Keyring {
-            let store = kek.as_ref().map(|_| self.store.name());
+            let store = kek.as_ref().map(|k| (self.store.name(), k));
             index::set(&self.root, owner, tag, store)?;
         }
         let place = self.place(owner, tag)?;
@@ -433,7 +433,7 @@ impl Keys {
                 "the OS credential store returned another value for the new image key {owner}/{tag}"
             );
         }
-        index::set(&self.root, owner, tag, Some(self.store.name()))?;
+        index::set(&self.root, owner, tag, Some((self.store.name(), kek)))?;
         Ok(Place::Keyring)
     }
 
@@ -467,9 +467,8 @@ impl Keys {
             let in_index = indexed.contains(tag);
             let key = match self.store.get(owner, tag) {
                 Ok(Some(k)) => {
-                    // A probed key goes back in the index; a failed write only warns.
-                    let set = || index::set(&self.root, owner, tag, Some(store));
-                    if let Err(e) = if in_index { Ok(()) } else { set() } {
+                    // The index gets each key that the keyring has; a failed write only warns.
+                    if let Err(e) = index::set(&self.root, owner, tag, Some((store, &k))) {
                         (self.warn)(&format!(
                             "cannot record image key {tag:?} in the index ({e:#})"
                         ));
@@ -509,6 +508,11 @@ impl Keys {
         }
         Ok(found)
     }
+
+    /// The name and the fingerprint of each keyring key in the index. It never asks the keyring.
+    pub(super) fn indexed(&self, owner: &str) -> anyhow::Result<BTreeMap<String, String>> {
+        Ok(index::read(&self.root, owner)?.fingerprints)
+    }
 }
 
 /// The per-user lock of new keyring entries. It depends only on the home folder, so every
@@ -538,6 +542,9 @@ mod index {
     pub struct Index {
         /// Tag to store name.
         pub keys: BTreeMap<String, String>,
+        /// Tag to key fingerprint, which the file store compares without the keyring.
+        #[serde(default)]
+        pub fingerprints: BTreeMap<String, String>,
     }
 
     fn path(root: &Path, owner: &str) -> anyhow::Result<PathBuf> {
@@ -560,11 +567,24 @@ mod index {
     }
 
     /// Records `tag` as held by `store`, or drops it. Writes only on a change.
-    pub fn set(root: &Path, owner: &str, tag: &str, store: Option<&str>) -> anyhow::Result<()> {
+    pub fn set(
+        root: &Path,
+        owner: &str,
+        tag: &str,
+        store: Option<(&str, &Kek)>,
+    ) -> anyhow::Result<()> {
         let mut index = read(root, owner)?;
         let changed = match store {
-            Some(s) => index.keys.insert(tag.to_owned(), s.to_owned()).as_deref() != Some(s),
-            None => index.keys.remove(tag).is_some(),
+            Some((s, kek)) => {
+                let fp = super::super::fingerprint(kek);
+                let old = index.keys.insert(tag.to_owned(), s.to_owned());
+                let old_fp = index.fingerprints.insert(tag.to_owned(), fp.clone());
+                old.as_deref() != Some(s) || old_fp != Some(fp)
+            }
+            None => {
+                let fp = index.fingerprints.remove(tag);
+                index.keys.remove(tag).is_some() || fp.is_some()
+            }
         };
         if !changed {
             return Ok(());
@@ -751,9 +771,9 @@ pub(super) mod tests {
     #[test]
     fn the_index_is_synced_after_its_rename() {
         let root = tempfile::tempdir().unwrap();
-        index::set(root.path(), A, "a", Some("keyring")).unwrap();
+        index::set(root.path(), A, "a", Some(("keyring", &kek(1)))).unwrap();
         SYNCED.with(|s| s.borrow_mut().clear());
-        index::set(root.path(), A, "b", Some("keyring")).unwrap();
+        index::set(root.path(), A, "b", Some(("keyring", &kek(1)))).unwrap();
         assert_eq!(SYNCED.with(|s| s.borrow().clone()), [root.path().join(A)]);
         let index = index::read(root.path(), A).unwrap();
         assert_eq!(index.keys.keys().collect::<Vec<_>>(), ["a", "b"]);
@@ -811,7 +831,7 @@ pub(super) mod tests {
             unavailable: true,
             ..Fake::default()
         });
-        index::set(root.path(), A, "default", Some("keyring")).unwrap();
+        index::set(root.path(), A, "default", Some(("keyring", &kek(1)))).unwrap();
         let (keys, warnings) = keys(root.path(), Mode::File, &fake);
         assert!(keys.get(A, "default").unwrap().is_none());
         assert!(
@@ -1082,7 +1102,7 @@ pub(super) mod tests {
             Box::new(|_| {}),
         );
         for tag in ["a", "b", "c"] {
-            index::set(root.path(), A, tag, Some("keyring")).unwrap();
+            index::set(root.path(), A, tag, Some(("keyring", &kek(1)))).unwrap();
         }
         let e = keys.entries(A, &["d".to_owned()].into()).err().unwrap();
         assert!(

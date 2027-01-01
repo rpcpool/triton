@@ -368,7 +368,11 @@ fn check_one_scope(
         let same = entry.key.is_ok_and(|k| k.as_bytes() == kek.as_bytes());
         same.then(|| scope_of(&name).0)
     });
-    one_scope(local, here)?;
+    // The file store never asks the keyring, so the index stands for the keys in it.
+    let ours = fingerprint(kek);
+    let indexed = keys.indexed(owner)?.into_iter();
+    let indexed = indexed.filter_map(|(name, fp)| (fp == ours).then(|| scope_of(&name).0));
+    one_scope(local, here.chain(indexed))?;
     check_remote_scopes(local, kek, all)
 }
 
@@ -1844,6 +1848,37 @@ mod tests {
         );
         assert!(restore_if_missing(&w, &t, A, "app", &kek).await.is_err());
         assert_eq!(store.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_keyring_key_is_refused_in_another_scope_in_file_mode() {
+        let desk = crate::key::group::Desk::software(&[1]);
+        let set = triton_approval::KeySet::parse(&[desk.ring.entries[0].key.as_str()]).unwrap();
+        let protected = local_name(&Kind::ProtectedImageKey(set.group_id()), "app");
+        for (first, second) in [("app", protected.as_str()), (protected.as_str(), "app")] {
+            let root = tempfile::tempdir().unwrap();
+            let (w, store, faults) = kbs().await;
+            let id = set.group_id().to_string();
+            let record = (0, set.clone());
+            faults.book.lock().unwrap().groups.insert(id, record);
+            let (t, os) = (double::ticket(A), Arc::new(Fake::default()));
+            let keyring = store::tests::keys(root.path(), Mode::Keyring, &os).0;
+            let (kek, ..) = ensure(&keyring, &w, &t, A, first, None).await.unwrap();
+            let file = root.path().join("ci.key");
+            save_new(&file, &kek).unwrap();
+            // The KBS copy is gone, so only the index knows the first scope.
+            store.lock().unwrap().clear();
+            let files = files(root.path());
+            let err = ensure(&files, &w, &t, A, second, Some(&file)).await;
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("this key is already used"), "{err}");
+            assert!(store.lock().unwrap().is_empty());
+            // An index without fingerprints still loads.
+            let index = root.path().join(A).join("index.json");
+            let old = serde_json::json!({"keys": {first: "keyring"}});
+            std::fs::write(index, old.to_string()).unwrap();
+            ensure(&files, &w, &t, A, first, Some(&file)).await.unwrap();
+        }
     }
 
     #[tokio::test]
