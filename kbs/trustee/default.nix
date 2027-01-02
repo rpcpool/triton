@@ -22,7 +22,7 @@ let
     { name = "usage-totals.patch"; sha256 = "5b91ace9ab3b1ab7977e2d86f1ba94430c0686109600b054bfe3604b3dbc3ed2"; }
     { name = "token-size.patch"; sha256 = "f44f2109e97f5587de2e52e9ed74bd5fd2e6bc2b8e466cad232d32c7bb827681"; }
     { name = "store-condition.patch"; sha256 = "4dd5092f68a339e743485c39dabadb64b62bb6bf561c1c0fecdddaef478d1f31"; }
-    { name = "machine-names.patch"; sha256 = "8551e172c570b53b98ce6e71874ac8eab1df36f2f9339905d32a83cc87f30f3f"; }
+    { name = "machine-names.patch"; sha256 = "da282b4781c5f8bc0176f1dbe54ad6d64b87a7fbdd8c5a5d76ad0ec9587cade8"; }
   ];
   file = patch: ./. + "/${patch.name}";
 

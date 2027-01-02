@@ -7,11 +7,12 @@ For a request with an attestation token, the KBS replaces `_machine.self` by
 the space of the machine and adds the HOST_DATA and the space to a request for
 a write key. Both come from the verified token. The policy data gets `holder`
 or `approved` from the names in the store. A read of an own secret carries the
-record that made the machine its holder as its condition. Nothing in the query
-of a guest reaches the policy or the plugin.
+record that made the machine its holder as its condition. A read of a protected
+secret checks the approval again after it has the value. Nothing in the query of
+a guest reaches the policy or the plugin.
 
 diff --git a/kbs/src/api_server.rs b/kbs/src/api_server.rs
-index 4fe64b6..db2a363 100644
+index 4fe64b6..ef1da86 100644
 --- a/kbs/src/api_server.rs
 +++ b/kbs/src/api_server.rs
 @@ -22,8 +22,9 @@ use crate::{
@@ -25,13 +26,14 @@ index 4fe64b6..db2a363 100644
      prometheus::{
          ACTIVE_CONNECTIONS, BUILD_INFO, KBS_POLICY_APPROVALS, KBS_POLICY_ERRORS, KBS_POLICY_EVALS,
          KBS_POLICY_VIOLATIONS, REQUEST_DURATION, REQUEST_SIZES, REQUEST_TOTAL,
-@@ -415,6 +416,22 @@ pub(crate) async fn api(
+@@ -415,6 +416,24 @@ pub(crate) async fn api(
  
                  let claims = core.token_verifier.verify(token)?;
  
 +                // From here on, the policy and the plugin see the request that the KBS made of it.
 +                let machine;
 +                let parts: Vec<&str>;
++                let mut approval = None;
 +                let (mut policy_data_str, mut query, mut resource_path) =
 +                    (policy_data_str, query, resource_path);
 +                if plugin_name == "resource" {
@@ -39,6 +41,7 @@ index 4fe64b6..db2a363 100644
 +                    parts = machine.path.iter().map(String::as_str).collect();
 +                    resource_path = &parts;
 +                    query = machine.query;
++                    approval = machine.approval;
 +                    let mut policy_data = machine.facts;
 +                    policy_data.insert("plugin".into(), json!(plugin_name));
 +                    policy_data.insert("resource-path".into(), json!(resource_path));
@@ -48,7 +51,7 @@ index 4fe64b6..db2a363 100644
                  let claim_str = serde_json::to_string(&claims)?;
  
                  KBS_POLICY_EVALS.inc();
-@@ -475,7 +492,12 @@ pub(crate) async fn api(
+@@ -475,7 +494,19 @@ pub(crate) async fn api(
                          init_data,
                          &trustee_extensions,
                      )
@@ -59,6 +62,13 @@ index 4fe64b6..db2a363 100644
 +                        PluginError::Internal(e) if condition_false(&e) => Error::PolicyDeny,
 +                        e => e.into(),
 +                    })?;
++
++                // A value that was stored after a withdrawal of the approval stays in the KBS.
++                if let Some(approval) = &approval
++                    && !crate::machine::approved(&*plugin, approval).await
++                {
++                    return Err(Error::PolicyDeny);
++                }
  
                  if plugin
                      .encrypted(&body, &query, resource_path, request.method())
@@ -88,10 +98,10 @@ index e76813a..b4ba639 100644
  pub mod prometheus;
 diff --git a/kbs/src/machine.rs b/kbs/src/machine.rs
 new file mode 100644
-index 0000000..ee51d84
+index 0000000..8e03057
 --- /dev/null
 +++ b/kbs/src/machine.rs
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,122 @@
 +//! What the KBS adds to the resource request of an attested machine: the names of the machine's
 +//! own secrets, and if the store holds an approval of the machine or a record of its space.
 +
@@ -113,6 +123,8 @@ index 0000000..ee51d84
 +    pub query: HashMap<String, String>,
 +    /// `approved` or `holder`, for the policy data.
 +    pub facts: Map<String, Value>,
++    /// The approval that a read of a protected secret needs.
++    pub approval: Option<[String; 3]>,
 +}
 +
 +fn lower_hex(text: &str, len: usize) -> bool {
@@ -141,6 +153,11 @@ index 0000000..ee51d84
 +        .await
 +}
 +
++/// If the store holds the approval. Any error counts as no.
++pub async fn approved(plugin: &dyn ClientPlugin, [account, kind, tag]: &[String; 3]) -> bool {
++    get(plugin, &[account, kind, tag]).await.is_ok()
++}
++
 +/// The tag of the current record of the space when it names `host_data`. Without a record, the
 +/// first version holds the space and the tag is empty. `None` when another machine holds it.
 +async fn held(
@@ -167,6 +184,7 @@ index 0000000..ee51d84
 +        path: path.iter().map(|p| p.to_string()).collect(),
 +        query: HashMap::new(),
 +        facts: Map::new(),
++        approval: None,
 +    };
 +    let Some((host_data, space)) = identity(claims) else {
 +        return request;
@@ -195,11 +213,11 @@ index 0000000..ee51d84
 +                .strip_prefix("_secret.")
 +                .or_else(|| kind.strip_prefix("_image-key."));
 +            if let Some(group) = group {
-+                let approval = format!("_approval.{group}");
-+                let found = get(plugin, &[account, &approval, host_data]).await;
-+                request
-+                    .facts
-+                    .insert("approved".into(), json!(found.is_ok()));
++                let kind = format!("_approval.{group}");
++                let approval = [account.to_owned(), kind, host_data.to_owned()];
++                let approved = approved(plugin, &approval).await;
++                request.facts.insert("approved".into(), json!(approved));
++                request.approval = Some(approval);
 +            }
 +        }
 +        _ => {}
