@@ -95,7 +95,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         false => None,
     };
     let resolver = Resolver::new()?;
-    if let (Some(opened), Some(owner)) = (&mut opened, owner) {
+    if let Some(owner) = owner {
         let pull = fallback.as_ref();
         let keys = inspect::image_keys(&resolver, &m.spec.image, owner, pull).await?;
         let ring = Ring::open()?;
@@ -110,8 +110,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         opened.kbs.space = version.names_space.then_some(version.space);
         opened.kbs.group = version.group;
     }
-    let kbs = opened.as_ref().map(|o| &o.kbs);
-    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, kbs)?)?;
+    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, Some(&opened.kbs))?)?;
     let others = genpolicy::other_images()?;
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
     let auth = resolver

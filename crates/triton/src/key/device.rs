@@ -66,12 +66,18 @@ impl Device for Hardware {
         let names: Vec<_> = keys.iter().map(|e| e.name.as_str()).collect();
         eprintln!("sign with one of your keys: {}", names.join(", "));
         let (fido2, enclave) = (of(KeyType::Fido2P256), of(KeyType::EnclaveP256));
-        // A Mac always has its own key at hand. A security key comes first when it is connected.
+        // A Mac always has its own key at hand. A connected security key that can sign comes first.
         if let Some(entry) = enclave.first()
             && super::enclave::AVAILABLE
-            && (fido2.is_empty() || !super::fido2::connected())
         {
-            return super::enclave::sign(entry, statement);
+            let signed = match fido2.is_empty() || !super::fido2::connected() {
+                true => None,
+                false => super::fido2::sign_once(&fido2, statement)?,
+            };
+            return match signed {
+                Some(signed) => Ok(signed),
+                None => super::enclave::sign(entry, statement),
+            };
         }
         ensure!(
             !fido2.is_empty(),

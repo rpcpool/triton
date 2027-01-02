@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
+use serde_json::json;
 use toml::Table;
 use triton_approval::{GroupId, Handover, Space, Statement};
 
@@ -668,7 +669,12 @@ pub async fn delete(
                 measurements: None,
             };
             let session = open(trust).await;
-            Some(session.with_context(|| format!("connect to the KBS of machine {id}; it stays"))?)
+            Some(session.with_context(|| {
+                format!(
+                    "machine {id} is not deleted, because this command could not reach its KBS. \
+                     Try again in a few minutes. Contact support if it still fails"
+                )
+            })?)
         }
         None => None,
     };
@@ -696,6 +702,13 @@ pub async fn delete(
     let known = stop(client, id).await?;
     let cleaned = async {
         s.renew(client).await?;
+        if !holds {
+            let holders = s.writer.holders(&s.ticket, &s.owner).await?;
+            ensure!(
+                version.holds(&holders).is_none(),
+                "the machine took secrets over after you confirmed"
+            );
+        }
         withdraw(&s, &version.host_data()).await?;
         if holds {
             clean(client, &mut s, &version).await?;
@@ -704,7 +717,7 @@ pub async fn delete(
     }
     .await;
     cleaned.with_context(|| {
-        format!("machine {id} is stopped and not deleted, because the KBS cleanup failed. Run the command again")
+        format!("machine {id} is stopped and not deleted, because the KBS cleanup failed. Run the command again, and contact support if it still fails")
     })?;
     match client.delete(id).await {
         Err(e) if !known && api::not_found(&e) => Ok(()),
@@ -747,6 +760,9 @@ pub async fn run(client: &Client, command: Command, json: bool) -> anyhow::Resul
     if let Command::Rm { host_data, .. } = &command {
         let count = withdraw(&s, host_data).await?;
         ensure!(count > 0, "no approval of {host_data}");
+        if json {
+            return super::print_json(&json!({ "host_data": host_data, "withdrawn": count }));
+        }
         println!("withdrew the approval of {host_data}");
         return Ok(());
     }

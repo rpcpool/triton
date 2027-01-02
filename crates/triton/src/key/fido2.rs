@@ -110,6 +110,18 @@ mod usb {
         }
     }
 
+    /// Signs with the connected key. None when that key cannot sign this, with a note.
+    pub fn sign_once(keys: &[&Entry], statement: &Statement) -> anyhow::Result<Option<Signed>> {
+        match try_sign(keys, statement) {
+            Ok(signed) => Ok(Some(signed)),
+            Err(Problem::Connect(why)) => {
+                eprintln!("{why}. Touch ID signs instead");
+                Ok(None)
+            }
+            Err(Problem::Final(e)) => Err(e),
+        }
+    }
+
     enum Problem {
         Connect(String),
         Final(anyhow::Error),
@@ -145,7 +157,7 @@ mod usb {
 }
 
 #[cfg(feature = "fido2")]
-pub use usb::{connected, create, sign};
+pub use usb::{connected, create, sign, sign_once};
 
 #[cfg(not(feature = "fido2"))]
 pub fn connected() -> bool {
@@ -155,6 +167,11 @@ pub fn connected() -> bool {
 #[cfg(not(feature = "fido2"))]
 pub fn create(_: &str, _: &[Entry]) -> anyhow::Result<(Key, Vec<u8>)> {
     super::device::unsupported("FIDO2 security keys")
+}
+
+#[cfg(not(feature = "fido2"))]
+pub fn sign_once(_: &[&Entry], _: &Statement) -> anyhow::Result<Option<Signed>> {
+    Ok(None)
 }
 
 #[cfg(not(feature = "fido2"))]

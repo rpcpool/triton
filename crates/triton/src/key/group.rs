@@ -153,7 +153,17 @@ impl Groups {
         if !named.is_empty() {
             let keys = named.iter().map(|n| Ok(ring.get(n)?.key.as_str()));
             let keys = keys.collect::<anyhow::Result<Vec<_>>>()?;
-            return self.with(KeySet::parse(&keys)?);
+            let keys = KeySet::parse(&keys)?;
+            let same: Vec<&Group> = self.known.iter().filter(|g| g.keys == keys).collect();
+            let holds: Vec<&&Group> = same.iter().filter(|g| holding.contains(&g.id)).collect();
+            return match (holds.as_slice(), same.as_slice()) {
+                ([one], _) => Ok((**one).clone()),
+                ([], [] | [_]) => self.with(keys),
+                _ => bail!(
+                    "several key groups have exactly these keys: `triton key group ls` shows \
+                     them. Change the keys of one with `triton key group add` or `rm` first"
+                ),
+            };
         }
         if let Some(id) = holding.iter().find(|id| self.unknown.contains(id)) {
             bail!(

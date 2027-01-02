@@ -12,7 +12,7 @@ use super::api::Client;
 use super::apicred::{ApiCredential, same_host};
 use super::genpolicy::KATA_VERSION;
 use super::push::DEFAULT_REGISTRY;
-use crate::kbs::verify::{self, Checked, TrustArgs};
+use crate::kbs::verify::{self, TrustArgs};
 use crate::kbs::write::{Kind, valid_name};
 use crate::secret::{self, Session};
 
@@ -32,10 +32,6 @@ const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct KbsArgs {
-    /// Leave the KBS settings out of the init-data. The machine then gets no secrets and pulls
-    /// only public images.
-    #[arg(long, verbatim_doc_comment)]
-    no_kbs: bool,
     /// Do not point the machine at registry pull credentials in the KBS. It then pulls only
     /// public images.
     #[arg(long, verbatim_doc_comment)]
@@ -49,7 +45,6 @@ pub struct KbsArgs {
         long = "secret",
         value_name = "NAME",
         value_parser = parse_secret,
-        conflicts_with = "no_kbs",
         verbatim_doc_comment
     )]
     secrets: Vec<String>,
@@ -99,20 +94,10 @@ pub struct Opened {
 }
 
 impl KbsArgs {
-    /// Resolves the series once and runs every `triton kbs verify` check. None with `--no-kbs`.
-    async fn resolve(&self) -> anyhow::Result<Option<Checked>> {
-        if self.no_kbs {
-            return Ok(None);
-        }
-        Ok(Some(verify::establish(&self.trust).await?))
-    }
-
     /// The verified KBS with its genesis CA, and a session for the account when it can hold
-    /// protected secrets. None with `--no-kbs`. With `must`, a KBS without them is an error.
-    pub async fn open(&self, client: &Client, must: bool) -> anyhow::Result<Option<Opened>> {
-        let Some(checked) = self.resolve().await? else {
-            return Ok(None);
-        };
+    /// protected secrets. With `must`, a KBS without them is an error.
+    pub async fn open(&self, client: &Client, must: bool) -> anyhow::Result<Opened> {
+        let checked = verify::establish(&self.trust).await?;
         let session = match secret::too_old(&checked) {
             Some(tag) if must || self.secrets.iter().any(|n| n.starts_with('_')) => {
                 secret::require(Some(&tag))?;
@@ -126,7 +111,7 @@ impl KbsArgs {
         };
         let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
         kbs.series = checked.series;
-        Ok(Some(Opened { kbs, session }))
+        Ok(Opened { kbs, session })
     }
 
     /// The values of `--secret`.
@@ -355,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn no_kbs_and_no_owner_names_only_the_machine_and_its_kata() {
+    fn the_init_data_names_the_machine_and_its_kata() {
         let d = data(&initdata_toml(ID, None, None).unwrap());
         assert_eq!(d.len(), 2);
         // The version must have MEASUREMENTs, or the KBS refuses every new machine.
@@ -389,22 +374,6 @@ mod tests {
             let err = parse_secret(bad).unwrap_err();
             assert!(err.contains("one * at the end"), "{bad}: {err}");
         }
-    }
-
-    #[tokio::test]
-    async fn no_kbs_skips_the_checks() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            kbs: KbsArgs,
-        }
-        let cli = Cli::try_parse_from(["t", "--no-kbs"]).unwrap();
-        assert!(cli.kbs.resolve().await.unwrap().is_none());
-        // Without --no-kbs the checks run. A URL without TLS stops them before any request.
-        let cli = Cli::try_parse_from(["t", "--kbs-url", "http://kbs-a.ontriton.io"]).unwrap();
-        let err = cli.kbs.resolve().await.err().unwrap();
-        assert!(err.to_string().contains("https://"), "{err}");
     }
 
     #[tokio::test]

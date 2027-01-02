@@ -102,6 +102,11 @@ impl ScopeArgs {
                     !ring.entries.is_empty(),
                     "this computer has no keys, so --protect needs --group <ID>"
                 );
+                ensure!(
+                    groups.unknown.is_empty(),
+                    "the account has key groups that this computer does not have the keys of, so \
+                     --protect needs --group <ID>. `triton key group ls` shows them"
+                );
                 groups.choose(&ring, &[], &[])?
             }
         };

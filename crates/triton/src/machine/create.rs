@@ -44,7 +44,7 @@ pub struct Args {
     accept_pod: Option<String>,
     /// Make a new version of this machine in the same region: stop it, and hand the secrets that it
     /// stored to the new machine with one signature. The old machine can then no longer read them.
-    #[arg(long, value_name = "ID", conflicts_with = "no_kbs")]
+    #[arg(long, value_name = "ID")]
     replace: Option<String>,
     #[command(flatten)]
     kbs: kbs::KbsArgs,
@@ -226,10 +226,10 @@ async fn run_at(
 ) -> anyhow::Result<Created> {
     let site = Site::configured()?;
     let opened = args.kbs.open(client, args.replace.is_some()).await?;
-    run_in(client, args, term, genpolicy, &site, opened, desk).await
+    run_in(client, args, term, genpolicy, &site, Some(opened), desk).await
 }
 
-/// `run_at` for the registries and the folder of `site` and for an open KBS.
+/// `run_at` for the registries and the folder of `site` and for an open KBS. Only tests open none.
 pub(super) async fn run_in(
     client: &Client,
     args: Args,
@@ -796,7 +796,7 @@ pub(super) mod tests {
             #[command(flatten)]
             args: Args,
         }
-        let base = ["t", "--image", image, "--no-kbs"];
+        let base = ["t", "--image", image];
         Cli::try_parse_from([&base[..], flags].concat())
             .unwrap()
             .args
@@ -1073,7 +1073,9 @@ pub(super) mod tests {
         let image = format!("example.invalid/a@sha256:{}", "0".repeat(64));
         let args = parse_args(&image, flags);
         let genpolicy = Recorder::default();
-        let Err(err) = run_at(&api, args, term, &genpolicy, &mut desk()).await else {
+        let site = Site::configured().unwrap();
+        let run = run_in(&api, args, term, &genpolicy, &site, None, &mut desk()).await;
+        let Err(err) = run else {
             panic!("a machine without init-data");
         };
         (format!("{err:#}"), genpolicy.0.into_inner().unwrap())
