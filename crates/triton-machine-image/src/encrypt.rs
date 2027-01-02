@@ -410,10 +410,11 @@ fn blob_path(root: &Path, d: &Digest) -> PathBuf {
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn open_regular(path: &Path) -> io::Result<File> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
+    // NONBLOCK: the open of a FIFO returns at once, and the check below refuses it.
     let fd = openat(
         CWD,
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map_err(io::Error::from)?;
