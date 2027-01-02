@@ -8,7 +8,8 @@ use crate::{Error, GroupId, Key, KeySet, KeyType, Result, Scope, Statement, lowe
 
 /// The FIDO2 relying party ID. No domain has a colon, so no website can ask for this signature.
 pub const RP_ID: &str = "triton:machine-approval";
-/// User present and user verified, and no other flag: a touch and a PIN on a device-bound key.
+/// User present and user verified, and no other flag: user verification (PIN or biometric) and
+/// touch on a device-bound key.
 const FLAGS: u8 = 0b0000_0101;
 /// The RP ID hash, the flags and the counter. Extensions and attested data make it longer.
 const AUTHENTICATOR_DATA_LEN: usize = 37;
@@ -113,7 +114,9 @@ fn fido2_message(data: &str, statement: &Statement) -> Result<Vec<u8>> {
         return Err(Error::Signature("another relying party"));
     }
     if message[32] != FLAGS {
-        return Err(Error::Signature("the flags are not a touch and a PIN"));
+        return Err(Error::Signature(
+            "the flags are not user verification (PIN or biometric) and touch",
+        ));
     }
     message.extend_from_slice(&Sha256::digest(statement.as_bytes()));
     Ok(message)
