@@ -191,6 +191,111 @@ struct Prepared {
     tag: String,
 }
 
+/// Maximum entries and total unpacked bytes accepted from an OCI tar archive.
+const MAX_TAR_ENTRIES: usize = 10_000;
+const MAX_TAR_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Safely unpacks an OCI layout tar stream into `dst`, accepting only regular files and
+/// directories with relative paths and bounded entry count and byte size.
+fn unpack_oci_tar<R: std::io::Read>(reader: R, dst: &Path) -> anyhow::Result<()> {
+    let mut archive = tar::Archive::new(reader);
+    archive.set_preserve_permissions(false);
+    archive.set_preserve_mtime(false);
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in archive.entries().context("read tar entries")? {
+        count += 1;
+        if count > MAX_TAR_ENTRIES {
+            bail!("OCI tar archive has more than {MAX_TAR_ENTRIES} entries");
+        }
+        let mut entry = entry.context("read tar entry")?;
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir()) {
+            bail!("refusing non-regular tar entry of type {kind:?}");
+        }
+        let path = entry.path().context("read tar entry path")?.into_owned();
+        if path.is_absolute()
+            || path.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            bail!("refusing unsafe tar entry path {}", path.display());
+        }
+        total_bytes = total_bytes
+            .checked_add(entry.size())
+            .filter(|&n| n <= MAX_TAR_BYTES)
+            .with_context(|| format!("OCI tar archive exceeds {MAX_TAR_BYTES} bytes"))?;
+        if !entry
+            .unpack_in(dst)
+            .with_context(|| format!("unpack {}", path.display()))?
+        {
+            bail!(
+                "refusing tar entry outside target directory: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Opens `path` only if it is a regular file (never following a symlink on the final component).
+fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let lmeta = std::fs::symlink_metadata(path)?;
+    if !lmeta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lmeta.dev(), lmeta.ino()) != (fmeta.dev(), fmeta.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} changed while opening", path.display()),
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Reads at most `max` bytes from a regular file at `path`.
+fn read_regular_bounded(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
+    let f = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    f.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        bail!("{} is larger than {max} bytes", path.display());
+    }
+    Ok(bytes)
+}
+
+/// Checks that `dir` is a real directory (not a symlink).
+fn check_real_dir(dir: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Opens the source and checks the flags and the destination name.
 async fn prepare(args: &Args, owner: &str) -> anyhow::Result<Prepared> {
     if args.no_encrypt && in_registry_host(&args.registry, DEFAULT_REGISTRY) {
@@ -212,9 +317,7 @@ async fn prepare(args: &Args, owner: &str) -> anyhow::Result<Prepared> {
         Source::Oci(p) if p.is_file() => {
             let tmp = tempfile::tempdir()?;
             let f = std::fs::File::open(&p).with_context(|| format!("open {}", p.display()))?;
-            tar::Archive::new(f)
-                .unpack(tmp.path())
-                .with_context(|| format!("unpack {}", p.display()))?;
+            unpack_oci_tar(f, tmp.path()).with_context(|| format!("unpack {}", p.display()))?;
             (
                 Layout::open(tmp.path().to_owned(), Some(tmp))?,
                 Hint::default(),
@@ -455,7 +558,7 @@ async fn docker_save(r: &str, dir: &Path) -> anyhow::Result<()> {
             .spawn()
             .context("run docker save")?;
         let out = child.stdout.take().context("docker save stdout")?;
-        let unpacked = tar::Archive::new(out).unpack(&dir);
+        let unpacked = unpack_oci_tar(out, &dir);
         let status = child.wait()?;
         if !status.success() {
             bail!("docker save {r} failed with {status}");
@@ -494,7 +597,7 @@ struct Layout {
 impl Layout {
     fn open(root: PathBuf, tmp: Option<tempfile::TempDir>) -> anyhow::Result<Self> {
         let p = root.join("oci-layout");
-        let text = std::fs::read(&p)
+        let text = read_regular_bounded(&p, MAX_MANIFEST)
             .with_context(|| format!("{} is not an OCI image layout", root.display()))?;
         let l: OciLayout =
             serde_json::from_slice(&text).with_context(|| format!("parse {}", p.display()))?;
@@ -513,13 +616,21 @@ impl Layout {
             .join(hex::encode(d.as_bytes()))
     }
 
+    fn check_blob_dirs(&self) -> anyhow::Result<()> {
+        check_real_dir(&self.root.join("blobs"))
+            .and_then(|()| check_real_dir(&self.root.join("blobs/sha256")))
+            .context("invalid blobs directory in OCI layout")
+    }
+
     /// Reads a small blob and checks its size and digest.
     fn read_small(&self, d: &Descriptor, digest: &Digest) -> anyhow::Result<Vec<u8>> {
         if d.size() > MAX_MANIFEST as u64 {
             bail!("{digest} is larger than {MAX_MANIFEST} bytes");
         }
+        self.check_blob_dirs()?;
         let p = self.blob_path(digest);
-        let bytes = std::fs::read(&p).with_context(|| format!("read blob {digest}"))?;
+        let bytes = read_regular_bounded(&p, MAX_MANIFEST)
+            .with_context(|| format!("read blob {digest}"))?;
         if bytes.len() as u64 != d.size() || Digest::of(&bytes) != *digest {
             bail!("blob {digest} in the layout does not match its digest or size");
         }
@@ -528,8 +639,9 @@ impl Layout {
 
     /// Hashes a blob file and checks it against its descriptor.
     fn verify_blob(&self, d: &Descriptor, digest: &Digest) -> anyhow::Result<()> {
+        self.check_blob_dirs()?;
         let p = self.blob_path(digest);
-        let mut f = std::fs::File::open(&p).with_context(|| format!("blob {digest} is missing"))?;
+        let mut f = open_regular_file(&p).with_context(|| format!("blob {digest} is missing"))?;
         let mut v = Verifier::new(*digest);
         let mut buf = vec![0u8; 1 << 20];
         let mut size = 0u64;
@@ -556,7 +668,8 @@ impl Layout {
     /// Picks the image from `index.json`. An image index resolves to its linux/amd64 manifest.
     fn select(&self) -> anyhow::Result<Selected> {
         let p = self.root.join("index.json");
-        let text = std::fs::read(&p).with_context(|| format!("read {}", p.display()))?;
+        let text = read_regular_bounded(&p, MAX_MANIFEST)
+            .with_context(|| format!("read {}", p.display()))?;
         let index: ImageIndex =
             serde_json::from_slice(&text).with_context(|| format!("parse {}", p.display()))?;
         let [top] = index.manifests().as_slice() else {
@@ -719,7 +832,7 @@ impl<'a> Session<'a> {
             bail!("start upload of {digest}: {}", reg_error(resp).await);
         }
         let mut url = self.upload_location(&resp)?;
-        let file = tokio::fs::File::open(path).await?;
+        let file = tokio::fs::File::from_std(open_regular_file(path)?);
         let size = d.size();
         if size > MAX_CHUNK {
             let chunk = chunk_size(size);
@@ -1670,5 +1783,68 @@ mod tests {
         }
         let port = Reference::parse("registry.ontriton.io:444/a/b:1").unwrap();
         assert!(!in_registry(&port, r));
+        // Path traversal cannot bypass the owner prefix check.
+        assert!(check_owner_image(&format!("{r}/acct/../other/app:latest"), "acct", r).is_err());
+        assert!(check_owner_image(&format!("{r}/acct/../other/app@{d}"), "acct", r).is_err());
+    }
+
+    #[test]
+    fn unpack_oci_tar_rejects_symlinks_hardlinks_and_traversal() {
+        // Symlink entry
+        let mut buf = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut buf);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_cksum();
+            b.append_link(&mut header, "evil", "/etc/passwd").unwrap();
+            b.finish().unwrap();
+        }
+        let dst = tempfile::tempdir().unwrap();
+        let err = unpack_oci_tar(buf.as_slice(), dst.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-regular tar entry"), "{err}");
+
+        // Hardlink entry
+        let mut buf = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut buf);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Link);
+            header.set_size(0);
+            header.set_cksum();
+            b.append_link(&mut header, "hard", "target").unwrap();
+            b.finish().unwrap();
+        }
+        let err = unpack_oci_tar(buf.as_slice(), dst.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-regular tar entry"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_refuses_symlink_blobs_and_oversized_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, ld) = layout(dir.path(), false);
+        let blob = dir
+            .path()
+            .join("blobs/sha256")
+            .join(hex::encode(ld.as_bytes()));
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, LAYER).unwrap();
+        std::fs::remove_file(&blob).unwrap();
+        std::os::unix::fs::symlink(&outside, &blob).unwrap();
+        let l = Layout::open(dir.path().to_owned(), None).unwrap();
+        let selected = l.select().unwrap();
+        assert!(
+            l.verify_blob(&selected.manifest.layers()[0], &ld).is_err(),
+            "symlink blob must be refused"
+        );
+        // Oversized index.json is refused by the bounded reader.
+        std::fs::write(dir.path().join("index.json"), vec![b' '; MAX_MANIFEST + 1]).unwrap();
+        assert!(l.select().is_err());
     }
 }

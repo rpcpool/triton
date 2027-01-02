@@ -407,8 +407,60 @@ fn blob_path(root: &Path, d: &Digest) -> PathBuf {
     root.join("blobs/sha256").join(hex::encode(d.as_bytes()))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn open_regular(path: &Path) -> io::Result<File> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    // NONBLOCK: the open of a FIFO returns at once, and the check below refuses it.
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn open_regular(path: &Path) -> io::Result<File> {
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn check_real_dir(dir: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(dir)?.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a directory",
+        ));
+    }
+    Ok(())
+}
+
 fn open_blob(root: &Path, d: &Digest) -> Result<File> {
-    File::open(blob_path(root, d)).map_err(io_err(format!("open blob {d}")))
+    check_real_dir(&root.join("blobs"))
+        .and_then(|()| check_real_dir(&root.join("blobs/sha256")))
+        .and_then(|()| open_regular(&blob_path(root, d)))
+        .map_err(io_err(format!("open blob {d}")))
 }
 
 /// Copies a blob into the output layout and checks its digest and size.

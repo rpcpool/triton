@@ -430,13 +430,14 @@ impl Inbox {
         remove_files(&self.dir)?;
         let path = self.dir.join(INCOMING);
         let mut file = File::open(&path).map_err(at(&path))?;
-        let (mut piece, mut index) = (vec![0; PIECE], 0);
+        let (mut piece, mut index, mut hash) = (vec![0; PIECE], 0u64, Sha384::new());
         let mut files = Unpacker::new(&self.dir);
         loop {
             let n = read_piece(&mut file, &mut piece).map_err(at(&path))?;
             if n == 0 {
                 break;
             }
+            hash.update(&piece[..n]);
             let plain = cipher(key)
                 .decrypt(&nonce(index), &piece[..n])
                 .map(Zeroizing::new)
@@ -445,6 +446,10 @@ impl Inbox {
             index += 1;
         }
         files.finish()?;
+        if index != self.next || hash.finalize().as_slice() != self.digest().as_slice() {
+            let _ = remove_files(&self.dir);
+            return bad("the stream changed on disk before unpack");
+        }
         sync_all(&self.dir)
     }
 }
@@ -511,7 +516,7 @@ impl<'a> Unpacker<'a> {
         Self {
             dir,
             started: false,
-            head: Zeroizing::new(Vec::new()),
+            head: Zeroizing::new(Vec::with_capacity(2 + MAX_PATH + 8)),
             open: None,
         }
     }

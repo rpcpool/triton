@@ -510,6 +510,12 @@ fn times_are_checked_against_the_vm_clock() {
         k.verify(&t, IAT - LEEWAY - 1),
         Err(TicketError::NotYetValid)
     );
+    let with_nbf = with(|c| drop(c.insert("nbf".into(), json!(NOW + LEEWAY))));
+    assert!(k.verify(&with_nbf, NOW).is_ok());
+    let future_nbf = with(|c| drop(c.insert("nbf".into(), json!(NOW + LEEWAY + 1))));
+    assert_eq!(k.verify(&future_nbf, NOW), Err(TicketError::NotYetValid));
+    let bad_nbf = with(|c| drop(c.insert("nbf".into(), json!("soon"))));
+    assert_eq!(k.verify(&bad_nbf, NOW), Err(TicketError::Claim("nbf")));
 }
 
 #[test]

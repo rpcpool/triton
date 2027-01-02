@@ -1,14 +1,14 @@
 //! `triton kbs trust`: writes the signed part of a trust document and signs it.
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
-use triton_attest::trust::{ApprovalKey, Release, Signed, message};
+use triton_attest::trust::{ApprovalKey, MAX_LEN, Release, Signed, message};
 
 use super::establish::{self, Ground, Net};
 use super::release;
@@ -27,9 +27,10 @@ pub enum Command {
 
 #[derive(clap::Args)]
 pub struct BuildArgs {
-    /// The input, as TOML: `not_after` in unix seconds, at most 90 days ahead, `releases` as a
-    /// list of tags, and a table `series` with the genesis hash of each label. The command reads
-    /// the MEASUREMENT of each release from its signed files. The live KBS of every series must
+    /// The input, as TOML: `not_after` in unix seconds, at most 30 days ahead, `releases` as a
+    /// list of tags, and a table `series` with the genesis hash of each label. Optional
+    /// `default_series` and `seq` are included in the signed payload. The command reads the
+    /// MEASUREMENT of each release from its signed files. The live KBS of every series must
     /// verify under the result. Otherwise the command writes no file.
     #[arg(long)]
     input: PathBuf,
@@ -64,6 +65,10 @@ struct Input {
     not_after: u64,
     releases: Vec<String>,
     series: BTreeMap<String, String>,
+    #[serde(default)]
+    default_series: Option<String>,
+    #[serde(default)]
+    seq: Option<u64>,
 }
 
 pub async fn run(command: Command) -> anyhow::Result<()> {
@@ -84,6 +89,12 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
 /// What the human who approves the document reads.
 fn summary(signed: &Signed, out: &Path) -> String {
     let mut text = format!("not after   {}\n", date(signed.not_after));
+    if let Some(seq) = signed.seq {
+        text += &format!("seq         {seq}\n");
+    }
+    if let Some(default) = &signed.default_series {
+        text += &format!("default     {default}\n");
+    }
     for (tag, release) in &signed.releases {
         text += &format!(
             "release     {tag} MEASUREMENT {} policy {}\n",
@@ -97,9 +108,37 @@ fn summary(signed: &Signed, out: &Path) -> String {
     text + &format!("wrote       {}\n", out.display())
 }
 
+fn read_bounded_file(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        bytes.len() <= max,
+        "{} is larger than {max} bytes",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+fn write_atomic(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let dir = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create a temporary file in {}", dir.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("prepare {}", out.display()))?;
+    file.persist(out)
+        .with_context(|| format!("write {}", out.display()))?;
+    Ok(())
+}
+
 async fn build(a: &BuildArgs, net: &impl Net, ground: &Ground) -> anyhow::Result<String> {
+    let raw = read_bounded_file(&a.input, MAX_LEN)?;
     let input =
-        std::fs::read_to_string(&a.input).with_context(|| format!("read {}", a.input.display()))?;
+        String::from_utf8(raw).with_context(|| format!("{} is not UTF-8", a.input.display()))?;
     let input: Input =
         toml::from_str(&input).with_context(|| format!("parse {}", a.input.display()))?;
     let mut releases = BTreeMap::new();
@@ -114,7 +153,13 @@ async fn build(a: &BuildArgs, net: &impl Net, ground: &Ground) -> anyhow::Result
         };
         releases.insert(tag, release);
     }
-    let signed = Signed::new(input.not_after, releases, input.series);
+    let mut signed = Signed::new(input.not_after, releases, input.series);
+    if let Some(default_series) = input.default_series {
+        signed = signed.with_default_series(default_series);
+    }
+    if let Some(seq) = input.seq {
+        signed = signed.with_seq(seq);
+    }
     let json = signed.canonical_json()?;
     check_validity(&signed, ground.now)?;
     for series in signed.series.keys() {
@@ -122,7 +167,7 @@ async fn build(a: &BuildArgs, net: &impl Net, ground: &Ground) -> anyhow::Result
             .await
             .with_context(|| format!("verify the live KBS of series {series} under this input"))?;
     }
-    std::fs::write(&a.out, json).with_context(|| format!("write {}", a.out.display()))?;
+    write_atomic(&a.out, &json)?;
     Ok(summary(&signed, &a.out))
 }
 
@@ -159,7 +204,7 @@ async fn sign(
     now: u64,
     connect: impl FnOnce() -> anyhow::Result<Transit>,
 ) -> anyhow::Result<String> {
-    let json = std::fs::read(&a.signed).with_context(|| format!("read {}", a.signed.display()))?;
+    let json = read_bounded_file(&a.signed, MAX_LEN)?;
     let signed: Signed =
         serde_json::from_slice(&json).with_context(|| format!("parse {}", a.signed.display()))?;
     ensure!(
@@ -178,21 +223,11 @@ async fn sign(
     Signed::verify(&json, &signature, &key.key)
         .with_context(|| format!("check the signature with the approval key {}", key.id))?;
     let document = Document {
-        series: a.series.clone(),
+        series: signed.default_series.clone().or_else(|| a.series.clone()),
         signed: URL_SAFE_NO_PAD.encode(&json),
         signature: URL_SAFE_NO_PAD.encode(signature),
     };
-    let dir = a
-        .out
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(dir)
-        .with_context(|| format!("create a temporary file in {}", dir.display()))?;
-    file.write_all(&serde_json::to_vec(&document)?)
-        .with_context(|| format!("prepare {}", a.out.display()))?;
-    file.persist(&a.out)
-        .with_context(|| format!("write {}", a.out.display()))?;
+    write_atomic(&a.out, &serde_json::to_vec(&document)?)?;
     Ok(summary(&signed, &a.out))
 }
 
@@ -357,7 +392,7 @@ mod tests {
             (
                 input().replace("1800086400", &late),
                 &up,
-                "more than 90 days",
+                "more than 30 days",
             ),
             (input().replace("1800086400", "1"), &up, "has expired"),
             (format!("x = 1\n{}", input()), &up, "unknown field"),
@@ -447,5 +482,36 @@ mod tests {
             assert!(!err.contains("fixture-token"), "{err}");
             assert_eq!(std::fs::read(&args.out).unwrap(), b"existing document");
         }
+    }
+
+    #[tokio::test]
+    async fn build_and_sign_handle_default_series_seq_and_bounded_reads() {
+        let bench = Bench::new();
+        let with_meta = format!("default_series = \"a\"\nseq = 3\n{}", input());
+        let text = bench.build(&with_meta, &Fake::fixture()).await.unwrap();
+        assert!(text.contains("seq         3\n"), "{text}");
+        assert!(text.contains("default     a\n"), "{text}");
+
+        let signature: Signature = signer().sign(&bench.tbs());
+        let reply = signature_response(&format!(
+            "transit:v7:{}",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+        ));
+        let transit = bench.mock_transit(reply, 200).await;
+        let mut args = bench.sign_args();
+        args.series = None;
+        sign(&args, &key(), NOW, || Ok(transit)).await.unwrap();
+        let doc: Document = serde_json::from_slice(&std::fs::read(&args.out).unwrap()).unwrap();
+        assert_eq!(doc.series.as_deref(), Some("a"));
+
+        // Oversize input and signed files are rejected.
+        let big = "a".repeat(MAX_LEN + 1);
+        let err = bench.build(&big, &Fake::fixture()).await.unwrap_err();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
+        std::fs::write(&args.signed, &big).unwrap();
+        let err = sign(&args, &key(), NOW, || unreachable!())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
     }
 }

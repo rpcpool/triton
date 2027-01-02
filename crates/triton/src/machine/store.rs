@@ -53,7 +53,21 @@ pub(crate) fn create_private_dir(dir: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
     b.create(dir)
-        .with_context(|| format!("create {}", dir.display()))
+        .with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta =
+            std::fs::symlink_metadata(dir).with_context(|| format!("stat {}", dir.display()))?;
+        if !meta.file_type().is_dir() {
+            anyhow::bail!("{} is not a directory", dir.display());
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("chmod 700 {}", dir.display()))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -84,5 +98,28 @@ mod tests {
             Path::new("/m/0123456789abcdef-abc")
         );
         assert!(of(Some("../x")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_dir_tightens_existing_dir_and_rejects_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let loose = tmp.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&loose).unwrap();
+        let mode = std::fs::symlink_metadata(&loose)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+
+        let target = tmp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(create_private_dir(&link).is_err());
     }
 }

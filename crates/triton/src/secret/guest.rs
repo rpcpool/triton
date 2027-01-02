@@ -7,7 +7,11 @@ use zeroize::Zeroizing;
 
 use super::{Kind, PutArgs, Writer, check_name, verify, write};
 
-pub(super) async fn put(args: PutArgs, value: Vec<u8>, json: bool) -> anyhow::Result<()> {
+pub(super) async fn put(
+    args: PutArgs,
+    value: Zeroizing<Vec<u8>>,
+    json: bool,
+) -> anyhow::Result<()> {
     let owner = args
         .account
         .context("supply --account or TRITON_ACCOUNT_ID")?;

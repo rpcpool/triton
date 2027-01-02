@@ -290,6 +290,12 @@ impl Keys {
         if iat > now.saturating_add(LEEWAY) {
             return Err(TicketError::NotYetValid);
         }
+        if let Some(nbf) = claims.get("nbf") {
+            let nbf = nbf.as_i64().ok_or(TicketError::Claim("nbf"))?;
+            if nbf > now.saturating_add(LEEWAY) {
+                return Err(TicketError::NotYetValid);
+            }
+        }
         let jti = text("jti")?;
         if !kid_ok(jti) {
             return Err(TicketError::Claim("jti"));

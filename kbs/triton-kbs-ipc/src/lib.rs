@@ -140,6 +140,43 @@ mod fixed_bytes {
     }
 }
 
+thread_local! {
+    static FIELD_TOO_LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Serde adapter for length-bounded byte strings. Uses `deserialize_bytes` to borrow the slice in
+/// O(1) and reject fields over `MAX` before copying or allocating.
+mod bounded_bytes {
+    use serde::de::Visitor;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub struct Bounded<const MAX: usize>;
+
+    impl<const MAX: usize> Bounded<MAX> {
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+            struct BytesVisitor<const MAX: usize>;
+            impl<'de, const MAX: usize> Visitor<'de> for BytesVisitor<MAX> {
+                type Value = Vec<u8>;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "at most {MAX} bytes")
+                }
+                fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                    if v.len() > MAX {
+                        super::FIELD_TOO_LONG.set(true);
+                        return Err(E::custom("field over its bound"));
+                    }
+                    Ok(v.to_vec())
+                }
+            }
+            d.deserialize_bytes(BytesVisitor::<MAX>)
+        }
+    }
+}
+
 /// What the front asks of the key holder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
@@ -173,6 +210,10 @@ pub enum Request {
     WritePiece {
         snapshot: [u8; SNAPSHOT_LEN],
         index: u64,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_PIECE>::deserialize"
+        )]
         piece: Vec<u8>,
     },
 }
@@ -224,7 +265,15 @@ pub struct Offer {
     #[serde(with = "fixed_bytes")]
     pub key: [u8; PUBLIC_KEY_LEN],
     /// The raw report and the DER VCEK that signs it.
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_REPORT>::deserialize"
+    )]
     pub report: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_VCEK_DER>::deserialize"
+    )]
     pub vcek: Vec<u8>,
 }
 
@@ -232,8 +281,20 @@ pub struct Offer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Granted {
     /// The HPKE encapsulated key, then the ciphertext.
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_SEALED>::deserialize"
+    )]
     pub sealed: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_REPORT>::deserialize"
+    )]
     pub report: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_VCEK_DER>::deserialize"
+    )]
     pub vcek: Vec<u8>,
 }
 
@@ -241,7 +302,15 @@ pub struct Granted {
 /// between two VMs of one build.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_DOCUMENT>::deserialize"
+    )]
     pub json: Vec<u8>,
+    #[serde(
+        serialize_with = "bounded_bytes::serialize",
+        deserialize_with = "bounded_bytes::Bounded::<MAX_SIGNATURE>::deserialize"
+    )]
     pub signature: Vec<u8>,
 }
 
@@ -271,24 +340,54 @@ pub enum Refusal {
 pub enum Response {
     /// The leaf and CA certificates (DER) and the canonical binding doc that the leaf's report binds.
     Leaf {
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_LEAF>::deserialize"
+        )]
         leaf: Vec<u8>,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_CA>::deserialize"
+        )]
         ca: Vec<u8>,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_BINDING>::deserialize"
+        )]
         binding: Vec<u8>,
     },
     /// A raw report and the PEM VCEK that signs it.
     Evidence {
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_REPORT>::deserialize"
+        )]
         report: Vec<u8>,
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_VCEK_PEM>::deserialize"
+        )]
         vcek_pem: Vec<u8>,
     },
     /// The genesis doc as stored.
     Documents {
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_GENESIS>::deserialize"
+        )]
         genesis: Vec<u8>,
     },
     Granted(Granted),
     Offer(Offer),
     Status(Status),
     /// One encrypted piece of the snapshot.
-    Piece(Vec<u8>),
+    Piece(
+        #[serde(
+            serialize_with = "bounded_bytes::serialize",
+            deserialize_with = "bounded_bytes::Bounded::<MAX_PIECE>::deserialize"
+        )]
+        Vec<u8>,
+    ),
     /// The request was carried out.
     Done,
     Refused(Refusal),
@@ -334,7 +433,7 @@ fn encode_frame<T: Serialize>(dir: u8, id: u32, value: &T) -> Vec<u8> {
     out
 }
 
-fn decode_frame<'a, T: Deserialize<'a>>(
+fn decode_frame<'a, T: Serialize + Deserialize<'a>>(
     frame: &'a [u8],
     expected_dir: u8,
 ) -> Result<(u32, T), DecodeError> {
@@ -350,12 +449,22 @@ fn decode_frame<'a, T: Deserialize<'a>>(
     if dir != expected_dir {
         return Err(DecodeError::Malformed);
     }
-    let (msg, rest) = postcard::take_from_bytes::<T>(body).map_err(|e| match e {
-        postcard::Error::DeserializeUnexpectedEnd => DecodeError::Truncated,
-        _ => DecodeError::Malformed,
+    FIELD_TOO_LONG.set(false);
+    let (msg, rest) = postcard::take_from_bytes::<T>(body).map_err(|e| {
+        let too_long = FIELD_TOO_LONG.replace(false);
+        match e {
+            postcard::Error::DeserializeUnexpectedEnd => DecodeError::Truncated,
+            postcard::Error::SerdeDeCustom if too_long => DecodeError::FieldTooLong,
+            _ => DecodeError::Malformed,
+        }
     })?;
     if !rest.is_empty() {
         return Err(DecodeError::Trailing);
+    }
+    // Enforce strict canonical postcard encoding (rejects non-canonical overlong varints).
+    let canonical = postcard::to_stdvec(&msg).map_err(|_| DecodeError::Malformed)?;
+    if canonical.as_slice() != body {
+        return Err(DecodeError::Malformed);
     }
     Ok((u32::from_le_bytes([a, b, c, d]), msg))
 }
@@ -391,8 +500,11 @@ impl Request {
         }
     }
 
-    pub fn encode(&self, id: u32) -> Vec<u8> {
-        encode_frame(DIR_REQUEST, id, self)
+    /// Encodes request `id`. `None` when a field is over its bound.
+    pub fn encode(&self, id: u32) -> Option<Vec<u8>> {
+        self.validate().ok()?;
+        let frame = encode_frame(DIR_REQUEST, id, self);
+        (frame.len() <= MAX_FRAME).then_some(frame)
     }
 
     /// Whether every field is within its bound. The decoder refuses a frame with one that is not.

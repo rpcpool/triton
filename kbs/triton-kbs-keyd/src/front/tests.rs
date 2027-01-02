@@ -49,7 +49,7 @@ fn sec1(key: &p384::SecretKey) -> [u8; PUBLIC_KEY_LEN] {
 
 /// One request through the session, decoded. The channel must stay open.
 fn ask(session: &mut Session, request: &Request, now: Instant) -> Response {
-    let step = session.handle(&request.encode(9), now);
+    let step = session.handle(&request.encode(9).unwrap(), now);
     assert_eq!(step.close, None);
     let (id, response) = Response::decode(&step.answer).unwrap();
     assert_eq!(id, 9);
@@ -257,12 +257,12 @@ fn handoff_requests_without_a_sender_are_refused_and_other_frames_close_the_chan
     }
     // A handoff frame outside its format closes the channel like any other.
     for extra in [1usize, 32, 4096] {
-        let mut frame = Request::Freeze.encode(7);
+        let mut frame = Request::Freeze.encode(7).unwrap();
         frame.extend(std::iter::repeat_n(0x41, extra));
         let step = Session::new(context()).handle(&frame, Instant::now());
         assert_eq!(step.close, Some(DecodeError::Trailing));
     }
-    let evidence = Request::Evidence { nonce: [0; 32] }.encode(3);
+    let evidence = Request::Evidence { nonce: [0; 32] }.encode(3).unwrap();
     let mut long = evidence.clone();
     long.push(0);
     let answer_frame = Response::Done.encode(3).unwrap();
@@ -385,11 +385,11 @@ fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
         Response::decode(&theirs.recv().unwrap().unwrap()).unwrap()
     };
     assert!(matches!(
-        call(&Request::Documents.encode(1)),
+        call(&Request::Documents.encode(1).unwrap()),
         (1, Response::Documents { .. })
     ));
     assert_eq!(
-        call(&Request::Freeze.encode(2)),
+        call(&Request::Freeze.encode(2).unwrap()),
         (2, Response::Refused(Refusal::Unsupported))
     );
     assert_eq!(
@@ -399,7 +399,7 @@ fn the_served_channel_ends_at_the_first_frame_outside_the_protocol() {
     // The key holder closed its end: no further answer, and its thread is done.
     assert!(theirs.recv().unwrap().is_none());
     server.join().unwrap();
-    assert!(theirs.send(&Request::Documents.encode(4)).is_err());
+    assert!(theirs.send(&Request::Documents.encode(4).unwrap()).is_err());
 }
 
 #[cfg(target_os = "linux")]

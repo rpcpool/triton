@@ -89,22 +89,47 @@ pub async fn fetch(dir: &Path, tag: &str) -> anyhow::Result<Measurements> {
     keep(dir, tag, &assets)
 }
 
+/// Reads a regular, non-symlink file up to `max` bytes.
+fn read_bounded_regular(path: &Path, max: usize) -> anyhow::Result<Vec<u8>> {
+    let lmeta =
+        std::fs::symlink_metadata(path).with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        lmeta.file_type().is_file(),
+        "{} is not a regular file",
+        path.display()
+    );
+    let file = File::open(path).with_context(|| format!("read {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let fmeta = file
+            .metadata()
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(
+            fmeta.file_type().is_file() && lmeta.dev() == fmeta.dev() && lmeta.ino() == fmeta.ino(),
+            "{} is not a regular file",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    ensure!(
+        bytes.len() <= max,
+        "{} is larger than {max} bytes",
+        path.display()
+    );
+    Ok(bytes)
+}
+
 /// Reads the assets of `tag` from the folder `from`, verifies them, and saves them to `dir/<tag>/`.
 pub fn import(dir: &Path, tag: &str, from: &Path) -> anyhow::Result<Measurements> {
     check_release_tag(tag)?;
     let mut assets = Vec::new();
     for name in ASSETS {
         let path = from.join(name);
-        let mut bytes = Vec::new();
-        File::open(&path)
-            .and_then(|f| f.take(MAX_ASSET_LEN as u64 + 1).read_to_end(&mut bytes))
-            .with_context(|| format!("read {}", path.display()))?;
-        ensure!(
-            bytes.len() <= MAX_ASSET_LEN,
-            "{} is larger than {MAX_ASSET_LEN} bytes",
-            path.display()
-        );
-        assets.push(bytes);
+        assets.push(read_bounded_regular(&path, MAX_ASSET_LEN)?);
     }
     keep(dir, tag, &assets)
 }
@@ -117,9 +142,17 @@ fn keep(dir: &Path, tag: &str, assets: &[Vec<u8>]) -> anyhow::Result<Measurement
     Ok(measurements)
 }
 
-/// Whether `folder` holds every release asset. A partial folder is a cache miss.
+/// Whether `folder` holds every release asset as a regular file. A partial or symlinked folder is a cache miss.
 pub fn complete(folder: &Path) -> bool {
-    ASSETS.iter().all(|name| folder.join(name).is_file())
+    folder
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
+        && ASSETS.iter().all(|name| {
+            folder
+                .join(name)
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_file())
+        })
 }
 
 /// Writes the assets to a private folder, then renames it to `dir/<tag>` under a per-tag lock.
@@ -131,7 +164,7 @@ pub fn save(
     valid: impl Fn(&Path) -> bool,
 ) -> anyhow::Result<()> {
     check_release_tag(tag)?;
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    crate::machine::store::create_private_dir(dir)?;
     let tmp = tempfile::Builder::new()
         .prefix(&format!(".{tag}.new."))
         .tempdir_in(dir)
@@ -153,9 +186,14 @@ pub fn save(
         .prefix(&format!(".{tag}.old."))
         .tempdir_in(dir)
         .with_context(|| format!("create a folder in {}", dir.display()))?;
-    if folder.exists() {
-        std::fs::rename(&folder, old.path().join(tag))
-            .with_context(|| format!("move the old {} aside", folder.display()))?;
+    if let Ok(meta) = folder.symlink_metadata() {
+        if meta.file_type().is_dir() {
+            std::fs::rename(&folder, old.path().join(tag))
+                .with_context(|| format!("move the old {} aside", folder.display()))?;
+        } else {
+            std::fs::remove_file(&folder)
+                .with_context(|| format!("remove the old {}", folder.display()))?;
+        }
     }
     std::fs::rename(tmp.path(), &folder).with_context(|| format!("save {}", folder.display()))?;
     let _ = tmp.keep();
@@ -191,7 +229,7 @@ fn read_assets(dir: &Path, tag: &str) -> anyhow::Result<[Vec<u8>; 3]> {
     let folder = dir.join(tag);
     let read = |name: &str| {
         let path = folder.join(name);
-        std::fs::read(&path).with_context(|| {
+        read_bounded_regular(&path, MAX_ASSET_LEN).with_context(|| {
             format!(
                 "read {}; run `triton kbs fetch-release {tag}` first",
                 path.display()
@@ -203,7 +241,7 @@ fn read_assets(dir: &Path, tag: &str) -> anyhow::Result<[Vec<u8>; 3]> {
 
 /// Whether the saved assets in `folder` verify for `tag`.
 fn verifies(folder: &Path, tag: &str, root: &TrustedRoot) -> bool {
-    let read = |name: &str| std::fs::read(folder.join(name)).ok();
+    let read = |name: &str| read_bounded_regular(&folder.join(name), MAX_ASSET_LEN).ok();
     match (read(ASSETS[0]), read(ASSETS[1]), read(ASSETS[2])) {
         (Some(sums), Some(bundle), Some(json)) => {
             verify_assets(tag, &sums, &bundle, &json, root).is_ok()
@@ -380,11 +418,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_endless_local_file_is_read_only_to_the_bound() {
+    fn symlinks_dangling_targets_and_oversize_assets_are_handled_safely() {
         let dir = tempfile::tempdir().unwrap();
         let from = tempfile::tempdir().unwrap();
+        // A symlink to /dev/zero is rejected without reading it.
         std::os::unix::fs::symlink("/dev/zero", from.path().join(ASSETS[0])).unwrap();
         let err = import(dir.path(), "kbs-v0.2.2", from.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("not a regular file"), "{err:#}");
+
+        // An oversize regular file is rejected at the bound.
+        std::fs::remove_file(from.path().join(ASSETS[0])).unwrap();
+        std::fs::write(from.path().join(ASSETS[0]), vec![b'a'; MAX_ASSET_LEN + 1]).unwrap();
+        let err = import(dir.path(), "kbs-v0.2.2", from.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
+
+        // A dangling symlink at dir/<tag> does not break repair in save().
+        let folder = dir.path().join(TAG);
+        std::os::unix::fs::symlink(dir.path().join("missing-target"), &folder).unwrap();
+        save_valid(dir.path(), 5, 5).unwrap();
+        assert_eq!(read_all(&folder), vec![vec![5u8]; 3]);
+
+        // An oversize asset inside the cache fails read_assets().
+        std::fs::write(folder.join(ASSETS[0]), vec![b'x'; MAX_ASSET_LEN + 1]).unwrap();
+        let err = read_assets(dir.path(), TAG).unwrap_err();
         assert!(format!("{err:#}").contains("larger than"), "{err:#}");
     }
 }

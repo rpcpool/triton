@@ -826,13 +826,16 @@ fn ear(owner: &str) -> Result<serde_json::Value> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    crate::doubles::ear_claims(
+    let mut claims = crate::doubles::ear_claims(
         "genoa",
         triton_attest::Product::Genoa,
         owner,
         "secret/probe,secret/absent,secret/full,secret/from-*",
         now,
-    )
+    )?;
+    claims["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.write-resources"] =
+        serde_json::json!("secret/from-*");
+    Ok(claims)
 }
 
 /// The JWS algorithm of a P-256 key, used to verify the P-256 fixture.

@@ -41,14 +41,45 @@ pub struct HttpAegis {
     port: u16,
 }
 
+fn is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback();
+    }
+    if let Some(v6) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip) = v6.parse::<std::net::Ipv6Addr>()
+    {
+        return ip.is_loopback();
+    }
+    false
+}
+
 impl HttpAegis {
     pub fn new(base_url: &str, subscriber_id: &str, port: u16) -> anyhow::Result<Self> {
+        let base_url = base_url.trim_end_matches('/');
+        // The URL can hold a password, so no error shows it.
+        let url = reqwest::Url::parse(base_url).context("invalid Aegis server URL")?;
+        let https = url.scheme() == "https";
+        let local = is_loopback(&url);
+        if !url.has_host() || (!https && !(url.scheme() == "http" && local)) {
+            bail!(
+                "the Aegis server URL must be https://; \
+                 plain http:// serves a loopback host only"
+            );
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
+            .https_only(https)
+            .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {
             http,
-            base_url: base_url.trim_end_matches('/').to_owned(),
+            base_url: base_url.to_owned(),
             subscriber_id: subscriber_id.to_owned(),
             port,
         })
@@ -179,5 +210,68 @@ mod tests {
         let aegis = HttpAegis::new(&url, "node-1", 8001).unwrap();
         let err = aegis.heartbeat().await.unwrap_err().to_string();
         assert!(err.contains("unexpected status 404"), "{err}");
+    }
+
+    #[test]
+    fn server_url_must_be_https_or_loopback() {
+        for ok in [
+            "https://aegis.example",
+            "https://aegis.example:8443/",
+            "http://127.0.0.1:8080",
+            "http://127.9.9.9",
+            "http://localhost:8080",
+            "http://LOCALHOST",
+            "http://[::1]:8080",
+        ] {
+            HttpAegis::new(ok, "node-1", 8001).unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
+        for bad in [
+            "http://aegis.example",
+            "http://aegis.example:443",
+            "http://localhost.example",
+            "http://127.0.0.1.example",
+            "http://10.0.0.1",
+            "http://0.0.0.0",
+            "http://[::2]",
+            "ftp://127.0.0.1",
+            "not-a-url",
+        ] {
+            assert!(HttpAegis::new(bad, "node-1", 8001).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_follow_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits = target_hits.clone();
+        let target_app = Router::new().fallback(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(target_listener, target_app).await.unwrap() });
+
+        let dest = format!("http://{target_addr}/v1/heartbeat");
+        let redirect_app = Router::new().route(
+            "/v1/heartbeat",
+            post(move || {
+                let dest = dest.clone();
+                async move { axum::response::Redirect::temporary(&dest) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, redirect_app).await.unwrap() });
+
+        let aegis = HttpAegis::new(&format!("http://{addr}"), "node-1", 8001).unwrap();
+        let err = aegis.heartbeat().await.unwrap_err().to_string();
+        assert!(err.contains("unexpected status 307"), "{err}");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
     }
 }

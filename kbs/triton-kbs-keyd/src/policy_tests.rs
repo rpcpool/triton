@@ -43,6 +43,21 @@ fn listing(resources: Value) -> Value {
     c
 }
 
+/// Claims whose init-data lists `resources` for reads and `write_resources` for writes.
+fn listing_with_write(resources: Value, write_resources: Value) -> Value {
+    let mut c = listing(resources);
+    let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
+    match write_resources.is_null() {
+        true => drop(
+            init.as_object_mut()
+                .unwrap()
+                .remove("triton.write-resources"),
+        ),
+        false => init["triton.write-resources"] = write_resources,
+    }
+    c
+}
+
 /// Evaluates `data.policy.allow` as Trustee's KBS does: request data as `data`, claims as `input`.
 fn allow_path(c: &Value, plugin: &str, path: &[&str]) -> bool {
     let mut engine = regorus::Engine::new();
@@ -91,9 +106,10 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
 
 #[test]
 fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
-    let c = listing(json!(
-        "image-key/default.aaaaaaaaaaaaaaaa,secret/api,secret/db"
-    ));
+    let c = listing_with_write(
+        json!("image-key/default.aaaaaaaaaaaaaaaa,secret/api,secret/db"),
+        json!("secret/db"),
+    );
     for path in [
         &[OWNER, "secret", "db"][..],
         &[OWNER, "secret", "api"],
@@ -113,6 +129,8 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
         &[OWNER, "secret", "default.aaaaaaaaaaaaaaaa"],
         &[OWNER, "registry", "auth"],
         &[other, "secret", "db"],
+        // Listed only in triton.resources, NOT in triton.write-resources: read works, write denied.
+        &["triton-guest", OWNER, "api"],
         &["triton-guest", OWNER, "other"],
         &["triton-guest", OWNER, "default.aaaaaaaaaaaaaaaa"],
         &["triton-guest", other, "db"],
@@ -137,7 +155,7 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
         json!(true),
         json!(1),
     ] {
-        let c = listing(bad.clone());
+        let c = listing_with_write(bad.clone(), bad.clone());
         assert!(!allow(&c, &[OWNER, "secret", "db"]), "{bad}");
         assert!(!allow(&c, &["triton-guest", OWNER, "db"]), "{bad}");
         assert!(allow(&c, &["triton-op", OWNER, "registry-auth"]), "{bad}");
@@ -148,7 +166,10 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
 fn a_listed_prefix_covers_the_secrets_that_start_with_it() {
     let read = |c: &Value, tag: &str| allow(c, &[OWNER, "secret", tag]);
     let write = |c: &Value, tag: &str| allow(c, &["triton-guest", OWNER, tag]);
-    let c = listing(json!("image-key/default,secret/db,secret/myapp-*"));
+    let c = listing_with_write(
+        json!("image-key/default,secret/db,secret/myapp-*"),
+        json!("secret/db,secret/myapp-*"),
+    );
     let long = format!("myapp-{}", "a".repeat(57));
     for tag in ["db", "myapp-", "myapp-a", "myapp-a.b_c-2", &long] {
         assert!(read(&c, tag) && write(&c, tag), "{tag}");
@@ -190,7 +211,7 @@ fn a_listed_prefix_covers_the_secrets_that_start_with_it() {
         "*/myapp-*",
         "myapp-*",
     ] {
-        let c = listing(json!(bad));
+        let c = listing_with_write(json!(bad), json!(bad));
         assert!(!read(&c, "myapp-a") && !write(&c, "myapp-a"), "{bad}");
         assert!(!allow(&c, &[OWNER, "image-key", "myapp-a"]), "{bad}");
     }
@@ -511,13 +532,18 @@ fn empty_and_unattested_claims_are_denied() {
 
 #[test]
 fn attested_guest_can_request_write_keys_for_its_own_secret_names() {
-    let listed = |name: &str| listing(json!(format!("secret/{name}")));
+    let writable = |name: &str| listing_with_write(json!(""), json!(format!("secret/{name}")));
     for name in ["db", "a.b_c-2", &"a".repeat(63)] {
-        assert!(allow(&listed(name), &["triton-guest", OWNER, name]));
+        assert!(allow(&writable(name), &["triton-guest", OWNER, name]));
     }
-    let c = genoa();
+    // A secret listed only in `triton.resources` cannot get a write key.
+    let read_only = listing(json!("secret/db"));
+    assert!(allow(&read_only, &[OWNER, "secret", "db"]));
+    assert!(!allow(&read_only, &["triton-guest", OWNER, "db"]));
+
+    let c = listing_with_write(json!(RESOURCES), json!("secret/db"));
     for name in ["", "Bad", ".hidden", "a/b", &"a".repeat(64)] {
-        let c = listed(name);
+        let c = writable(name);
         assert!(!allow(&c, &["triton-guest", OWNER, name]));
     }
     assert!(!allow(

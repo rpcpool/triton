@@ -53,35 +53,6 @@ pub async fn run(command: Command) -> anyhow::Result<()> {
 fn parse_reference(input: &str) -> anyhow::Result<Reference> {
     let mut reference =
         Reference::parse(input).map_err(|_| anyhow::anyhow!("invalid image reference"))?;
-    let host = reqwest::Url::parse(&format!("https://{}", reference.registry))
-        .map_err(|_| anyhow::anyhow!("invalid registry host"))?;
-    ensure!(
-        host.has_host()
-            && host.username().is_empty()
-            && host.password().is_none()
-            && host.path() == "/"
-            && host.query().is_none()
-            && host.fragment().is_none(),
-        "invalid registry host"
-    );
-    ensure!(
-        reference
-            .repository
-            .split('/')
-            .all(|part| !matches!(part, "" | "." | "..")),
-        "invalid image repository path"
-    );
-    if let Some(tag) = &reference.tag {
-        let tag = tag.as_bytes();
-        ensure!(
-            (1..=128).contains(&tag.len())
-                && (tag[0].is_ascii_alphanumeric() || tag[0] == b'_')
-                && tag
-                    .iter()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c)),
-            "invalid image tag"
-        );
-    }
     if matches!(
         reference.registry.as_str(),
         "docker.io" | "index.docker.io" | "registry-1.docker.io"

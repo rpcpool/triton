@@ -18,9 +18,12 @@ use crate::kbs::write::{Kind, valid_name};
 pub const OWNER_KEY: &str = "triton.owner";
 /// The `[data]` key that names the machine. It makes HOST_DATA unique to one machine.
 pub const MACHINE_KEY: &str = "triton.machine";
-/// The `[data]` key that lists the KBS resources that the machine may use, as `<type>/<tag>`
+/// The `[data]` key that lists the KBS resources that the machine may read, as `<type>/<tag>`
 /// names with a comma between them. The KBS releases no other secret or image key to it.
 const RESOURCES_KEY: &str = "triton.resources";
+/// The `[data]` key that lists the KBS resources that the machine may write, as `<type>/<tag>`
+/// names with a comma between them.
+const WRITE_RESOURCES_KEY: &str = "triton.write-resources";
 /// The guest TEE key type in `aa.toml`. The KBS encrypts each released value to this key.
 const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
@@ -34,8 +37,8 @@ pub struct KbsArgs {
     /// public images.
     #[arg(long, verbatim_doc_comment)]
     no_registry_auth: bool,
-    /// Let the machine read and write this secret. A prefix with one `*` at the end stands for
-    /// every secret that starts with it, also a later one. Quote the `*`: --secret 'myapp-*'.
+    /// Let the machine read this secret. A prefix with one `*` at the end stands for every
+    /// secret that starts with it, also a later one. Quote the `*`: --secret 'myapp-*'.
     /// Repeat the flag for more secrets. The list is fixed for the life of the machine.
     #[arg(
         long = "secret",
@@ -45,6 +48,17 @@ pub struct KbsArgs {
         verbatim_doc_comment
     )]
     secrets: Vec<String>,
+    /// Let the machine read and write this secret. A prefix with one `*` at the end stands for
+    /// every secret that starts with it, also a later one. Quote the `*`: --write-secret 'myapp-*'.
+    /// Repeat the flag for more secrets. The list is fixed for the life of the machine.
+    #[arg(
+        long = "write-secret",
+        value_name = "NAME",
+        value_parser = parse_secret,
+        conflicts_with = "no_kbs",
+        verbatim_doc_comment
+    )]
+    write_secrets: Vec<String>,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -75,8 +89,10 @@ pub struct Kbs {
     pub cert: String,
     /// True when the guest reads its registry pull credentials from this KBS.
     pub registry_auth: bool,
-    /// The `<type>/<tag>` names that the machine may use.
+    /// The `<type>/<tag>` names that the machine may read.
     resources: BTreeSet<String>,
+    /// The `<type>/<tag>` names that the machine may write (also included in `resources`).
+    write_resources: BTreeSet<String>,
 }
 
 impl KbsArgs {
@@ -90,6 +106,7 @@ impl KbsArgs {
         let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
         kbs.series = checked.series;
         kbs.allow(Kind::Secret, &self.secrets);
+        kbs.allow_write(Kind::Secret, &self.write_secrets);
         Ok(Some(kbs))
     }
 }
@@ -108,13 +125,24 @@ impl Kbs {
             cert,
             registry_auth,
             resources: BTreeSet::new(),
+            write_resources: BTreeSet::new(),
         })
     }
 
-    /// Adds `names` of type `kind` to the resources that the machine may use.
+    /// Adds `names` of type `kind` to the resources that the machine may read.
     pub fn allow(&mut self, kind: Kind, names: &[String]) {
         let names = names.iter().map(|n| format!("{}/{n}", kind.as_str()));
         self.resources.extend(names);
+    }
+
+    /// Adds `names` of type `kind` to the resources that the machine may read and write.
+    pub fn allow_write(&mut self, kind: Kind, names: &[String]) {
+        let names: Vec<String> = names
+            .iter()
+            .map(|n| format!("{}/{n}", kind.as_str()))
+            .collect();
+        self.resources.extend(names.iter().cloned());
+        self.write_resources.extend(names);
     }
 }
 
@@ -219,6 +247,10 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
             let names: Vec<_> = k.resources.iter().map(String::as_str).collect();
             data.insert(RESOURCES_KEY.into(), names.join(",").into());
         }
+        if !k.write_resources.is_empty() {
+            let names: Vec<_> = k.write_resources.iter().map(String::as_str).collect();
+            data.insert(WRITE_RESOURCES_KEY.into(), names.join(",").into());
+        }
         data.insert("aa.toml".into(), toml::to_string(&aa)?.into());
         data.insert("cdh.toml".into(), toml::to_string(&cdh)?.into());
     }
@@ -304,6 +336,53 @@ mod tests {
             d[RESOURCES_KEY].as_str(),
             Some("image-key/default.aabb112233445566,secret/api.key,secret/db,secret/myapp-*")
         );
+        assert!(d.get(WRITE_RESOURCES_KEY).is_none());
+    }
+
+    #[test]
+    fn write_secret_populates_both_read_and_write_resources() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            kbs: KbsArgs,
+        }
+
+        let owner = crate::test_support::TEST_OWNER;
+        let cli = Cli::try_parse_from([
+            "t",
+            "--secret",
+            "readonly",
+            "--write-secret",
+            "rw-key",
+            "--write-secret",
+            "state-*",
+        ])
+        .unwrap();
+        let mut kbs = Kbs::new(URL, CERT.into(), false).unwrap();
+        kbs.allow(Kind::Secret, &cli.kbs.secrets);
+        kbs.allow_write(Kind::Secret, &cli.kbs.write_secrets);
+        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
+        assert_eq!(
+            d[RESOURCES_KEY].as_str(),
+            Some("secret/readonly,secret/rw-key,secret/state-*")
+        );
+        assert_eq!(
+            d[WRITE_RESOURCES_KEY].as_str(),
+            Some("secret/rw-key,secret/state-*")
+        );
+
+        // --write-secret conflicts with --no-kbs.
+        assert!(Cli::try_parse_from(["t", "--no-kbs", "--write-secret", "rw-key"]).is_err());
+
+        // --secret alone does not emit triton.write-resources.
+        let cli = Cli::try_parse_from(["t", "--secret", "readonly"]).unwrap();
+        let mut kbs = Kbs::new(URL, CERT.into(), false).unwrap();
+        kbs.allow(Kind::Secret, &cli.kbs.secrets);
+        kbs.allow_write(Kind::Secret, &cli.kbs.write_secrets);
+        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
+        assert_eq!(d[RESOURCES_KEY].as_str(), Some("secret/readonly"));
+        assert!(d.get(WRITE_RESOURCES_KEY).is_none());
     }
 
     #[test]

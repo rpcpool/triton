@@ -164,7 +164,7 @@ async fn verify_target(
     let genesis = hex::encode(doc.hash()?);
     let pin = signed.series.get(&doc.series);
     verify::check_pin(&doc.series, &genesis, pin, &ground.trust_url)?;
-    let policy = Policy::of(signed, ground.floor);
+    let policy = Policy::of(signed, ground.floor, ground.now);
     let mut checked = verify::check(&session, &doc, &policy, &ground.roots, advance)?;
     advance(Stage::ReleaseAssets);
     for live in checked.live.iter().chain([&checked.evidence]) {
@@ -458,5 +458,24 @@ pub(super) mod tests {
             ..series_a()
         };
         run(&args, &net, &ground, &mut |_| {}).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_series_document_requires_signed_default_or_explicit_series() {
+        let mut multi = good();
+        multi.series.insert("b".into(), OTHER.into());
+        let net = Fake::fixture();
+        net.serve(&multi);
+        let no_series = TrustArgs {
+            series: None,
+            url: None,
+            measurements: None,
+        };
+        fails(&no_series, &net, "no KBS series").await;
+
+        // With signed default_series = "a", it succeeds without --series.
+        net.serve(&multi.with_default_series("a".into()));
+        let checked = verify(&no_series, &net).await.unwrap();
+        assert_eq!(checked.series, "a");
     }
 }

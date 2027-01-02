@@ -9,7 +9,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::{Method, StatusCode};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ use triton_attest::genesis::check_issued_by;
 use triton_attest::series::host_name;
 use x509_cert::Certificate;
 use x509_cert::der::{DecodePem as _, Encode as _};
+use zeroize::Zeroizing;
 
 use super::http;
 use super::verify::{Checked, check_url};
@@ -225,8 +226,9 @@ impl Writer {
         owner: &str,
         kind: Kind,
         name: &str,
-        value: Vec<u8>,
+        value: impl Into<Zeroizing<Vec<u8>>>,
     ) -> anyhow::Result<()> {
+        let value = value.into();
         ensure!(
             value.len() <= MAX_VALUE,
             "the value is {} bytes; the KBS stores at most {MAX_VALUE} bytes",
@@ -291,9 +293,10 @@ impl Writer {
         &self,
         owner: &str,
         name: &str,
-        value: Vec<u8>,
+        value: impl Into<Zeroizing<Vec<u8>>>,
         proof: &str,
     ) -> anyhow::Result<()> {
+        let value = value.into();
         let path = resource_path(owner, Some((Kind::Secret, name)))?;
         ensure!(
             (1..=MAX_VALUE).contains(&value.len()),
@@ -324,7 +327,7 @@ impl Writer {
         method: Method,
         path: &str,
         ticket: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Zeroizing<Vec<u8>>>,
     ) -> anyhow::Result<reqwest::Response> {
         check_ticket(ticket, &self.audience)?;
         self.send_authorized(method, path, &format!("Bearer {ticket}"), body)
@@ -336,7 +339,7 @@ impl Writer {
         method: Method,
         path: &str,
         authorization: &str,
-        body: Option<Vec<u8>>,
+        body: Option<Zeroizing<Vec<u8>>>,
     ) -> anyhow::Result<reqwest::Response> {
         let mut auth = reqwest::header::HeaderValue::from_str(authorization)
             .context("the write ticket is not a valid header value")?;
@@ -348,7 +351,7 @@ impl Writer {
         if let Some(b) = body {
             req = req
                 .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(b);
+                .body(b.as_slice().to_vec());
         }
         let sent = req.send().await;
         let unknown = sent.as_ref().is_err_and(|e| !never_sent(e)) && method != Method::GET;
@@ -490,11 +493,11 @@ fn ca_pub(pem: &str) -> anyhow::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(spki))
 }
 
-/// The TLS settings of the writer connection: the provider of the verification connection.
+/// The TLS settings of the writer connection: TLS 1.3 only, with the verification provider.
 fn tls(verifier: GenesisLeaf) -> anyhow::Result<rustls::ClientConfig> {
     Ok(
         rustls::ClientConfig::builder_with_provider(super::verify::provider())
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(verifier))
             .with_no_client_auth(),
@@ -553,11 +556,13 @@ impl ServerCertVerifier for GenesisLeaf {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.algorithms)
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOfferedOrEnabled,
+        ))
     }
 
     fn verify_tls13_signature(

@@ -187,8 +187,8 @@ fn upgraded() -> ReportFields {
     }
 }
 
-/// The trust document that lists these releases, signed with `key`.
-fn document_by(key: &SigningKey, releases: &[(&str, [u8; 48])]) -> Document {
+/// The trust document that lists these releases, signed with `key` and optional `seq`.
+fn document_by_seq(key: &SigningKey, releases: &[(&str, [u8; 48])], seq: Option<u64>) -> Document {
     let release = |(tag, measurement): &(&str, [u8; 48])| {
         let policy = GuestPolicy(0x30000);
         let measurement = *measurement;
@@ -200,13 +200,21 @@ fn document_by(key: &SigningKey, releases: &[(&str, [u8; 48])]) -> Document {
             },
         )
     };
-    let signed = Signed::new(1, releases.iter().map(release).collect(), BTreeMap::new());
+    let mut signed = Signed::new(1, releases.iter().map(release).collect(), BTreeMap::new());
+    if let Some(seq) = seq {
+        signed = signed.with_seq(seq);
+    }
     let json = signed.canonical_json().unwrap();
     let signature: Signature = key.sign(&message(&json));
     Document {
         json,
         signature: signature.to_bytes().to_vec(),
     }
+}
+
+/// The trust document that lists these releases, signed with `key`.
+fn document_by(key: &SigningKey, releases: &[(&str, [u8; 48])]) -> Document {
+    document_by_seq(key, releases, None)
 }
 
 fn document(releases: &[(&str, [u8; 48])]) -> Document {
@@ -525,4 +533,102 @@ fn a_receiver_that_stops_at_any_write_accepts_again() {
             return;
         }
     }
+}
+
+/// Once a VM verifies a trust document with sequence `seq`, it persists `seq` in the encrypted
+/// data directory and refuses any older (or seq-less) trust document on subsequent handoffs.
+#[test]
+fn trust_document_sequence_is_persisted_and_prevents_replay() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let old_rel = (RELEASE, [0x11; 48]);
+    let next_rel = (NEXT, NEXT_MEASUREMENT);
+    let doc_seq =
+        |seq: Option<u64>| document_by_seq(&testing::approval_key(), &[old_rel, next_rel], seq);
+
+    let (old, sender) = serving();
+    let (new, station) = receiver(upgraded());
+    copy(&sender, &station);
+    let offer = station.offer().unwrap();
+
+    // First grant with seq=5 succeeds and persists trust-seq=5 on sender (mode 0600).
+    let granted = sender.grant(&offer, &doc_seq(Some(5))).unwrap();
+    assert_eq!(load_trust_seq(&old.dir).unwrap(), Some(5));
+    let mode = std::fs::metadata(old.dir.join(TRUST_SEQ_FILE))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // Replaying an older seq (4) or a document without seq is denied on the sender (even across reboot).
+    for (idx, sender) in [sender, old.sender()].into_iter().enumerate() {
+        let floor = 5 + idx as u64;
+        sender.freeze().unwrap();
+        let (_, other_station) = receiver(upgraded());
+        copy(&sender, &other_station);
+        let other_offer = other_station.offer().unwrap();
+        assert!(why(sender.grant(&other_offer, &doc_seq(Some(floor - 1)))).contains("sequence"));
+        assert!(why(sender.grant(&other_offer, &doc_seq(None))).contains("sequence"));
+        // Same seq (floor) is accepted without regressing, and newer seq (floor + 1) advances it.
+        sender.grant(&other_offer, &doc_seq(Some(floor))).unwrap();
+        assert_eq!(load_trust_seq(&old.dir).unwrap(), Some(floor));
+        sender
+            .grant(&other_offer, &doc_seq(Some(floor + 1)))
+            .unwrap();
+        assert_eq!(load_trust_seq(&old.dir).unwrap(), Some(floor + 1));
+        assert!(why(sender.grant(&other_offer, &doc_seq(Some(floor)))).contains("sequence"));
+    }
+
+    // Receiver persists seq=5 on accept and refuses older seq when it later acts as a sender.
+    station.accept(&granted, &doc_seq(Some(5))).unwrap();
+    assert_eq!(load_trust_seq(&new.dir).unwrap(), Some(5));
+    let third = Vm::new(
+        ReportFields {
+            measurement: [0x33; 48],
+            ..ReportFields::default()
+        },
+        false,
+    );
+    let new_sender = new.sender();
+    let third_station = third.station();
+    copy(&new_sender, &third_station);
+    let third_offer = third_station.offer().unwrap();
+    let stale_upgrade = document_by_seq(
+        &testing::approval_key(),
+        &[next_rel, ("kbs-v1.4.0", [0x33; 48])],
+        Some(4),
+    );
+    assert!(why(new_sender.grant(&third_offer, &stale_upgrade)).contains("sequence"));
+    let fresh_upgrade = document_by_seq(
+        &testing::approval_key(),
+        &[next_rel, ("kbs-v1.4.0", [0x33; 48])],
+        Some(5),
+    );
+    let third_grant = new_sender.grant(&third_offer, &fresh_upgrade).unwrap();
+    third_station.accept(&third_grant, &fresh_upgrade).unwrap();
+    assert_eq!(load_trust_seq(&third.dir).unwrap(), Some(5));
+}
+
+/// A move to the same build needs no document. The receiver still takes the sender's `seq`.
+#[test]
+fn a_move_to_the_same_build_keeps_the_trust_document_sequence() {
+    let none = Document::default();
+    let (old, sender) = serving();
+    save_trust_seq(&old.dir, 7).unwrap();
+    let (new, station) = blank();
+    copy(&sender, &station);
+    let granted = sender.grant(&station.offer().unwrap(), &none).unwrap();
+    station.accept(&granted, &none).unwrap();
+    assert_eq!(load_trust_seq(&new.dir).unwrap(), Some(7));
+
+    let next = (NEXT, NEXT_MEASUREMENT);
+    let builds = [(RELEASE, [0x11; 48]), next];
+    let (_, station) = receiver(upgraded());
+    let sender = new.sender();
+    copy(&sender, &station);
+    let offer = station.offer().unwrap();
+    let document = |seq| document_by_seq(&testing::approval_key(), &builds, Some(seq));
+    assert!(why(sender.grant(&offer, &document(6))).contains("sequence"));
+    sender.grant(&offer, &document(7)).unwrap();
 }

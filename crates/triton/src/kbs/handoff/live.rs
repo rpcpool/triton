@@ -328,7 +328,16 @@ impl Scene {
     async fn drive(&self, to: &impl Receives) -> anyhow::Result<String> {
         let served = async || self.served().await;
         let (args, net) = (&self.args, self.net(self.args.sender));
-        drive(args, &net, &self.ground, &self.from(), to, &served, PACE).await
+        drive(
+            args,
+            &net,
+            &self.ground,
+            |checked| Listener::new_pinned(self.args.sender, &checked.url, checked.leaves.clone()),
+            to,
+            &served,
+            PACE,
+        )
+        .await
     }
 
     async fn phase(&self) -> Phase {

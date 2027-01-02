@@ -102,8 +102,17 @@ pub fn classify<F: Frame + ?Sized>(
     let Some([version_ihl]) = frame.read::<1>(ETH_HLEN) else {
         return Verdict::Ignore;
     };
+    if (version_ihl >> 4) != 4 {
+        return Verdict::Ignore;
+    }
     let ip_hlen = ((version_ihl & 0x0f) as usize) * 4;
     if ip_hlen < IP_MIN_HLEN {
+        return Verdict::Ignore;
+    }
+    let Some([frag_hi, frag_lo]) = frame.read::<2>(ETH_HLEN + 6) else {
+        return Verdict::Ignore;
+    };
+    if (u16::from_be_bytes([frag_hi, frag_lo]) & 0x1fff) != 0 {
         return Verdict::Ignore;
     }
     let Some([ip_proto]) = frame.read::<1>(ETH_HLEN + 9) else {
@@ -264,6 +273,44 @@ mod tests {
         let mut f = udp(b"abcd");
         f.truncate(f.len() - 1);
         assert_eq!(classify(f.as_slice(), port(), Some(&nonce)), Verdict::Count);
+    }
+
+    #[test]
+    fn ignores_bad_ip_version_and_non_initial_fragments() {
+        // Non-IPv4 version nibble inside an 0x0800 Ethernet frame.
+        for bad_ver in [0u8, 5, 6, 15] {
+            let mut f = udp(b"shred");
+            f[ETH_HLEN] = (bad_ver << 4) | 5;
+            assert_eq!(
+                classify(f.as_slice(), port(), None),
+                Verdict::Ignore,
+                "version {bad_ver}"
+            );
+        }
+        // Non-zero fragment offset (with and without MF/DF flags).
+        for frag in [0x0001u16, 0x0010, 0x1fff, 0x2001, 0x4001] {
+            let mut f = udp(b"shred");
+            let [hi, lo] = frag.to_be_bytes();
+            f[ETH_HLEN + 6] = hi;
+            f[ETH_HLEN + 7] = lo;
+            assert_eq!(
+                classify(f.as_slice(), port(), None),
+                Verdict::Ignore,
+                "frag {frag:#06x}"
+            );
+        }
+        // Initial fragment with DF or MF flag set (offset == 0) still counts.
+        for frag in [0x4000u16, 0x2000] {
+            let mut f = udp(b"shred");
+            let [hi, lo] = frag.to_be_bytes();
+            f[ETH_HLEN + 6] = hi;
+            f[ETH_HLEN + 7] = lo;
+            assert_eq!(
+                classify(f.as_slice(), port(), None),
+                Verdict::Count,
+                "frag {frag:#06x}"
+            );
+        }
     }
 
     #[test]

@@ -60,14 +60,34 @@ pub fn path() -> anyhow::Result<PathBuf> {
         .join("config.toml"))
 }
 
+/// Maximum config file size: 64 KiB. Config files hold only a few short strings.
+const MAX_CONFIG: usize = 64 * 1024;
+
 /// Reads the config file. A missing file is empty. A file others can read is an error.
 pub fn load(path: &Path) -> anyhow::Result<File> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    use std::io::Read as _;
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(File::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
-    check_mode(path)?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    check_mode(path, &meta)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read {}", path.display()))?;
+    if bytes.len() > MAX_CONFIG {
+        bail!("{} is larger than {MAX_CONFIG} bytes", path.display());
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("read {}: invalid UTF-8", path.display()))?;
     // The message leaves out the source line, so a malformed token never reaches the terminal.
     toml::from_str(&text).map_err(|e| {
         let old = toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("kbs_genesis"));
@@ -80,9 +100,9 @@ pub fn load(path: &Path) -> anyhow::Result<File> {
 }
 
 #[cfg(unix)]
-fn check_mode(path: &Path) -> anyhow::Result<()> {
+fn check_mode(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    let mode = std::fs::metadata(path)?.permissions().mode();
+    let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         bail!(
             "{} holds the API token and must not be readable by others; run chmod 600 on it",
@@ -93,7 +113,7 @@ fn check_mode(path: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn check_mode(_: &Path) -> anyhow::Result<()> {
+fn check_mode(_: &Path, _: &std::fs::Metadata) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -212,5 +232,13 @@ mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(load(&p).unwrap().token.as_deref(), Some("abc"));
         assert!(load(&dir.path().join("missing")).unwrap().token.is_none());
+
+        // Directories and oversized config files are refused.
+        assert!(load(dir.path()).is_err());
+        let big = dir.path().join("big.toml");
+        std::fs::write(&big, " ".repeat(MAX_CONFIG + 1)).unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = load(&big).unwrap_err().to_string();
+        assert!(err.contains("larger than"), "{err}");
     }
 }

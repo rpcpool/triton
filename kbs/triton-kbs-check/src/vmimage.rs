@@ -83,6 +83,8 @@ struct Manifest {
 struct Config {
     #[serde(rename = "Entrypoint", default)]
     entrypoint: Vec<String>,
+    #[serde(rename = "Cmd", default)]
+    cmd: Option<Vec<String>>,
     #[serde(rename = "Env", default)]
     env: Vec<String>,
 }
@@ -241,7 +243,9 @@ fn unpack(tarball: &Path) -> Result<Image> {
                 .take(JSON_LIMIT)
                 .read_to_end(&mut raw)
                 .map_err(err)?;
-            json.insert(path, raw);
+            if json.insert(path.clone(), raw).is_some() {
+                return Err(format!("the tarball holds {path} twice"));
+            }
         }
     }
     let manifest = json
@@ -275,6 +279,12 @@ fn unpack(tarball: &Path) -> Result<Image> {
         let entry = entry.map_err(err)?;
         let path = absolute(&entry.path().map_err(err)?)?;
         if let Some(at) = order.iter().position(|l| *l == path) {
+            if !entry.header().entry_type().is_file() {
+                return Err(format!("{path} is not a regular file"));
+            }
+            if layers.contains_key(&at) {
+                return Err(format!("the tarball holds {path} twice"));
+            }
             layers.insert(at, read_layer(entry).map_err(|e| format!("{path}: {e}"))?);
         }
     }
@@ -451,6 +461,12 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
             "the entrypoint is {argv:?}, not {want:?} and a QEMU"
         ));
     }
+    if img.config.cmd.as_deref().is_some_and(|c| !c.is_empty()) {
+        return Err(format!(
+            "the image sets Cmd {:?}, which must be empty",
+            img.config.cmd
+        ));
+    }
     let qemu = &argv[5];
     for program in [entry, qemu] {
         if !img.file(program).is_some_and(|e| e.mode & 0o111 != 0) {
@@ -467,12 +483,23 @@ fn common(img: &Image, entry: &str, image: &Path, lines: &mut Vec<String>) -> Re
     if !version.contains(QEMU_VERSION) {
         return Err(format!("{qemu} is not {QEMU_VERSION}"));
     }
-    let cacert = img
-        .config
-        .env
-        .iter()
-        .find_map(|e| e.strip_prefix("SSL_CERT_FILE="))
-        .ok_or("the image sets no SSL_CERT_FILE")?;
+    let mut cacert = None;
+    for entry in &img.config.env {
+        let Some((key, value)) = entry.split_once('=') else {
+            return Err(format!("the image env {entry:?} is not KEY=VALUE"));
+        };
+        if key.starts_with("LD_")
+            || key.ends_with("_PROXY")
+            || key.ends_with("_proxy")
+            || key == "SSL_CERT_DIR"
+        {
+            return Err(format!("the image sets forbidden env {key}"));
+        }
+        if key == "SSL_CERT_FILE" && cacert.replace(value).is_some() {
+            return Err("the image sets SSL_CERT_FILE more than once".into());
+        }
+    }
+    let cacert = cacert.ok_or("the image sets no SSL_CERT_FILE")?;
     if !img.file(cacert).is_some_and(|e| e.size > 0) {
         return Err(format!("the image holds no CA bundle {cacert}"));
     }

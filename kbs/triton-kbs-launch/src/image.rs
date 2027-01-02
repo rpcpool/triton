@@ -72,7 +72,7 @@ pub fn verify(image: &Path) -> Result<String> {
             return Err(err!("{name} does not match SHA256SUMS"));
         }
     }
-    sha256_file(&sums)
+    Ok(hex::encode(Sha256::digest(text.as_bytes())))
 }
 
 #[cfg(test)]

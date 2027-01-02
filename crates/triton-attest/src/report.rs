@@ -71,6 +71,21 @@ impl Report {
                 parsed.sig_algo
             )));
         }
+        if parsed.key_info.mask_chip_key() {
+            return Err(Error::Report("MASK_CHIP_KEY is set".into()));
+        }
+        if parsed.key_info.signing_key() != 0 {
+            return Err(Error::Report(format!(
+                "signing key {} is not VCEK",
+                parsed.key_info.signing_key()
+            )));
+        }
+        let raw_key_info = u32::from(parsed.key_info);
+        if raw_key_info & !0x1f != 0 {
+            return Err(Error::Report(format!(
+                "KEY_INFO {raw_key_info:#x} has nonzero reserved bits"
+            )));
+        }
         Ok(Self {
             raw: raw.to_vec(),
             parsed,
@@ -131,6 +146,11 @@ impl Report {
             .expect("8-byte slice")
     }
 
+    /// CURRENT_TCB, the TCB currently running on the platform.
+    pub fn current_tcb(&self) -> Result<Tcb> {
+        tcb_of(&self.parsed.current_tcb, "CURRENT_TCB")
+    }
+
     /// COMMITTED_TCB, parsed.
     pub fn committed_tcb(&self) -> Result<Tcb> {
         tcb_of(&self.parsed.committed_tcb, "COMMITTED_TCB")
@@ -146,10 +166,14 @@ impl Report {
         tcb_of(&self.parsed.launch_tcb, "LAUNCH_TCB")
     }
 
-    /// The lower of REPORTED_TCB and LAUNCH_TCB in each component: the TCB that a minimum
-    /// must hold for.
+    /// The lower of REPORTED_TCB, LAUNCH_TCB, COMMITTED_TCB and CURRENT_TCB in each component:
+    /// the TCB that a minimum must hold for.
     pub fn lowest_tcb(&self) -> Result<Tcb> {
-        Ok(self.reported_tcb()?.lowest(&self.launch_tcb()?))
+        Ok(self
+            .reported_tcb()?
+            .lowest(&self.launch_tcb()?)
+            .lowest(&self.committed_tcb()?)
+            .lowest(&self.current_tcb()?))
     }
 
     /// Checks the ECDSA P-384 signature over the raw bytes 0x0..0x2a0 with the VCEK's key.

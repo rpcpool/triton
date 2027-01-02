@@ -370,6 +370,7 @@ impl Client {
         let Some(region) = &self.region else {
             return self.list_all_regions().await;
         };
+        let region = super::config::parse_region(region).map_err(anyhow::Error::msg)?;
         let path = format!("/v1/machines?region={region}");
         let machines: Vec<Machine> = self.must(Method::GET, &path, None::<&()>).await?;
         machines.into_iter().map(|m| self.in_region(m)).collect()
@@ -469,7 +470,13 @@ fn machine_path(id: &str, action: &str, region: Option<&str>) -> anyhow::Result<
     if !valid_id(id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let query = region.map(|r| format!("?region={r}")).unwrap_or_default();
+    let query = match region {
+        Some(r) => {
+            let r = super::config::parse_region(r).map_err(anyhow::Error::msg)?;
+            format!("?region={r}")
+        }
+        None => String::new(),
+    };
     Ok(format!("/v1/machines/{id}{action}{query}"))
 }
 
@@ -1055,5 +1062,21 @@ mod tests {
             let err = c.get(bad).await.unwrap_err().to_string();
             assert!(err.contains("16 lowercase hex"), "{err}");
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_region_is_rejected_before_building_urls() {
+        let c = client("http://127.0.0.1:1");
+        for bad in ["ams&foo=bar", "../x", "AMS", "", "ams?x=1", "ams#frag"] {
+            assert!(machine_path(ID, "", Some(bad)).is_err(), "{bad}");
+            assert!(c.ssh_request(ID, Some(bad)).is_err(), "{bad}");
+            let scoped = c.clone().with_region(Some(bad.to_owned()));
+            assert!(scoped.list().await.is_err(), "{bad}");
+        }
+        assert_eq!(
+            machine_path(ID, "/ssh", Some("ams")).unwrap(),
+            format!("/v1/machines/{ID}/ssh?region=ams")
+        );
+        assert!(c.ssh_request(ID, Some("ams")).is_ok());
     }
 }

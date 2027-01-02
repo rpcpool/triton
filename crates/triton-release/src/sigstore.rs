@@ -86,6 +86,14 @@ fn signed_times(result: &VerificationResult) -> Vec<i64> {
     times
 }
 
+fn check_not_future(times: &[i64], now: i64) -> anyhow::Result<()> {
+    ensure!(
+        times.iter().all(|&t| t <= now),
+        "the bundle carries a signed time in the future of this computer's clock"
+    );
+    Ok(())
+}
+
 /// Verifies that `bundle_json` signs `blob` for `signer`: the Fulcio chain, SCT, transparency
 /// log entry and timestamps through `sigstore-verify`, then the SAN, issuer and CI claims.
 ///
@@ -113,6 +121,12 @@ pub fn verify_blob(
         .context("verify the cosign bundle")?;
     let times = signed_times(&first);
     ensure!(!times.is_empty(), "the bundle carries no signed time");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("read the system clock")?
+        .as_secs();
+    let now = i64::try_from(now).context("the system clock exceeds i64 seconds")?;
+    check_not_future(&times, now)?;
     let result = sigstore_verify::verify(blob, &bundle, &policy, &root_valid_at(root, &times))
         .context("verify the cosign bundle with the keys valid at its signed time")?;
     ensure!(
@@ -438,5 +452,12 @@ mod tests {
             },
         );
         assert!(err.contains("issuer"), "{err}");
+    }
+
+    #[test]
+    fn future_signed_times_are_refused() {
+        check_not_future(&[100, 200], 200).unwrap();
+        let err = check_not_future(&[100, 201], 200).unwrap_err().to_string();
+        assert!(err.contains("in the future"), "{err}");
     }
 }

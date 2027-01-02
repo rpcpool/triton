@@ -1,6 +1,6 @@
 --- a/kbs/src/plugins/implementations/resource/mod.rs
 +++ b/kbs/src/plugins/implementations/resource/mod.rs
-@@ -49,4 +49,28 @@
+@@ -49,4 +49,35 @@
                  Ok(serde_json::to_vec(&resources).context("failed to serialize resource list")?)
              }
 +            // Resource policy checks the attested owner and secret name before this call.
@@ -18,7 +18,14 @@
 +                    .json(&(path[1], path[2]))
 +                    .send()
 +                    .await
-+                    .context("request guest grant")?
++                    .context("request guest grant")?;
++                if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
++                    return Err(anyhow::Error::new(
++                        key_value_storage::KeyValueStorageError::Unavailable,
++                    )
++                    .into());
++                }
++                let response = response
 +                    .error_for_status()
 +                    .context("guest grant refused")?;
 +                let key = response.bytes().await.context("receive guest grant")?;

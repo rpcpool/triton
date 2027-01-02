@@ -110,7 +110,10 @@ impl Backoff {
         match after {
             Some(wait) if wait > self.max_server => Err(wait),
             Some(wait) => Ok(wait),
-            None => Ok(self.base.saturating_mul(1 << (n - 1).min(16)).min(self.max)),
+            None => Ok(self
+                .base
+                .saturating_mul(1 << n.saturating_sub(1).min(16))
+                .min(self.max)),
         }
     }
 }
@@ -452,6 +455,7 @@ mod tests {
             max_server: Duration::from_secs(600),
         };
         let s = Duration::from_secs;
+        assert_eq!(b.delay(0, None), Ok(s(2)));
         assert_eq!(b.delay(1, None), Ok(s(2)));
         assert_eq!(b.delay(3, None), Ok(s(8)));
         assert_eq!(b.delay(40, None), Ok(s(60)));

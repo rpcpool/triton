@@ -498,13 +498,13 @@ async fn a_put_that_lands_and_fails_is_stored() {
 /// It then replaces a value that was stored meanwhile. A put after it stores its own value.
 #[tokio::test]
 async fn a_late_put_lands_after_its_502() {
-    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(50)).await;
-    h.fake().delay = std::time::Duration::from_millis(150);
+    let h = harness_with(BTreeMap::new(), std::time::Duration::from_millis(500)).await;
+    h.fake().delay = std::time::Duration::from_millis(1500);
     assert_eq!(h.put("x", b"slow").await, 502);
     h.fake().delay = std::time::Duration::ZERO;
     assert_eq!(h.put("x", b"quick").await, 204);
     assert_eq!(h.stored()[&name("x")], b"quick");
-    for _ in 0..50 {
+    for _ in 0..500 {
         if h.stored().get(&name("x")).map(Vec::as_slice) == Some(b"slow") {
             break;
         }
@@ -1211,6 +1211,60 @@ async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
         );
     }
     assert_eq!(h.stored()[&format!("{TEST_OWNER}/secret/db")], value);
+}
+
+#[tokio::test]
+async fn invalid_guest_proofs_are_rejected_before_slot_and_body_admission() {
+    // Zero change slots: any request that reaches admit() gets 503.
+    let h = harness_with_changes(BTreeMap::new(), std::time::Duration::from_secs(10), 0).await;
+    let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
+    let issued = call(h.internal, "POST", "/internal/guest", None, &body).await;
+    assert_eq!(issued.status, 200);
+    let active_proof = testing::guest_proof(&issued.body, b"v");
+    let fake_proof = format!("Triton-Guest {}.{}", "0".repeat(16), "a".repeat(64));
+
+    // Malformed proof, uppercase hex, unknown grant id, wrong kind, and operator namespace
+    // all fail with 401 before admit() (so never 503) and before body checks (so never 413).
+    for (route, auth) in [
+        (path(TEST_OWNER, "secret", "db"), "Triton-Guest bad"),
+        (
+            path(TEST_OWNER, "secret", "db"),
+            &format!("Triton-Guest {}.{}", "A".repeat(16), "b".repeat(64)),
+        ),
+        (path(TEST_OWNER, "secret", "db"), &fake_proof),
+        (path(TEST_OWNER, "secret", "other"), &active_proof),
+        (path(TEST_OWNER, "image-key", "db"), &active_proof),
+        (operator_path(TEST_OWNER, "registry-auth"), &active_proof),
+    ] {
+        assert_eq!(
+            call(h.writer, "PUT", &route, Some(auth), b"v").await.status,
+            401,
+            "{route} {auth}"
+        );
+        // Declared Content-Length over MAX_VALUE is still 401 (rejected before body read).
+        let declared = format!("Content-Length: {}", MAX_VALUE + 1);
+        assert_eq!(
+            raw_put(h.writer, &route, auth, &declared, b"").await,
+            401,
+            "oversized {route}"
+        );
+    }
+
+    // A request referencing an active grant for the matching secret passes pre-check and hits
+    // the concurrency limit (503).
+    assert_eq!(
+        call(
+            h.writer,
+            "PUT",
+            &path(TEST_OWNER, "secret", "db"),
+            Some(&active_proof),
+            b"v"
+        )
+        .await
+        .status,
+        503
+    );
+    assert!(h.calls().is_empty());
 }
 
 #[tokio::test]

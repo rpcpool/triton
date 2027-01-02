@@ -19,7 +19,7 @@ let
     { name = "es384-token-signer.patch"; sha256 = "df2c1a4d2e924aa085b749b7b0547d942ac9f2ba3672e9f16de58b8f57f290c3"; }
     { name = "local-fs-atomic-set.patch"; sha256 = "2adab17164cdb138c00625b4c3ef314f83fffed77814e58ea57e6d675488a344"; }
     { name = "launch-tcb-claims.patch"; sha256 = "6b7bbfa0826e534b763dd525a7e9513ac835971afbb94c193961b34190d3ea9d"; }
-    { name = "guest-write.patch"; sha256 = "08dd85e0740e7cd90b768a40196dc39045d3b793f3ee190880b350c2b61a5cd6"; }
+    { name = "guest-write.patch"; sha256 = "7d8ca87aa73e50099ce5be6157a0f602c9a20acfee5cf5e3ef9ba78aade858e0"; }
     { name = "unavailable-503.patch"; sha256 = "b1a2d5bef72245b2d9e49e62ab7eb5970488dbfc615b9f06f409ab4d4631001c"; }
     { name = "usage-totals.patch"; sha256 = "5b91ace9ab3b1ab7977e2d86f1ba94430c0686109600b054bfe3604b3dbc3ed2"; }
     { name = "token-size.patch"; sha256 = "f44f2109e97f5587de2e52e9ed74bd5fd2e6bc2b8e466cad232d32c7bb827681"; }

@@ -46,8 +46,7 @@ pub struct Limits {
     pub max_writer_body: usize,
     /// The largest upstream response body. Larger bodies get 502.
     pub max_response_body: usize,
-    /// Requests in flight to Trustee. The rest get 503. A request takes a slot only after its
-    /// body has arrived.
+    /// Requests in flight (including body buffering) to upstreams. The rest get 503.
     pub max_in_flight: usize,
     /// Time to receive the request body. Slower clients get 408.
     pub body_timeout: Duration,
@@ -278,6 +277,15 @@ fn refused(status: StatusCode) -> RelayError {
     }
 }
 
+/// Aborts a spawned connection driver when dropped (including on timeout or cancellation).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Reads the body, forwards the request to `upstream` and returns its answer. A writer request
 /// carries its ID in `WRITER_REQUEST_ID`; a client cannot set that header.
 async fn relay(
@@ -287,14 +295,14 @@ async fn relay(
     request: Request,
     writer_request: Option<&str>,
 ) -> Result<Response, RelayError> {
+    let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
+        return Err(refused(StatusCode::SERVICE_UNAVAILABLE));
+    };
     let (parts, body) = request.into_parts();
     let body = match timeout(proxy.limits.body_timeout, to_bytes(body, max_body)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return Err(refused(StatusCode::PAYLOAD_TOO_LARGE)),
         Err(_) => return Err(refused(StatusCode::REQUEST_TIMEOUT)),
-    };
-    let Ok(_permit) = proxy.slots.clone().try_acquire_owned() else {
-        return Err(refused(StatusCode::SERVICE_UNAVAILABLE));
     };
     let Some(path_and_query) = parts.uri.path_and_query().cloned() else {
         return Err(refused(StatusCode::BAD_REQUEST));
@@ -337,25 +345,20 @@ async fn send(
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    let conn = tokio::spawn(conn);
-    let result = async {
-        dispatched.store(true, Ordering::Relaxed);
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(Body::new(body), proxy.limits.max_response_body)
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        let mut out = Response::new(Body::from(body));
-        *out.status_mut() = parts.status;
-        copy_headers(&parts.headers, out.headers_mut(), &RESPONSE_HEADERS);
-        Ok(out)
-    }
-    .await;
-    conn.abort();
-    result
+    let _conn = AbortOnDrop(tokio::spawn(conn));
+    dispatched.store(true, Ordering::Relaxed);
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let (parts, body) = response.into_parts();
+    let body = to_bytes(Body::new(body), proxy.limits.max_response_body)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut out = Response::new(Body::from(body));
+    *out.status_mut() = parts.status;
+    copy_headers(&parts.headers, out.headers_mut(), &RESPONSE_HEADERS);
+    Ok(out)
 }
 
 #[cfg(test)]
