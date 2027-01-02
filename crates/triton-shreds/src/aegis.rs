@@ -62,13 +62,13 @@ fn is_loopback(url: &reqwest::Url) -> bool {
 impl HttpAegis {
     pub fn new(base_url: &str, subscriber_id: &str, port: u16) -> anyhow::Result<Self> {
         let base_url = base_url.trim_end_matches('/');
-        let url = reqwest::Url::parse(base_url)
-            .with_context(|| format!("invalid Aegis server URL {base_url:?}"))?;
+        // The URL can hold a password, so no error shows it.
+        let url = reqwest::Url::parse(base_url).context("invalid Aegis server URL")?;
         let https = url.scheme() == "https";
         let local = is_loopback(&url);
         if !url.has_host() || (!https && !(url.scheme() == "http" && local)) {
             bail!(
-                "the Aegis server URL {base_url:?} must be https://; \
+                "the Aegis server URL must be https://; \
                  plain http:// serves a loopback host only"
             );
         }

@@ -22,7 +22,7 @@ pub struct Heartbeat<A> {
 impl<A: Aegis> Heartbeat<A> {
     /// Runs until `shutdown` fires, then deregisters.
     pub async fn run(self, shutdown: CancellationToken) {
-        let interval = self.interval.max(Duration::from_secs(1));
+        let interval = self.interval();
         let mut ticker = interval_at(Instant::now() + interval, interval);
         loop {
             tokio::select! {
@@ -44,9 +44,13 @@ impl<A: Aegis> Heartbeat<A> {
         }
     }
 
+    fn interval(&self) -> Duration {
+        self.interval.max(Duration::from_secs(1))
+    }
+
     /// Returns false when shutdown fires before a register succeeds.
     async fn reconnect(&self, shutdown: &CancellationToken) -> bool {
-        let max = max_backoff(self.interval);
+        let max = max_backoff(self.interval());
         let mut backoff = FIRST_BACKOFF.min(max);
         loop {
             tokio::select! {
