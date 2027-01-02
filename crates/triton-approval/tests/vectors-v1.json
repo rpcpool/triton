@@ -104,17 +104,17 @@
         "signature": "270e31dd060f2791a9823ee2c615e57462438279385e40e30bdc0f37c60c2a08437fe7536da160c03a1e8196e9189421774def33ffe95a1d8887c0d44acc9498",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0400000000"
       },
-      "error": "the signature is not valid: the flags are not a touch and a PIN"
+      "error": "the signature is not valid: the flags are not user verification (PIN or biometric) and touch"
     },
     {
-      "why": "no PIN",
+      "why": "no user verification",
       "statement": "approval",
       "signed": {
         "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
         "signature": "73a88e836e2cf267c4a91b59d34db3504fc9c60e7cfd8182ba89d76ba8f83b2d63ca0bfb3910751c162629a1cfc001b34870ee0e3b5a9fa7f6a996ad860a9502",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0100000000"
       },
-      "error": "the signature is not valid: the flags are not a touch and a PIN"
+      "error": "the signature is not valid: the flags are not user verification (PIN or biometric) and touch"
     },
     {
       "why": "a key that the vendor can copy",
@@ -124,7 +124,7 @@
         "signature": "43e762f92ab75719cbe152a0789a8c54ade88701daf84e30036fc5542ce1b8bb73fe128d8ab4d0ca33f977822f5758b267595cdd5ab6b9c139a8c8705043fa48",
         "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0d00000000"
       },
-      "error": "the signature is not valid: the flags are not a touch and a PIN"
+      "error": "the signature is not valid: the flags are not user verification (PIN or biometric) and touch"
     },
     {
       "why": "another relying party",
