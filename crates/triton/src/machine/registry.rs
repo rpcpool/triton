@@ -88,15 +88,7 @@ impl Reference {
             bail!("image repository {repository:?} is not a valid name");
         }
         if let Some(tag) = &tag {
-            let b = tag.as_bytes();
-            ensure!(
-                (1..=128).contains(&b.len())
-                    && (b[0].is_ascii_alphanumeric() || b[0] == b'_')
-                    && b.iter()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(c))
-                    && !tag.contains(".."),
-                "image tag {tag:?} is not a valid OCI tag"
-            );
+            super::push::check_tag(tag)?;
         }
         Ok(Self {
             registry,
@@ -476,7 +468,7 @@ impl Resolver {
                 Ok(Access::Bound(cred, bearer))
             }
             (docker, _) => {
-                let auth = self.authorize(r, challenge, docker.as_ref(), scope);
+                let auth = self.authorize(r, base, challenge, docker.as_ref(), scope);
                 Ok(Access::Shared(Some(auth.await?)))
             }
         }
@@ -546,6 +538,7 @@ impl Resolver {
     async fn authorize(
         &self,
         r: &Reference,
+        base: &reqwest::Url,
         challenge: &str,
         creds: Option<&Creds>,
         scope: Option<&str>,
@@ -562,7 +555,7 @@ impl Resolver {
             bail!("{}: unsupported registry auth {challenge:?}", r.registry);
         }
         let (realm, query) = token_request(r, &params, scope)?;
-        let realm_url = validate_realm(r, &realm)?;
+        let realm_url = validate_realm(r, base, &realm)?;
         let mut req = self.http.get(realm_url).query(&query);
         if let Some(b) = &basic {
             req = req.header(AUTHORIZATION, format!("Basic {b}"));
@@ -581,14 +574,18 @@ impl Resolver {
     }
 }
 
-/// Validates the `realm` URL from a Bearer auth challenge. Non-local registries require HTTPS,
-/// and embedded URL credentials are always refused.
-fn validate_realm(r: &Reference, realm: &str) -> anyhow::Result<reqwest::Url> {
+/// Validates the `realm` URL from a Bearer auth challenge of the registry at `base`. Plain HTTP
+/// needs a registry on HTTP, and a realm on the same host or both on loopback.
+fn validate_realm(r: &Reference, base: &reqwest::Url, realm: &str) -> anyhow::Result<reqwest::Url> {
     let url = reqwest::Url::parse(realm)
         .with_context(|| format!("{}: invalid bearer realm URL {realm:?}", r.registry))?;
     let scheme_ok = match url.scheme() {
         "https" => true,
-        "http" => is_local(r.api_host()),
+        "http" => {
+            let local = |u: &reqwest::Url| u.host_str().is_some_and(is_local);
+            base.scheme() == "http"
+                && (url.host_str() == base.host_str() || (local(base) && local(&url)))
+        }
         _ => false,
     };
     ensure!(
@@ -840,6 +837,8 @@ mod tests {
             r.pinned(&r.digest.unwrap()),
             format!("192.0.2.50:5000/acct/app@{D}")
         );
+        let r = Reference::parse("ghcr.io/acct/app:v1..2").unwrap();
+        assert_eq!(r.tag.as_deref(), Some("v1..2"));
         for bad in [
             "",
             "a b",
@@ -852,7 +851,6 @@ mod tests {
             "registry.ontriton.io/acct/app:v1?foo=bar",
             "registry.ontriton.io/acct/app:v1#frag",
             "registry.ontriton.io/acct/app:..",
-            "registry.ontriton.io/acct/app:a..b",
             "registry.ontriton.io/acct/app:",
             "user:pass@registry.ontriton.io/acct/app:v1",
             "evil.com?x=1/acct/app:v1",
@@ -876,7 +874,8 @@ mod tests {
         let r = Reference::parse("localhost:5000/acct/app:1").unwrap();
         let challenge = format!(r#"Bearer realm="http://{addr}/token",service="reg""#);
         let (resolver, docker) = (resolver(None), up());
-        let auth = resolver.authorize(&r, &challenge, docker.as_ref(), None);
+        let base = r.base_url().parse().unwrap();
+        let auth = resolver.authorize(&r, &base, &challenge, docker.as_ref(), None);
         assert_eq!(auth.await.unwrap(), "Bearer Basic dTpw");
     }
 
@@ -898,6 +897,7 @@ mod tests {
         );
         let addr = crate::test_support::serve_host(app).await;
         let r = Reference::parse("ghcr.io/acct/app:1").unwrap();
+        let base = r.base_url().parse().unwrap();
         let (res, docker) = (resolver(None), up());
         for realm in [
             format!("http://{addr}/token"),
@@ -908,13 +908,46 @@ mod tests {
         ] {
             let challenge = format!(r#"Bearer realm="{realm}",service="reg""#);
             assert!(
-                res.authorize(&r, &challenge, docker.as_ref(), None)
+                res.authorize(&r, &base, &challenge, docker.as_ref(), None)
                     .await
                     .is_err(),
                 "{realm}"
             );
         }
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_plain_http_realm_stays_on_the_host_of_a_plain_http_registry() {
+        let r = Reference::parse("registry.example/acct/app:1").unwrap();
+        for (base, realm, ok) in [
+            ("http://localhost:5000", "http://127.0.0.1:5001/token", true),
+            ("http://localhost:5000", "http://auth.example/token", false),
+            (
+                "http://192.168.1.10:5000",
+                "http://192.168.1.10:5001/token",
+                true,
+            ),
+            (
+                "http://192.168.1.10:5000",
+                "http://auth.example/token",
+                false,
+            ),
+            ("http://192.168.1.10:5000", "http://localhost/token", false),
+            (
+                "https://registry.example",
+                "http://registry.example/token",
+                false,
+            ),
+            (
+                "https://registry.example",
+                "https://auth.example/token",
+                true,
+            ),
+        ] {
+            let url = validate_realm(&r, &base.parse().unwrap(), realm);
+            assert_eq!(url.is_ok(), ok, "{base} {realm}");
+        }
     }
 
     fn api(host: &str) -> ApiCredential {
