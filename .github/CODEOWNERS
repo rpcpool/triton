@@ -1,5 +1,6 @@
-# Owners of the confidential KBS and the attestation code it shares with the CLI.
+# Owners of the confidential KBS and the checks that it shares with the CLI.
 /kbs/                   @ananthb
+/crates/triton-approval/ @ananthb
 /crates/triton-attest/  @ananthb
 /flake.nix              @ananthb
 /flake.lock             @ananthb

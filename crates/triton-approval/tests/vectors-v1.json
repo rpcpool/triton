@@ -1,0 +1,313 @@
+{
+  "note": "Private keys are the scalars 1 (fido2, piv), 2 (enclave) and 3 (added fido2). Nonces follow RFC 6979.",
+  "genesis": "5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b",
+  "account": "6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10",
+  "machine": "0123456789abcdef",
+  "init_data_sha256": "57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc",
+  "space": "d08ca2f2fba3b843983a0b626d82d9e83e0915857486bdfe",
+  "handover": 2,
+  "holder_sha256": "b884b553214db175ea2fd774d08d2bed372c9fa058c1b0ab25c131b52ea05a28",
+  "secret": "db-password",
+  "value_sha384": "b4385b08dcdea8400413b3a06d1612f4d7cd339cef3a5458a34fcf740c0bb6fc578915a34abbe28cebe1aa251463d5a2",
+  "keys": [
+    "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+    "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+  ],
+  "keys_hash": "83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed03ca0516a488d80a9742386086c656da0e8e6dd7ce462759",
+  "group": "83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed",
+  "new_keys": [
+    "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+    "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c"
+  ],
+  "new_keys_hash": "514324a50a86d7377c7e36821cbb23037d5854a437340701cdc8d43a39f7c11ec5a63aa5dbb1136ef90f4cab4569c680",
+  "statements": {
+    "approval": "triton machine approval v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\nmachine=0123456789abcdef\ninit-data-sha256=57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc\n",
+    "handover": "triton machine handover v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\nmachine=0123456789abcdef\ninit-data-sha256=57795a39ff4eadf5f875412f87276505bd2f1a213142a5e2a93cb80b0755cffc\nspace=d08ca2f2fba3b843983a0b626d82d9e83e0915857486bdfe\nhandover=00000002\nholder-sha256=b884b553214db175ea2fd774d08d2bed372c9fa058c1b0ab25c131b52ea05a28\n",
+    "store": "triton secret store v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\ngroup=83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed\nname=db-password\nvalue-sha384=b4385b08dcdea8400413b3a06d1612f4d7cd339cef3a5458a34fcf740c0bb6fc578915a34abbe28cebe1aa251463d5a2\n",
+    "change": "triton key change v1\ngenesis=5ee58f6ff1a362ef03fd3883a1ab12953aba5c32c1f09b49fcfb039bb0e8577bc51c0167c053aa58166491a45e0ac069beb023f0998eff1644501d459d39542b\naccount=6f1c2a4e-9b3d-4c8e-a1f0-2d7e5b9c3a10\ngroup=83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed\nchange=00000001\nold-keys=83ba1c28401ae24237a084bcb32ecbb6a0764db690e9bfed03ca0516a488d80a9742386086c656da0e8e6dd7ce462759\nnew-keys=514324a50a86d7377c7e36821cbb23037d5854a437340701cdc8d43a39f7c11ec5a63aa5dbb1136ef90f4cab4569c680\n"
+  },
+  "accepted": [
+    {
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "32674f58796c460aff8a2083c05d83d444baf1c6e82422df3ce8cdb322ba01261f6432b23e65891ec2b06859d3ccc6fe9bc352144ea2f4dee6a9f4e91c57f737",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+      }
+    },
+    {
+      "statement": "approval",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
+      }
+    },
+    {
+      "statement": "approval",
+      "signed": {
+        "key": "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        "signature": "366dd0b044e13f81cbc16caba903f64d0151f0be713f5ed508d256906040364e4c910915a655e9945f33a39fd877b3ea0c1ce3746a1c1d60e2182c15c988b2d7e1a2f072ee9bc69be308a0db31d08c4e8f19d054ca6b4cdf89b120c2324a5dac"
+      }
+    },
+    {
+      "statement": "handover",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "348fe448ca64955d09e9b9e0a7528f8cfa3fa1c07a2969ecc01c03ea08cd669a2d35283fc17215daf6cb6fa1dc755b7f9a6866a7b11dfa92fbab60e48724417e",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+      }
+    },
+    {
+      "statement": "handover",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "cf94a25d55e2c12427cfa7e3d02e9beaee4493b47fdc060eb94a6e81e588a5aa20e764ce32b1d27c7d3dd57ed8d93046b4ce274c51821888a75060bcd0e90e6d"
+      }
+    },
+    {
+      "statement": "handover",
+      "signed": {
+        "key": "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        "signature": "c7076ef03937279dcd63e3b29d9b7e9e2081598dfffbee3d114360f26ac43f5fc1db8b701711ac89ae75377ef0c84b0653617439c24973cd972369d9d43feccae6adad0c4977985559d8047740a368d8a47b51512d3e973f380f895b2222c73b"
+      }
+    },
+    {
+      "statement": "store",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "c83accf67aa399e0be7584fa7ef35a1ee9c16e0ef092bb1645dbc17238f9a5ff4260bd78645ba59de9a264ba875b8cfc306a495fb58611bcf0b699058c98e97e",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+      }
+    },
+    {
+      "statement": "store",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "a0789771e78e07b312aacd663c5f6d4c87c4061508c22315f1754deb47a5271a6b7c26c60a412d6497ca11e6e66e6f3fc215b6acc3aa4e195b8a8b8bc978d97f"
+      }
+    },
+    {
+      "statement": "store",
+      "signed": {
+        "key": "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        "signature": "7e1b0d1848070ce834ebd9c53343660e1ba0a05c38a5938b1c65be6b93975b89e20b0e35dd493994275b9c398748ccf133bd1f1ecce4f94ce61a9d653d2f3851af9a8512b37f324eae8075e12251314f7c6cdac3ea116667a7a297bc09d40bb2"
+      }
+    }
+  ],
+  "refused": [
+    {
+      "why": "no touch",
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "270e31dd060f2791a9823ee2c615e57462438279385e40e30bdc0f37c60c2a08437fe7536da160c03a1e8196e9189421774def33ffe95a1d8887c0d44acc9498",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0400000000"
+      },
+      "error": "the signature is not valid: the flags are not user verification (PIN or biometric) and touch"
+    },
+    {
+      "why": "no user verification",
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "73a88e836e2cf267c4a91b59d34db3504fc9c60e7cfd8182ba89d76ba8f83b2d63ca0bfb3910751c162629a1cfc001b34870ee0e3b5a9fa7f6a996ad860a9502",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0100000000"
+      },
+      "error": "the signature is not valid: the flags are not user verification (PIN or biometric) and touch"
+    },
+    {
+      "why": "a key that the vendor can copy",
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "43e762f92ab75719cbe152a0789a8c54ade88701daf84e30036fc5542ce1b8bb73fe128d8ab4d0ca33f977822f5758b267595cdd5ab6b9c139a8c8705043fa48",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0d00000000"
+      },
+      "error": "the signature is not valid: the flags are not user verification (PIN or biometric) and touch"
+    },
+    {
+      "why": "another relying party",
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "c49c284ae9c2037dad1f6bdc40baf30228f48e80bf4739fc6d21e2f4b1816861281cb8591f3fe6b2d05419c8be8ec8bc45b981ce5d72ed54488628b6e28bd516",
+        "authenticator_data": "a379a6f6eeafb9a55e378c118034e2751e682fab9f2d30ab13d2125586ce19470500000000"
+      },
+      "error": "the signature is not valid: another relying party"
+    },
+    {
+      "why": "38 bytes of authenticator data",
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "e20d2cd9f2cdc2dbe4c01c0b2bda2d36d4d1a455b21ded5e983ab5a6ec66e9a94069608624955119d3b7e15e0c205b1c614a8fc54a7723870f2d33db16bc4408",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e050000000000"
+      },
+      "error": "the signature is not valid: the authenticator data is not 37 bytes"
+    },
+    {
+      "why": "a FIDO2 key without authenticator data",
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "7fe7193a1da513949bf008a1006ea1e7ab8c552ef504641a0eb2ef1fabb11de04bb439d849f880505ab89a21b72ac242b7844263303e0bf7c7a78fdfcae2d6eb"
+      },
+      "error": "the signature is not valid: no authenticator data"
+    },
+    {
+      "why": "authenticator data of another key type",
+      "statement": "approval",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+      },
+      "error": "the signature is not valid: authenticator data of another type"
+    },
+    {
+      "why": "s in the upper half, P-256",
+      "statement": "approval",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab5950754470492ae9381f0e343b074c9c26e49331dbbb62d170c642615632ea4e19a7a5f40c0"
+      },
+      "error": "the signature is not valid: s is in the upper half"
+    },
+    {
+      "why": "s in the upper half, P-384",
+      "statement": "approval",
+      "signed": {
+        "key": "piv-p384:03aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+        "signature": "366dd0b044e13f81cbc16caba903f64d0151f0be713f5ed508d256906040364e4c910915a655e9945f33a39fd877b3eaf3e31c8b95e3e29f1de7d3ea36774d281e5d0f8d11643963e45aaca6c266a190c9003d5d7e455a9b633af8a89a7acbc7"
+      },
+      "error": "the signature is not valid: s is in the upper half"
+    },
+    {
+      "why": "r is zero",
+      "statement": "approval",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "00000000000000000000000000000000000000000000000000000000000000006d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
+      },
+      "error": "the signature is not valid: r or s is out of range"
+    },
+    {
+      "why": "uppercase hex",
+      "statement": "approval",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "B1710FAC1A151AC7340AF00F039F57373C35F6976634A25BECFAB595075447046D516C7D0F1CBC508B363D91B6CCE24406B9E3A142F18921C514E9288203E491"
+      },
+      "error": "the signature is not valid: wrong length or not lowercase hex"
+    },
+    {
+      "why": "a key outside the group",
+      "statement": "approval",
+      "signed": {
+        "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",
+        "signature": "c4b0c88f1899138fa02d10ed697104c2d23dc52a881f1dfc93621dad01525f607ddc7d2b43a12e545e65a51d3a3b58476f4f7659de188f11cb419962ed7f80b0",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+      },
+      "error": "the key is not in the key group"
+    },
+    {
+      "why": "a signature of another statement",
+      "statement": "handover",
+      "signed": {
+        "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+        "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
+      },
+      "error": "the signature is not valid: it does not match the statement and the key"
+    },
+    {
+      "why": "a FIDO2 signature of another statement",
+      "statement": "handover",
+      "signed": {
+        "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        "signature": "32674f58796c460aff8a2083c05d83d444baf1c6e82422df3ce8cdb322ba01261f6432b23e65891ec2b06859d3ccc6fe9bc352144ea2f4dee6a9f4e91c57f737",
+        "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+      },
+      "error": "the signature is not valid: it does not match the statement and the key"
+    }
+  ],
+  "change_accepted": [
+    {
+      "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+      "signature": "9d81c72b5c406c36b18064deed2ebc879ac45533647acddb477b4a78dfe19d934e96376318a3fc953a4fd3bac7c88f928be0614fb00e59d01ba108d2eb02db75"
+    },
+    {
+      "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",
+      "signature": "c3e69a503ef9f3983d758d4761a659038a49aaf7102ed80117de13a5b310d3455e75eea5328c43e9bcbd35dc090a17ed6d1f766ea39311737c89ee46d8b89b08",
+      "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+    }
+  ],
+  "change_refused": [
+    {
+      "why": "no signature of a member",
+      "signed": [
+        {
+          "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",
+          "signature": "c3e69a503ef9f3983d758d4761a659038a49aaf7102ed80117de13a5b310d3455e75eea5328c43e9bcbd35dc090a17ed6d1f766ea39311737c89ee46d8b89b08",
+          "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+        }
+      ],
+      "error": "a key change needs one signature of a member and one of each added key"
+    },
+    {
+      "why": "no signature of the added key",
+      "signed": [
+        {
+          "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+          "signature": "9d81c72b5c406c36b18064deed2ebc879ac45533647acddb477b4a78dfe19d934e96376318a3fc953a4fd3bac7c88f928be0614fb00e59d01ba108d2eb02db75"
+        }
+      ],
+      "error": "a key change needs one signature of a member and one of each added key"
+    },
+    {
+      "why": "two members and no added key",
+      "signed": [
+        {
+          "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+          "signature": "9d81c72b5c406c36b18064deed2ebc879ac45533647acddb477b4a78dfe19d934e96376318a3fc953a4fd3bac7c88f928be0614fb00e59d01ba108d2eb02db75"
+        },
+        {
+          "key": "fido2-p256:036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+          "signature": "a1136dcb18f9d4b6fd9f0600fd4102141ac78ec55222d58da3a434ac68ca27be512925fa91f771c003d8696a8d5463f028f934fe727e59d3168f08b9da078037",
+          "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+        }
+      ],
+      "error": "a key change needs one signature of a member and one of each added key"
+    },
+    {
+      "why": "the added key signed another statement",
+      "signed": [
+        {
+          "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+          "signature": "9d81c72b5c406c36b18064deed2ebc879ac45533647acddb477b4a78dfe19d934e96376318a3fc953a4fd3bac7c88f928be0614fb00e59d01ba108d2eb02db75"
+        },
+        {
+          "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",
+          "signature": "c4b0c88f1899138fa02d10ed697104c2d23dc52a881f1dfc93621dad01525f607ddc7d2b43a12e545e65a51d3a3b58476f4f7659de188f11cb419962ed7f80b0",
+          "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+        }
+      ],
+      "error": "the signature is not valid: it does not match the statement and the key"
+    },
+    {
+      "why": "the member signed another statement",
+      "signed": [
+        {
+          "key": "enclave-p256:037cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc47669978",
+          "signature": "b1710fac1a151ac7340af00f039f57373c35f6976634a25becfab595075447046d516c7d0f1cbc508b363d91b6cce24406b9e3a142f18921c514e9288203e491"
+        },
+        {
+          "key": "fido2-p256:025ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c",
+          "signature": "c3e69a503ef9f3983d758d4761a659038a49aaf7102ed80117de13a5b310d3455e75eea5328c43e9bcbd35dc090a17ed6d1f766ea39311737c89ee46d8b89b08",
+          "authenticator_data": "2982b3312a488fd906a4b20f983e95444a82e8ec47f666091bf8314975fcfb1e0500000000"
+        }
+      ],
+      "error": "the signature is not valid: it does not match the statement and the key"
+    }
+  ]
+}

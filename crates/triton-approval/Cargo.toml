@@ -1,0 +1,19 @@
+[package]
+name = "triton-approval"
+description = "Statements that a customer signs with a hardware key, checked by the triton CLI and the confidential KBS"
+edition = "2024"
+license = "MIT"
+publish = false
+version = "0.1.0"
+
+[dependencies]
+hex = "0.4"
+# The P-256 code is for customer hardware keys alone. Every key that Triton makes is P-384.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
