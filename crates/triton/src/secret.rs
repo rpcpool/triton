@@ -285,6 +285,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             let client = machine::client(&args.opts)?;
             let s = Session::open(&client, &a.trust).await?;
             match full {
+                Some((Kind::Secret, name)) => rm(&s, &root, &name).await?,
                 Some((kind, name)) => rm_full(&s, kind, &name).await?,
                 None => rm(&s, &root, &a.name).await?,
             }
@@ -1212,5 +1213,11 @@ mod tests {
         let names: Vec<_> = store.lock().unwrap().keys().cloned().collect();
         let kind = format!("_secret.{}", group.id);
         assert_eq!(names, [(s.owner.clone(), kind, "db".to_owned())]);
+
+        // Without the keys of that group, the new value does not go to another group.
+        let mut other = Desk::software(&[3]);
+        let err = protect(&api, &mut s, &mut other, "db", value(), &[]).await;
+        assert!(err.unwrap_err().to_string().contains(group.id.as_str()));
+        assert_eq!(store.lock().unwrap().len(), 1);
     }
 }

@@ -45,18 +45,27 @@ async fn send(
     value: &[u8],
 ) -> anyhow::Result<()> {
     let mut tries = 3;
+    // Set once the KBS may have the value. A later error never clears it.
+    let mut unsure = false;
     loop {
-        let proof = proof(port, owner, name, value).await?;
-        let sent = writer
-            .put_attested(owner, name, value.to_vec(), &proof)
-            .await;
+        let sent = async {
+            let proof = proof(port, owner, name, value).await?;
+            writer
+                .put_attested(owner, name, value.to_vec(), &proof)
+                .await
+        };
+        let Err(e) = sent.await else {
+            return Ok(());
+        };
         tries -= 1;
-        let open = sent.as_ref().is_err_and(|e| {
-            e.is::<write::Unconfirmed>() || e.is::<write::UnknownOutcome>() || e.is::<write::Busy>()
-        });
-        if tries == 0 || !open {
-            return sent;
+        let unknown = e.is::<write::Unconfirmed>() || e.is::<write::UnknownOutcome>();
+        if tries == 0 || !(unknown || e.is::<write::Busy>()) {
+            return Err(match unsure && !unknown {
+                true => e.context(write::UnknownOutcome),
+                false => e,
+            });
         }
+        unsure |= unknown;
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }

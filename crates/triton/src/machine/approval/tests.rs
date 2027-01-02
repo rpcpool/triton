@@ -31,6 +31,8 @@ struct Api {
     refuse: bool,
     /// Accept the next create and lose the answer.
     lose: bool,
+    /// Answer 502 to the next create and make nothing.
+    down: bool,
     /// The type under which a stopping machine stores one last secret.
     late: Option<String>,
 }
@@ -54,6 +56,9 @@ async fn create(
     let mut api = api.lock().unwrap();
     let id = body["id"].as_str().unwrap().to_owned();
     book.lock().unwrap().log.push(format!("create {id}"));
+    if std::mem::take(&mut api.down) {
+        return (StatusCode::BAD_GATEWAY, Json(Value::Null));
+    }
     if api.refuse {
         let error = json!({"error": "taken", "code": "name_taken", "id_reusable": true});
         return (StatusCode::CONFLICT, Json(error));
@@ -305,6 +310,11 @@ async fn the_approval_is_stored_before_the_create_and_a_refused_touch_sends_noth
     assert!(w.create(&mut desk, &["--secret", "db"]).await.is_err());
     assert_eq!(w.take_log().last().unwrap(), "withdraw");
     assert_eq!(w.book.lock().unwrap().approvals.len(), 2);
+
+    // The API can still act on a request without an answer, so the approval stays.
+    w.api.lock().unwrap().down = true;
+    assert!(w.create(&mut desk, &["--secret", "db"]).await.is_err());
+    assert_eq!(w.book.lock().unwrap().approvals.len(), 3);
 }
 
 #[tokio::test]
@@ -423,7 +433,7 @@ async fn a_handover_with_a_lost_answer_is_settled_by_the_holder_record() {
     let refused = || anyhow::Error::from(NotMoved);
     let err = read_back(&w.client, &mut s, &take, "1", "aa", refused()).await;
     let err = err.unwrap_err();
-    offer_withdrawal(&s, &mut desk, &err, "aa").await;
+    offer_withdrawal(&s, &mut desk, &err, "aa", &[]).await;
     let err = format!("{:#}", next_step(err, Some(&new), "go on".into()));
     assert!(err.contains("Machine 1 can hold them"), "{err}");
     assert!(!err.contains("machine start"), "{err}");
@@ -432,7 +442,14 @@ async fn a_handover_with_a_lost_answer_is_settled_by_the_holder_record() {
     hide(false);
     let err = read_back(&w.client, &mut s, &take, "1", "aa", refused()).await;
     let err = err.unwrap_err();
-    offer_withdrawal(&s, &mut desk, &err, "aa").await;
+    // An approval from before the handover stays.
+    let before = [Approval {
+        group: approval.0.clone(),
+        host_data: "aa".into(),
+    }];
+    offer_withdrawal(&s, &mut desk, &err, "aa", &before).await;
+    assert!(w.book.lock().unwrap().approvals.contains(&approval));
+    offer_withdrawal(&s, &mut desk, &err, "aa", &[]).await;
     assert!(!w.book.lock().unwrap().approvals.contains(&approval));
     let err = format!("{:#}", next_step(err, Some(&new), "go on".into()));
     assert!(err.contains(&format!("machine start {new}")), "{err}");

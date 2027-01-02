@@ -140,7 +140,7 @@ pub(super) fn create_synced_dirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 /// Creates `dir` and its missing parents with mode 0700. Returns the folders it created.
-fn create_dirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+pub(in crate::machine) fn create_dirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let missing = dir.ancestors().take_while(|d| !d.exists());
     let missing: Vec<PathBuf> = missing.map(Path::to_owned).collect();
     crate::machine::store::create_private_dir(dir)?;
@@ -149,7 +149,7 @@ fn create_dirs(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
 
 /// Syncs `dir`, which holds the new file, and the parent of each folder in `created`.
 #[cfg(unix)]
-fn sync_dirs(dir: &Path, created: &[PathBuf]) -> anyhow::Result<()> {
+pub(in crate::machine) fn sync_dirs(dir: &Path, created: &[PathBuf]) -> anyhow::Result<()> {
     let parents = created.iter().filter_map(|c| c.parent());
     for d in std::iter::once(dir).chain(parents) {
         #[cfg(test)]
@@ -162,7 +162,7 @@ fn sync_dirs(dir: &Path, created: &[PathBuf]) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_dirs(_dir: &Path, _created: &[PathBuf]) -> anyhow::Result<()> {
+pub(in crate::machine) fn sync_dirs(_dir: &Path, _created: &[PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 

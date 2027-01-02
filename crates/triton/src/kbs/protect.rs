@@ -113,7 +113,10 @@ impl Writer {
                     // A handover that stopped half way has a body, and its approval is stored.
                     StatusCode::SERVICE_UNAVAILABLE => {
                         let body = http::read_bounded(resp, MAX_ANSWER).await;
-                        unsure |= body.is_ok_and(|b| b.starts_with(b"{\"approval\""));
+                        unsure |= match body {
+                            Ok(body) => body.starts_with(b"{\"approval\""),
+                            Err(_) => true,
+                        };
                     }
                     StatusCode::BAD_GATEWAY
                     | StatusCode::GATEWAY_TIMEOUT
@@ -209,10 +212,10 @@ impl Writer {
         let path = path(owner, "group", &format!("/{group}"))?;
         let body = json!({"change": 0, "keys": texts(keys)});
         let what = format!("the start of key group {group}");
-        let (status, ..) = self
+        let (status, _, unsure) = self
             .change(Method::PUT, &path, ticket, Some(&body), &what)
             .await?;
-        done(status, &what)
+        done(status, unsure, &what)
     }
 
     /// Replaces the keys of `group`.
@@ -232,10 +235,10 @@ impl Writer {
             "change": change, "keys": texts(old), "new_keys": texts(new), "signatures": signatures,
         });
         let what = format!("the change of key group {group}");
-        let (status, ..) = self
+        let (status, _, unsure) = self
             .change(Method::PUT, &path, ticket, Some(&body), &what)
             .await?;
-        done(status, &what)
+        done(status, unsure, &what)
     }
 
     /// Stores a protected secret with the signature of a group member.
@@ -255,13 +258,13 @@ impl Writer {
         let path = resource_path(owner, Some((&kind, name)))?;
         let signature = json!({"keys": texts(keys), "by": by}).to_string();
         let what = format!("the store of {kind}/{name}");
-        let (status, ..) = self
+        let (status, _, unsure) = self
             .settle(&what, async || {
                 self.send_signed(&path, ticket, &signature, value.clone())
                     .await
             })
             .await?;
-        done(status, &what)
+        done(status, unsure, &what)
     }
 
     /// Stores an approval. A handover in it takes effect only with [`Writer::hand_over`].
@@ -271,8 +274,12 @@ impl Writer {
         owner: &str,
         approve: &Approve<'_>,
     ) -> anyhow::Result<()> {
-        let (status, ..) = self.send_approval(ticket, owner, approve, None).await?;
-        done(status, &format!("the approval of group {}", approve.group))
+        let (status, _, unsure) = self.send_approval(ticket, owner, approve, None).await?;
+        done(
+            status,
+            unsure,
+            &format!("the approval of group {}", approve.group),
+        )
     }
 
     /// Stores the approval and moves the space. `holder_init_data` is the init-data of the
@@ -304,7 +311,7 @@ impl Writer {
         if status == StatusCode::CONFLICT {
             return Err(NotMoved.into());
         }
-        done(status, "the handover")
+        done(status, unsure, "the handover")
     }
 
     async fn send_approval(
@@ -336,10 +343,10 @@ impl Writer {
         let rest = format!("/{}/{}", approval.group, approval.host_data);
         let path = path(owner, "approval", &rest)?;
         let what = "the withdrawal of an approval";
-        let (status, ..) = self
+        let (status, _, unsure) = self
             .change(Method::DELETE, &path, ticket, None, what)
             .await?;
-        done(status, what)
+        done(status, unsure, what)
     }
 
     /// Deletes one own secret of a Machine that is going away. False when that Machine does not
@@ -354,18 +361,28 @@ impl Writer {
     ) -> anyhow::Result<bool> {
         let path = path(owner, "machine", &format!("/{space}/{host_data}/{name}"))?;
         let what = format!("the deletion of own secret {name}");
-        let (status, ..) = self
+        let (status, _, unsure) = self
             .change(Method::DELETE, &path, ticket, None, &what)
             .await?;
         if status == StatusCode::CONFLICT {
             return Ok(false);
         }
-        done(status, &what).map(|()| true)
+        done(status, unsure, &what).map(|()| true)
     }
 }
 
-/// Turns a clear answer other than success into an error.
-fn done(status: StatusCode, what: &str) -> anyhow::Result<()> {
+/// Turns an answer other than success into an error. With `unsure` an earlier try can still take
+/// effect, and the error is [`Unconfirmed`].
+fn done(status: StatusCode, unsure: bool, what: &str) -> anyhow::Result<()> {
+    let clear = refusal(status, what);
+    if clear.is_err() && unsure {
+        let text = format!("an earlier try of {what} has no answer and may be done");
+        return clear.context(Unconfirmed(text));
+    }
+    clear
+}
+
+fn refusal(status: StatusCode, what: &str) -> anyhow::Result<()> {
     match status {
         s if s.is_success() => Ok(()),
         StatusCode::UNAUTHORIZED => {

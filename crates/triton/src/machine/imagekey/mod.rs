@@ -5,6 +5,8 @@
 
 mod store;
 
+pub(super) use store::{create_dirs, sync_dirs};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};

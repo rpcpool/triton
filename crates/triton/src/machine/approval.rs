@@ -523,9 +523,19 @@ pub async fn withdraw(s: &Session, host_data: &str) -> anyhow::Result<usize> {
     Ok(count)
 }
 
-/// Offers to withdraw the approval of a Machine that lost the race for a space.
-pub async fn offer_withdrawal(s: &Session, desk: &mut Desk, err: &anyhow::Error, host_data: &str) {
-    if !err.is::<NotMoved>() || matches!(err.downcast_ref(), Some(Left::Unknown(_))) {
+/// Offers to withdraw the approval of a Machine that lost the race for a space. A Machine with an
+/// approval in `before`, the list from before the handover, needs it to start again and keeps it.
+pub async fn offer_withdrawal(
+    s: &Session,
+    desk: &mut Desk,
+    err: &anyhow::Error,
+    host_data: &str,
+    before: &[Approval],
+) {
+    if !err.is::<NotMoved>()
+        || matches!(err.downcast_ref(), Some(Left::Unknown(_)))
+        || before.iter().any(|a| a.host_data == host_data)
+    {
         return;
     }
     let question = "The new machine can have an approval and holds no secrets. Withdraw it?";
@@ -617,7 +627,7 @@ pub async fn handover(
     }
     .await;
     if let Err(e) = done {
-        offer_withdrawal(s, desk, &e, &new.host_data()).await;
+        offer_withdrawal(s, desk, &e, &new.host_data(), &approvals).await;
         let again = "run the same handover again".to_owned();
         return Err(next_step(e, stopped.as_deref(), again));
     }
@@ -670,10 +680,13 @@ pub async fn delete(
         let holders = s.writer.holders(&s.ticket, &s.owner).await?;
         holds = version.holds(&holders).is_some();
         let count = own_names(s, &version.space).await?.len();
-        if holds && count > 0 {
-            question =
-                format!("delete machine {id}, its record and the {count} secrets that it stored?");
-        }
+        question = match holds {
+            true => format!(
+                "delete machine {id}, its record, its approvals and every secret that it stored \
+                 ({count} now)?"
+            ),
+            false => format!("delete machine {id}, its record and its approvals?"),
+        };
     }
     ensure!(confirm(&question)?, "not deleted");
     let Some((version, mut s)) = held else {

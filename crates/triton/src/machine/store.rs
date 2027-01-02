@@ -10,6 +10,7 @@ use anyhow::Context as _;
 
 use super::api::valid_id;
 use super::config::{parse_region, xdg_dir};
+use super::imagekey;
 use super::initdata::InitData;
 
 /// The region whose directories carry no region label.
@@ -63,7 +64,7 @@ pub fn local_region(root: &Path, id: &str) -> anyhow::Result<Option<String>> {
 /// Writes the files for one machine in `dir` and syncs them. `init-data.b64` holds the exact
 /// annotation string. It never changes a file that exists.
 pub fn save(dir: &Path, init: &InitData, pod_yaml: &str) -> anyhow::Result<()> {
-    create_private_dir(dir)?;
+    let created = imagekey::create_dirs(dir)?;
     for (name, data) in [
         (INIT_DATA, init.encoded.as_str()),
         (HOST_DATA, &init.host_data_hex()),
@@ -77,13 +78,7 @@ pub fn save(dir: &Path, init: &InitData, pod_yaml: &str) -> anyhow::Result<()> {
         };
         write().with_context(|| format!("write {}", path.display()))?;
     }
-    #[cfg(unix)]
-    for folder in [Some(dir), dir.parent()].into_iter().flatten() {
-        std::fs::File::open(folder)
-            .and_then(|f| f.sync_all())
-            .with_context(|| format!("sync {}", folder.display()))?;
-    }
-    Ok(())
+    imagekey::sync_dirs(dir, &created)
 }
 
 /// Removes the files of a machine that the API refused for its generated name.

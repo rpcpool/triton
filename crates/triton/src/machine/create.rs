@@ -554,7 +554,7 @@ impl Signing {
         let take = self.take.as_ref();
         let approved = approval::approve(client, s, desk, id, init, &self.needs, take).await;
         if let Err(e) = &approved {
-            approval::offer_withdrawal(s, desk, e, &init.host_data_hex()).await;
+            approval::offer_withdrawal(s, desk, e, &init.host_data_hex(), &[]).await;
         }
         approved
     }
@@ -621,6 +621,8 @@ async fn create_signed(
     host_data: &str,
 ) -> Result<Machine, Failed> {
     let mut pauses = CREATE_PAUSES.iter();
+    // Set once the API may still act on an earlier request. A later refusal never clears it.
+    let mut unsure = false;
     loop {
         let error = match client.create(request).await {
             Ok(machine) => return Ok(machine),
@@ -632,9 +634,10 @@ async fn create_signed(
             Err(e) => api::not_found(&e),
         };
         if api::clearly_refused(&error) {
-            let clear = absent;
+            let clear = absent && !unsure;
             return Err(Failed { error, clear });
         }
+        unsure = true;
         match pauses.next() {
             Some(pause) => tokio::time::sleep(*pause).await,
             None => {

@@ -155,6 +155,13 @@ impl Groups {
             let keys = keys.collect::<anyhow::Result<Vec<_>>>()?;
             return self.with(KeySet::parse(&keys)?);
         }
+        if let Some(id) = holding.iter().find(|id| self.unknown.contains(id)) {
+            bail!(
+                "key group {id} protects a value with this name, and this computer does not have \
+                 all the keys of that group. Add them with `triton key import`, or name other keys \
+                 with --key to store a separate value"
+            );
+        }
         let holding: Vec<&Group> = self
             .known
             .iter()
@@ -246,20 +253,16 @@ impl Desk {
             }
             let serves = |e: &Entry| open.iter().filter(|&&i| sets[i].contains(&e.key)).count();
             let usable = self.ring.entries.iter().filter(|e| e.handle.is_some());
-            let usable: Vec<(usize, &Entry)> = usable.map(|e| (serves(e), e)).collect();
-            let best = usable.iter().map(|(n, _)| *n).max().unwrap_or(0);
+            let mut keys: Vec<&Entry> = usable.filter(|e| serves(e) > 0).collect();
+            // The key for the most sets comes first. The others stay, because it can be lost.
+            keys.sort_by_key(|e| std::cmp::Reverse(serves(e)));
             ensure!(
-                best > 0,
+                !keys.is_empty(),
                 "this computer has only the public line of every key that can sign this. Use the \
                  computer that made one of them, or import the line that `triton key ls` prints \
                  there: {}",
                 self.ring.names(sets[open[0]])
             );
-            let keys: Vec<&Entry> = usable
-                .into_iter()
-                .filter(|(n, _)| *n == best)
-                .map(|(_, e)| e)
-                .collect();
             let signature = self.device.sign(&keys, statement)?;
             let mut used = false;
             for i in open {

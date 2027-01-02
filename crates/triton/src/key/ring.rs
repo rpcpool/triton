@@ -13,6 +13,8 @@ use crate::machine::{config, store};
 
 /// The most keys on one computer. It bounds the search for the members of a group.
 const MAX_ENTRIES: usize = 8;
+/// The most bytes of a credential ID in WebAuthn.
+const MAX_HANDLE: usize = 1023;
 
 /// One key. `handle` is absent for an imported public key, which this computer cannot sign with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +51,10 @@ impl Entry {
                 .as_ref()
                 .is_none_or(|h| !h.is_empty() && key.kind() == KeyType::Fido2P256),
             "only the line of a security key has a handle"
+        );
+        ensure!(
+            handle.as_ref().is_none_or(|h| h.len() <= MAX_HANDLE),
+            "the handle in the line is longer than {MAX_HANDLE} bytes"
         );
         Ok(Self { name, key, handle })
     }
