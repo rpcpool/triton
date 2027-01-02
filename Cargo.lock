@@ -683,6 +683,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "basic-udev"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db06e7bba305c5de3683441e49291e1704b027c6d720574fff00e28c93d9f79"
+
+[[package]]
 name = "binstring"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1465,8 +1471,7 @@ checksum = "8fd9f3db6f2cfef61c10613071955154ffdc9e515daebff26de4b54e35038fdd"
 [[package]]
 name = "ctap-hid-fido2"
 version = "3.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b5a1d046e5ec9f739f91f75c0f2e96c4adb14aa8e1dc7eedd900a2b511c1274"
+source = "git+https://github.com/rpcpool/ctap-hid-fido2?rev=c1d1161fb5004f047b1199ad73c92ed42c8abb16#c1d1161fb5004f047b1199ad73c92ed42c8abb16"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -2598,9 +2603,11 @@ version = "2.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "818c0e1d27887aaf76fe737042e27a66b796a7b099e6d2e1a72d106c2dff3fa6"
 dependencies = [
+ "basic-udev",
  "cc",
  "cfg-if",
  "libc",
+ "nix 0.30.1",
  "pkg-config",
  "windows-sys 0.61.2",
 ]
