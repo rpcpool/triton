@@ -509,9 +509,21 @@ impl Keys {
         Ok(found)
     }
 
-    /// The name and the fingerprint of each keyring key in the index. It never asks the keyring.
-    pub(super) fn indexed(&self, owner: &str) -> anyhow::Result<BTreeMap<String, String>> {
-        Ok(index::read(&self.root, owner)?.fingerprints)
+    /// The name of each keyring key in the index, with its fingerprint when the index has one.
+    /// It never asks the keyring.
+    pub(super) fn indexed(&self, owner: &str) -> anyhow::Result<Vec<(String, Option<String>)>> {
+        let mut index = index::read(&self.root, owner)?;
+        let names = index.keys.into_keys();
+        Ok(names
+            .map(|name| {
+                let fp = index.fingerprints.remove(&name);
+                (name, fp)
+            })
+            .collect())
+    }
+
+    pub(super) fn is_file(&self) -> bool {
+        self.mode == Mode::File
     }
 }
 

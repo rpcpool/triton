@@ -370,8 +370,20 @@ fn check_one_scope(
     });
     // The file store never asks the keyring, so the index stands for the keys in it.
     let ours = fingerprint(kek);
-    let indexed = keys.indexed(owner)?.into_iter();
-    let indexed = indexed.filter_map(|(name, fp)| (fp == ours).then(|| scope_of(&name).0));
+    let indexed = keys.indexed(owner)?;
+    let unknown = |(name, fp): &&(String, Option<String>)| {
+        fp.is_none() && scope_of(name).0 != scope_of(local).0
+    };
+    if keys.is_file()
+        && let Some((name, _)) = indexed.iter().find(unknown)
+    {
+        bail!(
+            "cannot check whether this key is the same as {name:?} in the OS credential store. Run \
+             `triton machine image key ls --image-key-store keyring` once, then try again"
+        );
+    }
+    let indexed = indexed.into_iter();
+    let indexed = indexed.filter_map(|(name, fp)| (fp? == ours).then(|| scope_of(&name).0));
     one_scope(local, here.chain(indexed))?;
     check_remote_scopes(local, kek, all)
 }
@@ -1873,10 +1885,18 @@ mod tests {
             let err = err.err().unwrap().to_string();
             assert!(err.contains("this key is already used"), "{err}");
             assert!(store.lock().unwrap().is_empty());
-            // An index without fingerprints still loads.
+            // An index without fingerprints loads, and another scope needs a refresh first.
             let index = root.path().join(A).join("index.json");
             let old = serde_json::json!({"keys": {first: "keyring"}});
             std::fs::write(index, old.to_string()).unwrap();
+            let err = ensure(&files, &w, &t, A, second, Some(&file)).await;
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("image key ls"), "{err}");
+            keyring.entries(A, &Default::default()).unwrap();
+            let err = ensure(&files, &w, &t, A, second, Some(&file)).await;
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("this key is already used"), "{err}");
+            assert!(store.lock().unwrap().is_empty());
             ensure(&files, &w, &t, A, first, Some(&file)).await.unwrap();
         }
     }
