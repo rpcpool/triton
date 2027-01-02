@@ -61,6 +61,8 @@ pub struct Remove {
 pub struct RemoveKey {
     /// Image key label, as shown by machine image key ls.
     name: String,
+    #[command(flatten)]
+    scope: imagekey::ScopeArgs,
     /// Select one key when several share a label.
     #[arg(long)]
     fingerprint: Option<String>,
@@ -445,23 +447,31 @@ pub async fn remove_key(client: &Client, args: RemoveKey, json: bool) -> anyhow:
     let registry = Registry::open(client, &session.owner, RegistryScope::Pull).await?;
     let keys = imagekey::Keys::os(imagekey::root()?, args.keys.store.mode()?);
     let _lock = imagekey::begin_transaction(client, &keys, &mut session).await?;
+    let name = match args.scope.protect {
+        true => args.scope.local_name(&session, &args.name, false).await?,
+        false => args.name.clone(),
+    };
     let key = imagekey::deletion(
         &keys,
         &session,
-        &args.name,
+        &name,
         args.fingerprint.as_deref(),
         args.legacy,
     )
     .await?;
     let snapshot = Snapshot::load(client, &registry).await?;
-    snapshot.graph.remove_key(&key.resource)?;
+    snapshot.graph.remove_key(&key.path())?;
     snapshot
         .graph
-        .check_external_keys(&snapshot.machines, &session.owner, &key.resource)
+        .check_external_keys(&snapshot.machines, &session.owner, &key.path())
         .await?;
     eprintln!(
         "Image key {} in account {}, series {} (KBS: {}, local: {})",
-        key.resource, session.owner, session.series, key.remote, key.local
+        key.path(),
+        session.owner,
+        session.series,
+        key.remote,
+        key.local
     );
     eprintln!(
         "Images in other registries are checked only when a machine in this account uses them."
@@ -477,10 +487,10 @@ pub async fn remove_key(client: &Client, args: RemoveKey, json: bool) -> anyhow:
     .await?;
     if json {
         print_json(
-            &json!({"deleted":key.resource,"series":session.series,"local":key.local,"kbs":key.remote}),
+            &json!({"deleted":key.resource,"resource":key.path(),"series":session.series,"local":key.local,"kbs":key.remote}),
         )?;
     } else {
-        println!("deleted image key {}", key.resource);
+        println!("deleted image key {}", key.path());
     }
     Ok(())
 }

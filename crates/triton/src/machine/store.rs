@@ -2,11 +2,15 @@
 //! Layout: `$XDG_DATA_HOME/triton/machines/<id>/{init-data.b64,host-data.hex,pod.yaml}`.
 //! Outside [`UNMARKED_REGION`] the directory is `<id>-<region>`.
 
+use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
+use super::api::valid_id;
 use super::config::{parse_region, xdg_dir};
+use super::imagekey;
 use super::initdata::InitData;
 
 /// The region whose directories carry no region label.
@@ -33,18 +37,87 @@ pub fn dir(root: &Path, id: &str, region: Option<&str>) -> anyhow::Result<PathBu
     })
 }
 
-/// Writes the files for one machine in `dir`. `init-data.b64` holds the exact annotation string.
+/// The ID and the region label in the name of a machine directory.
+fn parse_dir(name: &str) -> Option<(&str, Option<&str>)> {
+    let (id, region) = match name.split_once('-') {
+        Some((id, region)) => (id, Some(region)),
+        None => (name, None),
+    };
+    let ok = valid_id(id) && region.is_none_or(|r| parse_region(r).is_ok());
+    ok.then_some((id, region))
+}
+
+/// The region label of the files of machine `id`, when one region only has files with this ID.
+pub fn local_region(root: &Path, id: &str) -> anyhow::Result<Option<String>> {
+    let mut found = Vec::new();
+    for name in dirs(root)? {
+        if let Some((_, region)) = parse_dir(&name).filter(|(i, _)| *i == id) {
+            found.push(region.map(str::to_owned));
+        }
+    }
+    if found.len() > 1 {
+        anyhow::bail!("machine {id} has local files for several regions; name one with --region");
+    }
+    Ok(found.pop().flatten())
+}
+
+/// Writes the files for one machine in `dir` and syncs them. `init-data.b64` holds the exact
+/// annotation string. It never changes a file that exists.
 pub fn save(dir: &Path, init: &InitData, pod_yaml: &str) -> anyhow::Result<()> {
-    create_private_dir(dir)?;
+    let created = imagekey::create_dirs(dir)?;
     for (name, data) in [
         (INIT_DATA, init.encoded.as_str()),
         (HOST_DATA, &init.host_data_hex()),
         (POD, pod_yaml),
     ] {
         let path = dir.join(name);
-        std::fs::write(&path, data).with_context(|| format!("write {}", path.display()))?;
+        let write = || {
+            let mut file = std::fs::File::create_new(&path)?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all()
+        };
+        write().with_context(|| format!("write {}", path.display()))?;
+    }
+    imagekey::sync_dirs(dir, &created)
+}
+
+/// Removes the files of a machine that the API refused for its generated name.
+pub fn discard(dir: &Path) -> anyhow::Result<()> {
+    for name in [INIT_DATA, HOST_DATA, POD] {
+        let path = dir.join(name);
+        std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     }
     Ok(())
+}
+
+/// The names of the machine directories. A missing `root` has none.
+fn dirs(root: &Path) -> anyhow::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", root.display())),
+    };
+    let names = entries.map(|e| Ok(e?.file_name().to_string_lossy().into_owned()));
+    names.collect()
+}
+
+/// The machine for each HOST_DATA that `create` saved on this computer: its ID, and its region
+/// when the directory names one.
+pub fn hosts(root: &Path) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut hosts = BTreeMap::new();
+    for name in dirs(root)? {
+        let Some((id, region)) = parse_dir(&name) else {
+            continue;
+        };
+        if let Ok(hash) = std::fs::read_to_string(root.join(&name).join(HOST_DATA)) {
+            let machine = match region {
+                Some(region) => format!("{id} (region {region})"),
+                None => id.to_owned(),
+            };
+            hosts.insert(hash.trim().to_owned(), machine);
+        }
+    }
+    Ok(hosts)
 }
 
 pub(crate) fn create_private_dir(dir: &Path) -> anyhow::Result<()> {

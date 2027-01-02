@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod kbs;
+mod key;
 mod machine;
 #[cfg(all(feature = "shreds", target_os = "linux"))]
 mod receive;
@@ -40,6 +41,9 @@ enum Command {
     /// Verify the confidential KBS and pin its genesis identity.
     #[command(subcommand, after_help = kbs::EXAMPLES)]
     Kbs(kbs::Command),
+    /// Manage the hardware keys that protect your secrets and approve your machines.
+    #[command(after_help = key::EXAMPLES)]
+    Key(key::Args),
     /// Diagnose Triton services.
     #[command(subcommand)]
     Debug(DebugCommand),
@@ -88,6 +92,7 @@ async fn main() -> ExitCode {
         Command::Image(command) => machine::inspect::run(command).await,
         Command::Kbs(command) => kbs::run(command).await,
         Command::Debug(DebugCommand::Kbs(command)) => kbs::debug::run(command).await,
+        Command::Key(args) => key::run(args).await,
         Command::Registry(args) => registry::run(args).await,
         Command::Secret(args) => secret::run(args).await,
     };

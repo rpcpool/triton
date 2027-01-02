@@ -97,6 +97,9 @@ jobs:
     name: Test on macOS
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      # The SDK that the Swift code for Touch ID needs.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - name: Checkout Code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

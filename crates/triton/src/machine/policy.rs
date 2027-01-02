@@ -8,8 +8,8 @@ use toml::{Table, Value};
 use super::api::Client;
 use super::initdata::{self, InitData};
 use super::registry::{Reference, Resolver};
-use super::{genpolicy, inspect, kbs, push, render, store, template};
-use crate::kbs::write::Kind;
+use super::{approval, genpolicy, inspect, kbs, push, render, store, template};
+use crate::key::ring::Ring;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -70,7 +70,7 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
     if !super::api::valid_id(&args.id) {
         bail!("machine ID must be 16 lowercase hex characters");
     }
-    let mut kbs = args.kbs.resolve().await?;
+    let mut opened = args.kbs.open(client, false).await?;
     let m = client.get(&args.id).await?;
     let encoded = m
         .init_data
@@ -95,12 +95,22 @@ pub async fn run(client: &Client, args: Args) -> anyhow::Result<Report> {
         false => None,
     };
     let resolver = Resolver::new()?;
-    if let (Some(kbs), Some(owner)) = (&mut kbs, owner) {
+    if let Some(owner) = owner {
         let pull = fallback.as_ref();
         let keys = inspect::image_keys(&resolver, &m.spec.image, owner, pull).await?;
-        kbs.allow(Kind::ImageKey, &keys);
+        let ring = Ring::open()?;
+        let found = approval::find_secrets(opened.session.as_ref(), &ring, args.kbs.secrets());
+        let (_, secrets) = found.await?;
+        opened
+            .kbs
+            .allow(secrets.iter().map(|(kind, name)| format!("{kind}/{name}")));
+        opened.kbs.allow(keys);
+        // The customer chose these at the create. The stored HOST_DATA covers them.
+        let version = approval::Version::parse(&m.id, owner, running.clone(), false)?;
+        opened.kbs.space = version.names_space.then_some(version.space);
+        opened.kbs.group = version.group;
     }
-    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, kbs.as_ref())?)?;
+    let base = ssh.init_data(kbs::initdata_toml(&m.id, owner, Some(&opened.kbs))?)?;
     let others = genpolicy::other_images()?;
     let others: Vec<&str> = others.iter().map(String::as_str).collect();
     let auth = resolver

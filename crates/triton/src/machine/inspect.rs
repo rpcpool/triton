@@ -230,7 +230,7 @@ struct Inspection {
     limits: &'static str,
 }
 
-/// The image keys of `owner` that the Linux/amd64 layers of `image` name. `pull` serves its own
+/// The `<type>/<name>` of the image keys of `owner` that the Linux/amd64 layers of `image` name. `pull` serves its own
 /// registry, as in [`Resolver::resolve`].
 pub async fn image_keys(
     resolver: &Resolver,
@@ -284,7 +284,7 @@ fn owner_keys(manifest: Option<ManifestReport>, owner: &str) -> Vec<String> {
         .filter(|layer| layer.encrypted)
         .flat_map(|layer| layer.kbs_keys)
         .filter(|key| key.owner == owner);
-    keys.map(|k| k.resource_name).collect()
+    keys.map(|k| k.resource()).collect()
 }
 
 async fn inspect(resolver: &Resolver, reference: &Reference) -> anyhow::Result<Inspection> {
@@ -515,9 +515,18 @@ fn describe_manifest(
 #[derive(PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(super) struct KbsKey {
     pub(super) owner: String,
+    #[serde(rename = "type")]
+    kind: String,
     name: String,
-    pub(super) resource_name: String,
+    resource_name: String,
     fingerprint: Option<String>,
+}
+
+impl KbsKey {
+    /// `<type>/<name>` in the KBS.
+    pub(super) fn resource(&self) -> String {
+        format!("{}/{}", self.kind, self.resource_name)
+    }
 }
 
 pub(super) fn recognize_key(encoded: &str) -> Option<KbsKey> {
@@ -532,7 +541,7 @@ pub(super) fn recognize_key(encoded: &str) -> Option<KbsKey> {
     let resource = parts.next()?;
     if parts.next().is_some()
         || !api::valid_account(owner)
-        || kind != Kind::ImageKey.as_str()
+        || !kind.parse::<Kind>().is_ok_and(|k| k.is_image_key())
         || !valid_name(resource)
     {
         return None;
@@ -542,6 +551,7 @@ pub(super) fn recognize_key(encoded: &str) -> Option<KbsKey> {
         .unwrap_or((resource, None));
     Some(KbsKey {
         owner: owner.to_owned(),
+        kind: kind.to_owned(),
         name: name.to_owned(),
         resource_name: resource.to_owned(),
         fingerprint,
@@ -587,10 +597,7 @@ impl Inspection {
                     layer.size_bytes
                 );
                 for key in &layer.kbs_keys {
-                    println!(
-                        "     KBS key kbs:///{}/image-key/{}",
-                        key.owner, key.resource_name
-                    );
+                    println!("     KBS key kbs:///{}/{}", key.owner, key.resource());
                 }
             }
         }
@@ -761,7 +768,7 @@ mod tests {
         let (host, _) = serve(entries.into_iter().chain(sealed).collect(), true).await;
         let resolver = resolver(true);
         for (tag, owner, want) in [
-            ("v1", owner, &["demo.aabb112233445566"; 2][..]),
+            ("v1", owner, &["image-key/demo.aabb112233445566"; 2][..]),
             ("v1", other, &[]),
             ("clear", owner, &[]),
             ("stale", owner, &[]),

@@ -1,8 +1,11 @@
 //! The image key: a 32-byte key that wraps the layer keys of the images you push. This computer
 //! keeps it in a [`store`] under a short name, and the KBS keeps it for attested machines at
-//! `kbs:///<owner>/image-key/<name>.<fingerprint>`. The KBS gives its copy to machines only.
+//! `kbs:///<owner>/image-key/<name>.<fingerprint>`. The KBS gives its copy to machines only. A
+//! protected key has the type `_image-key.<group>`, and the local name `_image-key.<group>/<name>`.
 
 mod store;
+
+pub(super) use store::{create_dirs, sync_dirs};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -10,11 +13,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail, ensure};
+use triton_approval::GroupId;
 use triton_machine_image::encrypt::{Kek, KeyId};
 use zeroize::Zeroizing;
 
 use crate::kbs::verify::TrustArgs;
-use crate::kbs::write::{self, Kind, Writer};
+use crate::kbs::write::{self, Kind, Resource, Writer};
+use crate::key::group::Groups;
+use crate::key::ring::Ring;
 use crate::machine::api::Client;
 pub use store::{Keys, Malformed, Mode, Place};
 
@@ -41,7 +47,8 @@ pub struct KeyArgs {
     )]
     pub image_key: String,
     /// Use the image key in this file: exactly 32 raw bytes, mode 0600. For CI, or a computer
-    /// with no copy. The key is also saved in the selected image key store.
+    /// with no copy. The key is also saved in the selected image key store. Make one file for
+    /// pushes without --protect, and one for each key group.
     #[arg(
         long = "image-key-file",
         env = "TRITON_IMAGE_KEY_FILE",
@@ -50,9 +57,83 @@ pub struct KeyArgs {
     )]
     pub image_key_file: Option<PathBuf>,
     #[command(flatten)]
+    pub scope: ScopeArgs,
+    #[command(flatten)]
     pub store: StoreArgs,
     #[command(flatten)]
     pub trust: TrustArgs,
+}
+
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct ScopeArgs {
+    /// Use the image key that your key group protects. Only a machine that you approve with your
+    /// hardware key gets it. It is another key than the one without --protect.
+    #[arg(long, verbatim_doc_comment)]
+    pub protect: bool,
+    /// The ID of the key group. Needed on a computer without your keys, such as CI, and with
+    /// several groups. `triton key group ls` shows it.
+    #[arg(long, value_name = "ID", requires = "protect", verbatim_doc_comment)]
+    pub group: Option<GroupId>,
+}
+
+impl ScopeArgs {
+    /// The local name of the key `label` in this scope. With `start`, the group gets its member
+    /// record when it has none: the KBS takes no protected image key before that.
+    pub(super) async fn local_name(
+        &self,
+        s: &crate::secret::Session,
+        label: &str,
+        start: bool,
+    ) -> anyhow::Result<String> {
+        check_label(label)?;
+        if !self.protect {
+            return Ok(label.to_owned());
+        }
+        s.require_protection()?;
+        let ring = Ring::open()?;
+        let groups = Groups::read(s, &ring).await?;
+        let group = match &self.group {
+            Some(id) if groups.unknown.contains(id) => {
+                return Ok(local_name(&Kind::ProtectedImageKey(id.clone()), label));
+            }
+            Some(id) => groups.get(id)?,
+            None => {
+                ensure!(
+                    !ring.entries.is_empty(),
+                    "this computer has no keys, so --protect needs --group <ID>"
+                );
+                ensure!(
+                    groups.unknown.is_empty(),
+                    "the account has key groups that this computer does not have the keys of, so \
+                     --protect needs --group <ID>. `triton key group ls` shows them"
+                );
+                groups.choose(&ring, &[], &[])?
+            }
+        };
+        if start && !group.started {
+            group.warn_single();
+            group.start(s).await?;
+        }
+        Ok(local_name(&Kind::ProtectedImageKey(group.id), label))
+    }
+}
+
+/// Splits a local name into the KBS type of its scope and the label.
+pub(super) fn scope_of(local: &str) -> (Kind, &str) {
+    if let Some((kind, label)) = local.split_once('/')
+        && let Ok(kind @ Kind::ProtectedImageKey(_)) = kind.parse()
+    {
+        return (kind, label);
+    }
+    (Kind::ImageKey, local)
+}
+
+/// The local name for `label` in the scope of `kind`.
+fn local_name(kind: &Kind, label: &str) -> String {
+    match kind.group() {
+        Some(_) => format!("{kind}/{label}"),
+        None => label.to_owned(),
+    }
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -128,8 +209,13 @@ pub fn key_path(root: &Path, owner: &str, label: &str) -> anyhow::Result<PathBuf
         write::valid_owner(owner),
         "owner {owner:?} is not a valid account ID"
     );
+    let (kind, label) = scope_of(label);
     check_label(label)?;
-    Ok(root.join(owner).join(format!("{label}.key")))
+    let mut dir = root.join(owner);
+    if kind.group().is_some() {
+        dir.push(kind.to_string());
+    }
+    Ok(dir.join(format!("{label}.key")))
 }
 
 /// Key names: 1 to 46 characters of `[a-z0-9._-]`, starting with `[a-z0-9]`.
@@ -228,17 +314,14 @@ pub fn fingerprint(kek: &Kek) -> String {
 
 /// The KBS name of the key: `<label>.<fingerprint>`.
 pub fn tag(label: &str, kek: &Kek) -> String {
-    format!("{label}.{}", fingerprint(kek))
+    format!("{}.{}", scope_of(label).1, fingerprint(kek))
 }
 
 /// The key ID that encrypted layers name: `kbs:///<owner>/image-key/<label>.<fingerprint>`.
 pub fn key_id(owner: &str, label: &str, kek: &Kek) -> anyhow::Result<KeyId> {
-    check_label(label)?;
-    Ok(KeyId::new(
-        owner,
-        Kind::ImageKey.as_str(),
-        &tag(label, kek),
-    )?)
+    let (kind, name) = scope_of(label);
+    check_label(name)?;
+    Ok(KeyId::new(owner, &kind.to_string(), &tag(label, kek))?)
 }
 
 /// Splits a KBS name into the key name and the fingerprint. None for other names.
@@ -249,26 +332,105 @@ pub(super) fn parse_tag(tag: &str) -> Option<(&str, &str)> {
     (fp_ok && valid_label(label)).then_some((label, fp))
 }
 
-/// The image-key names that the KBS lists for `owner`.
-async fn listed(writer: &Writer, ticket: &str, owner: &str) -> anyhow::Result<BTreeSet<String>> {
-    let all = writer.list(ticket, owner).await?;
-    Ok(all
+/// The names of the type `kind` that the KBS lists for `owner`.
+async fn listed(
+    writer: &Writer,
+    ticket: &str,
+    owner: &str,
+    kind: &Kind,
+) -> anyhow::Result<BTreeSet<String>> {
+    Ok(tags(&writer.list(ticket, owner).await?, kind))
+}
+
+fn tags(all: &[Resource], kind: &Kind) -> BTreeSet<String> {
+    let kind = kind.to_string();
+    let names = all.iter().filter(|r| r.kind == kind);
+    names.map(|r| r.tag.clone()).collect()
+}
+
+/// The image keys of every scope in `all`, as their type and name.
+fn image_keys(all: &[Resource]) -> Vec<(Kind, &str)> {
+    let keys = all
+        .iter()
+        .filter_map(|r| Some((r.kind.parse().ok()?, r.tag.as_str())));
+    keys.filter(|(kind, _): &(Kind, _)| kind.is_image_key())
+        .collect()
+}
+
+/// Stops a key that another scope uses, in the KBS or on this computer. A key that is also
+/// stored without protection is not protected.
+fn check_one_scope(
+    keys: &Keys,
+    owner: &str,
+    local: &str,
+    kek: &Kek,
+    all: &[Resource],
+) -> anyhow::Result<()> {
+    let remote = image_keys(all);
+    let named =
+        |(kind, tag): &(Kind, &str)| parse_tag(tag).map(|(label, _)| local_name(kind, label));
+    let probe = remote.iter().filter_map(named).collect();
+    let here = keys.entries_everywhere(owner, &probe)?;
+    let here = here.into_iter().filter_map(|(name, entry)| {
+        let same = entry.key.is_ok_and(|k| k.as_bytes() == kek.as_bytes());
+        same.then(|| scope_of(&name).0)
+    });
+    // The file store never asks the keyring, so the index stands for the keys in it.
+    let ours = fingerprint(kek);
+    let indexed = keys.indexed(owner)?;
+    let unknown = |(name, fp): &&(String, Option<String>)| {
+        fp.is_none() && scope_of(name).0 != scope_of(local).0
+    };
+    if keys.is_file()
+        && let Some((name, _)) = indexed.iter().find(unknown)
+    {
+        bail!(
+            "cannot check whether this key is the same as {name:?} in the OS credential store. Run \
+             `triton machine image key ls --image-key-store keyring` once, then try again"
+        );
+    }
+    let indexed = indexed.into_iter();
+    let indexed = indexed.filter_map(|(name, fp)| (fp? == ours).then(|| scope_of(&name).0));
+    one_scope(local, here.chain(indexed))?;
+    check_remote_scopes(local, kek, all)
+}
+
+/// Stops a key that the KBS lists in another scope.
+fn check_remote_scopes(local: &str, kek: &Kek, all: &[Resource]) -> anyhow::Result<()> {
+    let ours = fingerprint(kek);
+    let there = image_keys(all)
         .into_iter()
-        .filter(|r| r.kind == Kind::ImageKey.as_str())
-        .map(|r| r.tag)
-        .collect())
+        .filter(|(_, tag)| parse_tag(tag).is_some_and(|(_, fp)| fp == ours));
+    one_scope(local, there.map(|(kind, _)| kind))
+}
+
+fn one_scope(local: &str, mut used: impl Iterator<Item = Kind>) -> anyhow::Result<()> {
+    let (kind, _) = scope_of(local);
+    if let Some(other) = used.find(|other| *other != kind) {
+        let used = match other.group() {
+            None => "without protection".to_owned(),
+            Some(group) => format!("with the protection of key group {group}"),
+        };
+        bail!("this key is already used {used}. Use another --image-key name or a new key file");
+    }
+    Ok(())
 }
 
 /// The two ways forward when this computer has no copy of the key `label`.
 fn ways_out(label: &str) -> String {
+    let (kind, label) = scope_of(label);
     let name = match label {
         DEFAULT_TAG => String::new(),
         l => format!("--image-key {l} "),
     };
+    let scope = match kind.group() {
+        Some(group) => format!("--protect --group {group} "),
+        None => String::new(),
+    };
     format!(
         "Run one of these:\n  \
-         triton machine image push {name}--image-key-file <file-with-the-key> <image>\n  \
-         triton machine image push --image-key <new-name> <image>"
+         triton machine image push {scope}{name}--image-key-file <file-with-the-key> <image>\n  \
+         triton machine image push {scope}--image-key <new-name> <image>"
     )
 }
 
@@ -312,15 +474,13 @@ async fn upload(
     kek: &Kek,
 ) -> anyhow::Result<()> {
     let name = tag(label, kek);
+    let (kind, _) = scope_of(label);
     let mut pauses = PAUSES.iter();
     // Set once a try may have stored the key; a later answer never clears it.
     let mut unsure = false;
     let failed = loop {
         let value = kek.as_bytes().to_vec();
-        let e = match writer
-            .put(ticket, owner, Kind::ImageKey, &name, value)
-            .await
-        {
+        let e = match writer.put(ticket, owner, kind.clone(), &name, value).await {
             Ok(()) => return Ok(()),
             Err(e) => e,
         };
@@ -341,7 +501,7 @@ async fn upload(
         (f, _) => f,
     };
     // One list settles an unknown outcome when the KBS already holds the name.
-    if listed(writer, ticket, owner)
+    if listed(writer, ticket, owner, &kind)
         .await
         .is_ok_and(|n| n.contains(&name))
     {
@@ -365,15 +525,20 @@ async fn ensure_locked(
     label: &str,
     file: Option<&Path>,
 ) -> anyhow::Result<(Kek, KeyId, Outcome)> {
-    check_label(label)?;
+    let (kind, name) = scope_of(label);
+    check_label(name)?;
     let in_hand = match file {
         Some(f) => Some(read_key(f)?),
         None => keys.get(owner, label)?.map(|(kek, _)| kek),
     };
-    let names = listed(writer, ticket, owner).await?;
+    let all = writer.list(ticket, owner).await?;
+    if let Some(kek) = &in_hand {
+        check_one_scope(keys, owner, label, kek, &all)?;
+    }
+    let names = tags(&all, &kind);
     let same_label = names
         .iter()
-        .any(|n| parse_tag(n).is_some_and(|(l, _)| l == label));
+        .any(|n| parse_tag(n).is_some_and(|(l, _)| l == name));
     let Some(kek) = in_hand else {
         if same_label {
             bail!(
@@ -427,14 +592,8 @@ pub async fn resolve(client: &Client, args: &KeyArgs) -> anyhow::Result<ImageKey
     check_label(&args.image_key)?;
     let s = crate::secret::Session::open(client, &args.trust).await?;
     let keys = Keys::os(root()?, args.store.mode()?);
-    resolve_in(
-        client,
-        keys,
-        s,
-        &args.image_key,
-        args.image_key_file.as_deref(),
-    )
-    .await
+    let label = args.scope.local_name(&s, &args.image_key, true).await?;
+    resolve_in(client, keys, s, &label, args.image_key_file.as_deref()).await
 }
 
 // A push can hold the transaction through an upload that outlasts the initial ticket.
@@ -491,10 +650,9 @@ async fn restore_if_missing(
     label: &str,
     kek: &Kek,
 ) -> anyhow::Result<()> {
-    if !listed(writer, ticket, owner)
-        .await?
-        .contains(&tag(label, kek))
-    {
+    let all = writer.list(ticket, owner).await?;
+    check_remote_scopes(label, kek, &all)?;
+    if !tags(&all, &scope_of(label).0).contains(&tag(label, kek)) {
         upload(writer, ticket, owner, label, kek).await?;
     }
     Ok(())
@@ -504,10 +662,10 @@ pub(super) async fn fresh_ticket(
     client: &Client,
     series: &str,
     writer: &Writer,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Zeroizing<String>> {
     let ticket = client.kbs_ticket(series).await?;
     write::check_ticket(&ticket.ticket, writer.audience())?;
-    Ok(ticket.ticket)
+    Ok(ticket.ticket.into())
 }
 
 impl ImageKey {
@@ -529,7 +687,8 @@ impl ImageKey {
 /// One image key: its name, its fingerprint, and whether this computer and the KBS hold it.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Listed {
-    /// The key name, or the whole KBS name of an image-key resource that has no fingerprint.
+    /// The key name, or the whole KBS name of an image-key resource that has no fingerprint. A
+    /// protected key has the type and the group in front: `_image-key.<group>/<name>`.
     pub name: String,
     /// None for a local key that the CLI cannot read, and for a KBS name without one.
     pub fingerprint: Option<String>,
@@ -550,14 +709,13 @@ pub async fn list(
 ) -> anyhow::Result<Vec<Listed>> {
     // The lock comes first, so no local push runs between the two snapshots.
     let _lock = lock(keys.root(), owner).await?;
-    let remote = listed(writer, ticket, owner).await?;
-    let uri = |tag: &str| write::uri(owner, Kind::ImageKey, tag);
+    let all = writer.list(ticket, owner).await?;
+    let remote = image_keys(&all);
     let mut rows: BTreeMap<(String, Option<String>), Listed> = BTreeMap::new();
     // Keyring entries outlive the index and other configuration roots, so KBS names are probed.
     let probe = remote
         .iter()
-        .filter_map(|t| parse_tag(t))
-        .map(|(l, _)| l.to_owned());
+        .filter_map(|(kind, t)| Some(local_name(kind, parse_tag(t)?.0)));
     for (label, entry) in keys.entries(owner, &probe.collect())? {
         let store = entry.store;
         let fp = match &entry.key {
@@ -567,7 +725,10 @@ pub async fn list(
                 None
             }
         };
-        let id = fp.as_ref().map(|f| uri(&format!("{label}.{f}")));
+        let (kind, name) = scope_of(&label);
+        let id = fp
+            .as_ref()
+            .map(|f| write::uri(owner, &kind, &format!("{name}.{f}")));
         let row = Listed {
             name: label.clone(),
             fingerprint: fp.clone(),
@@ -578,15 +739,15 @@ pub async fn list(
         };
         rows.insert((label, fp), row);
     }
-    for tag in remote {
-        let (name, fp) = match parse_tag(&tag) {
-            Some((l, f)) => (l.to_owned(), Some(f.to_owned())),
-            None => (tag.clone(), None),
+    for (kind, tag) in remote {
+        let (name, fp) = match parse_tag(tag) {
+            Some((l, f)) => (local_name(&kind, l), Some(f.to_owned())),
+            None => (local_name(&kind, tag), None),
         };
         let row = rows.entry((name.clone(), fp.clone())).or_insert(Listed {
             name,
             fingerprint: fp,
-            id: Some(uri(&tag)),
+            id: Some(write::uri(owner, &kind, tag)),
             local: false,
             store: None,
             kbs: false,
@@ -602,18 +763,26 @@ fn local_tags(root: &Path, owner: &str) -> anyhow::Result<BTreeSet<String>> {
         "owner {owner:?} is not a valid account ID"
     );
     let dir = root.join(owner);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    let names = |dir: &Path| -> anyhow::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+        };
+        let names = entries.map(|e| Ok(e?.file_name().to_string_lossy().into_owned()));
+        names.collect()
+    };
+    let label = |name: &str| {
+        let label = name.strip_suffix(".key").filter(|l| valid_label(l));
+        label.map(str::to_owned)
     };
     let mut tags = BTreeSet::new();
-    for entry in entries {
-        let name = entry?.file_name();
-        if let Some(tag) = name.to_str().and_then(|n| n.strip_suffix(".key"))
-            && valid_label(tag)
-        {
-            tags.insert(tag.to_owned());
+    for name in names(&dir)? {
+        tags.extend(label(&name));
+        if let Ok(kind @ Kind::ProtectedImageKey(_)) = name.parse() {
+            let inside = names(&dir.join(&name))?;
+            let inside = inside.iter().filter_map(|n| label(n));
+            tags.extend(inside.map(|l| local_name(&kind, &l)));
         }
     }
     Ok(tags)
@@ -636,7 +805,9 @@ pub async fn run_list(client: &Client, args: &ListArgs) -> anyhow::Result<(Strin
 }
 
 pub(super) struct Deletion {
+    /// The local name.
     label: String,
+    kind: Kind,
     pub resource: String,
     pub remote: bool,
     pub local: bool,
@@ -650,11 +821,12 @@ pub(super) async fn deletion(
     fingerprint: Option<&str>,
     legacy: bool,
 ) -> anyhow::Result<Deletion> {
+    let (local_name, (kind, label)) = (label, scope_of(label));
     ensure!(write::valid_name(label), "invalid image key label");
-    let remote = listed(&session.writer, &session.ticket, &session.owner).await?;
+    let remote = listed(&session.writer, &session.ticket, &session.owner, &kind).await?;
     let local = if !legacy && valid_label(label) {
-        keys.get(&session.owner, label)?
-            .map(|(key, _)| tag(label, &key))
+        keys.get(&session.owner, local_name)?
+            .map(|(key, _)| tag(local_name, &key))
     } else {
         None
     };
@@ -677,7 +849,8 @@ pub(super) async fn deletion(
     );
     let resource = names.pop_first().unwrap();
     Ok(Deletion {
-        label: label.to_owned(),
+        label: local_name.to_owned(),
+        kind,
         local: local.as_ref() == Some(&resource),
         remote: remote.contains(&resource),
         resource,
@@ -685,6 +858,11 @@ pub(super) async fn deletion(
 }
 
 impl Deletion {
+    /// `<type>/<name>` in the KBS.
+    pub(super) fn path(&self) -> String {
+        format!("{}/{}", self.kind, self.resource)
+    }
+
     pub(super) async fn delete(
         &self,
         keys: &Keys,
@@ -709,7 +887,7 @@ impl Deletion {
                 .delete(
                     &session.ticket,
                     &session.owner,
-                    Kind::ImageKey,
+                    self.kind.clone(),
                     &self.resource,
                 )
                 .await?;
@@ -1377,7 +1555,7 @@ mod tests {
         );
         let remote = got.last().unwrap();
         let name = format!("remote.{}", fingerprint(&kek(1)));
-        assert_eq!(remote.id, Some(write::uri(A, Kind::ImageKey, &name)));
+        assert_eq!(remote.id, Some(write::uri(A, &Kind::ImageKey, &name)));
         let json = serde_json::to_value(remote).unwrap();
         let fields: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
         assert_eq!(
@@ -1604,11 +1782,129 @@ mod tests {
     fn session(writer: Writer) -> crate::secret::Session {
         crate::secret::Session {
             owner: A.into(),
-            ticket: double::ticket(A),
+            ticket: double::ticket(A).into(),
             writer,
             series: double::SERIES.into(),
             url: String::new(),
             genesis: String::new(),
+            too_old: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protected_and_a_normal_key_never_share_key_material() {
+        let desk = crate::key::group::Desk::software(&[1]);
+        let set = triton_approval::KeySet::parse(&[desk.ring.entries[0].key.as_str()]).unwrap();
+        let kind = Kind::ProtectedImageKey(set.group_id());
+        let protected = local_name(&kind, "app");
+        for order in [["app", &protected], [&protected, "app"]] {
+            let root = tempfile::tempdir().unwrap();
+            let (w, store, faults) = kbs().await;
+            let record = (0, set.clone());
+            let id = set.group_id().to_string();
+            faults.book.lock().unwrap().groups.insert(id, record);
+            let (t, keys) = (double::ticket(A), files(root.path()));
+            let mut made = Vec::new();
+            for name in order {
+                let (kek, id, outcome) = ensure(&keys, &w, &t, A, name, None).await.unwrap();
+                assert!(matches!(outcome, Outcome::Created(_)), "{name}");
+                let stored_as = format!("kbs:///{A}/{}/{}", scope_of(name).0, tag(name, &kek));
+                assert_eq!(id.as_str(), stored_as);
+                made.push(kek);
+            }
+            assert_ne!(made[0].as_bytes(), made[1].as_bytes());
+            assert_eq!(store.lock().unwrap().len(), 2);
+            assert_eq!(list(&keys, &w, &t, A).await.unwrap().len(), 2);
+
+            // The key file of the first scope is refused in the second one, under any label.
+            let file = root.path().join("ci.key");
+            save_new(&file, &made[0]).unwrap();
+            let other = match scope_of(order[1]).0.group() {
+                Some(_) => local_name(&kind, "other"),
+                None => "other".to_owned(),
+            };
+            let empty = tempfile::tempdir().unwrap();
+            for keys in [&keys, &files(empty.path())] {
+                let err = ensure(keys, &w, &t, A, &other, Some(&file)).await;
+                let err = err.err().unwrap().to_string();
+                assert!(err.contains("this key is already used"), "{err}");
+            }
+            // The local copy alone is enough to stop it.
+            store.lock().unwrap().clear();
+            let err = ensure(&keys, &w, &t, A, &other, Some(&file)).await;
+            assert!(err.is_err());
+            assert!(store.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyring_copy_is_refused_after_a_key_file_protected_the_same_key() {
+        let desk = crate::key::group::Desk::software(&[1]);
+        let set = triton_approval::KeySet::parse(&[desk.ring.entries[0].key.as_str()]).unwrap();
+        let protected = local_name(&Kind::ProtectedImageKey(set.group_id()), "app");
+        let root = tempfile::tempdir().unwrap();
+        let (w, store, faults) = kbs().await;
+        let id = set.group_id().to_string();
+        faults.book.lock().unwrap().groups.insert(id, (0, set));
+        let (t, os) = (double::ticket(A), Arc::new(Fake::default()));
+        let keyring = store::tests::keys(root.path(), Mode::Keyring, &os).0;
+        let (kek, ..) = ensure(&keyring, &w, &t, A, "app", None).await.unwrap();
+        store.lock().unwrap().clear();
+
+        let file = root.path().join("ci.key");
+        save_new(&file, &kek).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        ensure(&files(other.path()), &w, &t, A, &protected, Some(&file))
+            .await
+            .unwrap();
+        let err = ensure(&keyring, &w, &t, A, "app", None)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("this key is already used"),
+            "{err}"
+        );
+        assert!(restore_if_missing(&w, &t, A, "app", &kek).await.is_err());
+        assert_eq!(store.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_keyring_key_is_refused_in_another_scope_in_file_mode() {
+        let desk = crate::key::group::Desk::software(&[1]);
+        let set = triton_approval::KeySet::parse(&[desk.ring.entries[0].key.as_str()]).unwrap();
+        let protected = local_name(&Kind::ProtectedImageKey(set.group_id()), "app");
+        for (first, second) in [("app", protected.as_str()), (protected.as_str(), "app")] {
+            let root = tempfile::tempdir().unwrap();
+            let (w, store, faults) = kbs().await;
+            let id = set.group_id().to_string();
+            let record = (0, set.clone());
+            faults.book.lock().unwrap().groups.insert(id, record);
+            let (t, os) = (double::ticket(A), Arc::new(Fake::default()));
+            let keyring = store::tests::keys(root.path(), Mode::Keyring, &os).0;
+            let (kek, ..) = ensure(&keyring, &w, &t, A, first, None).await.unwrap();
+            let file = root.path().join("ci.key");
+            save_new(&file, &kek).unwrap();
+            // The KBS copy is gone, so only the index knows the first scope.
+            store.lock().unwrap().clear();
+            let files = files(root.path());
+            let err = ensure(&files, &w, &t, A, second, Some(&file)).await;
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("this key is already used"), "{err}");
+            assert!(store.lock().unwrap().is_empty());
+            // An index without fingerprints loads, and another scope needs a refresh first.
+            let index = root.path().join(A).join("index.json");
+            let old = serde_json::json!({"keys": {first: "keyring"}});
+            std::fs::write(index, old.to_string()).unwrap();
+            let err = ensure(&files, &w, &t, A, second, Some(&file)).await;
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("image key ls"), "{err}");
+            keyring.entries(A, &Default::default()).unwrap();
+            let err = ensure(&files, &w, &t, A, second, Some(&file)).await;
+            let err = err.err().unwrap().to_string();
+            assert!(err.contains("this key is already used"), "{err}");
+            assert!(store.lock().unwrap().is_empty());
+            ensure(&files, &w, &t, A, first, Some(&file)).await.unwrap();
         }
     }
 
@@ -1725,7 +2021,7 @@ mod tests {
             fresh_ticket(&client, double::SERIES, &writer)
                 .await
                 .unwrap(),
-            double::ticket(A)
+            double::ticket(A).into()
         );
         assert!(fresh_ticket(&client, "b", &writer).await.is_err());
     }

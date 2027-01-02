@@ -63,13 +63,13 @@ pub fn path() -> anyhow::Result<PathBuf> {
 /// Maximum config file size: 64 KiB. Config files hold only a few short strings.
 const MAX_CONFIG: usize = 64 * 1024;
 
-/// Reads the config file. A missing file is empty. A file others can read is an error.
-pub fn load(path: &Path) -> anyhow::Result<File> {
+/// Reads a small private file. None when it is missing. A file others can read is an error.
+pub fn read_private(path: &Path) -> anyhow::Result<Option<String>> {
     use std::io::Read as _;
 
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(File::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let meta = file
@@ -88,6 +88,14 @@ pub fn load(path: &Path) -> anyhow::Result<File> {
     }
     let text = String::from_utf8(bytes)
         .with_context(|| format!("read {}: invalid UTF-8", path.display()))?;
+    Ok(Some(text))
+}
+
+/// Reads the config file. A missing file is empty.
+pub fn load(path: &Path) -> anyhow::Result<File> {
+    let Some(text) = read_private(path)? else {
+        return Ok(File::default());
+    };
     // The message leaves out the source line, so a malformed token never reaches the terminal.
     toml::from_str(&text).map_err(|e| {
         let old = toml::from_str::<toml::Table>(&text).is_ok_and(|t| t.contains_key("kbs_genesis"));
@@ -105,7 +113,7 @@ fn check_mode(path: &Path, meta: &std::fs::Metadata) -> anyhow::Result<()> {
     let mode = meta.permissions().mode();
     if mode & 0o077 != 0 {
         bail!(
-            "{} holds the API token and must not be readable by others; run chmod 600 on it",
+            "{} must not be readable by others; run chmod 600 on it",
             path.display()
         );
     }

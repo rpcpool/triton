@@ -8,6 +8,7 @@ use serde_json::json;
 mod accept;
 pub mod api;
 pub(crate) mod apicred;
+pub mod approval;
 pub(crate) mod attest;
 mod cleanup;
 pub mod config;
@@ -74,8 +75,13 @@ pub enum Command {
     Start(Id),
     /// Stop a machine and keep its record.
     Stop(Id),
-    /// Delete a machine and its record.
+    /// Delete a machine, its approvals, the secrets that it stored, and its record.
     Delete(DeleteArgs),
+    /// Hand the secrets that a machine stored to another version of it, with one signature.
+    Handover(approval::HandoverArgs),
+    /// List and withdraw the approvals that your keys signed.
+    #[command(subcommand)]
+    Approval(approval::Command),
     /// Diff the init-data a machine runs with against a fresh local genpolicy run.
     Policy(policy::Args),
     /// Check a machine's Trustee attestation token against the local init-data.
@@ -212,19 +218,27 @@ pub async fn run(args: Args) -> anyhow::Result<std::process::ExitCode> {
             }
         }
         Command::Delete(DeleteArgs { id: Id { id }, yes }) => {
-            if !api::valid_id(&id) {
-                bail!("machine ID must be 16 lowercase hex characters");
-            }
-            if !yes && !confirm(&format!("delete machine {id} and its record?"))? {
-                bail!("not deleted");
-            }
-            client.delete(&id).await?;
+            let ask = |question: &str| if yes { Ok(true) } else { confirm(question) };
+            let open = async |trust| crate::secret::Session::open(&client, &trust).await;
+            approval::delete(&client, &store::root()?, &id, ask, open).await?;
             if json {
                 print_json(&json!({ "id": id, "deleted": true }))?;
             } else {
                 println!("deleted {id}");
             }
         }
+        Command::Handover(a) => {
+            let mut desk = crate::key::group::Desk::open()?;
+            let mut s = crate::secret::Session::open(&client, &a.trust).await?;
+            let root = store::root()?;
+            let host_data = approval::handover(&client, &mut s, &mut desk, &root, &a).await?;
+            if json {
+                print_json(&json!({ "host_data": host_data, "holder": true }))?;
+            } else {
+                println!("handed the secrets over to the machine with host-data {host_data}");
+            }
+        }
+        Command::Approval(command) => approval::run(&client, command, json).await?,
         Command::Policy(a) => {
             let r = policy::run(&client, a).await?;
             if json {

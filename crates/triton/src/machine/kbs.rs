@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, bail};
 use toml::{Table, Value};
+use triton_approval::{GroupId, Space};
 use triton_attest::kata;
 
 use super::api::Client;
@@ -13,6 +14,7 @@ use super::genpolicy::KATA_VERSION;
 use super::push::DEFAULT_REGISTRY;
 use crate::kbs::verify::{self, TrustArgs};
 use crate::kbs::write::{Kind, valid_name};
+use crate::secret::{self, Session};
 
 /// The `[data]` key that names the owner. The KBS resource policy reads it.
 pub const OWNER_KEY: &str = "triton.owner";
@@ -20,50 +22,40 @@ pub const OWNER_KEY: &str = "triton.owner";
 pub const MACHINE_KEY: &str = "triton.machine";
 /// The `[data]` key that lists the KBS resources that the machine may read, as `<type>/<tag>`
 /// names with a comma between them. The KBS releases no other secret or image key to it.
-const RESOURCES_KEY: &str = "triton.resources";
-/// The `[data]` key that lists the KBS resources that the machine may write, as `<type>/<tag>`
-/// names with a comma between them.
-const WRITE_RESOURCES_KEY: &str = "triton.write-resources";
+pub const RESOURCES_KEY: &str = "triton.resources";
+/// The `[data]` key that names the key group that can hand the machine's own secrets over.
+pub const GROUP_KEY: &str = "triton.group";
+/// The `[data]` key of a later version of a machine: the space of the own secrets it takes over.
+pub const SPACE_KEY: &str = "triton.space";
 /// The guest TEE key type in `aa.toml`. The KBS encrypts each released value to this key.
 const TEE_KEY_ALGORITHM: &str = "ECDH-ES+A256KW-P521";
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct KbsArgs {
-    /// Leave the KBS settings out of the init-data. The machine then gets no secrets and pulls
-    /// only public images.
-    #[arg(long, verbatim_doc_comment)]
-    no_kbs: bool,
     /// Do not point the machine at registry pull credentials in the KBS. It then pulls only
     /// public images.
     #[arg(long, verbatim_doc_comment)]
     no_registry_auth: bool,
-    /// Let the machine read this secret. A prefix with one `*` at the end stands for every
-    /// secret that starts with it, also a later one. Quote the `*`: --secret 'myapp-*'.
-    /// Repeat the flag for more secrets. The list is fixed for the life of the machine.
+    /// Let the machine read this secret. A protected secret needs one signature with your key. A
+    /// prefix with one `*` at the end stands for every unprotected secret that starts with it,
+    /// also a later one. Quote the `*`: --secret 'myapp-*'. When a name has several forms, give
+    /// it in full, as `triton secret ls` shows it. Repeat the flag for more secrets. The list is
+    /// fixed for the life of the machine.
     #[arg(
         long = "secret",
         value_name = "NAME",
         value_parser = parse_secret,
-        conflicts_with = "no_kbs",
         verbatim_doc_comment
     )]
     secrets: Vec<String>,
-    /// Let the machine read and write this secret. A prefix with one `*` at the end stands for
-    /// every secret that starts with it, also a later one. Quote the `*`: --write-secret 'myapp-*'.
-    /// Repeat the flag for more secrets. The list is fixed for the life of the machine.
-    #[arg(
-        long = "write-secret",
-        value_name = "NAME",
-        value_parser = parse_secret,
-        conflicts_with = "no_kbs",
-        verbatim_doc_comment
-    )]
-    write_secrets: Vec<String>,
     #[command(flatten)]
     trust: TrustArgs,
 }
 
 fn parse_secret(name: &str) -> Result<String, String> {
+    if let Ok((Kind::Secret | Kind::ProtectedSecret(_), _)) = secret::parse_full(name) {
+        return Ok(name.to_owned());
+    }
     // A name of one more character must be valid too, so a prefix has room for a longer name.
     let valid = match name.strip_suffix('*') {
         Some(prefix) => valid_name(prefix) && valid_name(&format!("{prefix}0")),
@@ -91,23 +83,40 @@ pub struct Kbs {
     pub registry_auth: bool,
     /// The `<type>/<tag>` names that the machine may read.
     resources: BTreeSet<String>,
-    /// The `<type>/<tag>` names that the machine may write (also included in `resources`).
-    write_resources: BTreeSet<String>,
+    pub group: Option<GroupId>,
+    pub space: Option<Space>,
+}
+
+/// A verified KBS, and a session with it when it has protected secrets.
+pub struct Opened {
+    pub kbs: Kbs,
+    pub session: Option<Session>,
 }
 
 impl KbsArgs {
-    /// Resolves the series once, runs every `triton kbs verify` check and returns the KBS with
-    /// its genesis CA. None with `--no-kbs`.
-    pub async fn resolve(&self) -> anyhow::Result<Option<Kbs>> {
-        if self.no_kbs {
-            return Ok(None);
-        }
+    /// The verified KBS with its genesis CA, and a session for the account when it can hold
+    /// protected secrets. With `must`, a KBS without them is an error.
+    pub async fn open(&self, client: &Client, must: bool) -> anyhow::Result<Opened> {
         let checked = verify::establish(&self.trust).await?;
+        let session = match secret::too_old(&checked) {
+            Some(tag) if must || self.secrets.iter().any(|n| n.starts_with('_')) => {
+                secret::require(Some(&tag))?;
+                None
+            }
+            Some(_) => None,
+            None => {
+                let owner = client.account().await.context("look up your account")?;
+                Some(Session::with(client, owner, &checked).await?)
+            }
+        };
         let mut kbs = Kbs::new(&checked.url, checked.ca_certificate, !self.no_registry_auth)?;
         kbs.series = checked.series;
-        kbs.allow(Kind::Secret, &self.secrets);
-        kbs.allow_write(Kind::Secret, &self.write_secrets);
-        Ok(Some(kbs))
+        Ok(Opened { kbs, session })
+    }
+
+    /// The values of `--secret`.
+    pub fn secrets(&self) -> &[String] {
+        &self.secrets
     }
 }
 
@@ -125,24 +134,14 @@ impl Kbs {
             cert,
             registry_auth,
             resources: BTreeSet::new(),
-            write_resources: BTreeSet::new(),
+            group: None,
+            space: None,
         })
     }
 
-    /// Adds `names` of type `kind` to the resources that the machine may read.
-    pub fn allow(&mut self, kind: Kind, names: &[String]) {
-        let names = names.iter().map(|n| format!("{}/{n}", kind.as_str()));
+    /// Adds `<type>/<name>` resources that the machine may read.
+    pub fn allow(&mut self, names: impl IntoIterator<Item = String>) {
         self.resources.extend(names);
-    }
-
-    /// Adds `names` of type `kind` to the resources that the machine may read and write.
-    pub fn allow_write(&mut self, kind: Kind, names: &[String]) {
-        let names: Vec<String> = names
-            .iter()
-            .map(|n| format!("{}/{n}", kind.as_str()))
-            .collect();
-        self.resources.extend(names.iter().cloned());
-        self.write_resources.extend(names);
     }
 }
 
@@ -247,9 +246,11 @@ pub fn initdata_toml(id: &str, owner: Option<&str>, kbs: Option<&Kbs>) -> anyhow
             let names: Vec<_> = k.resources.iter().map(String::as_str).collect();
             data.insert(RESOURCES_KEY.into(), names.join(",").into());
         }
-        if !k.write_resources.is_empty() {
-            let names: Vec<_> = k.write_resources.iter().map(String::as_str).collect();
-            data.insert(WRITE_RESOURCES_KEY.into(), names.join(",").into());
+        if let Some(group) = &k.group {
+            data.insert(GROUP_KEY.into(), group.as_str().into());
+        }
+        if let Some(space) = &k.space {
+            data.insert(SPACE_KEY.into(), space.as_str().into());
         }
         data.insert("aa.toml".into(), toml::to_string(&aa)?.into());
         data.insert("cdh.toml".into(), toml::to_string(&cdh)?.into());
@@ -328,65 +329,18 @@ mod tests {
         let mut kbs = Kbs::new(URL, CERT.into(), true).unwrap();
         let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
         assert!(d.get(RESOURCES_KEY).is_none());
-        let secrets = ["db", "myapp-*", "api.key", "db"].map(String::from);
-        kbs.allow(Kind::Secret, &secrets);
-        kbs.allow(Kind::ImageKey, &["default.aabb112233445566".into()]);
+        let secrets = ["db", "myapp-*", "api.key", "db"].map(|n| format!("secret/{n}"));
+        kbs.allow(secrets);
+        kbs.allow(["image-key/default.aabb112233445566".into()]);
         let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
         assert_eq!(
             d[RESOURCES_KEY].as_str(),
             Some("image-key/default.aabb112233445566,secret/api.key,secret/db,secret/myapp-*")
         );
-        assert!(d.get(WRITE_RESOURCES_KEY).is_none());
     }
 
     #[test]
-    fn write_secret_populates_both_read_and_write_resources() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            kbs: KbsArgs,
-        }
-
-        let owner = crate::test_support::TEST_OWNER;
-        let cli = Cli::try_parse_from([
-            "t",
-            "--secret",
-            "readonly",
-            "--write-secret",
-            "rw-key",
-            "--write-secret",
-            "state-*",
-        ])
-        .unwrap();
-        let mut kbs = Kbs::new(URL, CERT.into(), false).unwrap();
-        kbs.allow(Kind::Secret, &cli.kbs.secrets);
-        kbs.allow_write(Kind::Secret, &cli.kbs.write_secrets);
-        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
-        assert_eq!(
-            d[RESOURCES_KEY].as_str(),
-            Some("secret/readonly,secret/rw-key,secret/state-*")
-        );
-        assert_eq!(
-            d[WRITE_RESOURCES_KEY].as_str(),
-            Some("secret/rw-key,secret/state-*")
-        );
-
-        // --write-secret conflicts with --no-kbs.
-        assert!(Cli::try_parse_from(["t", "--no-kbs", "--write-secret", "rw-key"]).is_err());
-
-        // --secret alone does not emit triton.write-resources.
-        let cli = Cli::try_parse_from(["t", "--secret", "readonly"]).unwrap();
-        let mut kbs = Kbs::new(URL, CERT.into(), false).unwrap();
-        kbs.allow(Kind::Secret, &cli.kbs.secrets);
-        kbs.allow_write(Kind::Secret, &cli.kbs.write_secrets);
-        let d = data(&initdata_toml(ID, Some(owner), Some(&kbs)).unwrap());
-        assert_eq!(d[RESOURCES_KEY].as_str(), Some("secret/readonly"));
-        assert!(d.get(WRITE_RESOURCES_KEY).is_none());
-    }
-
-    #[test]
-    fn no_kbs_and_no_owner_names_only_the_machine_and_its_kata() {
+    fn the_init_data_names_the_machine_and_its_kata() {
         let d = data(&initdata_toml(ID, None, None).unwrap());
         assert_eq!(d.len(), 2);
         // The version must have MEASUREMENTs, or the KBS refuses every new machine.
@@ -420,22 +374,6 @@ mod tests {
             let err = parse_secret(bad).unwrap_err();
             assert!(err.contains("one * at the end"), "{bad}: {err}");
         }
-    }
-
-    #[tokio::test]
-    async fn no_kbs_skips_the_checks() {
-        use clap::Parser as _;
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            kbs: KbsArgs,
-        }
-        let cli = Cli::try_parse_from(["t", "--no-kbs"]).unwrap();
-        assert!(cli.kbs.resolve().await.unwrap().is_none());
-        // Without --no-kbs the checks run. A URL without TLS stops them before any request.
-        let cli = Cli::try_parse_from(["t", "--kbs-url", "http://kbs-a.ontriton.io"]).unwrap();
-        let err = cli.kbs.resolve().await.err().unwrap();
-        assert!(err.to_string().contains("https://"), "{err}");
     }
 
     #[tokio::test]
