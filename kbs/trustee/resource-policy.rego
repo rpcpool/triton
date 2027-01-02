@@ -1,7 +1,6 @@
-# The KBS resource policy: a guest reads `triton-op/<owner>/registry-auth` of the owner in its
-# init-data, reads each `<owner>/<type>/<tag>` listed in `triton.resources`, and requests a write
-# key for each secret listed in `triton.write-resources`.
-# It checks signed SNP claims and AS-checked init-data directly, never the EAR status.
+# The KBS resource policy: a guest reads the registry credential of its owner, each resource that its
+# init-data lists in `triton.resources`, and its own secrets. It checks signed SNP claims and
+# AS-checked init-data, never the EAR status. The KBS adds `data.approved` and `data.holder`.
 # triton-kbs-keyd appends `chips`, `min_tcb` and `measurements` from kbs/trustee and triton-attest.
 package policy
 
@@ -19,10 +18,6 @@ owner := cpu.ear_verifier_claims.init_data["triton.owner"]
 # `<type>/<tag>` names with a comma between them, and `secret/<prefix>*` for each secret with that
 # prefix. Without this string no name is listed.
 resources := cpu.ear_verifier_claims.init_data["triton.resources"]
-
-# `<type>/<tag>` names that the guest may write (`secret/<tag>` or `secret/<prefix>*`).
-# Without this string no write key is released.
-write_resources := cpu.ear_verifier_claims.init_data["triton.write-resources"]
 
 path := data["resource-path"]
 
@@ -78,11 +73,9 @@ owner_ok if {
 	regex.match(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, owner)
 }
 
-listed(type, tag) if listed_in(resources, type, tag)
-
-listed_in(list, type, tag) if {
-	is_string(list)
-	some entry in split(list, ",")
+listed(type, tag) if {
+	is_string(resources)
+	some entry in split(resources, ",")
 	covers(entry, concat("/", [type, tag]))
 }
 
@@ -116,11 +109,48 @@ path_ok if {
 	path[2] == "registry-auth"
 }
 
-# Release one short-lived write key for a listed writable secret through the guest's encrypted channel.
+init := cpu.ear_verifier_claims.init_data
+
+# HOST_DATA from the signed report: the SHA-256 of the init-data.
+host_data := cpu.ear_attester_claims.init_data if {
+	is_string(cpu.ear_attester_claims.init_data)
+	regex.match(`^[0-9a-f]{64}$`, cpu.ear_attester_claims.init_data)
+}
+
+# The space of the machine's own secrets. A first version names none, and its hash gives it.
+space := substring(host_data, 0, 48) if not "triton.space" in object.keys(init)
+
+space := init["triton.space"] if {
+	is_string(init["triton.space"])
+	regex.match(`^[0-9a-f]{48}$`, init["triton.space"])
+}
+
+# A protected secret or image key: the init-data lists it, and its key group approved the machine.
 path_ok if {
 	count(path) == 3
-	path[0] == "triton-guest"
-	path[1] == owner
+	path[0] == owner
+	regex.match(`^_(secret|image-key)\.[0-9a-f]{48}$`, path[1])
 	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
-	listed_in(write_resources, "secret", path[2])
+	listed(path[1], path[2])
+	data.approved == true
+}
+
+# The own secrets of the machine, while it holds their space.
+path_ok if {
+	count(path) == 3
+	path[0] == owner
+	path[1] == concat(".", ["_machine", space])
+	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[2])
+	data.holder == true
+}
+
+# A short-lived write key for one of them, through the guest's encrypted channel.
+path_ok if {
+	count(path) == 5
+	path[0] == "triton-guest"
+	path[1] == host_data
+	path[2] == space
+	path[3] == owner
+	regex.match(`^[a-z0-9][a-z0-9._-]{0,62}$`, path[4])
+	data.holder == true
 }

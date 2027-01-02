@@ -1,0 +1,579 @@
+kbs, key-value-storage: change or read a value under a condition
+
+Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b), after
+the patches before it in default.nix.
+
+The admin routes of a resource take `?record=<type>&current=<tag>`. The change
+happens only while the last tag of this type in the same repository is
+`current`, or while there is none when `current` is empty. Otherwise nothing
+changes, and the answer is 412. `LocalFs` checks the condition and does the
+change under one hold of its lock. Any other backend refuses a condition.
+
+Each change of `LocalFs` runs in its own task, which holds the lock to its end.
+A request that is cancelled leaves no write behind that runs after the lock is
+free. The plugin reads a `_machine.` resource with a condition alone.
+
+diff --git a/deps/key-value-storage/src/error.rs b/deps/key-value-storage/src/error.rs
+index 872208d..ed72ebe 100644
+--- a/deps/key-value-storage/src/error.rs
++++ b/deps/key-value-storage/src/error.rs
+@@ -39,6 +39,19 @@ pub enum KeyValueStorageError {
+     #[error("the store is unavailable: no write access")]
+     Unavailable,
+ 
++    /// Another record is the current one, and the call did nothing.
++    #[error("the condition of the call is false")]
++    ConditionFalse,
++
++    #[error("the change stopped: {source}")]
++    ChangeStopped {
++        #[source]
++        source: anyhow::Error,
++    },
++
++    #[error("this backend has no conditional access")]
++    ConditionUnsupported,
++
+     #[error("failed to initialize backend: {source}")]
+     InitializeBackendFailed {
+         #[source]
+diff --git a/deps/key-value-storage/src/lib.rs b/deps/key-value-storage/src/lib.rs
+index 1560bff..0de8c7f 100644
+--- a/deps/key-value-storage/src/lib.rs
++++ b/deps/key-value-storage/src/lib.rs
+@@ -78,6 +78,18 @@ pub trait KeyValueStorage: Send + Sync {
+     /// Return the deleted value if it exists.
+     async fn delete(&self, key: &str) -> Result<Option<Vec<u8>>>;
+ 
++    /// Do `access` only while `condition` is true, as one step: no change of
++    /// another call comes between the check and the access. With a false
++    /// condition it does nothing and fails with `ConditionFalse`.
++    async fn access_if(
++        &self,
++        _condition: &Condition,
++        _key: &str,
++        _access: Access<'_>,
++    ) -> Result<Option<Vec<u8>>> {
++        Err(KeyValueStorageError::ConditionUnsupported)
++    }
++
+     /// Whether the backend expires entries set with a TTL. Backends that
+     /// return `false` ignore `SetParameters::ttl`.
+     fn supports_ttl(&self) -> bool {
+@@ -85,6 +97,23 @@ pub trait KeyValueStorage: Send + Sync {
+     }
+ }
+ 
++/// The last key that starts with `prefix`, in byte order, is `prefix` and `current`. With an empty
++/// `current`, no key starts with `prefix`.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Condition {
++    pub prefix: String,
++    pub current: String,
++}
++
++/// What [`KeyValueStorage::access_if`] does with the key.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Access<'a> {
++    /// Set the value and replace an earlier one.
++    Set(&'a [u8]),
++    Get,
++    Delete,
++}
++
+ /// What the keys with one first segment use.
+ #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+ pub struct Usage {
+diff --git a/deps/key-value-storage/src/local_fs/mod.rs b/deps/key-value-storage/src/local_fs/mod.rs
+index 4565584..a119379 100644
+--- a/deps/key-value-storage/src/local_fs/mod.rs
++++ b/deps/key-value-storage/src/local_fs/mod.rs
+@@ -23,8 +23,8 @@ use tokio::{
+ use tracing::{debug, instrument};
+ 
+ use crate::{
+-    KeyValueStorage, KeyValueStorageError, Result, SetParameters, SetResult, Usage,
+-    expires_at_millis, is_valid_key, now_millis,
++    Access, Condition, KeyValueStorage, KeyValueStorageError, Result, SetParameters, SetResult,
++    Usage, expires_at_millis, is_valid_key, now_millis,
+ };
+ 
+ /// File holding each expiring key's Unix expiry time in milliseconds. `#` is
+@@ -40,9 +40,10 @@ const VALUE_TMP: &str = "#value.tmp";
+ /// Default directory path for the local file system.
+ const DEFAULT_DIR_PATH: &str = "/opt/confidential-containers/storage/local_fs";
+ 
++#[derive(Clone)]
+ pub struct LocalFs {
+     dir_path: PathBuf,
+-    lock: RwLock<i32>,
++    lock: Arc<RwLock<i32>>,
+     /// The one usage count holds it until its worker ends. No read or change takes it.
+     counting: Arc<Mutex<()>>,
+ }
+@@ -74,7 +75,7 @@ impl LocalFs {
+ 
+         Ok(Self {
+             dir_path,
+-            lock: RwLock::new(0),
++            lock: Arc::default(),
+             counting: Arc::default(),
+         })
+     }
+@@ -228,10 +229,15 @@ fn is_valid_file_key(key: &str) -> bool {
+ //
+ // Case 3 cannot happen today: only the KBS session map sets a TTL, it always
+ // sets one, and no other caller writes to its namespace.
+-#[async_trait]
+-impl KeyValueStorage for LocalFs {
++impl LocalFs {
++    /// The caller holds the write lock.
+     #[instrument(skip_all, name = "LocalFs::set", fields(key = key))]
+-    async fn set(&self, key: &str, value: &[u8], parameters: SetParameters) -> Result<SetResult> {
++    async fn set_locked(
++        &self,
++        key: &str,
++        value: &[u8],
++        parameters: SetParameters,
++    ) -> Result<SetResult> {
+         if !is_valid_file_key(key) {
+             return Err(KeyValueStorageError::SetKeyFailed {
+                 source: anyhow::anyhow!("invalid key"),
+@@ -243,7 +249,6 @@ impl KeyValueStorage for LocalFs {
+             key: key.to_string(),
+         };
+ 
+-        let _guard = self.lock.write().await;
+         let mut expiries = self.load_expiries().await.map_err(set_failed)?;
+         let now = now_millis();
+         let expired: Vec<String> = expiries
+@@ -285,12 +290,12 @@ impl KeyValueStorage for LocalFs {
+         Ok(SetResult::Inserted)
+     }
+ 
++    /// The caller holds the lock.
+     #[instrument(skip_all, name = "LocalFs::get", fields(key = key))]
+-    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
++    async fn get_locked(&self, key: &str) -> Result<Option<Vec<u8>>> {
+         if !is_valid_file_key(key) {
+             return Ok(None);
+         }
+-        let _guard = self.lock.read().await;
+         let file_path = self.file_path(key);
+ 
+         let expired =
+@@ -314,6 +319,94 @@ impl KeyValueStorage for LocalFs {
+         Ok(Some(file))
+     }
+ 
++    /// Fails unless `condition` is true. The caller holds the lock.
++    async fn check_locked(&self, condition: &Condition) -> Result<()> {
++        let failed = |e: std::io::Error| KeyValueStorageError::ListKeysFailed { source: e.into() };
++        let prefix = condition.prefix.replace('/', "\\x2F");
++        let mut files = tokio::fs::read_dir(&self.dir_path).await.map_err(failed)?;
++        let mut last = String::new();
++        while let Some(file) = files.next_entry().await.map_err(failed)? {
++            if let Some(rest) = file.file_name().to_string_lossy().strip_prefix(&prefix) {
++                last = last.max(rest.to_owned());
++            }
++        }
++        if last != condition.current {
++            return Err(KeyValueStorageError::ConditionFalse);
++        }
++        Ok(())
++    }
++
++    /// Runs `change` in its own task. The task holds the write lock to the end of the change, also
++    /// when the caller goes away, so no write of it runs after the lock is free.
++    async fn to_the_end<T: Send + 'static>(
++        &self,
++        change: impl Future<Output = Result<T>> + Send + 'static,
++    ) -> Result<T> {
++        let lock = self.lock.clone();
++        let task = tokio::spawn(async move {
++            let _guard = lock.write_owned().await;
++            change.await
++        });
++        task.await
++            .map_err(|e| KeyValueStorageError::ChangeStopped { source: e.into() })?
++    }
++}
++
++#[async_trait]
++impl KeyValueStorage for LocalFs {
++    async fn set(&self, key: &str, value: &[u8], parameters: SetParameters) -> Result<SetResult> {
++        let (fs, key, value) = (self.clone(), key.to_owned(), value.to_vec());
++        self.to_the_end(async move { fs.set_locked(&key, &value, parameters).await })
++            .await
++    }
++
++    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
++        let _guard = self.lock.read().await;
++        self.get_locked(key).await
++    }
++
++    async fn delete(&self, key: &str) -> Result<Option<Vec<u8>>> {
++        let (fs, key) = (self.clone(), key.to_owned());
++        self.to_the_end(async move { fs.delete_locked(&key).await })
++            .await
++    }
++
++    async fn access_if(
++        &self,
++        condition: &Condition,
++        key: &str,
++        access: Access<'_>,
++    ) -> Result<Option<Vec<u8>>> {
++        let (fs, condition, key) = (self.clone(), condition.clone(), key.to_owned());
++        match access {
++            Access::Get => {
++                let _guard = self.lock.read().await;
++                self.check_locked(&condition).await?;
++                self.get_locked(&key).await
++            }
++            Access::Set(value) => {
++                let value = value.to_vec();
++                let parameters = SetParameters {
++                    overwrite: true,
++                    ttl: None,
++                };
++                self.to_the_end(async move {
++                    fs.check_locked(&condition).await?;
++                    fs.set_locked(&key, &value, parameters).await?;
++                    Ok(None)
++                })
++                .await
++            }
++            Access::Delete => {
++                self.to_the_end(async move {
++                    fs.check_locked(&condition).await?;
++                    fs.delete_locked(&key).await
++                })
++                .await
++            }
++        }
++    }
++
+     async fn list(&self) -> Result<Vec<String>> {
+         let _guard = self.lock.read().await;
+ 
+@@ -371,8 +464,15 @@ impl KeyValueStorage for LocalFs {
+             .map_err(failed)
+     }
+ 
++    fn supports_ttl(&self) -> bool {
++        true
++    }
++}
++
++impl LocalFs {
++    /// The caller holds the write lock.
+     #[instrument(skip_all, name = "LocalFs::delete", fields(key = key))]
+-    async fn delete(&self, key: &str) -> Result<Option<Vec<u8>>> {
++    async fn delete_locked(&self, key: &str) -> Result<Option<Vec<u8>>> {
+         if !is_valid_file_key(key) {
+             return Ok(None);
+         }
+@@ -381,7 +481,6 @@ impl KeyValueStorage for LocalFs {
+             key: key.to_string(),
+         };
+ 
+-        let _guard = self.lock.write().await;
+         self.prove_write().await?;
+         let file_path = self.file_path(key);
+         let mut expiries = self.load_expiries().await.map_err(delete_failed)?;
+@@ -417,10 +516,6 @@ impl KeyValueStorage for LocalFs {
+         let live = expires_at.is_none_or(|at| at > now_millis());
+         Ok(live.then_some(file))
+     }
+-
+-    fn supports_ttl(&self) -> bool {
+-        true
+-    }
+ }
+ 
+ #[cfg(test)]
+@@ -727,6 +822,102 @@ mod tests {
+         assert_eq!(local_fs.get("key").await.unwrap(), Some(b"value".to_vec()));
+     }
+ 
++    fn holder(current: &str) -> Condition {
++        Condition {
++            prefix: "a/_holder.s/".into(),
++            current: current.into(),
++        }
++    }
++
++    #[tokio::test]
++    async fn test_local_fs_a_false_condition_does_nothing() {
++        let work_dir = tempfile::tempdir().unwrap();
++        let local_fs = new_local_fs(&work_dir);
++        let key = "a/_machine.s/x";
++        let put = async |condition: &str, key: &str, value: &[u8]| {
++            let condition = holder(condition);
++            local_fs
++                .access_if(&condition, key, Access::Set(value))
++                .await
++        };
++        let refused = async |condition: &str| {
++            let condition = holder(condition);
++            for access in [Access::Set(b"late"), Access::Get, Access::Delete] {
++                match local_fs.access_if(&condition, key, access).await {
++                    Err(KeyValueStorageError::ConditionFalse) => {}
++                    other => panic!("{access:?}: {other:?}"),
++                }
++            }
++        };
++        // Without a record, only the empty condition is true. A record of another space is none.
++        put("", "a/_holder.s2/00000009.x", b"1").await.unwrap();
++        put("", "b/_holder.s/00000009.x", b"1").await.unwrap();
++        put("", key, b"old").await.unwrap();
++        refused("00000001.new").await;
++        // The first record lands once, and then the last record counts.
++        put("", "a/_holder.s/00000001.new", b"1").await.unwrap();
++        refused("").await;
++        put("00000001.new", key, b"new").await.unwrap();
++        put("00000001.new", "a/_holder.s/00000002.old", b"1")
++            .await
++            .unwrap();
++        refused("").await;
++        refused("00000001.new").await;
++        let last = holder("00000002.old");
++        let read = local_fs.access_if(&last, key, Access::Get).await.unwrap();
++        assert_eq!(read, Some(b"new".to_vec()));
++        local_fs
++            .access_if(&last, key, Access::Delete)
++            .await
++            .unwrap();
++        assert_eq!(local_fs.get(key).await.unwrap(), None);
++    }
++
++    #[test]
++    fn test_local_fs_a_cancelled_change_keeps_the_lock_to_its_end() {
++        // One thread for file calls, so the test holds a change in the middle.
++        let runtime = tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .max_blocking_threads(1)
++            .build()
++            .unwrap();
++        runtime.block_on(async {
++            let work_dir = tempfile::tempdir().unwrap();
++            let local_fs = new_local_fs(&work_dir);
++            let (free, busy) = std::sync::mpsc::channel::<()>();
++            let other = tokio::task::spawn_blocking(move || busy.recv());
++            {
++                let none = holder("");
++                let change = local_fs.access_if(&none, "a/_machine.s/x", Access::Set(b"late"));
++                let mut change = std::pin::pin!(change);
++                while local_fs.lock.try_read().is_ok() {
++                    tokio::select! {
++                        biased;
++                        _ = &mut change => panic!("the change ended"),
++                        _ = tokio::task::yield_now() => {}
++                    }
++                }
++                // The caller goes away here.
++            }
++            for _ in 0..100 {
++                tokio::task::yield_now().await;
++                assert!(local_fs.lock.try_read().is_err(), "the lock is free");
++            }
++            drop(free);
++            let _ = other.await.unwrap();
++            // The next change waits for the whole earlier one.
++            let record = "a/_holder.s/00000001.new";
++            let none = holder("");
++            local_fs
++                .access_if(&none, record, Access::Set(b"1"))
++                .await
++                .unwrap();
++            let value = local_fs.get("a/_machine.s/x").await.unwrap();
++            assert_eq!(value, Some(b"late".to_vec()));
++            assert!(!local_fs.dir_path.join(VALUE_TMP).exists());
++        });
++    }
++
+     #[tokio::test]
+     async fn test_local_fs_usage_follows_each_change() {
+         let work_dir = tempfile::tempdir().unwrap();
+diff --git a/kbs/src/error.rs b/kbs/src/error.rs
+index b23bde3..240be20 100644
+--- a/kbs/src/error.rs
++++ b/kbs/src/error.rs
+@@ -124,6 +124,13 @@ fn store_unavailable(source: &anyhow::Error) -> bool {
+         .any(|cause| matches!(cause.downcast_ref(), Some(Unavailable)))
+ }
+ 
++fn condition_false(source: &anyhow::Error) -> bool {
++    use key_value_storage::KeyValueStorageError::ConditionFalse;
++    source
++        .chain()
++        .any(|cause| matches!(cause.downcast_ref(), Some(ConditionFalse)))
++}
++
+ impl ResponseError for Error {
+     fn error_response(&self) -> HttpResponse {
+         let mut detail = String::new();
+@@ -150,6 +157,10 @@ impl ResponseError for Error {
+             Error::PluginInternalError { source } if store_unavailable(source) => {
+                 HttpResponse::ServiceUnavailable()
+             }
++            // The store did nothing, and another record is the current one.
++            Error::PluginInternalError { source } if condition_false(source) => {
++                HttpResponse::PreconditionFailed()
++            }
+             _ => HttpResponse::Unauthorized(),
+         };
+ 
+diff --git a/kbs/src/plugins/implementations/resource/backend.rs b/kbs/src/plugins/implementations/resource/backend.rs
+index 7e687cf..7a8c617 100644
+--- a/kbs/src/plugins/implementations/resource/backend.rs
++++ b/kbs/src/plugins/implementations/resource/backend.rs
+@@ -45,6 +45,16 @@ pub trait StorageBackend: Send + Sync {
+         bail!("list_secret_resources is not supported for this backend")
+     }
+ 
++    /// Do `access` only while `condition` is true, as one step.
++    async fn access_if(
++        &self,
++        _condition: &key_value_storage::Condition,
++        _resource_desc: ResourceDesc,
++        _access: key_value_storage::Access<'_>,
++    ) -> PluginResult<Vec<u8>> {
++        Err(key_value_storage::KeyValueStorageError::ConditionUnsupported.into())
++    }
++
+     /// Count the resources and their bytes for each repository after `after`, `limit` at most.
+     async fn usage(&self, _after: &str, _limit: usize) -> Result<Vec<key_value_storage::Usage>> {
+         bail!("usage is not supported for this backend")
+@@ -204,6 +214,17 @@ impl ResourceStorage {
+         self.backend.list_secret_resources().await
+     }
+ 
++    pub(crate) async fn access_if(
++        &self,
++        condition: &key_value_storage::Condition,
++        resource_desc: ResourceDesc,
++        access: key_value_storage::Access<'_>,
++    ) -> PluginResult<Vec<u8>> {
++        self.backend
++            .access_if(condition, resource_desc, access)
++            .await
++    }
++
+     pub(crate) async fn usage(
+         &self,
+         after: &str,
+diff --git a/kbs/src/plugins/implementations/resource/kv_storage.rs b/kbs/src/plugins/implementations/resource/kv_storage.rs
+index c28e16b..1f92338 100644
+--- a/kbs/src/plugins/implementations/resource/kv_storage.rs
++++ b/kbs/src/plugins/implementations/resource/kv_storage.rs
+@@ -5,7 +5,9 @@
+ use super::{ResourceDesc, StorageBackend};
+ use crate::plugins::{PluginError, PluginResult};
+ use anyhow::{Context, Result};
+-use key_value_storage::{KeyValueStorage, KeyValueStorageInstance, SetParameters};
++use key_value_storage::{
++    Access, Condition, KeyValueStorage, KeyValueStorageInstance, SetParameters,
++};
+ use std::sync::Arc;
+ 
+ pub struct KvStorage {
+@@ -72,6 +74,21 @@ impl StorageBackend for KvStorage {
+     async fn list_secret_resources(&self) -> Result<Vec<String>> {
+         Ok(self.storage.list().await?)
+     }
++    async fn access_if(
++        &self,
++        condition: &Condition,
++        resource_desc: ResourceDesc,
++        access: Access<'_>,
++    ) -> PluginResult<Vec<u8>> {
++        let key = resource_desc.to_string();
++        let value = self.storage.access_if(condition, &key, access).await?;
++        match value {
++            None if access == Access::Get => {
++                Err(PluginError::NotFound(format!("resource not found: {key}")))
++            }
++            value => Ok(value.unwrap_or_default()),
++        }
++    }
+     async fn usage(&self, after: &str, limit: usize) -> Result<Vec<key_value_storage::Usage>> {
+         Ok(self.storage.usage(after, limit).await?)
+     }
+diff --git a/kbs/src/plugins/implementations/resource/mod.rs b/kbs/src/plugins/implementations/resource/mod.rs
+index c7951a4..2895341 100644
+--- a/kbs/src/plugins/implementations/resource/mod.rs
++++ b/kbs/src/plugins/implementations/resource/mod.rs
+@@ -25,6 +25,22 @@ pub mod backend;
+ pub use backend::*;
+ 
+ use super::super::plugin_manager::{ClientPlugin, PluginResult};
++use key_value_storage::{Access, Condition};
++
++/// The condition in the query `record=<type>&current=<tag>`: the last record of this type in the
++/// repository of the request is `current`, or there is none when `current` is empty.
++fn condition(query: &HashMap<String, String>, path: &[&str]) -> anyhow::Result<Option<Condition>> {
++    let (record, current) = match (query.get("record"), query.get("current")) {
++        (None, None) => return Ok(None),
++        (Some(record), Some(current)) => (record, current.clone()),
++        _ => return Err(anyhow!("half of a condition")),
++    };
++    // The form of a stored name, so the prefix is one type of one repository.
++    let repository = path.first().copied().unwrap_or_default();
++    let desc = ResourceDesc::try_from(&format!("{repository}/{record}/0")[..])?;
++    let prefix = format!("{}/{}/", desc.repository_name, desc.resource_type);
++    Ok(Some(Condition { prefix, current }))
++}
+ 
+ #[async_trait::async_trait]
+ impl ClientPlugin for ResourceStorage {
+@@ -38,6 +54,20 @@ impl ClientPlugin for ResourceStorage {
+         _trustee_extensions: &HashMap<String, serde_json::Value>,
+     ) -> PluginResult<Vec<u8>> {
+         let resource_desc = path.join("/");
++        if let Some(condition) = condition(query, path)? {
++            let access = match method.as_str() {
++                "POST" => Access::Set(body),
++                "GET" => Access::Get,
++                "DELETE" => Access::Delete,
++                _ => return Err(anyhow!("no condition for this method").into()),
++            };
++            let resource_description = ResourceDesc::try_from(&resource_desc[..])?;
++            let value = self
++                .access_if(&condition, resource_description, access)
++                .await?;
++            // A change answers nothing, as it does without a condition.
++            return Ok(if access == Access::Get { value } else { vec![] });
++        }
+         match method.as_str() {
+             "POST" => {
+                 let resource_description = ResourceDesc::try_from(&resource_desc[..])?;
+@@ -80,6 +110,10 @@ impl ClientPlugin for ResourceStorage {
+                 }
+                 Ok(key.to_vec())
+             }
++            // A handover can come between the policy and the read, so the store checks the holder.
++            "GET" if path.get(1).is_some_and(|t| t.starts_with("_machine.")) => {
++                Err(anyhow!("a secret of a machine is read with a condition alone").into())
++            }
+             "GET" => {
+                 let resource_description = ResourceDesc::try_from(&resource_desc[..])?;
+                 let resource = self.get_secret_resource(resource_description).await?;
+diff --git a/kbs/src/plugins/plugin_manager.rs b/kbs/src/plugins/plugin_manager.rs
+index a1e319f..c50be11 100644
+--- a/kbs/src/plugins/plugin_manager.rs
++++ b/kbs/src/plugins/plugin_manager.rs
+@@ -39,6 +39,12 @@ pub enum PluginError {
+     Internal(#[from] anyhow::Error),
+ }
+ 
++impl From<key_value_storage::KeyValueStorageError> for PluginError {
++    fn from(e: key_value_storage::KeyValueStorageError) -> Self {
++        Self::Internal(e.into())
++    }
++}
++
+ pub type PluginResult<T> = std::result::Result<T, PluginError>;
+ 
+ #[async_trait::async_trait]

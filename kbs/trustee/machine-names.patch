@@ -1,0 +1,226 @@
+kbs: name a machine's own secrets and look up its approvals
+
+Applies to Trustee v0.23.0 (564a3ba51eaedd4734e88e1883a905dd780ee45b), after
+store-condition.patch.
+
+For a request with an attestation token, the KBS replaces `_machine.self` by
+the space of the machine and adds the HOST_DATA and the space to a request for
+a write key. Both come from the verified token. The policy data gets `holder`
+or `approved` from the names in the store. A read of an own secret carries the
+record that made the machine its holder as its condition. A read of a protected
+secret checks the approval again after it has the value. Nothing in the query of
+a guest reaches the policy or the plugin.
+
+diff --git a/kbs/src/api_server.rs b/kbs/src/api_server.rs
+index 4fe64b6..ef1da86 100644
+--- a/kbs/src/api_server.rs
++++ b/kbs/src/api_server.rs
+@@ -22,8 +22,9 @@ use crate::{
+     Error, Result,
+     admin::Admin,
+     config::KbsConfig,
++    error::condition_false,
+     jwe::jwe,
+-    plugins::PluginManager,
++    plugins::{PluginError, PluginManager},
+     prometheus::{
+         ACTIVE_CONNECTIONS, BUILD_INFO, KBS_POLICY_APPROVALS, KBS_POLICY_ERRORS, KBS_POLICY_EVALS,
+         KBS_POLICY_VIOLATIONS, REQUEST_DURATION, REQUEST_SIZES, REQUEST_TOTAL,
+@@ -415,6 +416,24 @@ pub(crate) async fn api(
+ 
+                 let claims = core.token_verifier.verify(token)?;
+ 
++                // From here on, the policy and the plugin see the request that the KBS made of it.
++                let machine;
++                let parts: Vec<&str>;
++                let mut approval = None;
++                let (mut policy_data_str, mut query, mut resource_path) =
++                    (policy_data_str, query, resource_path);
++                if plugin_name == "resource" {
++                    machine = crate::machine::resolve(&*plugin, &claims, resource_path).await;
++                    parts = machine.path.iter().map(String::as_str).collect();
++                    resource_path = &parts;
++                    query = machine.query;
++                    approval = machine.approval;
++                    let mut policy_data = machine.facts;
++                    policy_data.insert("plugin".into(), json!(plugin_name));
++                    policy_data.insert("resource-path".into(), json!(resource_path));
++                    policy_data_str = serde_json::Value::from(policy_data).to_string();
++                }
++
+                 let claim_str = serde_json::to_string(&claims)?;
+ 
+                 KBS_POLICY_EVALS.inc();
+@@ -475,7 +494,19 @@ pub(crate) async fn api(
+                         init_data,
+                         &trustee_extensions,
+                     )
+-                    .await?;
++                    .await
++                    .map_err(|e| match e {
++                        // Another machine took the space after the policy saw this one as its holder.
++                        PluginError::Internal(e) if condition_false(&e) => Error::PolicyDeny,
++                        e => e.into(),
++                    })?;
++
++                // A value that was stored after a withdrawal of the approval stays in the KBS.
++                if let Some(approval) = &approval
++                    && !crate::machine::approved(&*plugin, approval).await
++                {
++                    return Err(Error::PolicyDeny);
++                }
+ 
+                 if plugin
+                     .encrypted(&body, &query, resource_path, request.method())
+diff --git a/kbs/src/error.rs b/kbs/src/error.rs
+index 240be20..3ba5470 100644
+--- a/kbs/src/error.rs
++++ b/kbs/src/error.rs
+@@ -124,7 +124,7 @@ fn store_unavailable(source: &anyhow::Error) -> bool {
+         .any(|cause| matches!(cause.downcast_ref(), Some(Unavailable)))
+ }
+ 
+-fn condition_false(source: &anyhow::Error) -> bool {
++pub(crate) fn condition_false(source: &anyhow::Error) -> bool {
+     use key_value_storage::KeyValueStorageError::ConditionFalse;
+     source
+         .chain()
+diff --git a/kbs/src/lib.rs b/kbs/src/lib.rs
+index e76813a..b4ba639 100644
+--- a/kbs/src/lib.rs
++++ b/kbs/src/lib.rs
+@@ -24,5 +24,6 @@ pub use error::*;
+ pub mod admin;
+ pub mod http;
+ pub mod jwe;
++pub mod machine;
+ 
+ pub mod prometheus;
+diff --git a/kbs/src/machine.rs b/kbs/src/machine.rs
+new file mode 100644
+index 0000000..8e03057
+--- /dev/null
++++ b/kbs/src/machine.rs
+@@ -0,0 +1,122 @@
++//! What the KBS adds to the resource request of an attested machine: the names of the machine's
++//! own secrets, and if the store holds an approval of the machine or a record of its space.
++
++use std::collections::HashMap;
++
++use actix_web::http::Method;
++use serde_json::{Map, Value, json};
++
++use crate::plugins::{PluginResult, plugin_manager::ClientPlugin};
++
++const HOST_DATA_LEN: usize = 64;
++const SPACE_LEN: usize = 48;
++
++/// The request that the policy and the plugin see in place of the one of the guest.
++#[derive(Debug, PartialEq)]
++pub struct Request {
++    pub path: Vec<String>,
++    /// The condition of a read of an own secret. Nothing in it comes from the guest.
++    pub query: HashMap<String, String>,
++    /// `approved` or `holder`, for the policy data.
++    pub facts: Map<String, Value>,
++    /// The approval that a read of a protected secret needs.
++    pub approval: Option<[String; 3]>,
++}
++
++fn lower_hex(text: &str, len: usize) -> bool {
++    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
++}
++
++/// The HOST_DATA of the verified report, and the secret space that the init-data names. A first
++/// version names none, and its HOST_DATA gives the space.
++fn identity(claims: &Value) -> Option<(&str, &str)> {
++    let host_data = claims
++        .pointer("/submods/cpu0/ear_attester_claims/init_data")?
++        .as_str()
++        .filter(|h| lower_hex(h, HOST_DATA_LEN))?;
++    let init_data = claims.pointer("/submods/cpu0/ear_verifier_claims/init_data")?;
++    let space = match init_data.as_object()?.get("triton.space") {
++        None => &host_data[..SPACE_LEN],
++        Some(space) => space.as_str().filter(|s| lower_hex(s, SPACE_LEN))?,
++    };
++    Some((host_data, space))
++}
++
++async fn get(plugin: &dyn ClientPlugin, path: &[&str]) -> PluginResult<Vec<u8>> {
++    let (query, extensions) = (HashMap::new(), HashMap::new());
++    plugin
++        .handle(&[], &query, path, &Method::GET, None, &extensions)
++        .await
++}
++
++/// If the store holds the approval. Any error counts as no.
++pub async fn approved(plugin: &dyn ClientPlugin, [account, kind, tag]: &[String; 3]) -> bool {
++    get(plugin, &[account, kind, tag]).await.is_ok()
++}
++
++/// The tag of the current record of the space when it names `host_data`. Without a record, the
++/// first version holds the space and the tag is empty. `None` when another machine holds it.
++async fn held(
++    plugin: &dyn ClientPlugin,
++    account: &str,
++    space: &str,
++    host_data: &str,
++) -> Option<String> {
++    let names: Vec<String> = serde_json::from_slice(&get(plugin, &[]).await.ok()?).ok()?;
++    let prefix = format!("{account}/_holder.{space}/");
++    let record = names.iter().filter_map(|n| n.strip_prefix(&prefix)).max();
++    match record {
++        None => host_data.starts_with(space).then(String::new),
++        Some(tag) => {
++            let (_, holder) = tag.split_once('.')?;
++            (holder == host_data).then(|| tag.to_owned())
++        }
++    }
++}
++
++/// Fills in the names and the facts for one request. Any error leaves a fact false.
++pub async fn resolve(plugin: &dyn ClientPlugin, claims: &Value, path: &[&str]) -> Request {
++    let mut request = Request {
++        path: path.iter().map(|p| p.to_string()).collect(),
++        query: HashMap::new(),
++        facts: Map::new(),
++        approval: None,
++    };
++    let Some((host_data, space)) = identity(claims) else {
++        return request;
++    };
++    match *path {
++        ["triton-guest", account, name] => {
++            let held = held(plugin, account, space, host_data).await;
++            request.path = ["triton-guest", host_data, space, account, name]
++                .map(String::from)
++                .into();
++            request.facts.insert("holder".into(), json!(held.is_some()));
++        }
++        [account, "_machine.self", name] => {
++            let held = held(plugin, account, space, host_data).await;
++            request.path = vec![account.into(), format!("_machine.{space}"), name.into()];
++            request.facts.insert("holder".into(), json!(held.is_some()));
++            if let Some(current) = held {
++                let record = format!("_holder.{space}");
++                request.query = [("record", record), ("current", current)]
++                    .map(|(k, v)| (k.to_owned(), v))
++                    .into();
++            }
++        }
++        [account, kind, _] => {
++            let group = kind
++                .strip_prefix("_secret.")
++                .or_else(|| kind.strip_prefix("_image-key."));
++            if let Some(group) = group {
++                let kind = format!("_approval.{group}");
++                let approval = [account.to_owned(), kind, host_data.to_owned()];
++                let approved = approved(plugin, &approval).await;
++                request.facts.insert("approved".into(), json!(approved));
++                request.approval = Some(approval);
++            }
++        }
++        _ => {}
++    }
++    request
++}

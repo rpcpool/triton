@@ -149,7 +149,7 @@ pub fn serve_and_probe(
     // As in the release boot, the genesis doc names the series of the leaf and of the tickets.
     let names = config::server_names(&doc.series)?;
     let audience = names.audience()?.to_owned();
-    let services = supervise::name_audience(services, &audience);
+    let services = supervise::name_series(services, &audience, &doc.hash()?);
     let live = Issuer::new(&keys, &super::build().release, &names)?;
     let ca = live.ca_der().to_vec();
     // The boot test runner fetches through the forwarded port, then asks for this nonce.
@@ -359,7 +359,7 @@ async fn outbound() -> Result<()> {
     }
 }
 
-fn failed(what: &str, response: &Response) -> Error {
+pub(super) fn failed(what: &str, response: &Response) -> Error {
     Error::Supervise(format!("test probe {what}: status {}", response.status))
 }
 
@@ -482,6 +482,7 @@ async fn probe(
     writer(&client, state_dir).await?;
     writer_restart(&client).await?;
     released(&client, keys).await?;
+    super::customer::probe(&client, keys, doc.hash()?).await?;
     super::confined::probe(probe_link).await?;
     restart(&client).await?;
     super::handoff::probe(&client, &internal, keys).await?;
@@ -606,7 +607,7 @@ async fn tokens(client: &Client, keys: &DerivedKeys) -> Result<()> {
 }
 
 /// The P-521 key that a guest attests, as its `aa.toml` selects. Trustee encrypts each value to it.
-struct Guest(p521::SecretKey);
+pub(super) struct Guest(p521::SecretKey);
 
 /// A released value: a JWE in the flattened JSON form of RFC 7516, with fields in base64url.
 #[derive(serde::Deserialize)]
@@ -626,12 +627,12 @@ struct JweHeader {
 }
 
 impl Guest {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(p521::SecretKey::random(&mut rand_core::OsRng))
     }
 
     /// The EAR claim that names the key.
-    fn runtime_data(&self) -> Result<serde_json::Value> {
+    pub(super) fn runtime_data(&self) -> Result<serde_json::Value> {
         let mut key = serde_json::to_value(self.0.public_key().to_jwk())
             .map_err(|e| Error::Supervise(format!("test probe: the guest key: {e}")))?;
         key["alg"] = "ECDH-ES+A256KW".into();
@@ -639,7 +640,7 @@ impl Guest {
     }
 
     /// Decrypts a released value as the guest does.
-    fn open(&self, body: &str) -> Result<Vec<u8>> {
+    pub(super) fn open(&self, body: &str) -> Result<Vec<u8>> {
         self.decrypt(body)
             .map_err(|e| Error::Supervise(format!("test probe: released value: {e:#}")))
     }
@@ -756,8 +757,7 @@ async fn released(client: &Client, keys: &DerivedKeys) -> Result<()> {
         return Err(failed("max-size secret", &answer));
     }
     console!("triton-kbs-keyd: test: a stored secret of {cap} bytes reached its owner whole");
-    clock().await?;
-    guest_write(client, owner, &guest, &bearer).await
+    clock().await
 }
 
 /// The clock follows a reference 5 ms ahead and refuses one an hour ahead. The test VM has no KVM
@@ -786,56 +786,22 @@ async fn clock() -> Result<()> {
     Ok(())
 }
 
-/// An attested guest stores a secret as `triton secret put --attested` does, and reads it back.
-/// Trustee asks the writer for the key, in an image without system CA certificates.
-async fn guest_write(client: &Client, owner: &str, guest: &Guest, bearer: &str) -> Result<()> {
-    let grant = format!("/kbs/v0/resource/triton-guest/{owner}/from-guest");
-    let granted = client
-        .tls("GET", &grant, &[("authorization", bearer)], "")
-        .await?;
-    if granted.status != 200 {
-        return Err(failed("guest write key", &granted));
-    }
-    let key = String::from_utf8(guest.open(&granted.body)?)
-        .map_err(|_| Error::Supervise("test probe: the guest write key is not text".into()))?;
-    let proof = writer_testing::guest_proof(&key, PROBE_VALUE.as_bytes());
-    let path = format!("/triton/v1/resource/{owner}/secret/from-guest");
-    let put = client
-        .tls("PUT", &path, &[("authorization", &proof)], PROBE_VALUE)
-        .await?;
-    if put.status != 204 {
-        return Err(failed("guest write", &put));
-    }
-    let stored = format!("/kbs/v0/resource/{owner}/secret/from-guest");
-    let read = client
-        .tls("GET", &stored, &[("authorization", bearer)], "")
-        .await?;
-    if read.status != 200 || guest.open(&read.body)? != PROBE_VALUE.as_bytes() {
-        return Err(failed("the secret that the guest wrote", &read));
-    }
-    console!("triton-kbs-keyd: test: an attested guest stored a secret and read it back");
-    Ok(())
-}
-
 /// About the largest token that Trustee's HTTP server takes. Its limit is 128 KiB for the head.
 const MAX_TOKEN: usize = 130_000;
 
 /// EAR claims as Trustee v0.23.0's AS issues them, for a listed chip at its floor.
-fn ear(owner: &str) -> Result<serde_json::Value> {
+pub(super) fn ear(owner: &str) -> Result<serde_json::Value> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let mut claims = crate::doubles::ear_claims(
+    crate::doubles::ear_claims(
         "genoa",
         triton_attest::Product::Genoa,
         owner,
-        "secret/probe,secret/absent,secret/full,secret/from-*",
+        "secret/probe,secret/absent,secret/full",
         now,
-    )?;
-    claims["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.write-resources"] =
-        serde_json::json!("secret/from-*");
-    Ok(claims)
+    )
 }
 
 /// The JWS algorithm of a P-256 key, used to verify the P-256 fixture.
@@ -844,7 +810,7 @@ const OTHER_ALG: &str = "ES256";
 
 /// A JWT with the AS's header: the public key as `jwk` with the certificate as `x5c`. The AS
 /// names `ES384`. The signature is always ECDSA P-384 with SHA-384.
-fn mint(
+pub(super) fn mint(
     key: &p384::SecretKey,
     cert: &[u8],
     claims: &serde_json::Value,
@@ -882,16 +848,16 @@ fn mint(
     ))
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     triton_kbs_writer::api::system_clock()
 }
 
-fn bearer(claims: &Claims) -> String {
+pub(super) fn bearer(claims: &Claims) -> String {
     format!("Bearer {}", writer_testing::ticket(claims))
 }
 
 /// The claims of a test ticket for the series that `client` reaches.
-fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
+pub(super) fn claims(client: &Client, owner: &str, iat: i64) -> Claims {
     Claims {
         aud: client.host.clone(),
         ..Claims::new(owner, iat)
@@ -987,7 +953,7 @@ async fn writer(client: &Client, state_dir: &Path) -> Result<()> {
     // A put replaces the value of a name from an earlier boot, and a delete removes the name.
     let a = auth();
     let h = [("authorization", a.as_str())];
-    for tag in ["probe", "full", "from-guest"] {
+    for tag in ["probe", "full"] {
         if listed
             .body
             .contains(&format!(r#"{{"type":"secret","tag":"{tag}"}}"#))
@@ -1348,7 +1314,7 @@ impl Client {
     }
 
     /// One plain HTTP request to Trustee on loopback with an `Authorization` header.
-    async fn trustee_with(
+    pub(super) async fn trustee_with(
         &self,
         method: &str,
         path: &str,

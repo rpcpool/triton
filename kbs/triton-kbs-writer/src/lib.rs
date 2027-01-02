@@ -1,12 +1,15 @@
 //! `triton-kbs-writer`: stores customer resources in Trustee through its loopback admin API.
-//! An attested grant or scheduler ticket authorises each write. The writer never holds TMK and has
-//! no call that reads a resource value. Trustee holds all stored values.
+//! An attested grant or scheduler ticket authorises each write. A protected secret, an approval
+//! and a record also need a signature of the customer. The writer never holds TMK and has no call
+//! that reads a resource value. Trustee holds all stored values.
 
 pub mod admin;
 pub mod api;
 mod guest;
+mod records;
 #[cfg(target_os = "linux")]
 pub mod sandbox;
+mod signed;
 #[cfg(any(test, feature = "insecure-test-keys"))]
 pub mod testing;
 pub mod ticket;

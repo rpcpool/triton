@@ -22,6 +22,7 @@ use crate::testing::{self, Claims, OTHER_OWNER, TEST_OWNER};
 use crate::ticket::Keys;
 use crate::trustee::Trustee;
 
+const GENESIS: [u8; 64] = [0x44; 64];
 const NOW: i64 = 1_765_280_100;
 
 thread_local! {
@@ -44,6 +45,8 @@ struct Fake {
     writes_fail: bool,
     /// Answers every write and delete with this status and changes nothing.
     answers: Option<StatusCode>,
+    /// Answers every write to a holder record with this status and changes nothing.
+    holder_answers: Option<StatusCode>,
     /// Stores the value of a write and then answers 500.
     writes_land_and_fail: bool,
     /// Removes the value at a delete and then answers 500.
@@ -87,6 +90,18 @@ fn count(store: &BTreeMap<String, Vec<u8>>, query: &str) -> Bytes {
 }
 
 type Shared = Arc<(Mutex<Fake>, VerifyingKey)>;
+
+/// The condition of a change as the patched Trustee checks it.
+fn condition_ok(store: &BTreeMap<String, Vec<u8>>, name: &str, query: Option<&str>) -> bool {
+    let Some(query) = query else { return true };
+    let (record, current) = query
+        .strip_prefix("record=")
+        .and_then(|q| q.split_once("&current="))
+        .unwrap();
+    let prefix = format!("{}/{record}/", name.split('/').next().unwrap());
+    let last = store.keys().filter_map(|n| n.strip_prefix(&prefix)).max();
+    last.unwrap_or_default() == current
+}
 
 /// Trustee's admin check: an ES384 JWT from the admin key, the issuer, audience and role from
 /// `kbs.toml`, an unexpired `exp`, and the ACL path regex.
@@ -192,6 +207,16 @@ async fn fake_answer(shared: Shared, request: Request) -> (StatusCode, Bytes) {
         (Method::POST | Method::DELETE, Some(_)) if fake.answers.is_some() => {
             (fake.answers.unwrap_or_default(), Bytes::new())
         }
+        (Method::POST, Some(name))
+            if name.contains("/_holder.") && fake.holder_answers.is_some() =>
+        {
+            (fake.holder_answers.unwrap_or_default(), Bytes::new())
+        }
+        (Method::POST | Method::DELETE, Some(name))
+            if !condition_ok(&fake.store, &name, query.as_deref()) =>
+        {
+            (StatusCode::PRECONDITION_FAILED, Bytes::new())
+        }
         (Method::POST, Some(name)) => {
             fake.store.insert(name, body.to_vec());
             match fake.writes_land_and_fail {
@@ -254,6 +279,7 @@ async fn harness_with_changes(
             .unwrap(),
         Trustee::new(trustee_addr, AdminKey::from_signing_key(admin)).with_timeout(limit),
         clock,
+        GENESIS,
     )
     .with_max_changes(max_changes);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -466,7 +492,7 @@ async fn parallel_puts_of_one_name_all_store_and_one_value_stays() {
 #[tokio::test]
 async fn any_other_answer_of_trustee_is_502() {
     let h = harness().await;
-    for status in [401u16, 403, 404, 409, 412, 500, 204] {
+    for status in [401u16, 403, 404, 409, 500, 204] {
         h.fake().answers = Some(StatusCode::from_u16(status).unwrap());
         assert_eq!(h.put("x", b"v").await, 502, "{status}");
         assert_eq!(h.delete("x").await, 502, "{status}");
@@ -966,6 +992,7 @@ async fn trustee_down_is_an_error() {
             .unwrap(),
         Trustee::new(addr, AdminKey::from_signing_key(admin)),
         clock,
+        GENESIS,
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let writer = listener.local_addr().unwrap();
@@ -1032,21 +1059,6 @@ async fn an_account_stores_a_bounded_number_of_names() {
         let text = "the account has 1000 names, which is the limit\n";
         assert_eq!((a.status, a.body.as_str()), (409, text), "{kind}");
     }
-    // A write from a guest has the same limit.
-    let guest_put = async |tag: &str| {
-        let body = serde_json::to_vec(&(TEST_OWNER, tag)).unwrap();
-        let key = call(h.internal, "POST", "/internal/guest", None, &body).await;
-        let proof = testing::guest_proof(&key.body, b"guest");
-        let p = path(TEST_OWNER, "secret", tag);
-        call(h.writer, "PUT", &p, Some(&proof), b"guest")
-            .await
-            .status
-    };
-    assert_eq!(guest_put("over").await, 409);
-    assert_eq!(guest_put("last").await, 204);
-    assert_eq!(h.stored()[&name("last")], b"guest");
-    assert_eq!(h.stored().len(), MAX_NAMES);
-
     let credential = operator_path(TEST_OWNER, "registry-auth");
     let ticket = operator(TEST_OWNER, &[]);
     let a = call(h.writer, "PUT", &credential, Some(&ticket), b"v").await;
@@ -1142,67 +1154,71 @@ fn audit_line_is_one_line_with_the_error_as_reason() {
     assert!(!line.contains('\n') && line.len() < 256);
 }
 
-#[test]
-fn stored_names_parse_only_as_writer_resources() {
-    for (kind, tag) in [
-        ("registry", "auth"),
-        ("image-key", "k.aaaaaaaaaaaaaaaa"),
-        ("x", "0"),
-    ] {
-        let ok = Resource::from_stored(&format!("{TEST_OWNER}/{kind}/{tag}")).unwrap();
-        assert_eq!((ok.kind.as_str(), ok.tag.as_str()), (kind, tag));
+/// The HOST_DATA of a first version, and its space.
+fn machine(n: u8) -> (String, String) {
+    let host_data = hex::encode([n; 32]);
+    let space = host_data[..48].to_owned();
+    (host_data, space)
+}
+
+impl Harness {
+    /// A write key as Trustee asks it for the Machine `host_data`, and the status of the answer.
+    async fn grant(&self, host_data: &str, space: &str, tag: &str) -> Answer {
+        let body = serde_json::to_vec(&[host_data, space, TEST_OWNER, tag]).unwrap();
+        call(self.internal, "POST", "/internal/guest", None, &body).await
     }
-    for bad in [
-        format!("{TEST_OWNER}/Secret/k"),
-        format!("{TEST_OWNER}/secret"),
-        format!("{TEST_OWNER}/secret/a/b"),
-        format!("{TEST_OWNER}/secret/../x"),
-        format!("{TEST_OWNER}/secret/#value.tmp"),
-        "default/secret/a".to_string(),
-        String::new(),
-    ] {
-        assert!(Resource::from_stored(&bad).is_none(), "{bad}");
+
+    /// Stores an own secret as `triton secret put --attested` does.
+    async fn put_own(&self, host_data: &str, space: &str, tag: &str, value: &[u8]) -> u16 {
+        let key = self.grant(host_data, space, tag).await;
+        let proof = testing::guest_proof(&key.body, value);
+        let p = path(TEST_OWNER, OWN, tag);
+        call(self.writer, "PUT", &p, Some(&proof), value)
+            .await
+            .status
     }
 }
 
 #[tokio::test]
 async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
     let h = harness().await;
-    let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
+    let (host_data, space) = machine(0x11);
+    let body = serde_json::to_vec(&[&host_data, &space, TEST_OWNER, "db"]).unwrap();
     assert_eq!(
         call(h.writer, "POST", "/internal/guest", None, &body)
             .await
             .status,
         404
     );
-    let issued = call(h.internal, "POST", "/internal/guest", None, &body).await;
-    assert_eq!(issued.status, 200);
-    let key = issued.body;
-    assert_eq!(key.len(), 64);
+    let issued = h.grant(&host_data, &space, "db").await;
+    assert_eq!((issued.status, issued.body.len()), (200, 64));
     let value = b"\0\xff\n";
-    let auth = testing::guest_proof(&key, value);
-    let p = path(TEST_OWNER, "secret", "db");
-    for target in [
-        path(OTHER_OWNER, "secret", "db"),
-        path(TEST_OWNER, "secret", "other"),
-        path(TEST_OWNER, "image-key", "db"),
-        operator_path(TEST_OWNER, "registry-auth"),
+    let auth = testing::guest_proof(&issued.body, value);
+    let p = path(TEST_OWNER, OWN, "db");
+    let own = format!("_machine.{space}");
+    for (target, want) in [
+        (path(OTHER_OWNER, OWN, "db"), 401),
+        (path(TEST_OWNER, OWN, "other"), 401),
+        // A Machine writes its own secrets and no shared name.
+        (path(TEST_OWNER, "secret", "db"), 401),
+        (path(TEST_OWNER, "image-key", "db"), 401),
+        (path(TEST_OWNER, &own, "db"), 404),
+        (operator_path(TEST_OWNER, "registry-auth"), 401),
     ] {
-        assert_eq!(
-            call(h.writer, "PUT", &target, Some(&auth), value)
-                .await
-                .status,
-            401
-        );
+        let a = call(h.writer, "PUT", &target, Some(&auth), value).await;
+        assert_eq!(a.status, want, "{target}");
     }
-    assert_eq!(
-        call(h.writer, "DELETE", &p, Some(&auth), b"").await.status,
-        401
-    );
-    assert_eq!(
-        call(h.writer, "PUT", &p, Some(&auth), b"bad").await.status,
-        401
-    );
+    for (method, body) in [("DELETE", &b""[..]), ("PUT", b"bad")] {
+        let a = call(h.writer, method, &p, Some(&auth), body).await;
+        assert!(matches!(a.status, 401 | 404), "{method}");
+    }
+    // A ticket never stores an own secret.
+    let ticket = bearer(TEST_OWNER);
+    for (kind, want) in [(OWN, 403), (own.as_str(), 404)] {
+        let p = path(TEST_OWNER, kind, "db");
+        let a = call(h.writer, "PUT", &p, Some(&ticket), value).await;
+        assert_eq!(a.status, want, "{kind}");
+    }
     assert!(h.stored().is_empty());
     for status in [204, 401] {
         assert_eq!(
@@ -1210,29 +1226,37 @@ async fn guest_key_binds_one_put_to_an_owner_name_and_body() {
             status
         );
     }
-    assert_eq!(h.stored()[&format!("{TEST_OWNER}/secret/db")], value);
+    assert_eq!(h.stored()[&format!("{TEST_OWNER}/{own}/db")], value);
+    // The list shows the real space, and a ticket deletes the name.
+    let list = h.list(TEST_OWNER).await.body;
+    assert_eq!(list, listed(&[(&own, "db")]));
+    let p = path(TEST_OWNER, &own, "db");
+    let a = call(h.writer, "DELETE", &p, Some(&ticket), b"").await;
+    assert_eq!((a.status, h.stored().len()), (204, 0));
 }
 
 #[tokio::test]
 async fn invalid_guest_proofs_are_rejected_before_slot_and_body_admission() {
     // Zero change slots: any request that reaches admit() gets 503.
     let h = harness_with_changes(BTreeMap::new(), std::time::Duration::from_secs(10), 0).await;
-    let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
-    let issued = call(h.internal, "POST", "/internal/guest", None, &body).await;
+    let (host_data, space) = machine(0x11);
+    let issued = h.grant(&host_data, &space, "db").await;
     assert_eq!(issued.status, 200);
     let active_proof = testing::guest_proof(&issued.body, b"v");
     let fake_proof = format!("Triton-Guest {}.{}", "0".repeat(16), "a".repeat(64));
 
-    // Malformed proof, uppercase hex, unknown grant id, wrong kind, and operator namespace
+    // Malformed proof, uppercase hex, unknown grant id, another name or kind, and operator namespace
     // all fail with 401 before admit() (so never 503) and before body checks (so never 413).
     for (route, auth) in [
-        (path(TEST_OWNER, "secret", "db"), "Triton-Guest bad"),
+        (path(TEST_OWNER, OWN, "db"), "Triton-Guest bad"),
         (
-            path(TEST_OWNER, "secret", "db"),
+            path(TEST_OWNER, OWN, "db"),
             &format!("Triton-Guest {}.{}", "A".repeat(16), "b".repeat(64)),
         ),
-        (path(TEST_OWNER, "secret", "db"), &fake_proof),
-        (path(TEST_OWNER, "secret", "other"), &active_proof),
+        (path(TEST_OWNER, OWN, "db"), &fake_proof),
+        (path(TEST_OWNER, OWN, "other"), &active_proof),
+        (path(OTHER_OWNER, OWN, "db"), &active_proof),
+        (path(TEST_OWNER, "secret", "db"), &active_proof),
         (path(TEST_OWNER, "image-key", "db"), &active_proof),
         (operator_path(TEST_OWNER, "registry-auth"), &active_proof),
     ] {
@@ -1250,13 +1274,13 @@ async fn invalid_guest_proofs_are_rejected_before_slot_and_body_admission() {
         );
     }
 
-    // A request referencing an active grant for the matching secret passes pre-check and hits
+    // A request referencing an active grant for the matching own secret passes pre-check and hits
     // the concurrency limit (503).
     assert_eq!(
         call(
             h.writer,
             "PUT",
-            &path(TEST_OWNER, "secret", "db"),
+            &path(TEST_OWNER, OWN, "db"),
             Some(&active_proof),
             b"v"
         )
@@ -1367,28 +1391,6 @@ async fn the_usage_follows_each_change_of_its_account() {
     h.check_calls();
 }
 
-/// A guest stores under the name of its owner, so its values count for that account.
-#[tokio::test]
-async fn a_guest_write_counts_for_its_owner() {
-    let h = harness().await;
-    let body = serde_json::to_vec(&(TEST_OWNER, "db")).unwrap();
-    let key = call(h.internal, "POST", "/internal/guest", None, &body).await;
-    assert_eq!(key.status, 200);
-    let proof = testing::guest_proof(&key.body, b"from the guest");
-    let p = path(TEST_OWNER, "secret", "db");
-    let put = call(h.writer, "PUT", &p, Some(&proof), b"from the guest").await;
-    assert_eq!(put.status, 204);
-    assert_eq!(h.usage().await, [(TEST_OWNER.to_owned(), 1, 14)]);
-    // Nothing is ever stored under the name that a guest asks its key with.
-    let p = path("triton-guest", TEST_OWNER, "db");
-    let auth = bearer(TEST_OWNER);
-    assert_eq!(
-        call(h.writer, "PUT", &p, Some(&auth), b"x").await.status,
-        404
-    );
-    assert_eq!(h.stored().len(), 1);
-}
-
 /// The pages are sorted and full, and together they hold each account once.
 #[tokio::test]
 async fn the_usage_comes_in_pages() {
@@ -1479,3 +1481,5 @@ async fn frozen_data_gives_503_for_a_change_and_answers_reads() {
     let list = call(h.writer, "GET", &p, Some(&bearer(TEST_OWNER)), b"").await;
     assert_eq!(list.body, listed(&[("secret", "a")]));
 }
+
+mod signed;

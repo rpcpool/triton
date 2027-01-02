@@ -10,6 +10,7 @@ on:
     branches: [main]
     paths: &paths
       - .github/workflows/kbs.yml
+      - crates/triton-approval/**
       - crates/triton-attest/**
       - crates/triton/src/kbs/handoff.rs
       - crates/triton/src/kbs/handoff/**
@@ -212,7 +213,7 @@ jobs:
             got=$(tr -d '\r' < console.log | sed -n 's/^triton-kbs-keyd: fatal: \(.*\); powering off$/\1/p')
             if [[ $got != "$want" ]]; then echo "::error::$initrd, $disk: got '$got', want '$want'"; exit 1; fi
             # Only the console shows a value that a service logs.
-            if grep -E 'probe value|first value of the probe|credential of the operator probe' console.log; then echo "::error::a secret reached the log"; exit 1; fi
+            if grep -E 'probe value|first value of the probe|a protected value|credential of the operator probe' console.log; then echo "::error::a secret reached the log"; exit 1; fi
           }
           # refused RESULT INITRD DISK [fw_cfg item]...: the boot ends with RESULT and leaves the disk as it was.
           refused() {

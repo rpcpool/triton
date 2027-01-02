@@ -1,11 +1,12 @@
 --- a/kbs/src/plugins/implementations/resource/mod.rs
 +++ b/kbs/src/plugins/implementations/resource/mod.rs
-@@ -49,4 +49,35 @@
+@@ -49,4 +49,36 @@
                  Ok(serde_json::to_vec(&resources).context("failed to serialize resource list")?)
              }
-+            // Resource policy checks the attested owner and secret name before this call.
++            // The KBS fills in the HOST_DATA and the space, and the resource policy checks the whole
++            // path before this call: `triton-guest/<HOST_DATA>/<space>/<account>/<name>`.
 +            // The KBS encrypts the response to the guest like every other resource.
-+            "GET" if matches!(path, ["triton-guest", _, _]) => {
++            "GET" if matches!(path, ["triton-guest", _, _, _, _]) => {
 +                // The call is plain HTTP on loopback, and the image has no CA certificates to load.
 +                let response = reqwest::Client::builder()
 +                    .tls_certs_only([])
@@ -15,7 +16,7 @@
 +                    .build()
 +                    .context("build guest grant client")?
 +                    .post("http://127.0.0.1:8083/internal/guest")
-+                    .json(&(path[1], path[2]))
++                    .json(&path[1..])
 +                    .send()
 +                    .await
 +                    .context("request guest grant")?;

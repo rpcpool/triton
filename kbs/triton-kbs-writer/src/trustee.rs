@@ -17,14 +17,15 @@ use tokio::time::timeout;
 
 use crate::admin::AdminKey;
 use crate::api::{Account, List, MAX_LIST, Name, Resource, Usage};
+use crate::records::{Condition, Entry, Stored};
 use crate::ticket::owner_ok;
 
 /// The largest answer to a write or a delete. Trustee answers both with an empty body.
 const MAX_REPLY: usize = 64 * 1024;
 /// The time that Trustee gets for one usage count. The proxy waits 30 seconds for the answer.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(25);
-/// The longest stored name that can be a writer resource: owner, type and tag with two `/`.
-const MAX_NAME: usize = 36 + 1 + 63 + 1 + 63;
+/// The longest stored name of an owner is a member record: `_group.<48>/<8>.<96>`.
+const MAX_NAME: usize = 36 + 1 + 55 + 1 + 105;
 // Entry sizes include a comma, so subtract the last comma from the envelope.
 const LIST_OVERHEAD: usize = r#"{"resources":[]}"#.len() - 1;
 const MAX_CURSOR_OVERHEAD: usize = r#","next":"""#.len() + 63 + 1 + 63;
@@ -86,11 +87,17 @@ impl Trustee {
     }
 
     /// Stores `value` under `resource`, replacing any stored value. Trustee answers after
-    /// the value is on the disk.
-    pub async fn put(&self, resource: &Resource, value: Bytes, now: i64) -> Result<(), StoreError> {
+    /// the value is on the disk. With a false condition it stores nothing and answers 412.
+    pub async fn put(
+        &self,
+        resource: &Resource,
+        value: Bytes,
+        condition: Option<&Condition>,
+        now: i64,
+    ) -> Result<(), StoreError> {
         self.call(
             Method::POST,
-            &resource.trustee_path(),
+            &under(resource, condition),
             value,
             now,
             Sink::Drop,
@@ -99,10 +106,15 @@ impl Trustee {
     }
 
     /// Deletes `resource`. Trustee treats a missing resource as deleted.
-    pub async fn delete(&self, resource: &Resource, now: i64) -> Result<(), StoreError> {
+    pub async fn delete(
+        &self,
+        resource: &Resource,
+        condition: Option<&Condition>,
+        now: i64,
+    ) -> Result<(), StoreError> {
         self.call(
             Method::DELETE,
-            &resource.trustee_path(),
+            &under(resource, condition),
             Bytes::new(),
             now,
             Sink::Drop,
@@ -110,13 +122,13 @@ impl Trustee {
         .await
     }
 
-    /// Streams Trustee's names into one bounded page for `owner`.
+    /// Streams Trustee's names into the records of `owner` and one bounded page of its names.
     pub async fn names(
         &self,
         owner: &str,
         after: Option<Name>,
         now: i64,
-    ) -> Result<List, StoreError> {
+    ) -> Result<Stored, StoreError> {
         let mut filter = NameFilter::new(owner, after);
         self.call(
             Method::GET,
@@ -253,6 +265,17 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// The path of a change with its condition.
+fn under(resource: &Resource, condition: Option<&Condition>) -> String {
+    let path = resource.trustee_path();
+    match condition {
+        None => path,
+        Some(Condition { record, current }) => {
+            format!("{path}?record={record}&current={current}")
+        }
+    }
+}
+
 /// Waits for `future` for at most `limit`.
 async fn step<T>(
     limit: Duration,
@@ -263,9 +286,11 @@ async fn step<T>(
         .map_err(|_| StoreError::Unreachable("timeout".into()))
 }
 
-/// Reads a JSON array of stored names into a sorted page of valid names for the owner.
+/// Reads a JSON array of stored names into the records of the owner and a sorted page of its names.
 struct NameFilter {
-    prefix: String,
+    owner: String,
+    /// The records. Its list stays empty until the end.
+    stored: Stored,
     after: Option<Name>,
     kept: BTreeSet<Name>,
     size: usize,
@@ -283,7 +308,8 @@ struct NameFilter {
 impl NameFilter {
     fn new(owner: &str, after: Option<Name>) -> Self {
         Self {
-            prefix: format!("{owner}/"),
+            owner: owner.into(),
+            stored: Stored::default(),
             after,
             kept: BTreeSet::new(),
             size: LIST_OVERHEAD,
@@ -319,19 +345,42 @@ impl NameFilter {
                 self.skip = true;
             } else if b == b'"' {
                 let name = self.name.take().unwrap();
-                if !self.skip && name.starts_with(self.prefix.as_bytes()) {
-                    let name = std::str::from_utf8(&name).map_err(|_| StoreError::BadList)?;
-                    if let Some(Resource { kind, tag, .. }) = Resource::from_stored(name) {
-                        self.keep(Name { kind, tag });
-                    }
-                }
+                self.sort(&name)?;
             } else if !self.skip {
                 name.push(b);
                 if name.len() > MAX_NAME {
                     self.skip = true;
-                    name.clear();
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Keeps one whole name of the owner. A name with an underscore that is no record fails the
+    /// list, because a record that goes missing would make an older one the current one.
+    fn sort(&mut self, name: &[u8]) -> Result<(), StoreError> {
+        let rest = name
+            .strip_prefix(self.owner.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b"/"));
+        let Some(rest) = rest else { return Ok(()) };
+        let rest = std::str::from_utf8(rest).map_err(|_| StoreError::BadList)?;
+        let entry = rest
+            .split_once('/')
+            .filter(|_| !self.skip)
+            .and_then(|(kind, tag)| Entry::parse(&self.owner, kind, tag));
+        match entry {
+            Some(Entry::Name(name)) => self.keep(name),
+            Some(Entry::Approval(group, host_data)) => {
+                self.stored.approvals.insert((group, host_data));
+            }
+            Some(Entry::Group(group, record)) => {
+                self.stored.groups.entry(group).or_default().insert(record);
+            }
+            Some(Entry::Holder(space, record)) => {
+                self.stored.holders.entry(space).or_default().insert(record);
+            }
+            None if rest.starts_with('_') => return Err(StoreError::BadList),
+            None => {}
         }
         Ok(())
     }
@@ -360,15 +409,19 @@ impl NameFilter {
         }
     }
 
-    fn finish(self) -> Result<List, StoreError> {
+    fn finish(self) -> Result<Stored, StoreError> {
         if self.closed && self.name.is_none() {
             let mut next = None;
             if self.first_excluded.is_some() {
                 next = self.kept.last().map(Name::cursor);
             }
-            Ok(List {
+            let list = List {
                 resources: self.kept.into_iter().collect(),
                 next,
+            };
+            Ok(Stored {
+                list,
+                ..self.stored
             })
         } else {
             Err(StoreError::BadList)
@@ -391,7 +444,12 @@ mod tests {
         for p in pieces {
             f.feed(p)?;
         }
-        Ok(f.finish()?.resources.iter().map(Name::cursor).collect())
+        Ok(f.finish()?
+            .list
+            .resources
+            .iter()
+            .map(Name::cursor)
+            .collect())
     }
 
     #[test]
@@ -416,6 +474,42 @@ mod tests {
         let bytes: Vec<&[u8]> = list.chunks(1).collect();
         assert_eq!(filter(&bytes).unwrap(), want);
         assert_eq!(filter(&[b" [ ]\n"]).unwrap(), Vec::<String>::new());
+    }
+
+    /// A lost member record would make removed keys valid again.
+    #[test]
+    fn the_filter_keeps_the_longest_record_and_loses_none() {
+        let group = format!(
+            "{OWNER}/_group.{}/99999999.{}",
+            "a".repeat(48),
+            "b".repeat(96)
+        );
+        assert_eq!(group.len(), MAX_NAME);
+        let holder = format!(
+            "{OWNER}/_holder.{}/00000001.{}",
+            "a".repeat(48),
+            "b".repeat(64)
+        );
+        let mut f = NameFilter::new(OWNER, None);
+        f.feed(&serde_json::to_vec(&[&group, &holder]).unwrap())
+            .unwrap();
+        let stored = f.finish().unwrap();
+        let groups: Vec<_> = stored.groups.values().flatten().collect();
+        assert_eq!((groups.len(), groups[0].number), (1, 99_999_999));
+        assert_eq!(stored.holders.len(), 1);
+        assert!(stored.list.resources.is_empty());
+        for bad in [
+            format!("{group}b"),
+            group.replace("99999999", "9999999"),
+            group.replace("_group", "_groups"),
+            format!("{OWNER}/_new/x"),
+        ] {
+            let list = serde_json::to_vec(&[&bad]).unwrap();
+            assert!(
+                matches!(filter(&[&list]), Err(StoreError::BadList)),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -456,7 +550,7 @@ mod tests {
         }
         f.feed(format!("\"{OWNER}/secret/mine\"]").as_bytes())
             .unwrap();
-        let page = f.finish().unwrap();
+        let page = f.finish().unwrap().list;
         assert_eq!(page.resources.len(), 1);
         assert_eq!(page.resources[0].cursor(), "secret/mine");
         assert!(page.next.is_none());

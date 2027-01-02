@@ -43,28 +43,21 @@ fn listing(resources: Value) -> Value {
     c
 }
 
-/// Claims whose init-data lists `resources` for reads and `write_resources` for writes.
-fn listing_with_write(resources: Value, write_resources: Value) -> Value {
-    let mut c = listing(resources);
-    let init = &mut c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"];
-    match write_resources.is_null() {
-        true => drop(
-            init.as_object_mut()
-                .unwrap()
-                .remove("triton.write-resources"),
-        ),
-        false => init["triton.write-resources"] = write_resources,
-    }
-    c
-}
-
 /// Evaluates `data.policy.allow` as Trustee's KBS does: request data as `data`, claims as `input`.
 fn allow_path(c: &Value, plugin: &str, path: &[&str]) -> bool {
+    allow_with(c, plugin, path, json!({}))
+}
+
+/// The same with the facts that the KBS adds: `approved` or `holder`.
+fn allow_with(c: &Value, plugin: &str, path: &[&str], facts: Value) -> bool {
     let mut engine = regorus::Engine::new();
     engine
         .add_policy(String::new(), RESOURCE_POLICY.clone())
         .unwrap();
-    let data = json!({"plugin": plugin, "resource-path": path, "query": {}});
+    let mut data = json!({"plugin": plugin, "resource-path": path, "query": {}});
+    for (name, fact) in facts.as_object().unwrap() {
+        data[name] = fact.clone();
+    }
     engine
         .add_data(regorus::Value::from_json_str(&data.to_string()).unwrap())
         .unwrap();
@@ -105,16 +98,14 @@ fn the_owner_reads_its_resources_on_every_listed_generation() {
 }
 
 #[test]
-fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
-    let c = listing_with_write(
-        json!("image-key/default.aaaaaaaaaaaaaaaa,secret/api,secret/db"),
-        json!("secret/db"),
-    );
+fn a_guest_reads_only_the_resources_that_its_init_data_lists() {
+    let c = listing(json!(
+        "image-key/default.aaaaaaaaaaaaaaaa,secret/api,secret/db"
+    ));
     for path in [
         &[OWNER, "secret", "db"][..],
         &[OWNER, "secret", "api"],
         &[OWNER, "image-key", "default.aaaaaaaaaaaaaaaa"],
-        &["triton-guest", OWNER, "db"],
         &["triton-op", OWNER, "registry-auth"],
     ] {
         assert!(allow(&c, path), "{path:?}");
@@ -129,11 +120,8 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
         &[OWNER, "secret", "default.aaaaaaaaaaaaaaaa"],
         &[OWNER, "registry", "auth"],
         &[other, "secret", "db"],
-        // Listed only in triton.resources, NOT in triton.write-resources: read works, write denied.
-        &["triton-guest", OWNER, "api"],
-        &["triton-guest", OWNER, "other"],
-        &["triton-guest", OWNER, "default.aaaaaaaaaaaaaaaa"],
-        &["triton-guest", other, "db"],
+        // No Machine writes a shared name.
+        &["triton-guest", OWNER, "db"],
     ] {
         assert!(!allow(&c, path), "{path:?}");
     }
@@ -155,9 +143,8 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
         json!(true),
         json!(1),
     ] {
-        let c = listing_with_write(bad.clone(), bad.clone());
+        let c = listing(bad.clone());
         assert!(!allow(&c, &[OWNER, "secret", "db"]), "{bad}");
-        assert!(!allow(&c, &["triton-guest", OWNER, "db"]), "{bad}");
         assert!(allow(&c, &["triton-op", OWNER, "registry-auth"]), "{bad}");
     }
 }
@@ -165,25 +152,20 @@ fn a_guest_reads_and_writes_only_the_resources_that_its_init_data_lists() {
 #[test]
 fn a_listed_prefix_covers_the_secrets_that_start_with_it() {
     let read = |c: &Value, tag: &str| allow(c, &[OWNER, "secret", tag]);
-    let write = |c: &Value, tag: &str| allow(c, &["triton-guest", OWNER, tag]);
-    let c = listing_with_write(
-        json!("image-key/default,secret/db,secret/myapp-*"),
-        json!("secret/db,secret/myapp-*"),
-    );
+    let c = listing(json!("image-key/default,secret/db,secret/myapp-*"));
     let long = format!("myapp-{}", "a".repeat(57));
     for tag in ["db", "myapp-", "myapp-a", "myapp-a.b_c-2", &long] {
-        assert!(read(&c, tag) && write(&c, tag), "{tag}");
+        assert!(read(&c, tag), "{tag}");
     }
     let over = format!("{long}a");
     for tag in [
         "db2", "myapp", "my", "other", "xmyapp-a", "myapp-*", "myapp-A", &over,
     ] {
-        assert!(!read(&c, tag) && !write(&c, tag), "{tag}");
+        assert!(!read(&c, tag), "{tag}");
     }
     let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
     for path in [
         [other, "secret", "myapp-a"],
-        ["triton-guest", other, "myapp-a"],
         [OWNER, "image-key", "myapp-a"],
         [OWNER, "image-key", "default2"],
     ] {
@@ -211,8 +193,8 @@ fn a_listed_prefix_covers_the_secrets_that_start_with_it() {
         "*/myapp-*",
         "myapp-*",
     ] {
-        let c = listing_with_write(json!(bad), json!(bad));
-        assert!(!read(&c, "myapp-a") && !write(&c, "myapp-a"), "{bad}");
+        let c = listing(json!(bad));
+        assert!(!read(&c, "myapp-a"), "{bad}");
         assert!(!allow(&c, &[OWNER, "image-key", "myapp-a"]), "{bad}");
     }
 }
@@ -526,29 +508,134 @@ fn empty_and_unattested_claims_are_denied() {
     let ticket = json!({"sub": OWNER, "account_id": OWNER, "scope": "kbs:write"});
     for claims in [json!({}), json!({"submods": {}}), ticket] {
         assert!(!allow(&claims, &[OWNER, "registry", "auth"]));
-        assert!(!allow(&claims, &["triton-guest", OWNER, "db"]));
+        let own = ["triton-guest", HOST_DATA, &HOST_DATA[..48], OWNER, "db"];
+        let facts = json!({"holder": true});
+        assert!(!allow_with(&claims, "resource", &own, facts));
     }
 }
 
-#[test]
-fn attested_guest_can_request_write_keys_for_its_own_secret_names() {
-    let writable = |name: &str| listing_with_write(json!(""), json!(format!("secret/{name}")));
-    for name in ["db", "a.b_c-2", &"a".repeat(63)] {
-        assert!(allow(&writable(name), &["triton-guest", OWNER, name]));
-    }
-    // A secret listed only in `triton.resources` cannot get a write key.
-    let read_only = listing(json!("secret/db"));
-    assert!(allow(&read_only, &[OWNER, "secret", "db"]));
-    assert!(!allow(&read_only, &["triton-guest", OWNER, "db"]));
+/// The HOST_DATA of `claims`, and the space of a first version with it.
+const HOST_DATA: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const GROUP: &str = "00112233445566778899aabbccddeeff0011223344556677";
 
-    let c = listing_with_write(json!(RESOURCES), json!("secret/db"));
-    for name in ["", "Bad", ".hidden", "a/b", &"a".repeat(64)] {
-        let c = writable(name);
-        assert!(!allow(&c, &["triton-guest", OWNER, name]));
+#[test]
+fn a_protected_resource_needs_its_listed_name_and_an_approval() {
+    let approved = || json!({"approved": true});
+    let (secret, key) = (format!("_secret.{GROUP}"), format!("_image-key.{GROUP}"));
+    let c = listing(json!(format!("{secret}/db,{key}/app.00,secret/*")));
+    for path in [[OWNER, &secret, "db"], [OWNER, &key, "app.00"]] {
+        assert!(allow_with(&c, "resource", &path, approved()), "{path:?}");
+        for facts in [
+            json!({}),
+            json!({"approved": false}),
+            json!({"approved": "true"}),
+            json!({"holder": true}),
+        ] {
+            assert!(!allow_with(&c, "resource", &path, facts.clone()), "{facts}");
+        }
+        assert!(
+            !allow_with(&genoa(), "resource", &path, approved()),
+            "unlisted"
+        );
     }
-    assert!(!allow(
+    let upper = format!("_secret.{}", GROUP.to_uppercase());
+    let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
+    for path in [
+        [OWNER, &secret, "other"],
+        [other, &secret, "db"],
+        [OWNER, &upper, "db"],
+        [OWNER, "_secret", "db"],
+        [OWNER, &secret[..30], "db"],
+    ] {
+        let listed = listing(json!(format!("{}/db,{secret}/db", path[1])));
+        assert!(
+            !allow_with(&listed, "resource", &path, approved()),
+            "{path:?}"
+        );
+    }
+    // A prefix covers plain secrets alone.
+    let c = listing(json!(format!("{secret}/d*")));
+    assert!(!allow_with(
         &c,
-        &["triton-guest", "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f", "db"]
+        "resource",
+        &[OWNER, &secret, "db"],
+        approved()
     ));
-    assert!(!allow(&c, &["triton-guest", OWNER, "registry", "auth"]));
+    // No list and no fact opens an approval or a record.
+    for kind in ["_approval", "_group", "_holder"] {
+        let kind = format!("{kind}.{GROUP}");
+        let c = listing(json!(format!("{kind}/x")));
+        let facts = json!({"approved": true, "holder": true});
+        assert!(
+            !allow_with(&c, "resource", &[OWNER, &kind, "x"], facts),
+            "{kind}"
+        );
+    }
+    // The checks of the platform are those of every resource.
+    let mut c = listing(json!(format!("{secret}/db")));
+    snp(&mut c)["policy_debug_allowed"] = json!(true);
+    assert!(!allow_with(
+        &c,
+        "resource",
+        &[OWNER, &secret, "db"],
+        approved()
+    ));
+}
+
+#[test]
+fn a_machine_reads_and_writes_its_own_secrets_while_it_holds_them() {
+    let holds = |c: &Value, path: &[&str]| allow_with(c, "resource", path, json!({"holder": true}));
+    let own = |space: &str| format!("_machine.{space}");
+    let first = &HOST_DATA[..48];
+    let later = "22".repeat(24);
+    let mut next = genoa();
+    next["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.space"] = json!(later);
+    for (c, space, foreign) in [(genoa(), first, later.as_str()), (next, &later, first)] {
+        let read = [OWNER, &own(space), "db"];
+        let write = ["triton-guest", HOST_DATA, space, OWNER, "db"];
+        assert!(holds(&c, &read) && holds(&c, &write), "{space}");
+        for path in [&read[..], &write] {
+            for facts in [
+                json!({}),
+                json!({"holder": false}),
+                json!({"approved": true}),
+            ] {
+                assert!(!allow_with(&c, "resource", path, facts.clone()), "{facts}");
+            }
+        }
+        let other = "1b5f3c1e-7a2d-4c9e-8f10-2a3b4c5d6e7f";
+        let machine = "33".repeat(32);
+        for path in [
+            &[OWNER, &own(foreign), "db"][..],
+            &[other, &own(space), "db"],
+            &[OWNER, "_machine.self", "db"],
+            &[OWNER, &own(space), "Bad"],
+            &["triton-guest", HOST_DATA, foreign, OWNER, "db"],
+            &["triton-guest", &machine, space, OWNER, "db"],
+            &["triton-guest", HOST_DATA, space, other, "db"],
+            &["triton-guest", HOST_DATA, space, OWNER, "a/b"],
+            &["triton-guest", OWNER, "db"],
+        ] {
+            assert!(!holds(&c, path), "{path:?}");
+        }
+    }
+    // A space or a HOST_DATA of another form gives nothing.
+    for bad in [
+        json!(null),
+        json!(""),
+        json!(7),
+        json!(first.to_uppercase() + "AA"),
+        json!([first]),
+    ] {
+        let mut c = genoa();
+        c["submods"]["cpu0"]["ear_verifier_claims"]["init_data"]["triton.space"] = bad.clone();
+        assert!(!holds(&c, &[OWNER, &own(first), "db"]), "{bad}");
+        let mut c = genoa();
+        c["submods"]["cpu0"]["ear_attester_claims"]["init_data"] = bad.clone();
+        assert!(!holds(&c, &[OWNER, &own(first), "db"]), "{bad}");
+        assert!(
+            !holds(&c, &["triton-guest", HOST_DATA, first, OWNER, "db"]),
+            "{bad}"
+        );
+    }
 }

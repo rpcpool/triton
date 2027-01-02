@@ -21,6 +21,7 @@ use crate::snp::{DerivedKeySource, KeyRequest};
 use crate::{Error, Result, trustee};
 
 mod confined;
+mod customer;
 mod handoff;
 mod probe;
 

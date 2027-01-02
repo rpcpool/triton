@@ -6,6 +6,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p384::ecdsa::signature::Signer as _;
 use p384::ecdsa::{Signature, SigningKey};
 use serde_json::{Map, Value, json};
+pub use triton_approval;
+use triton_approval::{Key, Signed, Statement};
 
 /// The `kid` of the test key, in the scheduler's `<key name>-v<version>` form.
 pub const TEST_KID: &str = "triton-kbs-test-ticket-v1";
@@ -111,4 +113,42 @@ pub fn header(kid: &str) -> Value {
 /// A ticket signed by the test key.
 pub fn ticket(claims: &Claims) -> String {
     sign(&test_key(), &header(TEST_KID), &claims.to_value())
+}
+
+/// A customer key as a PIV smart card holds it.
+pub struct CustomerKey(SigningKey);
+
+impl CustomerKey {
+    pub fn new(seed: u8) -> Self {
+        Self(SigningKey::from_slice(&[seed; 48]).expect("fixed test scalar"))
+    }
+
+    pub fn text(&self) -> String {
+        let point = self.0.verifying_key().to_sec1_point(true);
+        format!("piv-p384:{}", hex::encode(point.as_bytes()))
+    }
+
+    pub fn sign(&self, statement: &Statement) -> Signed {
+        let signature: Signature = self.0.sign(statement.as_bytes());
+        let key: Key = self.text().parse().expect("a key");
+        Signed::from_der(&key, signature.to_der().as_bytes(), None).expect("a signature")
+    }
+}
+
+/// Init-data as the CLI sends it to the KBS, and its hash in lowercase hex.
+pub fn init_data(group: &str, owner: &str, note: &str) -> (String, String) {
+    use base64::engine::general_purpose::STANDARD;
+    use sha2::Digest as _;
+    use std::io::Write as _;
+    // The text of the policy names another group, and only the field of the table counts.
+    let text = format!(
+        "version = \"0.1.0\"\nalgorithm = \"sha256\"\n\n[data]\n\"policy.rego\" = '''\n\
+         \"triton.group\" = \"{}\"\n{note}'''\n\
+         \"triton.group\" = \"{group}\"\n\"triton.owner\" = \"{owner}\"\n",
+        "0".repeat(48)
+    );
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(text.as_bytes()).expect("a Vec");
+    let packed = STANDARD.encode(gz.finish().expect("a Vec"));
+    (packed, hex::encode(sha2::Sha256::digest(&text)))
 }
